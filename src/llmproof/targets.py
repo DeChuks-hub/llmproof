@@ -38,7 +38,14 @@ class Target:
 
     @property
     def name(self) -> str:
+        """For people: shop.pricing.bulk_price."""
         return f"{self.module}.{self.qualname}"
+
+    @property
+    def key(self) -> str:
+        """For llmproof's own bookkeeping: unique even when two files share a module name
+        (scripts/tool.py and tools/tool.py are both the module "tool")."""
+        return f"{self.rel}::{self.qualname}"
 
 
 def functions_in(tree: ast.Module) -> list[tuple[str, ast.AST]]:

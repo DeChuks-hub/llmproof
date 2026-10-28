@@ -20,7 +20,7 @@ def test_literal_calls_in_your_tests_become_inputs(make_repo):
                      {"prices.py": PRICES.replace("round(", "round(0.0 + ")})
     base = gitdiff.resolve_base(repo)
     targets, _ = find_targets(repo, gitdiff.changed_files(repo, base.sha), base.sha)
-    found = seeds.from_tests(repo, targets)["prices.total"]
+    found = seeds.from_tests(repo, targets)["prices.py::total"]
     assert {"args": [{"l": [{"f": "10.0"}, {"f": "5.0"}]}], "kwargs": {}} in found
     assert {"args": [{"l": [{"f": "1.0"}]}], "kwargs": {"tax": {"f": "0.0"}}} in found
     assert len(found) == 2  # total(make_list()) is not a literal, so it is left out

@@ -487,7 +487,7 @@ class _Run:
     def _run_current(self) -> None:
         for (module, import_root), group in self._groups(self.targets):
             out = self._harness(self._job(module, self._paths(self.root, import_root),
-                                          [self._spec(t, repeat=25, seeds=self.seeds.get(t.name, [])) for t in group]))
+                                          [self._spec(t, repeat=25, seeds=self.seeds.get(t.key, [])) for t in group]))
             if out.get("error"):
                 self.note(f"could not import {module}: {_last_line(out['error']['detail'])}")
                 continue
@@ -501,12 +501,12 @@ class _Run:
                     self.note(f"skipped {t.name}: it gives different results for the same input "
                               "(randomness, the clock, or shared state)")
                 else:
-                    self.current[t.name] = entry
+                    self.current[t.key] = entry
                     self.result.stats.inputs += sum(1 for o in entry["outcomes"] if o and o["k"] != "skip")
         self.result.stats.functions = len(self.current)
 
     def _run_base(self) -> None:
-        olds = [t for t in self.targets if t.in_base and t.name in self.current]
+        olds = [t for t in self.targets if t.in_base and t.key in self.current]
         if not olds:
             return
         try:
@@ -519,7 +519,7 @@ class _Run:
         for t in olds:
             groups.setdefault(self._base_module(t), []).append(t)
         for (module, import_root), group in groups.items():
-            specs = [self._spec(t, inputs=self.current[t.name]["inputs"], repeat=10) for t in group]
+            specs = [self._spec(t, inputs=self.current[t.key]["inputs"], repeat=10) for t in group]
             out = self._harness(self._job(module, self._paths(self.ws.base, import_root), specs))
             if out.get("error"):
                 self.note(f"could not import the base version of {module}: {_last_line(out['error']['detail'])}")
@@ -527,7 +527,7 @@ class _Run:
             for t in group:
                 entry = out["targets"].get(t.qualname)
                 if entry and entry["status"] == "ran" and not entry.get("nondeterministic"):
-                    self.old[t.name] = entry
+                    self.old[t.key] = entry
 
     # ---------------------------------------------------------------- findings from behaviour
 
@@ -551,7 +551,7 @@ class _Run:
 
     def _compare(self) -> None:
         for t in self.targets:
-            cur = self.current.get(t.name)
+            cur = self.current.get(t.key)
             if cur is None:
                 continue
             if t.in_base:
@@ -560,7 +560,7 @@ class _Run:
                 self._check_new_function(t, cur)
 
     def _compare_versions(self, t: Target, cur: dict) -> None:
-        old = self.old.get(t.name)
+        old = self.old.get(t.key)
         if old is None:
             return
         if [p["name"] for p in old["params"]] != [p["name"] for p in cur["params"]]:
@@ -570,7 +570,7 @@ class _Run:
         pairs = list(zip(old["outcomes"], cur["outcomes"]))
         verdicts = [oc.same_outcome(a, b, declared) for a, b in pairs]
         diffs = [i for i, v in enumerate(verdicts) if v is False]
-        self.changed_inputs[t.name] = set(diffs)
+        self.changed_inputs[t.key] = set(diffs)
         if not diffs:
             return
         pick = self._pick(rows, diffs, lambda i, imp: render.body(meta, rows[i], pairs[i][0], imp,
@@ -713,7 +713,7 @@ class _Run:
         found = []
         for t in self.targets:
             name = os.path.normcase(os.path.abspath(self.root / t.rel))
-            if t.name in self.current and any(f == name and t.lineno <= n <= t.end_lineno for f, n in lines):
+            if t.key in self.current and any(f == name and t.lineno <= n <= t.end_lineno for f, n in lines):
                 found.append(t)
         return found
 
@@ -749,14 +749,14 @@ class _Run:
 
     def _cant_fail(self, test_id: str, t: Target) -> None:
         for c in self.candidates:
-            if c.target.name == t.name and c.kind in ("changed", "cant-fail"):
+            if c.target.key == t.key and c.kind in ("changed", "cant-fail"):
                 c.extra.setdefault("weak_new_tests" if c.kind == "changed" else "tests", []).append(test_id)
                 return
-        asked = next(((c, phrase) for c, phrase in self.intended if c.target.name == t.name), None)
+        asked = next(((c, phrase) for c, phrase in self.intended if c.target.key == t.key), None)
         if asked is None:
             return  # no behaviour change found here, so a test that passes on both versions may be right
         changed, phrase = asked
-        cur, old = self.current[t.name], self.old[t.name]
+        cur, old = self.current[t.key], self.old[t.key]
         rows, meta = cur["inputs"], changed.meta
         pairs = list(zip(cur["outcomes"], old["outcomes"]))
         pick = self._pick(rows, changed.extra["diffs"],
@@ -771,7 +771,7 @@ class _Run:
     # ---------------------------------------------------------------- mutation testing
 
     def _mutants(self) -> list:
-        targets = [t for t in self.targets if t.name in self.current and t.changed]
+        targets = [t for t in self.targets if t.key in self.current and t.changed]
         mutants = mutate.generate(self.root, targets, self.o.mutants_per_function, self.o.max_mutants)
         if self.o.extra_mutants is not None:
             try:
@@ -802,7 +802,7 @@ class _Run:
                       f"({self.o.out}/cache): nothing they depend on has changed")
         for name, missed in self.uncovered.items():
             for c in self.candidates:
-                if c.kind == "changed" and c.target.name == name:
+                if c.kind == "changed" and c.target.key == name:
                     c.extra["uncovered"] = len(missed)
 
     def _mutant_file(self, m: mutate.Mutant) -> Path:
@@ -875,11 +875,11 @@ class _Run:
 
     def _survivor(self, m: mutate.Mutant, status: str, covering: int) -> _Survivor | None:
         """Replay your inputs with the surviving bug in place, and keep the ones where behaviour changes."""
-        group = [t for t in self.targets if t.module == m.module and t.name in self.current]
+        group = [t for t in self.targets if t.rel == m.rel and t.key in self.current]
         if not group:
             self.result.stats.unproven += 1
             return None
-        specs = [self._spec(t, inputs=self.current[t.name]["inputs"]) for t in group]
+        specs = [self._spec(t, inputs=self.current[t.key]["inputs"]) for t in group]
         out = self._harness(self._job(m.module, self._paths(self.root, group[0].import_root), specs),
                             replacement=self._mutant_file(m), file=self.root / m.rel)
         if out.get("error"):
@@ -887,10 +887,10 @@ class _Run:
             return None
         in_change = None
         for t in sorted(group, key=lambda t: t.qualname != m.qualname):  # the mutated function first
-            cur, mut = self.current[t.name], out["targets"].get(t.qualname)
+            cur, mut = self.current[t.key], out["targets"].get(t.qualname)
             if not mut or mut["status"] != "ran":
                 continue
-            changed = self.changed_inputs.get(t.name, set())
+            changed = self.changed_inputs.get(t.key, set())
             pairs = list(zip(cur["outcomes"], mut["outcomes"]))
             differ = [i for i, (a, b) in enumerate(pairs) if oc.same_outcome(a, b, cur.get("declared", False)) is False]
             # Inputs whose behaviour the change itself altered are left out: a test there would
@@ -901,7 +901,7 @@ class _Run:
             if differ and in_change is None:
                 in_change = t
         if in_change is not None:
-            self.uncovered.setdefault(in_change.name, []).append(m)
+            self.uncovered.setdefault(in_change.key, []).append(m)
         else:
             self.result.stats.unproven += 1
         return None
@@ -910,7 +910,7 @@ class _Run:
         """Turn surviving bugs into as few tests as possible: each test catches as many as it can."""
         by_target: dict[str, list[_Survivor]] = {}
         for s in survivors:
-            by_target.setdefault(s.target.name, []).append(s)
+            by_target.setdefault(s.target.key, []).append(s)
         left_over = 0
         for name, remaining in by_target.items():
             t, cur = remaining[0].target, self.current[name]
@@ -983,7 +983,7 @@ class _Run:
         """(expect, other, check_args) if ``row`` still shows the candidate's problem and can be written down."""
         if cur is None:
             return None
-        declared = self.current[c.target.name].get("declared", False)
+        declared = self.current[c.target.key].get("declared", False)
         imp = render.Imports()
         try:
             if c.kind == "changed" and ref is not None and oc.same_outcome(ref, cur, declared) is False:
@@ -1008,7 +1008,7 @@ class _Run:
     def _shrink(self, rounds: int = 2) -> None:
         """Make each breaking input as small and as close to a normal call as it can be."""
         def typical(c):
-            return self.current[c.target.name]["inputs"][0]
+            return self.current[c.target.key]["inputs"][0]
 
         todo = [c for c in self.candidates if not c.also and
                 (_simplicity(c.row, typical(c))[0] > 1 or len(json.dumps(c.row)) > 60)]

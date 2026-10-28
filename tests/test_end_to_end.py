@@ -80,6 +80,17 @@ def test_a_refactor_that_keeps_behaviour_reports_nothing(make_repo):
     assert not (repo / ".llmproof").exists()
 
 
+def test_two_files_with_the_same_module_name_are_checked_separately(make_repo):
+    # Found on a real repository: four folders each held a migrate_vendor_traces.py.
+    repo = make_repo({"scripts/tool.py": "def f(x: int) -> int:\n    return x + 1\n",
+                      "tools/tool.py": "def f(x: int) -> int:\n    return x * 2\n"},
+                     {"scripts/tool.py": "def f(x: int) -> int:\n    return x + 2\n",
+                      "tools/tool.py": "def f(x: int) -> int:\n    return x + x\n"})
+    result = check(Options(path=str(repo), python=sys.executable, examples=40, mutants=False))
+    assert result.stats.functions == 2
+    assert [(f.kind, f.file) for f in result.findings] == [("changed", "scripts/tool.py")]
+
+
 FEE = "def fee(amount: int) -> int:\n    return amount // 10\n"
 FEE_CHANGED = "def fee(amount: int) -> int:\n    return amount // 10 + 1\n"
 

@@ -92,7 +92,7 @@ def test_files(root: Path, also: str = "") -> list[str]:
 
 def from_tests(root: Path, targets: list[Target]) -> dict[str, list]:
     """{function: [seed, ...]}: literal calls to each changed function found in the project's tests."""
-    wanted = {t.name: t for t in targets}
+    wanted = {t.key: t for t in targets}
     words = {t.qualname.rpartition(".")[2] if not t.qualname.endswith("__init__") else t.qualname.split(".")[0]
              for t in targets}
     found: dict[str, list] = {}
