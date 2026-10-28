@@ -81,7 +81,8 @@ def test_bulk_price_changed():
 ## How it works
 
 1. **Read the diff, and the intent.** llmproof finds the functions your change touched, including any that use a module-level constant you changed. It skips edits that only touch docstrings or comments. The intent comes from `--intent`, the commit messages, the pull request text, or, in Claude Code, the task the agent was given.
-2. **Call each function a few hundred times.** First comes a typical call, then edge cases, then seeded random inputs.
+2. **Call each function a few hundred times.** First comes a typical call, then the calls your own tests make, then edge cases, then seeded random inputs.
+   - Calls in your tests with literal arguments, such as `bulk_price(2.0, 20)`, are reused, as long as each value fits the type hints.
    - The edge cases include the code's own constants and their neighbours: `quantity >= 10` gets 9, 10 and 11.
    - Numbers and quoted values in the intent are tried too: "like 20 for 20%" adds 20.
    - Inputs are built from the type hints. That covers numbers, strings, containers, `Optional` and unions, enums, dataclasses, `Decimal`, dates and paths, plus any class llmproof can build from its constructor.
@@ -91,7 +92,7 @@ def test_bulk_price_changed():
 4. **Check your new tests against the old code.** Every test function the change added or edited runs against the old version of the source, while the new tests themselves are kept.
    - A test that passes on both versions proves nothing about the change, so llmproof writes one that does.
    - Names that are new in the change get stand-ins that fail when called. A test module that imports a new function can still be judged test by test.
-5. **Plant bugs in the changed lines, and run your tests against each one.** Only the tests that reach the changed line run, so this stays fast.
+5. **Plant bugs in the changed lines, and run your tests against each one.** Only the tests that reach the changed line run, several bugs at a time, and results are cached, so this stays fast.
    - For each bug your tests miss, llmproof looks for an input where the bug changes the result.
    - It picks tests greedily, so one test catches as many planted bugs as it can.
    - A bug that changes nothing is probably harmless, and is not reported.
@@ -130,19 +131,31 @@ Add `.llmproof/` to your `.gitignore`, or move the tests you want to keep into y
 
 ### In Claude Code
 
-To give the agent llmproof as a tool:
+One command sets up the project:
 
 ```text
-claude mcp add llmproof -- llmproof mcp
+llmproof install claude
 ```
 
-To stop the agent saying "done" while llmproof has proof, add a Stop hook to `.claude/settings.json`:
+It adds llmproof's MCP server to `.mcp.json` and the Stop hook to `.claude/settings.json`, and leaves your other settings as they are. You can also install the Claude Code plugin, which bundles the hook, the server and a "proof gate" skill:
 
-```json
-{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "llmproof hook"}]}]}}
+```text
+/plugin marketplace add DeChuks-hub/llmproof
+/plugin install llmproof@llmproof
 ```
 
 When the agent tries to finish, the hook checks the change, reading the task from the session as the intent, and hands any findings back to the agent to fix. If the same findings remain after a retry, the hook lets the agent stop. That way a bug the agent can't fix never traps it in a loop.
+
+### With other agents
+
+```text
+llmproof install cursor     # or: vscode, copilot, gemini, aider, codex
+```
+
+- **Cursor, VS Code Copilot and Gemini CLI:** each gets the MCP server in its own settings file.
+- **aider:** gets llmproof as its test command, so it fixes what llmproof proves after every change.
+- **Codex:** keeps one settings file for all your projects, so llmproof prints the lines to add rather than editing it.
+- **Any agent:** `--dry-run` shows what would change first.
 
 ### In CI
 
@@ -152,6 +165,22 @@ When the agent tries to finish, the hook checks the change, reading the task fro
 ```
 
 The job fails when llmproof has proof. The commit messages and the pull-request text are read as the intent. A GitHub Action that posts the findings as a pull-request comment is next.
+
+## Benchmarks
+
+`benchmarks/` measures llmproof on patches whose correctness is known:
+- how many buggy patches it proves wrong;
+- how many false alarms it raises on correct ones;
+- how long each patch takes.
+
+An offline sample runs anywhere:
+
+```text
+python benchmarks/sample/make_sample.py
+python benchmarks/bench.py benchmarks/sample/build/cases.jsonl
+```
+
+On that sample (three patches that all pass their tests) llmproof proves both buggy patches wrong and raises no false alarm on the correct refactor. Three patches show the harness works. They say nothing about catch rates on real projects. See [benchmarks/README.md](benchmarks/README.md) for running it on published sets of plausible-but-wrong patches.
 
 ## How it differs from other tools
 
@@ -166,7 +195,7 @@ llmproof looks only at what you changed. Its expected values come from running c
 
 - **Python only for now.** TypeScript is planned.
 - **Some functions are skipped,** with a note saying why. These are properties, methods of nested classes, functions that need a callback or an open file, and methods of classes llmproof can't build.
-- **Intent is matched by name.** A behaviour change counts as asked for only when the intent names its function, for example `apply_discount` or "apply discount". `--strict` turns this off.
+- **Intent is matched by name.** A behaviour change counts as asked for only when a sentence of the intent names its function, for example `apply_discount` or "apply discount", and doesn't say the behaviour stays the same. Words like "refactor", "tidy up", "rename" or "speed up" say it should. `--strict` turns intent off.
 - **Guessed types are handled carefully.** When a parameter has no type hint, llmproof guesses from its default value and its name. On those inputs, behaviour is compared only where the old code accepted the input.
 - **No proof is not a guarantee.** HELD means only that a few hundred inputs and a few dozen planted bugs found nothing.
 - **It is not a sandbox.** It runs your code with your permissions. See [SECURITY.md](SECURITY.md).

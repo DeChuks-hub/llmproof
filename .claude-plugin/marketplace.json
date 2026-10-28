@@ -1,0 +1,14 @@
+{
+  "name": "llmproof",
+  "owner": {
+    "name": "Chukwu Nzubechi",
+    "url": "https://github.com/DeChuks-hub"
+  },
+  "plugins": [
+    {
+      "name": "llmproof",
+      "source": "./plugin",
+      "description": "Claude cannot say it is done while llmproof has a failing test that proves a bug in the change."
+    }
+  ]
+}

@@ -21,6 +21,14 @@ def test_intent_names_functions_by_their_words():
     assert Intent("New Cart class").mentions("Cart.__init__") == "cart"
 
 
+def test_a_task_that_keeps_behaviour_never_hides_a_change():
+    # "Tidy up" asks for the same behaviour, so a change in shipping is a regression to report.
+    assert Intent("Tidy up the shipping calculation").mentions("shipping") is None
+    assert Intent("Refactor apply_discount. No behaviour change.").mentions("apply_discount") is None
+    assert Intent("Add type hints to bulk_price").mentions("bulk_price") is None
+    assert Intent("Speed up bulk_price.\nbulk_price: accept a currency").mentions("bulk_price") == "bulk_price"
+
+
 def test_numbers_and_quoted_values_in_the_intent_become_inputs():
     consts = Intent('Accept "EUR" too, and round to 2 places; 0.5 means half').constants()
     assert consts == {"int": [2], "float": [0.5], "str": ["EUR"]}

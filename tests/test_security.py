@@ -18,8 +18,9 @@ import pytest
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 PACKAGE = ROOT / "src" / "llmproof"
 OWN_CODE = sorted(PACKAGE.rglob("*.py"))
-# Everything the source archive ships, which is what scanners of PyPI releases read.
-SHIPPED = OWN_CODE + sorted((ROOT / "tests").rglob("*.py"))
+# Everything the source archive ships, which is what scanners of PyPI releases read, plus the
+# benchmark tools that live next to it.
+SHIPPED = OWN_CODE + sorted((ROOT / "tests").rglob("*.py")) + sorted((ROOT / "benchmarks").rglob("*.py"))
 
 BANNED_BUILTINS = {"exec", "eval", "compile", "__import__", "execfile"}
 BANNED_ATTRIBUTES = {

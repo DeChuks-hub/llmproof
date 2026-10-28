@@ -1,0 +1,14 @@
+{
+  "name": "llmproof",
+  "displayName": "llmproof",
+  "version": "0.1.0",
+  "description": "Proof, not opinions, for AI-written code: Claude cannot say it is done while llmproof has a failing test that proves a bug.",
+  "author": {
+    "name": "Chukwu Nzubechi",
+    "url": "https://github.com/DeChuks-hub"
+  },
+  "homepage": "https://github.com/DeChuks-hub/llmproof",
+  "repository": "https://github.com/DeChuks-hub/llmproof",
+  "license": "MIT",
+  "keywords": ["testing", "verification", "mutation-testing", "python", "quality"]
+}

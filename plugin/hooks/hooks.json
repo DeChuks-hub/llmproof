@@ -1,0 +1,16 @@
+{
+  "description": "Before Claude finishes, llmproof checks the change; if it has proof of a bug, Claude keeps working.",
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "llmproof hook",
+            "timeout": 600
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -71,6 +71,15 @@ def _parser() -> argparse.ArgumentParser:
                                    "claude mcp add llmproof -- llmproof mcp")
     m.add_argument("--root", help="the project the server may check (default: the current folder)")
 
+    from .install import AGENTS
+    i = sub.add_parser("install", help="connect llmproof to a coding agent in this project",
+                       description="Add llmproof to a coding agent's settings in this project: its MCP server for "
+                                   "every agent, plus the Stop hook for Claude Code and the test command for aider. "
+                                   "Existing settings are kept.")
+    i.add_argument("agent", choices=AGENTS, help="the agent: " + ", ".join(AGENTS))
+    i.add_argument("--path", default=".", help="the project folder (default: the current folder)")
+    i.add_argument("--dry-run", action="store_true", help="say what would change, and change nothing")
+
     h = sub.add_parser("hook", help="Claude Code Stop hook: keep the agent working while llmproof has proof",
                        description="Reads Claude Code's hook event on stdin. Exit code 2 (with the findings on "
                                    "stderr) tells Claude Code not to stop yet; 0 lets it stop.")
@@ -126,6 +135,17 @@ def main(argv=None) -> int:
     if args.command == "mcp":
         from . import mcp
         return mcp.run_stdio(args.root)
+    if args.command == "install":
+        from . import install
+        try:
+            files, next_step = install.install(args.agent, Path(args.path), dry_run=args.dry_run)
+        except install.InstallError as exc:
+            sys.stderr.write(f"llmproof: {exc}\n")
+            return EXIT_STOPPED
+        for path in files:
+            print(f"{'would update' if args.dry_run else 'updated'} {path}")
+        print(next_step)
+        return EXIT_OK
     if args.command == "hook":
         from . import hook
         return hook.run(sys.stdin.read(), Options(mutants=not args.no_mutants, tests=args.tests,

@@ -10,6 +10,10 @@ dist/
 # llmproof's own output when it checks this repo
 .llmproof/
 
+# The benchmark sample is rebuilt by benchmarks/sample/make_sample.py
+benchmarks/sample/build/
+*-results.jsonl
+
 # Personal working notes for Claude Code; not part of the project
 CLAUDE.md
 .claude/

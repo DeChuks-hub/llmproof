@@ -21,6 +21,15 @@ from . import gitdiff
 
 MAX_CHARS = 20000
 
+# A sentence with one of these words says the behaviour should stay the same ("tidy up the shipping
+# calculation"). Naming a function in such a sentence never makes a behaviour change in it look
+# asked for: a missed regression is worse than one extra question.
+_SAME_BEHAVIOUR = re.compile(
+    r"\b(refactor\w*|tid(?:y|ies|ied)|clean\w*|simplif\w*|restructur\w*|reorgani[sz]\w*|renam\w*|mov(?:e|es|ed|ing)|"
+    r"reformat\w*|format\w*|lint\w*|typos?|docs?|documentation|docstrings?|comments?|style|type hints?|typing|"
+    r"annotat\w*|logging|logs?|speed\w*|faster|optimi[sz]\w*|performance|perf|no (?:functional|behaviou?r\w*) changes?|"
+    r"behaviou?r[- ]preserving|without changing)\b", re.IGNORECASE)
+
 
 @dataclass
 class Intent:
@@ -37,18 +46,24 @@ class Intent:
             self.text = (self.text + "\n" + text)[:MAX_CHARS]
 
     def mentions(self, qualname: str) -> str | None:
-        """The words in the intent that name this function, or None."""
+        """The words in the intent that ask for a change to this function, or None.
+
+        A sentence must name the function and must not say the behaviour stays the same.
+        """
         if not self:
             return None
         cls, _, name = qualname.rpartition(".")
         if name.startswith("__") and cls:
             name = cls  # Cart.__init__ is named by "Cart"
-        candidates = {qualname, name, name.replace("_", " ").strip()}
-        lowered = self.text.lower()
-        for phrase in sorted(candidates, key=len, reverse=True):
-            phrase = phrase.lower()
-            if len(phrase) >= 3 and re.search(r"(?<![\w.])" + re.escape(phrase) + r"(?:e?s)?(?!\w)", lowered):
-                return phrase
+        candidates = sorted({qualname, name, name.replace("_", " ").strip()}, key=len, reverse=True)
+        for sentence in re.split(r"(?<=[.!?])\s+|\n+", self.text):
+            if _SAME_BEHAVIOUR.search(sentence):
+                continue
+            lowered = sentence.lower()
+            for phrase in candidates:
+                phrase = phrase.lower()
+                if len(phrase) >= 3 and re.search(r"(?<![\w.])" + re.escape(phrase) + r"(?:e?s)?(?!\w)", lowered):
+                    return phrase
         return None
 
     def constants(self) -> dict:
