@@ -20,6 +20,7 @@ import dataclasses
 import hashlib
 import json
 import os
+import re
 import shutil
 import tarfile
 import time
@@ -28,7 +29,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
-from . import __version__, gitdiff, mutate, render, sandbox
+from . import __version__, gitdiff, history, mutate, render, sandbox
 from . import intent as intent_mod
 from . import outcomes as oc
 from . import seeds as seeds_mod
@@ -196,6 +197,7 @@ def check(options: Options, say: Callable[[str], None] = lambda _msg: None) -> R
         if options.keep_workspace:
             result.notes.append(f"working files kept in {workspace.dir}")
     result.stats.seconds = round(time.monotonic() - started, 1)
+    history.record(root, options.out, result)  # the score behind `llmproof stats`
     return result
 
 
@@ -331,6 +333,12 @@ def _clear(folder: Path) -> None:
 
 def _key(spec: dict) -> str:
     return spec.get("key") or spec["qualname"]
+
+
+# Reads that make a result depend on the machine: a test pinning it is only true where it was written.
+_ENVIRONMENT = re.compile(r"\bos\.name\b|\bsys\.platform\b|\bplatform\.\w+|\bos\.environ\b|\bos\.getenv\b|"
+                          r"\bos\.cpu_count\b|\bsocket\.gethostname\b|\bgetpass\.getuser\b|\blocale\.\w+|"
+                          r"\bos\.sep\b|\bos\.pathsep\b|\bos\.linesep\b")
 
 
 class MutantCache:
@@ -559,16 +567,48 @@ class _Run:
             elif cur.get("declared"):
                 self._check_new_function(t, cur)
 
+    @staticmethod
+    def _comparable(old: dict, cur: dict) -> list | None:
+        """Inputs on which the old and new versions can be compared, or None if they cannot.
+
+        Same parameters: every input. Parameters only added at the end, each with a default (a
+        common AI change): the inputs that leave the new ones at their defaults, which the old
+        version, called without them, must handle the same way.
+        """
+        old_names = [p["name"] for p in old["params"]]
+        params, rows = cur["params"], cur["inputs"]
+        if old_names == [p["name"] for p in params]:
+            return list(range(len(rows)))
+        extra = params[len(old_names):]
+        if [p["name"] for p in params[:len(old_names)]] != old_names or any(p.get("default") is None for p in extra):
+            return None
+        start = len(old_names)
+        return [i for i, row in enumerate(rows)
+                if all(json.dumps(row[start + j], sort_keys=True) == json.dumps(p["default"], sort_keys=True)
+                       for j, p in enumerate(extra))]
+
     def _compare_versions(self, t: Target, cur: dict) -> None:
         old = self.old.get(t.key)
         if old is None:
             return
-        if [p["name"] for p in old["params"]] != [p["name"] for p in cur["params"]]:
+        usable = self._comparable(old, cur)
+        if usable is None:
             self.note(f"{t.name}: its parameters changed, so old and new behaviour were not compared")
             return
         meta, rows, declared = self._meta(t, cur), cur["inputs"], cur.get("declared", False)
-        pairs = list(zip(old["outcomes"], cur["outcomes"]))
-        verdicts = [oc.same_outcome(a, b, declared) for a, b in pairs]
+        width = len(old["params"])
+        if width < len(cur["params"]):
+            added = ", ".join(p["name"] for p in cur["params"][width:])
+            self.note(f"{t.name}: compared on calls that leave the new parameter(s) {added} at their defaults")
+
+        def trimmed(outcome):  # the old version never saw the new parameters, so their state is not compared
+            if outcome and outcome.get("m") and width < len(cur["params"]):
+                outcome = dict(outcome, m={k: v for k, v in outcome["m"].items() if int(k) < width})
+            return outcome
+
+        allowed = set(usable)
+        pairs = [(trimmed(a), trimmed(b)) for a, b in zip(old["outcomes"], cur["outcomes"])]
+        verdicts = [oc.same_outcome(a, b, declared) if i in allowed else None for i, (a, b) in enumerate(pairs)]
         diffs = [i for i, v in enumerate(verdicts) if v is False]
         self.changed_inputs[t.key] = set(diffs)
         if not diffs:
@@ -833,9 +873,14 @@ class _Run:
             else:
                 work.append((m, tests))
 
+        def likeliest_first(m, tests):
+            """Tests that name the mutated function, then the fastest: with -x a caught bug stops early."""
+            name = m.qualname.split(".")[-1].lower()
+            return sorted(tests, key=lambda n: (name not in n.lower(), suite["seconds"].get(n, 1.0), n))
+
         def run_one(item):
             m, tests = item
-            selection = self.ws.file("select", tests)
+            selection = self.ws.file("select", likeliest_first(m, tests))
             files = sorted({nodeid.split("::")[0] for nodeid in tests})
             limit = 20 + 3 * sum(suite["seconds"].get(n, 1.0) for n in tests)
             run = sandbox.run(self._pytest(["-x", *files]), self.root,
@@ -1076,7 +1121,23 @@ class _Run:
 
     # ---------------------------------------------------------------- writing and checking the tests
 
+    def _environment(self, t: Target) -> str | None:
+        """What outside this machine-independent world the function reads, such as os.name, if anything."""
+        try:
+            lines = (self.root / t.rel).read_text(encoding="utf-8").splitlines()[t.lineno - 1:t.end_lineno]
+        except (OSError, UnicodeDecodeError):
+            return None
+        match = _ENVIRONMENT.search("\n".join(lines))
+        return match.group(0) if match else None
+
     def _facts(self, c: _Candidate) -> list:
+        facts = self._kind_facts(c)
+        reads = self._environment(c.target)
+        if reads:
+            facts.append(("depends on", f"{reads}: the test pins what the code does on this machine"))
+        return facts
+
+    def _kind_facts(self, c: _Candidate) -> list:
         call = render.call(c.meta, c.row, render.Imports())[1]
 
         def say(outcome):
@@ -1173,6 +1234,10 @@ class _Run:
                    "Add it to your tests."]
             for other in c.also:
                 doc.append(f"It also catches line {other.line} changing to: {other.after}")
+        reads = self._environment(t)
+        if reads:
+            doc += ["", f"Note: {t.name} reads {reads}, so this test pins what it does on the machine that",
+                    "wrote it. On another operating system or setup, the expected value may differ."]
         doc += ["", f"Run it:  {command}"]
         return render.module_text(doc, name, lines, imp)
 

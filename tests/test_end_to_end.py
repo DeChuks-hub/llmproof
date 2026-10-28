@@ -77,7 +77,7 @@ def test_a_refactor_that_keeps_behaviour_reports_nothing(make_repo):
     repo = make_repo({"greet.py": old}, {"greet.py": new})
     result = check(Options(path=str(repo), python=sys.executable, examples=80, mutants=False))
     assert result.verdict == "held" and result.stats.inputs > 0
-    assert not (repo / ".llmproof").exists()
+    assert not (repo / ".llmproof" / "findings").exists()  # only the history line behind `llmproof stats`
 
 
 def test_two_files_with_the_same_module_name_are_checked_separately(make_repo):
@@ -93,6 +93,29 @@ def test_two_files_with_the_same_module_name_are_checked_separately(make_repo):
 
 FEE = "def fee(amount: int) -> int:\n    return amount // 10\n"
 FEE_CHANGED = "def fee(amount: int) -> int:\n    return amount // 10 + 1\n"
+
+
+def test_a_new_parameter_with_a_default_is_compared_on_calls_that_leave_it_out(make_repo):
+    # Found on a real repository: AI changes often add an optional parameter.
+    same = "def fee(amount: int, rush: bool = False) -> int:\n    return amount // 10 + (5 if rush else 0)\n"
+    broken = "def fee(amount: int, rush: bool = False) -> int:\n    return amount // 10 + (5 if rush else 1)\n"
+    kept = check(Options(path=str(make_repo({"fees.py": FEE}, {"fees.py": same}, name="same")),
+                         python=sys.executable, examples=40, mutants=False))
+    assert kept.verdict == "held" and kept.stats.functions == 1
+    assert any("leave the new parameter(s) rush at their defaults" in n for n in kept.notes)
+    changed = check(Options(path=str(make_repo({"fees.py": FEE}, {"fees.py": broken}, name="broken")),
+                            python=sys.executable, examples=40, mutants=False))
+    assert [(f.kind, f.call) for f in changed.findings] == [("changed", "fee(3)")]  # rush left at its default
+
+
+def test_a_finding_that_depends_on_the_machine_says_so(make_repo):
+    code = "import os\n\n\ndef sep() -> str:\n    return '\\\\' if os.name == 'nt' else '/'\n"
+    repo = make_repo({"paths.py": "def sep() -> str:\n    return '/'\n"}, {"paths.py": code})
+    result = check(Options(path=str(repo), python=sys.executable, examples=10, mutants=False))
+    if result.findings:  # on Windows the new code differs from the old; elsewhere it does not
+        facts = dict(result.findings[0].facts)
+        assert facts["depends on"].startswith("os.name")
+        assert "pins what it does on the machine" in result.findings[0].test_source
 
 
 def test_the_cli_prints_a_fix_packet_and_exits_1_when_it_has_proof(make_repo, capsys):

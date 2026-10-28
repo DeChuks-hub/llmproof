@@ -127,7 +127,15 @@ llmproof review --markdown              # the same check, advisory, as a pull-re
 - **Exit codes for `check`:** `0` HELD, `1` PROVEN, `2` STOPPED. `review` exits `0` unless it was stopped, so it comments on a pull request without failing it.
 - **The fix packet:** each finding in `--json` carries the input, the expected and actual results, the suspect line, and the test's file, name, source and command.
 
-Add `.llmproof/` to your `.gitignore`, or move the tests you want to keep into your test suite.
+More commands:
+
+```text
+llmproof watch              # check again every time you save (planted bugs off, so it takes seconds)
+llmproof keep               # move the proofs that pass on your code into tests/llmproof
+llmproof stats              # "llmproof caught 11 bugs in the last 7 days; 9 of them are fixed."
+```
+
+Add `.llmproof/` to your `.gitignore`. It holds the findings, a cache of planted-bug results, and the history behind `stats`. Mark a line `# pragma: no mutate` to keep planted bugs off it.
 
 ### In Claude Code
 

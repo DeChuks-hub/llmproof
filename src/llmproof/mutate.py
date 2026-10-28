@@ -249,8 +249,9 @@ def generate(root: Path, targets: list[Target], per_function: int = 12, total: i
             if fn is None:
                 continue
             edits = [(e, src.line_of(e.a)) for e in _edits(fn, src)]
+            allowed = {line for line in target.changed if "pragma: no mutate" not in src.line(line)}  # mutmut's marker
             chosen = []
-            for edit, line in _spread([(e, line) for e, line in edits if line in target.changed]):
+            for edit, line in _spread([(e, line) for e, line in edits if line in allowed]):
                 mutated = text[:edit.a] + edit.text + text[edit.b:]
                 try:
                     dump = ast.dump(ast.parse(mutated))

@@ -48,6 +48,12 @@ def test_annotations_and_docstrings_are_never_mutated(tmp_path):
     assert mutants and {m.line for m in mutants} == {3}
 
 
+def test_lines_marked_no_mutate_are_left_alone(tmp_path):
+    source = SOURCE.replace("# bulk orders", "# bulk orders  # pragma: no mutate")
+    mutants = _mutants(tmp_path, source, {2, 4}, per_function=30, total=30)
+    assert mutants and {m.line for m in mutants} == {4}
+
+
 def test_a_proposed_bug_is_applied_to_exactly_one_place(tmp_path):
     (tmp_path / "shop.py").write_text(SOURCE, encoding="utf-8")
     target = Target("shop.py", "shop", "", "price", 1, 4, changed={2, 4})

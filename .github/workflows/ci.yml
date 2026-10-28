@@ -41,3 +41,21 @@ jobs:
           code=0
           llmproof demo || code=$?
           test "$code" -eq 1
+
+  dogfood:
+    # llmproof checks its own pull requests: every change to llmproof meets the same proof gate.
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false  # nothing here pushes: the token is not left in .git/config
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -e ".[dev]"
+      - name: llmproof reviews this pull request
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: llmproof review --base "$BASE" --markdown >> "$GITHUB_STEP_SUMMARY"

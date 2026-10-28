@@ -65,6 +65,25 @@ def _parser() -> argparse.ArgumentParser:
         description="The same check as 'llmproof check', for reviewing someone else's change. It exits 0 whatever "
                     "it finds (2 only if it could not run), so a pull request is commented on, not blocked."))
 
+    w = sub.add_parser("watch", help="check again every time you save a Python file",
+                       description="Re-run the check whenever a Python file in the repository changes. Planted "
+                                   "bugs are off unless you pass --mutants, so each check takes seconds.")
+    w.add_argument("path", nargs="?", default=".", help="the repository (default: the current folder)")
+    w.add_argument("--mutants", action="store_true", help="plant bugs too (slower)")
+    w.add_argument("--intent", help="what you are changing, as for check")
+    w.add_argument("--examples", type=int, default=120, help="inputs to try per function (default: 120)")
+
+    k = sub.add_parser("keep", help="move the proofs that pass on your code into your test suite",
+                       description="Copy the tests worth keeping (they catch a bug your tests missed, or pin a "
+                                   "change you asked for) from .llmproof/findings into your tests.")
+    k.add_argument("path", nargs="?", default=".", help="the repository (default: the current folder)")
+    k.add_argument("--to", default="tests/llmproof", help="where to put them (default: tests/llmproof)")
+    k.add_argument("--dry-run", action="store_true", help="say what would be copied, and copy nothing")
+
+    s = sub.add_parser("stats", help="what llmproof caught lately, and how much of it is fixed")
+    s.add_argument("path", nargs="?", default=".", help="the repository (default: the current folder)")
+    s.add_argument("--days", type=float, default=7, help="how far back to look (default: 7)")
+
     r = sub.add_parser("render", help="turn a saved JSON result into a pull-request comment",
                        description="Render a result written by --json-out as the Markdown comment llmproof posts on "
                                    "pull requests. The file is treated as untrusted: every value is cut to length "
@@ -147,6 +166,31 @@ def main(argv=None) -> int:
     if args.command == "mcp":
         from . import mcp
         return mcp.run_stdio(args.root)
+    if args.command in ("watch", "keep", "stats"):
+        from . import gitdiff
+        try:
+            root = gitdiff.repo_root(Path(args.path).resolve())
+        except gitdiff.GitError as exc:
+            sys.stderr.write(f"llmproof: {exc}\n")
+            return EXIT_STOPPED
+        if args.command == "watch":
+            from .watch import watch
+            try:
+                return watch(Options(path=str(root), intent=args.intent, mutants=args.mutants,
+                                     examples=args.examples))
+            except KeyboardInterrupt:
+                return EXIT_OK
+        if args.command == "keep":
+            from .keep import keep
+            written = keep(root, dest=args.to, dry_run=args.dry_run)
+            for path in written:
+                print(f"{'would copy' if args.dry_run else 'copied'} {path.relative_to(root).as_posix()}")
+            print("Nothing to keep: no finding's test passes on your code." if not written else
+                  "Run your tests: these now guard against the bugs llmproof planted.")
+            return EXIT_OK
+        from .history import summary
+        print(summary(root, days=args.days))
+        return EXIT_OK
     if args.command == "render":
         try:
             result = report.from_json(json.loads(Path(args.report).read_text(encoding="utf-8")))

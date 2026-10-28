@@ -117,10 +117,11 @@ def pytest_collection_modifyitems(session, config, items):
     if not _SELECT:
         return
     with open(_SELECT, encoding="utf-8") as fh:
-        wanted = set(json.load(fh))
-    chosen = [item.nodeid in wanted or item.nodeid.split("[", 1)[0] in wanted for item in items]
-    keep = [item for item, ok in zip(items, chosen) if ok]
-    drop = [item for item, ok in zip(items, chosen) if not ok]
+        order = {nodeid: i for i, nodeid in enumerate(json.load(fh))}  # the list is in priority order
+    rank = [order.get(item.nodeid, order.get(item.nodeid.split("[", 1)[0])) for item in items]
+    keep = [item for item, r in sorted(zip(items, rank), key=lambda pair: pair[1] if pair[1] is not None else 0)
+            if r is not None]  # the likeliest catchers run first, so -x stops early
+    drop = [item for item, r in zip(items, rank) if r is None]
     if drop:
         config.hook.pytest_deselected(items=drop)
     items[:] = keep
