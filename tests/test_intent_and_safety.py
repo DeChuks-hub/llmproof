@@ -41,6 +41,19 @@ def test_intent_is_read_from_commits_and_from_the_pull_request(make_repo, tmp_pa
     assert 20 in intent.constants()["int"]
 
 
+def test_release_notes_and_links_in_a_pull_request_are_not_intent(make_repo, tmp_path, monkeypatch):
+    repo = make_repo({"a.py": "x = 1\n"})
+    head = git(repo, "rev-parse", "HEAD").strip()
+    body = ("Bumps checkout from 5 to 7. See [notes](https://example.com/v7.0.1)\n"
+            "<details><summary>Release notes</summary><p>v7.0.0 fixes 1234 things in apply_discount</p></details>")
+    event = tmp_path / "event.json"
+    event.write_text(json.dumps({"pull_request": {"title": "Bump actions", "body": body}}), encoding="utf-8")
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(event))
+    intent = gather(repo, head)
+    assert intent.mentions("apply_discount") is None
+    assert intent.constants()["int"] == [5, 7]
+
+
 def test_the_last_thing_the_person_typed_is_found_in_a_claude_code_transcript(tmp_path):
     transcript = tmp_path / "session.jsonl"
     lines = [

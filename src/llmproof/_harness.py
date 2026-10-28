@@ -824,23 +824,33 @@ def _dedupe_keys(pairs):
     return out
 
 
+def _fits(recipe, param) -> bool:
+    """Whether a seed value matches the parameter's type hint (seeds must never fake a crash)."""
+    if param.hint is inspect.Parameter.empty:
+        return True
+    try:
+        return check_type(build(recipe), param.hint) is None
+    except Exception:
+        return False
+
+
 def _seed_rows(params, seeds, typical):
     """Rows from calls found in the project's own tests: {"args": [recipe, ...], "kwargs": {name: recipe}}."""
     rows = []
     names = [p.name for p in params]
+    offset = 1 if params and params[0].kind == "SELF" else 0
     for seed in seeds or []:
         args, kwargs = seed.get("args", []), seed.get("kwargs", {})
-        offset = 1 if params and params[0].kind == "SELF" else 0
         if len(args) > len(params) - offset or any(k not in names for k in kwargs):
             continue
         row = list(typical)
-        for i, recipe in enumerate(args):
-            if params[i + offset].kind == "KEYWORD_ONLY":
-                break
-            row[i + offset] = recipe
-        else:
-            for key, recipe in kwargs.items():
-                row[names.index(key)] = recipe
+        placed = [(i + offset, recipe) for i, recipe in enumerate(args)] + \
+                 [(names.index(key), recipe) for key, recipe in kwargs.items()]
+        if any(params[i].kind == "KEYWORD_ONLY" for i, _ in placed[:len(args)]):
+            continue
+        if all(_fits(recipe, params[i]) for i, recipe in placed):
+            for i, recipe in placed:
+                row[i] = recipe
             rows.append(row)
     return rows
 
@@ -881,9 +891,9 @@ class _Skip(Exception):
 
 
 class Param:
-    def __init__(self, name, kind, spec, declared, default, annotation):
+    def __init__(self, name, kind, spec, declared, default, annotation, hint=inspect.Parameter.empty):
         self.name, self.kind, self.spec, self.declared = name, kind, spec, declared
-        self.default, self.annotation = default, annotation
+        self.default, self.annotation, self.hint = default, annotation, hint
 
     def meta(self) -> dict:
         return {"name": self.name, "kind": self.kind, "declared": self.declared,
@@ -945,7 +955,7 @@ def _params_of(func, skip_first: bool):
             if has_default:
                 continue  # leave it at its default
             raise _Skip(f"llmproof cannot make values for '{p.name}: {_annotation_text(ann)}' yet")
-        params.append(Param(p.name, p.kind.name, spec, declared, default, _annotation_text(ann)))
+        params.append(Param(p.name, p.kind.name, spec, declared, default, _annotation_text(ann), ann))
     return params, hints.get("return", inspect.Parameter.empty)
 
 
@@ -984,7 +994,7 @@ def resolve_target(module, qualname: str) -> Target:
     if spec is None or spec[0] != "class":
         raise _Skip(f"llmproof cannot build a {cls.__name__} to call this method on")
     params, returns = _params_of(raw, skip_first=True)
-    params.insert(0, Param("self", "SELF", spec, declared, None, cls.__qualname__))
+    params.insert(0, Param("self", "SELF", spec, declared, None, cls.__qualname__, cls))
     return Target("method", None, params, returns, attr=attr, is_generator=inspect.isgeneratorfunction(raw))
 
 

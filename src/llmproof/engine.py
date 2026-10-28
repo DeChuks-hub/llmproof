@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import ast
 import dataclasses
+import hashlib
 import json
 import os
 import shutil
@@ -27,9 +28,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
-from . import gitdiff, mutate, render, sandbox
+from . import __version__, gitdiff, mutate, render, sandbox
 from . import intent as intent_mod
 from . import outcomes as oc
+from . import seeds as seeds_mod
 from .targets import Target, changed_tests, find_targets, is_test_file, module_name, top_level_names
 
 
@@ -53,7 +55,7 @@ class Options:
     tests: list = field(default_factory=list)  # paths passed to pytest for your own suite
     suite_timeout: float = 600.0
     python: str | None = None
-    jobs: int = 1  # planted bugs tested at the same time
+    jobs: int = 0  # planted bugs tested at the same time; 0 means half the CPU cores, at most 4
     out: str = ".llmproof"
     max_findings: int = 20
     max_functions: int = 40
@@ -111,6 +113,7 @@ class Stats:
     survived: int = 0
     unproven: int = 0  # survived, but no input showed a difference: probably harmless
     dropped: int = 0  # candidate findings whose test did not behave as claimed
+    cached: int = 0  # planted-bug results reused from the cache
     seconds: float = 0.0
 
 
@@ -330,6 +333,47 @@ def _key(spec: dict) -> str:
     return spec.get("key") or spec["qualname"]
 
 
+class MutantCache:
+    """Results of planted-bug runs, so the next check after a small fix only reruns what changed.
+
+    A result is reused only when the mutated module, the tests that ran, and the state hash (every
+    changed file, every test module, conftest.py files, test configuration) are all the same.
+    """
+
+    LIMIT = 4000
+
+    def __init__(self, path: Path, state: str):
+        self.path, self.state = path, state
+        try:
+            self.entries = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            self.entries = {}
+        if not isinstance(self.entries, dict):
+            self.entries = {}
+        self.dirty = False
+
+    def _key(self, m: mutate.Mutant, tests: list) -> str:
+        text = json.dumps([self.state, m.rel, hashlib.sha256(m.source.encode("utf-8")).hexdigest(), tests])
+        return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+    def get(self, m: mutate.Mutant, tests: list) -> str | None:
+        return self.entries.get(self._key(m, tests))
+
+    def put(self, m: mutate.Mutant, tests: list, status: str) -> None:
+        self.entries[self._key(m, tests)] = status
+        self.dirty = True
+
+    def save(self) -> None:
+        if not self.dirty:
+            return
+        keep = dict(list(self.entries.items())[-self.LIMIT:])
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self.path.write_text(json.dumps(keep), encoding="utf-8")
+        except OSError:
+            pass  # a cache that cannot be written only costs time
+
+
 def _last_line(text: str) -> str:
     lines = [line.strip() for line in (text or "").strip().splitlines() if line.strip()]
     return lines[-1][:200] if lines else "no details"
@@ -355,6 +399,7 @@ class _Run:
         self.intent_consts = intent.constants()
         for t in targets:
             t.consts = _merge_consts(t.consts, self.intent_consts)
+        self.seeds = seeds_mod.from_tests(root, targets)  # literal calls to the changed functions in your tests
 
     def note(self, text: str) -> None:
         self.result.notes.append(text)
@@ -442,7 +487,7 @@ class _Run:
     def _run_current(self) -> None:
         for (module, import_root), group in self._groups(self.targets):
             out = self._harness(self._job(module, self._paths(self.root, import_root),
-                                          [self._spec(t, repeat=25) for t in group]))
+                                          [self._spec(t, repeat=25, seeds=self.seeds.get(t.name, [])) for t in group]))
             if out.get("error"):
                 self.note(f"could not import {module}: {_last_line(out['error']['detail'])}")
                 continue
@@ -572,6 +617,15 @@ class _Run:
         return [self.python, "-m", "pytest", "-q", "-p", "llmproof_plugin", "-p", "no:randomly",
                 "-o", f"cache_dir={self.ws.dir / 'pytest-cache'}", "--rootdir", str(self.root), *args]
 
+    def _suite_env(self, extra: dict) -> dict:
+        """Environment for runs of your own suite. Folders like src/ go on the path, so a project that
+        is not pip-installed still imports; `python -m pytest` already puts the project folder there."""
+        env = self.ws.env(extra)
+        roots = sorted({str(self.root / t.import_root) for t in self.targets if t.import_root})
+        env["PYTHONPATH"] = os.pathsep.join([str(self.ws.bin), *roots] +
+                                            [p for p in env["PYTHONPATH"].split(os.pathsep)[1:] if p])
+        return env
+
     def _tests_phase(self) -> None:
         mutants = self._mutants() if self.o.mutants else []
         if not mutants and not self.new_tests:
@@ -597,7 +651,7 @@ class _Run:
         if select is not None:
             env["LLMPROOF_SELECT"] = str(self.ws.file("select", select))
             args = sorted({s.split("::")[0] for s in select})
-        run = sandbox.run(self._pytest(args), self.root, self.ws.env(env), self.o.suite_timeout)
+        run = sandbox.run(self._pytest(args), self.root, self._suite_env(env), self.o.suite_timeout)
         traced = Path(str(trace) + ".out")
         if run.timed_out:
             self.note(f"your tests took longer than {self.o.suite_timeout:.0f}s, so no bugs were planted "
@@ -681,7 +735,7 @@ class _Run:
         results = []
         for _ in range(2):  # twice, in fresh processes: a flaky test proves nothing either way
             record = self.ws.file("outcomes")
-            sandbox.run(self._pytest(files), self.root, self.ws.env({"LLMPROOF_MUTANT": str(job),
+            sandbox.run(self._pytest(files), self.root, self._suite_env({"LLMPROOF_MUTANT": str(job),
                                                                      "LLMPROOF_SELECT": str(selection),
                                                                      "LLMPROOF_OUTCOMES": str(record)}),
                         self.o.suite_timeout)
@@ -743,6 +797,9 @@ class _Run:
                 if found is not None:
                     survivors.append(found)
         self._cover(survivors)
+        if self.result.stats.cached:
+            self.note(f"reused {plural(self.result.stats.cached, 'planted-bug result')} from the cache "
+                      f"({self.o.out}/cache): nothing they depend on has changed")
         for name, missed in self.uncovered.items():
             for c in self.candidates:
                 if c.kind == "changed" and c.target.name == name:
@@ -763,14 +820,18 @@ class _Run:
 
     def _run_mutants(self, mutants, suite) -> dict:
         statuses: dict[str, tuple] = {}
+        cache = MutantCache(self.root / self.o.out / "cache" / "mutants.json", self._state_hash())
         work = []
         for m in mutants:
             key = (os.path.normcase(os.path.abspath(self.root / m.rel)), m.line)
             tests = sorted(suite["hits"].get(key, set()))
-            if tests:
-                work.append((m, tests))
-            else:
+            if not tests:
                 statuses[m.id] = ("untested", 0)
+            elif cache.get(m, tests) is not None:
+                statuses[m.id] = (cache.get(m, tests), len(tests))
+                self.result.stats.cached += 1
+            else:
+                work.append((m, tests))
 
         def run_one(item):
             m, tests = item
@@ -778,7 +839,7 @@ class _Run:
             files = sorted({nodeid.split("::")[0] for nodeid in tests})
             limit = 20 + 3 * sum(suite["seconds"].get(n, 1.0) for n in tests)
             run = sandbox.run(self._pytest(["-x", *files]), self.root,
-                              self.ws.env({"LLMPROOF_MUTANT": self._mutant_job(m), "LLMPROOF_SELECT": str(selection)}),
+                              self._suite_env({"LLMPROOF_MUTANT": self._mutant_job(m), "LLMPROOF_SELECT": str(selection)}),
                               limit)
             if run.timed_out or run.code == 1:
                 return m, ("killed", len(tests))  # a hang counts: your tests did not let the bug through
@@ -786,10 +847,31 @@ class _Run:
                 return m, ("survived", len(tests))
             return m, ("error", len(tests))
 
-        with ThreadPoolExecutor(max_workers=max(1, self.o.jobs)) as pool:
-            for m, status in pool.map(run_one, work):
+        with ThreadPoolExecutor(max_workers=self._workers()) as pool:
+            for (m, tests), (_, status) in zip(work, pool.map(run_one, work)):
                 statuses[m.id] = status
+                if status[0] in ("killed", "survived"):
+                    cache.put(m, tests, status[0])
+        cache.save()
         return statuses
+
+    def _workers(self) -> int:
+        """--jobs, or by default half the CPU cores (at most 4): each planted bug is its own pytest run."""
+        return self.o.jobs if self.o.jobs > 0 else max(1, min(4, (os.cpu_count() or 2) // 2))
+
+    def _state_hash(self) -> str:
+        """Everything a cached result depends on, besides the mutant: every changed file, every test
+        module, conftest.py files and the test configuration. Change any of them and the cache misses."""
+        digest = hashlib.sha256(__version__.encode())
+        files = {c.path for c in self.changes} | set(seeds_mod.test_files(self.root, "conftest.py"))
+        files |= {"pytest.ini", "pyproject.toml", "setup.cfg", "tox.ini"}
+        for rel in sorted(files):
+            digest.update(rel.encode())
+            try:
+                digest.update(hashlib.sha256((self.root / rel).read_bytes()).digest())
+            except OSError:
+                digest.update(b"-")
+        return digest.hexdigest()
 
     def _survivor(self, m: mutate.Mutant, status: str, covering: int) -> _Survivor | None:
         """Replay your inputs with the surviving bug in place, and keep the ones where behaviour changes."""

@@ -22,7 +22,7 @@ def _snapshot(repo):
 def demo_run(tmp_path_factory):
     repo = demo.make_project(tmp_path_factory.mktemp("demo"))
     before = _snapshot(repo)
-    result = check(Options(path=str(repo), python=sys.executable, examples=120, intent=demo.TASK))
+    result = check(Options(path=str(repo), python=sys.executable, examples=120, intent=demo.TASK, jobs=1))
     return repo, before, result
 
 
@@ -30,7 +30,9 @@ def test_llmproof_leaves_your_files_alone(demo_run):
     repo, before, _ = demo_run
     after = _snapshot(repo)
     assert {k: after[k] for k in before} == before  # nothing it did not write was changed
-    assert all(k.startswith(".llmproof/findings/") for k in set(after) - set(before))  # not even a .pyc
+    new = set(after) - set(before)
+    assert new and all(k.startswith(".llmproof/") for k in new)  # its own folder only: not even a .pyc
+    assert ".llmproof/cache/mutants.json" in new  # planted-bug results, reused by the next run
 
 
 def test_the_demo_finds_the_regression_the_crash_and_the_weak_tests(demo_run):

@@ -54,7 +54,7 @@ class Intent:
     def constants(self) -> dict:
         """Numbers and quoted values in the intent, as extra edge-case inputs."""
         found: dict[str, list] = {"int": [], "float": [], "str": []}
-        for match in re.finditer(r"(?<![\w.])(-?\d+(?:\.\d+)?)(?![\w.])", self.text):
+        for match in re.finditer(r"(?<![\w.])(-?\d+(?:\.\d+)?)(?!\w|\.\d)", self.text):  # not inside 7.0.1
             number = match.group(1)
             if "." in number:
                 found["float"].append(float(number))
@@ -63,6 +63,13 @@ class Intent:
         for match in re.finditer(r"[\"'`]([^\"'`\n]{1,40})[\"'`]", self.text):
             found["str"].append(match.group(1))
         return {k: list(dict.fromkeys(v))[:12] for k, v in found.items()}
+
+
+def _what_a_person_wrote(body: str, limit: int = 4000) -> str:
+    """A pull request's description without folded release notes, HTML or links (their numbers are not intent)."""
+    body = re.sub(r"<details>.*?</details>", " ", body or "", flags=re.S | re.I)
+    body = re.sub(r"<[^>]+>|https?://\S+|\]\([^)]*\)", " ", body)
+    return body[:limit]
 
 
 def gather(root: Path, base_sha: str, explicit: str | None = None) -> Intent:
@@ -81,7 +88,7 @@ def gather(root: Path, base_sha: str, explicit: str | None = None) -> Intent:
             event = None
         pull = event.get("pull_request") if isinstance(event, dict) else None
         if isinstance(pull, dict):
-            intent.add("pull request", f"{pull.get('title') or ''}\n{pull.get('body') or ''}")
+            intent.add("pull request", f"{pull.get('title') or ''}\n{_what_a_person_wrote(pull.get('body') or '')}")
     return intent
 
 

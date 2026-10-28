@@ -8,6 +8,12 @@ from pathlib import Path
 import pytest
 
 
+@pytest.fixture(autouse=True)
+def _no_ci_event(monkeypatch):
+    """In GitHub Actions the pull request being tested would be read as intent; tests set their own."""
+    monkeypatch.delenv("GITHUB_EVENT_PATH", raising=False)
+
+
 def git(repo: Path, *args: str) -> str:
     proc = subprocess.run(["git", "-c", "user.name=llmproof tests", "-c", "user.email=tests@example.invalid",
                            "-c", "commit.gpgsign=false", *args], cwd=str(repo), check=True, capture_output=True,

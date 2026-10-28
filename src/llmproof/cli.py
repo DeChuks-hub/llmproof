@@ -30,7 +30,8 @@ def _check_options(p: argparse.ArgumentParser) -> None:
                    help="test files or folders to run (default: your whole suite)")
     p.add_argument("--examples", type=int, default=200, help="inputs to try per function (default: 200)")
     p.add_argument("--max-mutants", type=int, default=40, help="most bugs to plant (default: 40)")
-    p.add_argument("--jobs", type=int, default=1, help="planted bugs to test at the same time (default: 1)")
+    p.add_argument("--jobs", type=int, default=0, help="planted bugs to test at the same time (default: half your "
+                                                       "CPU cores, at most 4)")
     p.add_argument("--python", help="the Python that runs your tests (default: the active virtualenv, ./.venv, "
                                     "or the one running llmproof)")
     p.add_argument("--keep-env", action="append", default=[], metavar="NAME",
