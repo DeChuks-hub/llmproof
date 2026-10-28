@@ -58,6 +58,20 @@ def test_an_extra_named_after_a_changed_folder_is_installed_too(realrepos, tmp_p
     assert plan[0] == ["--editable", ".[dev,fleet]"]
 
 
+@pytest.mark.skipif(sys.version_info < (3, 11), reason="tomllib is new in Python 3.11")
+def test_a_project_kept_in_a_subfolder_and_pixi_test_tools_are_installed(realrepos, tmp_path):
+    # Found on real repositories: the code lived in claude-tooling/ with its own requirements, and pytest-cov
+    # came from a pixi feature, so pytest refused --cov.
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "p"\n[tool.pixi.feature.tests.pypi-dependencies]\npytest-cov = "*"\n'
+        'p = { path = ".", editable = true }\n', encoding="utf-8")
+    (tmp_path / "claude-tooling").mkdir()
+    (tmp_path / "claude-tooling" / "requirements.txt").write_text("fastapi\n", encoding="utf-8")
+    plan = realrepos.install_plan(tmp_path, ["claude-tooling/app/api/routes/chat.py"])
+    assert plan == [["--editable", "."], ["pytest-cov"], ["--requirement", "claude-tooling/requirements.txt"],
+                    ["pytest"]]
+
+
 def test_a_setup_py_project_asks_for_the_usual_test_extras(realrepos, tmp_path):
     (tmp_path / "setup.py").write_text("", encoding="utf-8")
     assert realrepos.install_plan(tmp_path) == [["--editable", ".[test,tests,testing]"], ["pytest"]]

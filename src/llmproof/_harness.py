@@ -1234,8 +1234,13 @@ def main(job_path: str) -> None:
         result["error"] = {"kind": "import", "detail": detail}
         flush()
         return
-    for spec in job["targets"]:
+    for number, spec in enumerate(job["targets"]):
         name = spec.get("key") or spec["qualname"]  # a key lets one job hold several plans for a function
+        # Each function runs in an empty folder of its own: a file one function writes where it runs
+        # (a session, a cache) must not change what the next one reads.
+        here = os.path.join(job["sandbox"], f"f{number}")
+        os.makedirs(here, exist_ok=True)
+        os.chdir(here)
         entry = {"status": "ran", "inputs": [], "outcomes": [], "params": []}
         result["targets"][name] = entry
         try:

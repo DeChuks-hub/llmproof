@@ -164,6 +164,74 @@ def test_a_change_only_on_a_value_the_intent_names_is_listed_not_counted(make_re
     assert result.verdict == "held" and not result.findings
 
 
+def test_files_one_function_writes_where_it_runs_never_reach_another(make_repo):
+    # Found on a real repository: a session file written during one run made another function's
+    # result a fresh timestamp, so old and new versions looked different when they were not.
+    old = ("import time\nfrom pathlib import Path\n\n\ndef start_session() -> str:\n"
+           "    Path('session.txt').write_text(str(time.time()))\n    return 'started'\n\n\n"
+           "def current_session() -> str:\n    path = Path('session.txt')\n"
+           "    return path.read_text() if path.exists() else ''\n")
+    new = old.replace("return 'started'", "return 'started!'").replace("else ''", "else ''.strip()")
+    repo = make_repo({"sessions.py": old}, {"sessions.py": new})
+    result = check(Options(path=str(repo), python=sys.executable, examples=10, mutants=False))
+    assert [(f.kind, f.function.rsplit(".", 1)[1]) for f in result.findings] == [("changed", "start_session")]
+    assert result.stats.dropped == 0  # not even a candidate that the final checks had to throw away
+
+
+def test_a_key_missing_from_a_dict_llmproof_made_up_is_not_a_crash(make_repo):
+    # Found on a real repository: merge_glossary_terms(terms: list[dict]) read term["english"]; llmproof's
+    # dicts had other keys, and the hint never said which keys the function needs.
+    new = ("def total(rows: list[dict]) -> int:\n    return sum(row['price'] for row in rows)\n\n\n"
+           "def code_for(name: str) -> int:\n    return {'gold': 1}[name]\n")
+    repo = make_repo({"cart.py": "VERSION = 1\n"}, {"cart.py": "VERSION = 1\n\n\n" + new})
+    result = check(Options(path=str(repo), python=sys.executable, examples=40, mutants=False))
+    assert [(f.kind, f.function.rsplit(".", 1)[1]) for f in result.findings] == [("crash", "code_for")]
+
+
+CALC = "def double(x: int) -> int:\n    return x * 2\n"
+CALC_TEST = "from calc import double\n\n\ndef test_double():\n    assert double(2) == 4\n"
+
+
+def test_a_test_file_that_cannot_be_imported_does_not_stop_the_others(make_repo):
+    # Found on real repositories: one test module needed torch, and pytest then ran nothing at all.
+    repo = make_repo({"calc.py": CALC, "test_calc.py": CALC_TEST,
+                      "test_broken.py": "import not_installed_anywhere\n\n\ndef test_x():\n    pass\n"},
+                     {"calc.py": CALC.replace("x * 2", "x + x")})
+    result = check(Options(path=str(repo), python=sys.executable, examples=10, jobs=1))
+    assert result.stats.mutants and result.stats.killed, result.notes
+    assert any(n.startswith("1 test file could not be imported here") and "not_installed_anywhere" in n
+               for n in result.notes)
+
+
+def test_pytest_settings_that_name_a_missing_plugin_are_left_out(make_repo):
+    # Found on a real repository: addopts asked for --cov, and pytest-cov was not installed.
+    repo = make_repo({"calc.py": CALC, "test_calc.py": CALC_TEST, "pytest.ini": "[pytest]\naddopts = --cov=calc\n"},
+                     {"calc.py": CALC.replace("x * 2", "x + x")})
+    result = check(Options(path=str(repo), python=sys.executable, examples=10, jobs=1))
+    assert result.stats.mutants and result.stats.killed, result.notes
+    assert any("so llmproof ran your tests without your addopts" in n for n in result.notes)
+
+
+def test_when_the_whole_suite_is_too_slow_the_tests_that_import_the_change_run(make_repo):
+    # Found on real repositories: two suites took longer than the time allowed, so nothing was planted.
+    repo = make_repo({"calc.py": CALC, "test_calc.py": CALC_TEST,
+                      "test_slow.py": "import time\n\n\ndef test_slow():\n    time.sleep(60)\n"},
+                     {"calc.py": CALC.replace("x * 2", "x + x")})
+    result = check(Options(path=str(repo), python=sys.executable, examples=10, jobs=1, suite_timeout=8))
+    assert result.stats.mutants and result.stats.killed, result.notes
+    assert any("so llmproof ran only the 1 test file that import" in n for n in result.notes)
+
+
+def test_a_difference_that_comes_from_the_folder_the_code_runs_in_says_so(make_repo):
+    # Found on a real repository: the old code opened a path relative to where it ran, the new one did not.
+    old = "from pathlib import Path\n\n\ndef banner() -> str:\n    return Path('banner.md').read_text()\n"
+    new = old.replace("Path('banner.md')", "(Path(__file__).parent / 'banner.md')")
+    repo = make_repo({"show.py": old, "banner.md": "hello\n"}, {"show.py": new})
+    result = check(Options(path=str(repo), python=sys.executable, examples=10, mutants=False))
+    finding, = result.findings
+    assert dict(finding.facts)["depends on"].startswith("the folder it runs in: llmproof runs your code from an empty")
+
+
 def test_the_cli_prints_a_fix_packet_and_exits_1_when_it_has_proof(make_repo, capsys):
     repo = make_repo({"fees.py": FEE}, {"fees.py": FEE_CHANGED})
     code = cli.main(["check", str(repo), "--json", "--no-mutants", "--examples", "40", "--python", sys.executable])

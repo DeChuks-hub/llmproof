@@ -86,7 +86,7 @@ def test_bulk_price_changed():
    - The edge cases include the code's own constants and their neighbours: `quantity >= 10` gets 9, 10 and 11.
    - Numbers and quoted values in the intent are tried too: "like 20 for 20%" adds 20.
    - Inputs are built from the type hints. That covers numbers, strings, containers, `Optional` and unions, enums, dataclasses, `Decimal`, dates and paths, plus any class llmproof can build from its constructor.
-3. **Replay the same inputs on the old version.** The base commit is exported with `git archive` into a temporary folder.
+3. **Replay the same inputs on the old version.** Every file of the base commit is copied into a temporary folder, byte for byte as git stores it, so the old code finds the same templates and data the new code does.
    - Any difference in behaviour is a behaviour change. If the intent names the function, the change was asked for: llmproof lists it, but doesn't count it. The same goes for a change that shows only on inputs using a value the intent names: "Add converter 3.19" asks for a change to `tpc('3.19')`.
    - If a changed module no longer imports but its old version does, that is a behaviour change too. If neither version imports, the check stops and says why, instead of reporting a clean result it never measured.
    - New functions are checked for crashes, and for return values that break their own annotations.
@@ -108,6 +108,7 @@ def test_bulk_price_changed():
 - **It never edits your files.** Python's own import machinery loads planted bugs and the old version from temporary files. The only thing llmproof writes into your project is `.llmproof/`.
 - **Your secrets stay out of reach.** The code under test runs without tokens, keys, passwords, cloud credentials or `GITHUB_*` variables in its environment.
 - **No flaky findings.** Every input is called twice, which catches randomness, the clock and shared state, and every test is run twice before it is reported.
+- **No leftovers between runs.** Every process, and every function inside it, runs in an empty folder of its own, so a file one run writes can't change what another run sees.
 - **It needs no dependencies, no API key and no network.** The harness runs in your project's own Python.
 
 ## Use it

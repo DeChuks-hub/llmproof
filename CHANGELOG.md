@@ -32,6 +32,16 @@ First version, for Python projects.
   - Long values that start alike are shown from where they differ.
   - A new kind of planted bug deletes an entry of a list, set or dict written one per line. llmproof says when it can plant no bugs at all.
   - Notes about errors say the file and line they were raised at.
+- From batches 2 to 4:
+  - The old version is copied whole from git's object store. The export used to keep only Python and a few data file types, so old code that read a `.js` file failed only inside llmproof: a false "behaviour changed".
+  - Every process, and every function inside it, runs in an empty folder of its own. A session file one run wrote used to leak into the next.
+  - A `KeyError` for a key missing from a dict llmproof made up is not a crash, since a hint like `list[dict]` doesn't say which keys a function needs.
+  - A test file that can't be imported no longer stops the rest of the suite; a note names it.
+  - Pytest settings that name a plugin this Python lacks (`--cov`) are left out, with a note.
+  - When the whole suite is too slow, the test files that import a changed module run instead.
+  - A difference caused by a relative path missing from llmproof's empty working folder says so.
+  - The line recorder switches off when the test session ends. Left on, it raised `'NoneType' object is not callable` while Python shut down.
+  - Notes about a test run that won't start quote pytest's own error line, and the note about leftover planted bugs says "fix these first" only when there is something to fix.
 - `llmproof demo` runs the whole loop on a bundled project, with no API key and no network.
 - `llmproof mcp` is a Model Context Protocol server for coding agents.
 - `llmproof hook` is a Claude Code Stop hook: the agent can't finish while llmproof has proof.

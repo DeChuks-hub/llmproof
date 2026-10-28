@@ -26,8 +26,8 @@ Only the latest release gets security fixes.
 llmproof finds bugs by running code. Everything it runs, runs with your permissions.
 
 - **Your changed functions.** A separate Python process (the harness) imports the module you changed, the way pytest imports your tests, and calls the changed functions on generated inputs.
-  - Each call has a time limit. The process runs in a temporary folder, writes no `.pyc` files, and refuses network connections to anything but your own machine.
-  - The base version of your code is exported with `git archive` into a temporary folder. Your working tree and index are never touched.
+  - Each call has a time limit. The process runs in an empty temporary folder (each function in one of its own), writes no `.pyc` files, and refuses network connections to anything but your own machine.
+  - The base version of your code is copied from git's object store (`git ls-tree` and `git cat-file`) into a temporary folder. Your working tree and index are never touched.
 - **Your test suite.** It runs once to see which tests reach the changed lines, then once per planted bug, with the network refused the same way.
   - A planted bug is written to a file in a temporary folder. Python's own source loader reads it in place of your module, for that run only. Your files are never edited, so an interrupted run cannot leave a bug behind.
   - The tests your change added also run against the old version of your source, loaded the same way. For names that are new in the change, llmproof appends stand-ins that raise `NotImplementedError`. They are written to the same temporary file, never to your project.

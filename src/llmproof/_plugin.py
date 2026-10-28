@@ -51,6 +51,7 @@ class _LineRecorder:
         self.current = None
         self.hits: dict = {}
         self._codes: dict = {}
+        self._tool = None
 
     def _info(self, code):
         try:
@@ -72,6 +73,7 @@ class _LineRecorder:
             tool = next((t for t in (3, 4, 0, 2, 5, 1) if monitoring.get_tool(t) is None), None)
             if tool is not None:
                 monitoring.use_tool_id(tool, "llmproof")
+                self._tool = tool
 
                 def on_line(code, line):
                     info = self._info(code)
@@ -97,11 +99,25 @@ class _LineRecorder:
         threading.settrace(global_trace)
         sys.settrace(global_trace)
 
+    def stop(self) -> None:
+        """Stop recording. Left on, the callback would still run while Python shuts down, after this
+        module's globals are gone, and raise into the project's own exit-time code."""
+        monitoring = getattr(sys, "monitoring", None)
+        if self._tool is not None and monitoring is not None:
+            monitoring.set_events(self._tool, 0)
+            monitoring.register_callback(self._tool, monitoring.events.LINE, None)
+            monitoring.free_tool_id(self._tool)
+            self._tool = None
+        else:
+            threading.settrace(None)
+            sys.settrace(None)
+
 
 _recorder = None
 _outcomes: dict = {}
 _seconds: dict = {}
 _failures: dict = {}
+_broken: dict = {}  # test files that could not be collected -> why
 
 
 def pytest_configure(config):
@@ -149,7 +165,16 @@ def pytest_runtest_logreport(report):
     _seconds[report.nodeid] = _seconds.get(report.nodeid, 0.0) + report.duration
 
 
+def pytest_collectreport(report):
+    if report.failed:
+        lines = [line.strip() for line in (getattr(report, "longreprtext", "") or "").splitlines() if line.strip()]
+        errors = [line[1:].strip() for line in lines if line.startswith("E ")]
+        _broken[report.nodeid or "."] = ((errors or lines or ["no details"])[-1])[:200]
+
+
 def pytest_sessionfinish(session, exitstatus):
+    if _recorder is not None:
+        _recorder.stop()
     tests = {nodeid: {"outcome": outcome, "seconds": round(_seconds.get(nodeid, 0.0), 4),
                       "failure": _failures.get(nodeid, "")}
              for nodeid, outcome in _outcomes.items()}
@@ -159,4 +184,4 @@ def pytest_sessionfinish(session, exitstatus):
     if _TRACE and _recorder is not None:
         hits = [[name, line, sorted(ids)] for (name, line), ids in _recorder.hits.items()]
         with open(_TRACE + ".out", "w", encoding="utf-8") as fh:
-            json.dump({"tests": tests, "hits": hits}, fh)
+            json.dump({"tests": tests, "hits": hits, "broken": _broken}, fh)

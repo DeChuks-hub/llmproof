@@ -91,12 +91,41 @@ def install_plan(root: Path, changed: list[str] | tuple = ()) -> list[list[str]]
     """The pip installs that give a checkout its dependencies and its test tools, in order.
 
     Besides the test extras, an extra named after a folder the commit changes is installed: whoever
-    works on src/fleet/ has the project's "fleet" extra.
+    works on src/fleet/ has the project's "fleet" extra. A folder below the root with a project of
+    its own (claude-tooling/requirements.txt) is installed too when the commit changes files in it.
     """
-    meta = _pyproject(root)
+    plan = []
+    for folder in [".", *_subprojects(root, changed)]:
+        plan += _project_plan(root, folder, changed)
+    plan.append(["pytest"])
+    return plan
+
+
+def _has_project(folder: Path) -> bool:
+    return any((folder / name).is_file() for name in ("pyproject.toml", "setup.py", "setup.cfg", *REQUIREMENTS))
+
+
+def _subprojects(root: Path, changed) -> list[str]:
+    """For each changed file, the nearest folder below the root that holds a project of its own."""
+    found = []
+    for path in changed:
+        parts = Path(path).parts[:-1]
+        for depth in range(len(parts), 0, -1):
+            folder = "/".join(parts[:depth])
+            if _has_project(root / folder):
+                if folder not in found:
+                    found.append(folder)
+                break
+    return found[:3]
+
+
+def _project_plan(root: Path, folder: str, changed) -> list[list[str]]:
+    """The installs one project folder asks for, with paths relative to the repository root."""
+    here, prefix = root / folder, "" if folder == "." else folder + "/"
+    meta = _pyproject(here)
     project, tool = _table(meta.get("project")), _table(meta.get("tool"))
     plan = []
-    if any((root / name).is_file() for name in ("pyproject.toml", "setup.py", "setup.cfg")):
+    if any((here / name).is_file() for name in ("pyproject.toml", "setup.py", "setup.cfg")):
         if project:
             declared = _table(project.get("optional-dependencies"))
             folders = {part.lower().replace("-", "_") for path in changed for part in Path(path).parts[:-1]}
@@ -104,9 +133,9 @@ def install_plan(root: Path, changed: list[str] | tuple = ()) -> list[list[str]]
             extras += [e for e in declared if e not in extras and e.lower().replace("-", "_") in folders]
         else:  # setup.py or Poetry: the extras can't be read, and pip skips the ones that don't exist
             extras = ["test", "tests", "testing"]
-        plan.append(["--editable", "." + (f"[{','.join(extras)}]" if extras else "")])
+        plan.append(["--editable", ("." if folder == "." else f"./{folder}") + (f"[{','.join(extras)}]" if extras else "")])
     groups = _table(meta.get("dependency-groups"))
-    plan += [["--group", group] for group in TEST_EXTRAS if group in groups]
+    plan += [["--group", f"{prefix}pyproject.toml:{group}" if prefix else group] for group in TEST_EXTRAS if group in groups]
     loose = _strings(_table(tool.get("uv")).get("dev-dependencies"))
     for specs in _table(_table(tool.get("pdm")).get("dev-dependencies")).values():
         loose += _strings(specs)
@@ -118,10 +147,13 @@ def install_plan(root: Path, changed: list[str] | tuple = ()) -> list[list[str]]
     envs = _table(_table(tool.get("hatch")).get("envs"))
     for env in ("default", "test", "tests", "dev"):
         loose += _strings(_table(envs.get(env)).get("dependencies"))
+    features = _table(_table(tool.get("pixi")).get("feature"))
+    for feature in TEST_EXTRAS:  # pixi: PyPI packages only; a table entry is a path or the project itself
+        specs = _table(_table(features.get(feature)).get("pypi-dependencies"))
+        loose += [name for name, spec in specs.items() if isinstance(spec, str)]
     if loose:
         plan.append(sorted(set(loose)))
-    plan += [["--requirement", name] for name in REQUIREMENTS if (root / name).is_file()]
-    plan.append(["pytest"])
+    plan += [["--requirement", prefix + name] for name in REQUIREMENTS if (here / name).is_file()]
     return plan
 
 

@@ -92,3 +92,15 @@ def test_virtualenvs_and_llmproof_output_never_count_as_changes(make_repo):
     assert gitdiff.changed_files(repo, head, exclude=[".llmproof"]) == []
     with pytest.raises(gitdiff.GitError, match="nothing to compare"):
         gitdiff.resolve_base(repo, exclude=[".llmproof"])
+
+
+def test_the_base_version_is_exported_whole_and_exactly_as_committed(make_repo, tmp_path):
+    # Found on a real repository: the old code read docs/.../api_sidebar.js, which the export had
+    # left out, so the old version raised FileNotFoundError only inside llmproof.
+    repo = make_repo({"app.py": "X = 1\n", "docs/sidebar.js": "var a = 1;\n", "queries/all.sql": "select 1;\n",
+                      "version.txt": "$Format:%h$\n", ".gitattributes": "docs/* export-ignore\nversion.txt export-subst\n"})
+    dest = tmp_path / "base"
+    gitdiff.export_tree(repo, gitdiff.resolve_base(repo, "HEAD").sha, dest)
+    exported = sorted(p.relative_to(dest).as_posix() for p in dest.rglob("*") if p.is_file())
+    assert exported == [".gitattributes", "app.py", "docs/sidebar.js", "queries/all.sql", "version.txt"]
+    assert (dest / "version.txt").read_text(encoding="utf-8").strip() == "$Format:%h$"  # git archive rewrites this

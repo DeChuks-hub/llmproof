@@ -105,17 +105,15 @@ def scrub(environ: dict, keep=()) -> tuple[dict, list[str]]:
 
 
 class Workspace:
-    """A temporary folder for one check: the harness, the old code, job files, and a scratch folder."""
+    """A temporary folder for one check: the harness, the old code, job files, and scratch folders."""
 
     def __init__(self, keep: bool = False, keep_env=()):
         self.dir = Path(tempfile.mkdtemp(prefix="llmproof-"))
         self.keep = keep
         self._environ, self.hidden = scrub(dict(os.environ), keep_env)
         self.bin = self.dir / "bin"
-        self.sandbox = self.dir / "sandbox"
         self.base = self.dir / "base"
-        for folder in (self.bin, self.sandbox):
-            folder.mkdir()
+        self.bin.mkdir()
         shutil.copyfile(_HERE / "_harness.py", self.bin / "llmproof_harness.py")
         shutil.copyfile(_HERE / "_plugin.py", self.bin / "llmproof_plugin.py")
         (self.dir / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
@@ -124,6 +122,13 @@ class Workspace:
     @property
     def harness(self) -> Path:
         return self.bin / "llmproof_harness.py"
+
+    def scratch(self) -> Path:
+        """A new, empty folder for one process to run in. Code that writes files where it runs
+        (a session file, a cache) must not change what the next run, or the other version, sees."""
+        path = self.dir / f"run-{next(self._ids)}"
+        path.mkdir()
+        return path
 
     def file(self, stem: str, data=None) -> Path:
         """A fresh file path in the workspace, optionally holding ``data`` as JSON."""

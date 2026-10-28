@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import re
 import subprocess
-import tarfile
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
@@ -160,31 +159,50 @@ def show(root: Path, sha: str, path: str) -> str:
     return git(root, "show", f"{sha}:{path}")
 
 
-_EXPORT_SUFFIXES = {".py", ".pyi", ".json", ".toml", ".yaml", ".yml", ".txt", ".csv", ".cfg", ".ini", ".typed"}
+def export_tree(root: Path, sha: str, dest: Path, max_bytes: int = 20_000_000) -> None:
+    """Write every file of commit ``sha`` into ``dest``, byte for byte as git stores it.
 
-
-def export_tree(root: Path, sha: str, dest: Path) -> None:
-    """Write the base commit's Python files (and small data files they may read) into ``dest``.
-
-    Streams ``git archive`` so the working tree and the index are never touched.
+    Every file comes along, not only Python files: an old version missing the templates or data it
+    reads would behave differently for that reason alone. Blobs are read straight from the object
+    store, so the working tree and the index are never touched, and export-ignore or export-subst
+    attributes (which `git archive` applies) change nothing. Symbolic links, submodules, files over
+    ``max_bytes`` and names this machine can't hold are left out.
     """
     dest.mkdir(parents=True, exist_ok=True)
-    proc = subprocess.Popen(["git", "archive", "--format=tar", sha], cwd=str(root), stdin=subprocess.DEVNULL,
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    wanted = []
+    for record in git(root, "ls-tree", "-r", "-z", "--long", "--full-tree", sha).split("\0"):
+        meta, _, name = record.partition("\t")
+        fields = meta.split()
+        if len(fields) != 4 or fields[1] != "blob" or fields[0] not in ("100644", "100755") or not fields[3].isdigit():
+            continue
+        parts = PurePosixPath(name).parts
+        if int(fields[3]) <= max_bytes and not name.startswith("/") and ".." not in parts and ".git" not in parts:
+            wanted.append((fields[2], parts, fields[0] == "100755"))
+    if not wanted:
+        return
     try:
-        with tarfile.open(fileobj=proc.stdout, mode="r|") as tar:
-            for member in tar:
-                if not member.isfile() or PurePosixPath(member.name).suffix.lower() not in _EXPORT_SUFFIXES:
-                    continue
-                parts = PurePosixPath(member.name).parts
-                if member.name.startswith("/") or ".." in parts:
-                    continue
-                target = dest.joinpath(*parts)
+        proc = subprocess.Popen(["git", "cat-file", "--batch"], cwd=str(root), stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    except FileNotFoundError:
+        raise GitError("git is not installed or not on PATH") from None
+    try:
+        for blob, parts, executable in wanted:  # one object at a time, so neither pipe can fill up
+            proc.stdin.write(blob.encode("ascii") + b"\n")
+            proc.stdin.flush()
+            header = proc.stdout.readline().split()
+            if len(header) != 3 or header[1] != b"blob":
+                raise GitError(f"git cat-file could not read {'/'.join(parts)} at {sha[:7]}")
+            data = proc.stdout.read(int(header[2]))
+            proc.stdout.read(1)  # the newline after each object
+            target = dest.joinpath(*parts)
+            try:
                 target.parent.mkdir(parents=True, exist_ok=True)
-                source = tar.extractfile(member)
-                if source is not None:
-                    target.write_bytes(source.read())
+                target.write_bytes(data)
+                if executable:
+                    target.chmod(0o755)
+            except OSError:
+                continue  # a name this file system can't hold, such as aux.py on Windows
     finally:
-        _, err = proc.communicate()
-    if proc.returncode != 0:
-        raise GitError(f"git archive failed: {err.decode('utf-8', 'replace').strip()}")
+        proc.stdin.close()
+        proc.stdout.close()
+        proc.wait(timeout=60)

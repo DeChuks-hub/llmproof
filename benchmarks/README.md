@@ -45,4 +45,4 @@ How they were picked on 2026-10-28, by rules applied in order, so the set isn't 
 
 **Running them.** The repositories run in GitHub Actions, never on your machine, because their setup scripts and tests are strangers' code. In the repository's **Actions** tab, choose **real-repos**, then **Run workflow**, and pick a batch. `.github/workflows/real-repos.yml` gives each repository its own throwaway machine, with a token that has no permissions and no secrets. The batch's table appears on the run's summary page, and `summary.json` is attached to the run.
 
-Each check uses the settings of llmproof's Claude Code hook: 150 inputs per function, at most 20 planted bugs, and five minutes for the test suite.
+Each check uses the settings of llmproof's Claude Code hook: 150 inputs per function, at most 20 planted bugs, and five minutes for the test suite. It runs on Python 3.13, or on the newest version the project's `requires-python` allows. `realrepos.py` installs what the project declares for its tests: test and dev extras, dependency groups, requirement files, and the same from a sub-folder project that holds a changed file.

@@ -131,3 +131,13 @@ def test_verdicts_read_proven_held_and_stopped():
     held.stats.inputs, held.stats.mutants, held.stats.killed = 612, 23, 23
     assert report.summary(held).startswith("HELD: no proof of a bug. Tried 612 inputs and 23 planted bugs")
     assert held.verdict == "held"
+
+
+def test_a_test_run_that_will_not_start_is_explained_by_pytests_own_error_line():
+    # Found on a real repository: the last line pytest printed was noise from the interpreter shutting down.
+    output = ("ERROR tests/test_app.py - ModuleNotFoundError: No module named 'redis'\n"
+              "!!!!!!!!!!!!!!!!!!!! Interrupted: 1 error during collection !!!!!!!!!!!!!!!!!!!!\n1 error in 0.52s\n"
+              "Exception ignored in: <function Pool.__del__ at 0x7f>\nTypeError: 'NoneType' object is not callable\n")
+    assert engine._why_pytest_stopped(output) == "ERROR tests/test_app.py - ModuleNotFoundError: No module named 'redis'"
+    assert engine._why_pytest_stopped("E   ValueError: bad config\nlater output\n") == "ValueError: bad config"
+    assert engine._why_pytest_stopped("") == "no details"

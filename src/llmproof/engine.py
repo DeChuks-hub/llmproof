@@ -22,11 +22,10 @@ import json
 import os
 import re
 import shutil
-import tarfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Callable
 
 from . import __version__, gitdiff, history, mutate, render, sandbox
@@ -387,6 +386,17 @@ def _last_line(text: str) -> str:
     return lines[-1][:200] if lines else "no details"
 
 
+def _why_pytest_stopped(output: str) -> str:
+    """The line that says why a pytest run failed to start. Its last line is often noise from the
+    interpreter shutting down, so pytest's own summary of the first error comes first."""
+    lines = [line.strip() for line in (output or "").splitlines()]
+    for prefix in ("pytest: error:", "ERROR: file", "ERROR ", "E   "):
+        found = [line for line in lines if line.startswith(prefix)]
+        if found:
+            return (found[-1][1:].strip() if prefix == "E   " else found[0])[:200]
+    return _last_line(output)
+
+
 _FRAME = re.compile(r'File "(?P<file>[^"]+)", line (?P<line>\d+)|^(?P<file2>[^\s:"]+\.py):(?P<line2>\d+): in ', re.M)
 
 
@@ -424,16 +434,46 @@ def _describe_pair(a: dict | None, b: dict | None) -> tuple[str, str]:
 
 
 def _scalars(recipe):
-    """The plain values (text and numbers) an input is made of."""
+    """The plain values (text and numbers) an input is made of, however deep they sit."""
     if isinstance(recipe, list):
         for item in recipe:
             yield from _scalars(item)
-    elif isinstance(recipe, dict) and len(recipe) == 1:
-        (key, val), = recipe.items()
-        if key == "v" and isinstance(val, (str, int, float)) and not isinstance(val, bool):
-            yield val
-        elif isinstance(val, (list, dict)):
-            yield from _scalars(val if isinstance(val, list) else list(val.values()))
+    elif isinstance(recipe, dict):
+        if len(recipe) == 1 and "v" in recipe:
+            val = recipe["v"]
+            if isinstance(val, (str, int, float)) and not isinstance(val, bool):
+                yield val
+        else:
+            for val in recipe.values():
+                yield from _scalars(val)
+
+
+def _has_dict(recipe) -> bool:
+    if isinstance(recipe, list):
+        return any(_has_dict(item) for item in recipe)
+    if isinstance(recipe, dict):
+        return (len(recipe) == 1 and "d" in recipe) or any(_has_dict(val) for val in recipe.values())
+    return False
+
+
+def _invented_key(outcome: dict, row: list) -> bool:
+    """A KeyError for a key the input's dicts lack. llmproof made those dicts up, and a hint like
+    ``list[dict]`` doesn't say which keys the function needs, so the input may be the wrong one."""
+    return (tuple(outcome["x"]) == ("builtins", "KeyError") and _has_dict(row)
+            and (outcome.get("msg") or "") not in {repr(v) for v in _scalars(row)})
+
+
+_MISSING_FILE = re.compile(r"No such file or directory: '([^']+)'")
+
+
+def _working_folder(*outcomes) -> str | None:
+    """The relative path an outcome failed to find, if any: it depends on the folder the code runs in."""
+    for outcome in outcomes:
+        if outcome and outcome.get("k") == "raise" and outcome["x"][1] in ("FileNotFoundError", "NotADirectoryError"):
+            match = _MISSING_FILE.search(outcome.get("msg") or "")
+            if match and not (PurePosixPath(match.group(1)).is_absolute() or PureWindowsPath(match.group(1)).is_absolute()):
+                return match.group(1)
+    return None
 
 
 # ------------------------------------------------------------------ the run
@@ -453,6 +493,7 @@ class _Run:
         self.intended: list[tuple] = []  # (candidate, the words in the intent that name it)
         self.base_dir: Path | None = None
         self.base_failed = False
+        self.pytest_options: list[str] = []  # set when your pytest settings must be left out
         self.import_errors: list[tuple] = []  # (module, import root, its targets, traceback) for modules that did not import
         self.findings_dir = root / options.out / "findings"
         self.intent_consts = intent.constants()
@@ -491,7 +532,8 @@ class _Run:
 
     def _harness(self, job: dict, replacement: Path | None = None, file: Path | None = None) -> dict:
         """Run the harness, restarting it after a call that hangs, until every input has an outcome."""
-        job = dict(job, sandbox=str(self.ws.sandbox))
+        cwd = self.ws.scratch()  # restarts after a hang continue in the same folder
+        job = dict(job, sandbox=str(cwd))
         if replacement is not None:
             job["override"] = {"file": str(file), "replacement": str(replacement)}
         merged: dict = {"targets": {}, "error": None}
@@ -500,7 +542,7 @@ class _Run:
             out_file = self.ws.file("harness-out")
             job_file = self.ws.file("harness-job", dict(job, targets=pending, out=str(out_file)))
             limit = 30 + sum(t.get("budget", 15) * (2 if t.get("repeat") else 1) for t in pending)
-            run = sandbox.run([self.python, str(self.ws.harness), str(job_file)], self.ws.sandbox, self.ws.env(), limit)
+            run = sandbox.run([self.python, str(self.ws.harness), str(job_file)], cwd, self.ws.env(), limit)
             if not out_file.exists():
                 merged["error"] = {"kind": "crash", "detail": run.output or "the harness stopped without output"}
                 return merged
@@ -578,7 +620,7 @@ class _Run:
         if self.base_dir is None and not self.base_failed:
             try:
                 gitdiff.export_tree(self.root, self.base.sha, self.ws.base)
-            except (gitdiff.GitError, OSError, tarfile.TarError) as exc:
+            except (gitdiff.GitError, OSError) as exc:
                 self.note(f"could not read the base version, so behaviour was not compared: {exc}")
                 self.base_failed = True
                 return False
@@ -722,7 +764,7 @@ class _Run:
         # A function that passes on *args or **kwargs needs callers to supply them: llmproof leaves them
         # empty, so the callee complaining about its arguments proves nothing.
         forwards = cur.get("forwards", False)
-        crashes = [i for i, o in enumerate(outcomes) if oc.is_crash(o, self.root)
+        crashes = [i for i, o in enumerate(outcomes) if oc.is_crash(o, self.root) and not _invented_key(o, rows[i])
                    and not (forwards and o["x"][1] == "TypeError" and _ARGUMENT_ERROR.search(o.get("msg") or ""))]
         pick = self._pick(rows, crashes, lambda i, imp: render.crash_lines(meta, rows[i], outcomes[i], imp))
         if pick is not None:
@@ -767,8 +809,26 @@ class _Run:
     # ---------------------------------------------------------------- your tests
 
     def _pytest(self, args: list[str]) -> list[str]:
+        # One test file that can't be imported here (it needs a package this Python lacks) must not
+        # stop the rest of the suite from running.
         return [self.python, "-m", "pytest", "-q", "-p", "llmproof_plugin", "-p", "no:randomly",
-                "-o", f"cache_dir={self.ws.dir / 'pytest-cache'}", "--rootdir", str(self.root), *args]
+                "--continue-on-collection-errors", "-o", f"cache_dir={self.ws.dir / 'pytest-cache'}",
+                *self.pytest_options, "--rootdir", str(self.root), *args]
+
+    def _related_tests(self) -> list[str]:
+        """Your test files that import a changed module: what to run when the whole suite is too slow."""
+        names = {t.module.rsplit(".", 1)[-1] for t in self.targets}
+        pattern = re.compile(r"^\s*(?:from\s+[\w.]+\s+import\s+[^\n]*\b(?:{0})\b|(?:from|import)\s+(?:[\w.]+\.)?(?:{0})\b)"
+                             .format("|".join(re.escape(n) for n in sorted(names))), re.M)
+        every = seeds_mod.test_files(self.root)
+        related = []
+        for rel in every:
+            try:
+                if pattern.search((self.root / rel).read_text(encoding="utf-8", errors="replace")):
+                    related.append(rel)
+            except OSError:
+                continue
+        return related if len(related) < len(every) else []  # running them all again would time out again
 
     def _suite_env(self, extra: dict) -> dict:
         """Environment for runs of your own suite. Folders like src/ go on the path, so a project that
@@ -798,27 +858,38 @@ class _Run:
         if mutants:
             self._mutation(mutants, suite)
 
-    def _baseline(self, lines: dict, select: list | None) -> dict | None:
+    def _baseline(self, lines: dict, select: list | None, files: list | None = None) -> dict | None:
         """Run your tests once, recording which test runs which changed line."""
         trace = self.ws.file("trace", {"files": lines})
         env = {"LLMPROOF_TRACE": str(trace)}
-        args = list(self.o.tests)
+        args = list(files or self.o.tests)
         if select is not None:
             env["LLMPROOF_SELECT"] = str(self.ws.file("select", select))
             args = sorted({s.split("::")[0] for s in select})
         run = sandbox.run(self._pytest(args), self.root, self._suite_env(env), self.o.suite_timeout)
         traced = Path(str(trace) + ".out")
         if run.timed_out:
+            related = self._related_tests() if select is None and files is None and not self.o.tests else []
+            if related:
+                self.note(f"your tests took longer than {self.o.suite_timeout:.0f}s, so llmproof ran only the "
+                          f"{plural(len(related), 'test file')} that import the changed modules")
+                return self._baseline(lines, select, related)
             self.note(f"your tests took longer than {self.o.suite_timeout:.0f}s, so no bugs were planted "
                       "(use --tests to run fewer, or --suite-timeout)")
             return None
+        if run.code == 4 and "unrecognized arguments" in run.output and not self.pytest_options:
+            # Your pytest settings name options from a plugin this Python lacks (often --cov).
+            self.pytest_options = ["-o", "addopts="]
+            self.note(f"pytest here doesn't know options your settings add ({_why_pytest_stopped(run.output)}), "
+                      "so llmproof ran your tests without your addopts")
+            return self._baseline(lines, select, files)
         if run.code == 5:
             if select is None:
                 self.note("no tests were found, so every planted bug goes unnoticed; llmproof wrote tests that "
                           "catch some")
             return {"passed": set(), "hits": {}, "seconds": {}, "by_test": {}}
         if run.code not in (0, 1) or not traced.exists():
-            self.note(f"could not run your tests (pytest exit code {run.code}): {_last_line(run.output)}"
+            self.note(f"could not run your tests (pytest exit code {run.code}): {_why_pytest_stopped(run.output)}"
                       f"{_raised_at(run.output, self.root)}")
             return None
         data = json.loads(traced.read_text(encoding="utf-8"))
@@ -827,6 +898,11 @@ class _Run:
         if failing and select is None:
             self.note(f"{failing} of your tests already fail{'s' if failing == 1 else ''}; llmproof left "
                       f"{'it' if failing == 1 else 'them'} out")
+        broken = data.get("broken") or {}
+        if broken and select is None:
+            first, why = next(iter(broken.items()))
+            self.note(f"{plural(len(broken), 'test file')} could not be imported here, so "
+                      f"{'its' if len(broken) == 1 else 'their'} tests were left out ({first}: {why})")
         hits: dict[tuple, set] = {}
         by_test: dict[str, set] = {}
         for name, line, ids in data["hits"]:
@@ -1072,7 +1148,7 @@ class _Run:
         by_target: dict[str, list[_Survivor]] = {}
         for s in survivors:
             by_target.setdefault(s.target.key, []).append(s)
-        left_over = 0
+        capped = unwritable = 0
         for name, remaining in by_target.items():
             t, cur = remaining[0].target, self.current[name]
             meta, rows = self._meta(t, cur), cur["inputs"]
@@ -1103,10 +1179,17 @@ class _Run:
                     also=[s.mutant for s in killed[1:]], line=first.mutant.line,
                     extra={"covering": max(s.covering for s in killed)}))
                 made += 1
-            left_over += len(remaining)
-        if left_over:
-            self.note(f"{plural(left_over, 'more planted bug')} also went unnoticed; fix these first, then run "
+            if made < per_function:
+                unwritable += len(remaining)  # no input that shows them can be written as a test
+            else:
+                capped += len(remaining)
+        if capped:
+            self.note(f"{plural(capped, 'more planted bug')} also went unnoticed; fix these first, then run "
                       "llmproof again")
+        if unwritable:
+            self.note(f"{plural(unwritable, 'planted bug')} went unnoticed, but no input that shows "
+                      f"{'it' if unwritable == 1 else 'them'} can be written as plain Python, so there is no test "
+                      "to show")
 
     @staticmethod
     def _args_for(killed: list[_Survivor], i: int) -> dict | None:
@@ -1253,6 +1336,10 @@ class _Run:
         reads = self._environment(c.target)
         if reads:
             facts.append(("depends on", f"{reads}: the test pins what the code does on this machine"))
+        missing = _working_folder(c.expect, c.other)
+        if missing:
+            facts.append(("depends on", f"the folder it runs in: llmproof runs your code from an empty one, "
+                                        f"where {missing!r} does not exist"))
         return facts
 
     def _call_text(self, c: _Candidate) -> str:
@@ -1439,7 +1526,7 @@ class _Run:
         cmd = [self.python, "-m", "pytest", "-q", "-p", "llmproof_plugin", "-p", "no:randomly",
                "-p", "no:cacheprovider", "-c", str(self.ws.dir / "pytest.ini"), "--rootdir", str(self.root),
                "--confcutdir", str(self.findings_dir), *[str(self.root / rel) for rel in rels]]
-        run = sandbox.run(cmd, self.ws.sandbox, self.ws.env(dict(extra, LLMPROOF_OUTCOMES=str(record))),
+        run = sandbox.run(cmd, self.ws.scratch(), self.ws.env(dict(extra, LLMPROOF_OUTCOMES=str(record))),
                           60 + 15 * len(rels))
         if run.timed_out:
             return {rel: ("timeout", "") for rel in rels}
