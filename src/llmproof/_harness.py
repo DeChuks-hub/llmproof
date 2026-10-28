@@ -824,12 +824,33 @@ def _dedupe_keys(pairs):
     return out
 
 
-def plan(params, count: int, gen: Gen):
-    """Inputs for one function: a typical call, then each parameter's edge cases, then random calls."""
+def _seed_rows(params, seeds, typical):
+    """Rows from calls found in the project's own tests: {"args": [recipe, ...], "kwargs": {name: recipe}}."""
+    rows = []
+    names = [p.name for p in params]
+    for seed in seeds or []:
+        args, kwargs = seed.get("args", []), seed.get("kwargs", {})
+        offset = 1 if params and params[0].kind == "SELF" else 0
+        if len(args) > len(params) - offset or any(k not in names for k in kwargs):
+            continue
+        row = list(typical)
+        for i, recipe in enumerate(args):
+            if params[i + offset].kind == "KEYWORD_ONLY":
+                break
+            row[i + offset] = recipe
+        else:
+            for key, recipe in kwargs.items():
+                row[names.index(key)] = recipe
+            rows.append(row)
+    return rows
+
+
+def plan(params, count: int, gen: Gen, seeds=None):
+    """Inputs for one function: a typical call, calls from your tests, edge cases, then random calls."""
     if not params:
         return [[]]
     typical = [p.default if p.default is not None else gen.typical(p.spec) for p in params]
-    rows = [typical]
+    rows = [typical] + _seed_rows(params, seeds, typical)
     edge_lists = [gen.edges(p.spec) or [gen.typical(p.spec)] for p in params]
     for k in range(max(len(e) for e in edge_lists)):
         for i, es in enumerate(edge_lists):
@@ -1073,13 +1094,45 @@ class Watchdog(threading.Thread):
                     os._exit(0)
 
 
-def call_once(target: Target, row, watchdog: Watchdog, timeout: float) -> dict:
+class LineTrace:
+    """Records which lines of one file run during a call (for the 'suspect line' in a finding)."""
+
+    def __init__(self, path: str):
+        self.path = os.path.normcase(os.path.abspath(path))
+        self.seen: set = set()
+        self._codes: dict = {}
+
+    def _mine(self, code) -> bool:
+        hit = self._codes.get(code)
+        if hit is None:
+            hit = self._codes[code] = os.path.normcase(os.path.abspath(code.co_filename)) == self.path
+        return hit
+
+    def _local(self, frame, event, arg):
+        if event == "line":
+            self.seen.add(frame.f_lineno)
+        return self._local
+
+    def _global(self, frame, event, arg):
+        return self._local if self._mine(frame.f_code) else None
+
+    def start(self) -> None:
+        sys.settrace(self._global)
+
+    def stop(self) -> None:
+        sys.settrace(None)
+
+
+def call_once(target: Target, row, watchdog: Watchdog, timeout: float, trace: str | None = None) -> dict:
     try:
         values = [build(r) for r in row]
     except BaseException as exc:  # a constructor in the project rejected the input
         return {"k": "skip", "why": f"could not build the input: {type(exc).__name__}: {_safe_str(exc)}"}
     call, args, kwargs = target.bind(values)
+    tracer = LineTrace(trace) if trace else None
     watchdog.deadline = time.monotonic() + timeout
+    if tracer is not None:
+        tracer.start()
     try:
         result = call(*args, **kwargs)
         if inspect.isawaitable(result):
@@ -1094,7 +1147,11 @@ def call_once(target: Target, row, watchdog: Watchdog, timeout: float) -> dict:
     except BaseException as exc:  # SystemExit too: it is behaviour worth recording
         out = _raised(exc)
     finally:
+        if tracer is not None:
+            tracer.stop()
         watchdog.deadline = None
+    if tracer is not None:
+        out["lines"] = sorted(tracer.seen)[:500]
     if out["k"] == "ok":
         changed = {str(i): canon(v) for i, v in enumerate(values) if _mutable(v)}
         if changed:
@@ -1154,11 +1211,11 @@ def main(job_path: str) -> None:
         flush()
         return
     for spec in job["targets"]:
-        name = spec["qualname"]
+        name = spec.get("key") or spec["qualname"]  # a key lets one job hold several plans for a function
         entry = {"status": "ran", "inputs": [], "outcomes": [], "params": []}
         result["targets"][name] = entry
         try:
-            target = resolve_target(module, name)
+            target = resolve_target(module, spec["qualname"])
         except _Skip as exc:
             entry.update(status="skipped", reason=str(exc))
             continue
@@ -1171,18 +1228,20 @@ def main(job_path: str) -> None:
         entry["returns"] = _annotation_text(target.returns)
         inputs = spec.get("inputs")
         if inputs is None:
-            inputs = plan(target.params, spec.get("examples", 200), Gen(job.get("seed", 0), spec.get("consts")))
+            inputs = plan(target.params, spec.get("examples", 200), Gen(job.get("seed", 0), spec.get("consts")),
+                          spec.get("seeds"))
         entry["inputs"] = inputs
         entry["outcomes"] = [None] * len(inputs)
         repeat = spec.get("repeat", 0)
         timeout = spec.get("call_timeout", 2.0)
+        trace = getattr(module, "__file__", None) if spec.get("trace") else None
         stop_at = time.monotonic() + spec.get("budget", 20.0)
         for i in range(spec.get("start", 0), len(inputs)):
             if time.monotonic() > stop_at:
                 entry["stopped_at"], entry["budget_hit"] = i, True
                 break
             state["target"], state["index"] = name, i
-            outcome = call_once(target, inputs[i], watchdog, timeout)
+            outcome = call_once(target, inputs[i], watchdog, timeout, trace)
             if i < repeat and not entry.get("nondeterministic"):
                 again = call_once(target, inputs[i], watchdog, timeout)
                 if not same(outcome, again):

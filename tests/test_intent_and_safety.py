@@ -1,0 +1,103 @@
+"""Intent, secret scrubbing, shrinking, the old-code stand-ins, and Markdown that cannot ping anyone."""
+
+from __future__ import annotations
+
+import ast
+import json
+
+from conftest import git
+from llmproof import engine, report, sandbox
+from llmproof.engine import Finding, Result
+from llmproof.intent import Intent, gather, last_prompt
+
+
+def test_intent_names_functions_by_their_words():
+    intent = Intent("apply_discount: accept discounts given as percentages, like 20 for 20%")
+    assert intent.mentions("apply_discount") == "apply_discount"
+    assert Intent("Let the cart total ignore removed items").mentions("Cart.total") == "total"
+    assert Intent("Fix how we apply discounts").mentions("apply_discount") == "apply discount"
+    assert Intent("Rewrite the README").mentions("bulk_price") is None
+    assert Intent("fix it").mentions("it") is None  # names this short are too common to match
+    assert Intent("New Cart class").mentions("Cart.__init__") == "cart"
+
+
+def test_numbers_and_quoted_values_in_the_intent_become_inputs():
+    consts = Intent('Accept "EUR" too, and round to 2 places; 0.5 means half').constants()
+    assert consts == {"int": [2], "float": [0.5], "str": ["EUR"]}
+
+
+def test_intent_is_read_from_commits_and_from_the_pull_request(make_repo, tmp_path, monkeypatch):
+    repo = make_repo({"a.py": "x = 1\n"})
+    base = git(repo, "rev-parse", "HEAD").strip()
+    (repo / "a.py").write_text("x = 2\n", encoding="utf-8")
+    git(repo, "commit", "-q", "-am", "Make bulk_price round half up")
+    event = tmp_path / "event.json"
+    event.write_text(json.dumps({"pull_request": {"title": "Percent discounts", "body": "apply_discount takes 20"}}),
+                     encoding="utf-8")
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(event))
+    intent = gather(repo, base, "also fix the totals")
+    assert intent.sources == ["--intent", "commit messages", "pull request"]
+    assert intent.mentions("bulk_price") and intent.mentions("apply_discount") and intent.mentions("total")
+    assert 20 in intent.constants()["int"]
+
+
+def test_the_last_thing_the_person_typed_is_found_in_a_claude_code_transcript(tmp_path):
+    transcript = tmp_path / "session.jsonl"
+    lines = [
+        {"type": "user", "message": {"role": "user", "content": "make bulk_price give 10% off from 10 items"}},
+        {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "Done."}]}},
+        {"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "content": "ok"}]}},
+        "not json at all",
+    ]
+    transcript.write_text("\n".join(json.dumps(x) if isinstance(x, dict) else x for x in lines), encoding="utf-8")
+    assert last_prompt(str(transcript)) == "make bulk_price give 10% off from 10 items"
+    assert last_prompt(str(tmp_path / "missing.jsonl")) == ""
+
+
+def test_secret_looking_variables_never_reach_the_code_under_test():
+    env, hidden = sandbox.scrub({"PATH": "/bin", "OPENAI_API_KEY": "sk-x", "GITHUB_TOKEN": "g", "AWS_REGION": "eu",
+                                 "DATABASE_URL": "postgres://u:p@h/db", "GITHUB_ACTIONS": "true", "MY_SECRET": "s",
+                                 "HOME": "/home/u"}, keep=["MY_SECRET"])
+    assert hidden == ["AWS_REGION", "DATABASE_URL", "GITHUB_TOKEN", "OPENAI_API_KEY"]
+    assert env == {"PATH": "/bin", "GITHUB_ACTIONS": "true", "MY_SECRET": "s", "HOME": "/home/u"}
+
+
+def test_shrinking_moves_inputs_towards_a_typical_call_and_smaller_values():
+    typical = [{"f": "2.5"}, {"v": 3}]
+    rows = engine._simpler_rows([{"f": "123.45"}, {"v": 9000}], typical)
+    assert [{"f": "2.5"}, {"v": 9000}] in rows and [{"f": "123.45"}, {"v": 3}] in rows
+    assert [{"f": "123.45"}, {"v": 0}] in rows
+    assert engine._simpler({"l": [{"v": 5}, {"v": 6}]})[0] == {"l": [{"v": 6}]}
+    assert engine._simpler({"v": True}) == []
+
+
+def test_new_names_get_stand_ins_that_fail_when_called():
+    stubs = engine._stubs({"average_order": "def", "Basket": "class", "fetch": "async def"})
+    tree = ast.parse("def old():\n    return 1\n" + stubs)
+    assert [n.name for n in tree.body] == ["old", "Basket", "average_order", "fetch"]
+    assert "raise NotImplementedError('average_order is new in this change')" in stubs
+
+
+def _finding(value: str) -> Finding:
+    return Finding("changed", "shop.greet", "shop.py", 3, "Behaviour changed", "greet('@octocat')",
+                   [("input", value), ("now", "returned '<b>x</b>'")], "returned 'a'", "returned 'b'",
+                   {"file": "shop.py", "line": 4, "code": "return f'{name}!'"}, ".llmproof/findings/test_x.py",
+                   "test_x", "def test_x():\n    assert greet('```') == 'a'\n",
+                   "python -m pytest .llmproof/findings/test_x.py", "fails on your code (2 fresh runs)")
+
+
+def test_markdown_puts_values_from_the_code_in_code_spans():
+    result = Result(base="main (abc1234)", changed=["shop.greet"], findings=[_finding("greet('a|b @octocat')")])
+    text = report.markdown(result)
+    assert "| input | `greet('a\\|b @octocat')` |" in text  # a pipe cannot break the table
+    assert "````python" in text  # the fence is longer than any backtick run in the test
+    assert all("@octocat" in line and "`" in line for line in text.splitlines() if "@octocat" in line)
+
+
+def test_verdicts_read_proven_held_and_stopped():
+    assert report.summary(Result(stopped="not a git repository")) == "STOPPED: not a git repository"
+    assert report.summary(Result(base="HEAD (abc1234)")).startswith("HELD: nothing to check")
+    held = Result(base="HEAD (abc1234)", changed=["m.f"])
+    held.stats.inputs, held.stats.mutants, held.stats.killed = 612, 23, 23
+    assert report.summary(held).startswith("HELD: no proof of a bug. Tried 612 inputs and 23 planted bugs")
+    assert held.verdict == "held"

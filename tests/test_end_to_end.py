@@ -22,7 +22,7 @@ def _snapshot(repo):
 def demo_run(tmp_path_factory):
     repo = demo.make_project(tmp_path_factory.mktemp("demo"))
     before = _snapshot(repo)
-    result = check(Options(path=str(repo), python=sys.executable, examples=120))
+    result = check(Options(path=str(repo), python=sys.executable, examples=120, intent=demo.TASK))
     return repo, before, result
 
 
@@ -36,11 +36,27 @@ def test_llmproof_leaves_your_files_alone(demo_run):
 def test_the_demo_finds_the_regression_the_crash_and_the_weak_tests(demo_run):
     _, _, result = demo_run
     found = {(f.kind, f.function.rsplit(".", 1)[1]) for f in result.findings}
-    assert {("changed", "bulk_price"), ("changed", "apply_discount"), ("crash", "average_order")} <= found
+    assert {("changed", "bulk_price"), ("crash", "average_order"), ("cant-fail", "apply_discount")} <= found
     assert any(kind == "weak-tests" for kind, _ in found)
+    assert result.verdict == "proven"
     bulk = next(f for f in result.findings if f.kind == "changed" and f.function.endswith("bulk_price"))
     assert bulk.call == "bulk_price(2.5, 10)"
-    assert dict(bulk.facts)["before"] == "returned 22.5" and dict(bulk.facts)["now"] == "returned 25.0"
+    assert (bulk.expected, bulk.actual) == ("returned 22.5", "returned 25.0")
+    assert bulk.suspect == {"file": "shop/pricing.py", "line": 16, "code": "if quantity > 10:"}
+
+
+def test_the_change_the_task_asked_for_is_listed_not_counted(demo_run):
+    _, _, result = demo_run
+    assert [i["function"] for i in result.intended] == ["shop.pricing.apply_discount"]
+    assert not any(f.kind == "changed" and f.function.endswith("apply_discount") for f in result.findings)
+
+
+def test_a_new_test_that_passes_on_the_old_code_is_named_and_replaced(demo_run):
+    _, _, result = demo_run
+    finding = next(f for f in result.findings if f.kind == "cant-fail")
+    assert dict(finding.facts)["your test"] == "tests/test_pricing.py::test_apply_discount_accepts_percentages"
+    assert finding.call == "apply_discount(2.5, 20.0)"  # 20 comes from the intent: "like 20 for 20%"
+    assert "assert apply_discount(2.5, 20.0) == 2.0" in finding.test_source
 
 
 def test_every_finding_is_a_test_that_does_what_the_report_says(demo_run):
@@ -58,20 +74,37 @@ def test_a_refactor_that_keeps_behaviour_reports_nothing(make_repo):
     new = 'def greet(name: str, excited: bool = False) -> str:\n    return f"Hello, {name}{\'!\' if excited else \'.\'}"\n'
     repo = make_repo({"greet.py": old}, {"greet.py": new})
     result = check(Options(path=str(repo), python=sys.executable, examples=80, mutants=False))
-    assert result.verdict == "clean" and result.stats.inputs > 0
+    assert result.verdict == "held" and result.stats.inputs > 0
     assert not (repo / ".llmproof").exists()
 
 
-def test_the_cli_prints_json_and_exits_1_when_it_has_proof(make_repo, capsys):
-    repo = make_repo({"fees.py": "def fee(amount: int) -> int:\n    return amount // 10\n"},
-                     {"fees.py": "def fee(amount: int) -> int:\n    return amount // 10 + 1\n"})
+FEE = "def fee(amount: int) -> int:\n    return amount // 10\n"
+FEE_CHANGED = "def fee(amount: int) -> int:\n    return amount // 10 + 1\n"
+
+
+def test_the_cli_prints_a_fix_packet_and_exits_1_when_it_has_proof(make_repo, capsys):
+    repo = make_repo({"fees.py": FEE}, {"fees.py": FEE_CHANGED})
     code = cli.main(["check", str(repo), "--json", "--no-mutants", "--examples", "40", "--python", sys.executable])
     data = json.loads(capsys.readouterr().out)
-    assert code == 1 and data["verdict"] == "proof"
+    assert code == 1 and data["verdict"] == "proven" and data["summary"].startswith("PROVEN: 1 proof")
     finding = data["findings"][0]
-    assert finding["kind"] == "changed" and finding["call"] == "fee(3)"
-    assert finding["command"] == f"python -m pytest {finding['test_file']}"
-    assert (repo / finding["test_file"]).is_file()
+    assert finding["kind"] == "changed" and finding["input"] == "fee(3)"
+    assert (finding["expected"], finding["actual"]) == ("returned 0", "returned 1")
+    assert finding["suspect"] == {"file": "fees.py", "line": 2, "code": "return amount // 10 + 1"}
+    assert finding["test"]["command"] == f"python -m pytest {finding['test']['file']}"
+    assert "assert fee(3) == 0" in finding["test"]["source"]
+    assert (repo / finding["test"]["file"]).is_file()
+
+
+def test_review_is_advisory_and_writes_markdown(make_repo, tmp_path, capsys):
+    repo = make_repo({"fees.py": FEE}, {"fees.py": FEE_CHANGED})
+    comment = tmp_path / "comment.md"
+    code = cli.main(["review", str(repo), "--no-mutants", "--examples", "40", "--python", sys.executable,
+                     "--markdown-out", str(comment)])
+    assert code == 0  # proof was found, but review never fails the job
+    text = comment.read_text(encoding="utf-8")
+    assert text.startswith("### llmproof: PROVEN") and "<details>" in text
+    assert "PROVEN" in capsys.readouterr().out
 
 
 def test_outside_a_git_repository_the_check_stops_with_exit_code_2(tmp_path, capsys):

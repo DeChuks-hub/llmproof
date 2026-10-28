@@ -10,6 +10,7 @@ from __future__ import annotations
 import itertools
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -82,12 +83,34 @@ def find_python(root: Path, explicit: str | None = None) -> str:
     return sys.executable
 
 
+# Environment variables that look like credentials. The code under test never sees them:
+# a planted bug or a stray test must not be able to read a token and send it anywhere.
+_SECRET_NAME = re.compile(
+    r"TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|CREDENTIAL|_KEY$|_DSN$"
+    r"|DATABASE_URL$|^AWS_|^AZURE_|^GCP_|^GOOGLE_APPLICATION_CREDENTIALS$|^GITHUB_|^GH_|^NPM_|^PYPI_|^TWINE_"
+    r"|^SSH_AUTH_SOCK$", re.IGNORECASE)
+_HARMLESS = {"GITHUB_ACTIONS"}  # just says "this is CI"; some tools change their output for it
+
+
+def scrub(environ: dict, keep=()) -> tuple[dict, list[str]]:
+    """A copy of ``environ`` without secret-looking variables, and the names that were removed."""
+    kept = {name.upper() for name in keep} | _HARMLESS
+    env, hidden = {}, []
+    for name, value in environ.items():
+        if name.upper() not in kept and _SECRET_NAME.search(name):
+            hidden.append(name)
+        else:
+            env[name] = value
+    return env, sorted(hidden)
+
+
 class Workspace:
     """A temporary folder for one check: the harness, the old code, job files, and a scratch folder."""
 
-    def __init__(self, keep: bool = False):
+    def __init__(self, keep: bool = False, keep_env=()):
         self.dir = Path(tempfile.mkdtemp(prefix="llmproof-"))
         self.keep = keep
+        self._environ, self.hidden = scrub(dict(os.environ), keep_env)
         self.bin = self.dir / "bin"
         self.sandbox = self.dir / "sandbox"
         self.base = self.dir / "base"
@@ -110,7 +133,7 @@ class Workspace:
         return path
 
     def env(self, extra: dict | None = None) -> dict:
-        env = dict(os.environ)
+        env = dict(self._environ)
         env["PYTHONPATH"] = os.pathsep.join(p for p in (str(self.bin), env.get("PYTHONPATH")) if p)
         env.update({"PYTHONDONTWRITEBYTECODE": "1", "PYTHONHASHSEED": "0", "PYTHONIOENCODING": "utf-8",
                     "PYTHONUTF8": "1", "LLMPROOF_NO_NETWORK": "1"})

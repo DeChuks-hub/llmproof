@@ -1,0 +1,111 @@
+"""What a change was meant to do: from --intent, the commit messages, the pull request, or the agent's task.
+
+llmproof uses intent in two ways:
+- **Changes that were asked for.** If a behaviour change is in a function the intent names, the task asked
+  for it. It is listed, but it is not counted as proof of a bug (``--strict`` turns this off).
+- **Extra inputs.** Numbers and quoted values in the intent become edge-case inputs ("percentages like 20"
+  makes llmproof try 20).
+
+Intent text may come from a stranger's pull request. It is only ever searched and quoted, never run.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from . import gitdiff
+
+MAX_CHARS = 20000
+
+
+@dataclass
+class Intent:
+    text: str = ""
+    sources: list = field(default_factory=list)
+
+    def __bool__(self) -> bool:
+        return bool(self.text.strip())
+
+    def add(self, source: str, text: str | None) -> None:
+        text = (text or "").strip()
+        if text and len(self.text) < MAX_CHARS:
+            self.sources.append(source)
+            self.text = (self.text + "\n" + text)[:MAX_CHARS]
+
+    def mentions(self, qualname: str) -> str | None:
+        """The words in the intent that name this function, or None."""
+        if not self:
+            return None
+        cls, _, name = qualname.rpartition(".")
+        if name.startswith("__") and cls:
+            name = cls  # Cart.__init__ is named by "Cart"
+        candidates = {qualname, name, name.replace("_", " ").strip()}
+        lowered = self.text.lower()
+        for phrase in sorted(candidates, key=len, reverse=True):
+            phrase = phrase.lower()
+            if len(phrase) >= 3 and re.search(r"(?<![\w.])" + re.escape(phrase) + r"(?:e?s)?(?!\w)", lowered):
+                return phrase
+        return None
+
+    def constants(self) -> dict:
+        """Numbers and quoted values in the intent, as extra edge-case inputs."""
+        found: dict[str, list] = {"int": [], "float": [], "str": []}
+        for match in re.finditer(r"(?<![\w.])(-?\d+(?:\.\d+)?)(?![\w.])", self.text):
+            number = match.group(1)
+            if "." in number:
+                found["float"].append(float(number))
+            elif abs(int(number)) < 10**12:
+                found["int"].append(int(number))
+        for match in re.finditer(r"[\"'`]([^\"'`\n]{1,40})[\"'`]", self.text):
+            found["str"].append(match.group(1))
+        return {k: list(dict.fromkeys(v))[:12] for k, v in found.items()}
+
+
+def gather(root: Path, base_sha: str, explicit: str | None = None) -> Intent:
+    """Intent from --intent, the commits after the base, and the pull request when running in GitHub Actions."""
+    intent = Intent()
+    intent.add("--intent", explicit)
+    try:
+        intent.add("commit messages", gitdiff.git(root, "log", "--format=%B", f"{base_sha}..HEAD"))
+    except gitdiff.GitError:
+        pass
+    event_path = os.environ.get("GITHUB_EVENT_PATH")
+    if event_path:
+        try:
+            event = json.loads(Path(event_path).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            event = None
+        pull = event.get("pull_request") if isinstance(event, dict) else None
+        if isinstance(pull, dict):
+            intent.add("pull request", f"{pull.get('title') or ''}\n{pull.get('body') or ''}")
+    return intent
+
+
+def last_prompt(transcript_path: str | None, limit: int = 4000) -> str:
+    """The most recent message the person typed, from a Claude Code transcript (JSON lines)."""
+    if not transcript_path:
+        return ""
+    try:
+        lines = Path(transcript_path).read_text(encoding="utf-8", errors="replace").splitlines()[-500:]
+    except OSError:
+        return ""
+    for line in reversed(lines):
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(entry, dict) or entry.get("type") != "user":
+            continue
+        message = entry.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        if isinstance(content, str) and content.strip():
+            return content[:limit]
+        if isinstance(content, list):  # tool results are "user" entries too, but carry no text blocks
+            texts = [b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text"]
+            if any(t.strip() for t in texts):
+                return "\n".join(texts)[:limit]
+    return ""

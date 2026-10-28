@@ -8,7 +8,11 @@
 
 AI coding agents write code, and tests, that look right but aren't. Review bots answer with opinions you still have to check.
 
-llmproof answers with tests. Every finding is a small pytest file that fails on your code. It comes with the input that breaks the code and the command that runs it. If llmproof cannot write a failing test, it reports nothing.
+llmproof answers with tests. Every finding is a small pytest file, and llmproof has run it twice before you see it. It comes with the input that breaks the code, the line the input runs, and the command that runs the test. If llmproof cannot write such a test, it reports nothing. The verdict is one word:
+
+- **PROVEN:** at least one finding, with the tests that show it.
+- **HELD:** no proof was found. llmproof says exactly how much it tried. This is a measured absence, never a guarantee.
+- **STOPPED:** the check could not run, and llmproof says why.
 
 ## Try it in a minute
 
@@ -19,33 +23,38 @@ pip install "git+https://github.com/DeChuks-hub/llmproof" pytest
 llmproof demo
 ```
 
-The demo builds a small shop project and makes an AI-style change to it: "accept discounts as percentages". The same change quietly moves the bulk-order boundary and adds a helper that crashes on an empty list. The project's own tests still pass. The demo needs no API key and no network.
+The demo builds a small shop project and hands an AI agent's change to llmproof. The task was "apply_discount: accept discounts given as percentages". The change does that. It also quietly moves the bulk-order boundary, and adds a helper that crashes on an empty list. The agent's own new test passes, but it can't fail. The demo needs no API key and no network.
 
 ```text
 1. Behaviour changed: shop.pricing.bulk_price  (shop/pricing.py:13)
    input       bulk_price(2.5, 10)
    before      returned 22.5
    now         returned 25.0
-   differs on  3 of 200 inputs tried
    your tests  no test checks the new behaviour: 2 planted bugs in it went unnoticed
+   suspect     shop/pricing.py:16  if quantity > 10:
    test        .llmproof/findings/test_bulk_price_changed.py
    run         python -m pytest .llmproof/findings/test_bulk_price_changed.py
-   checked     fails on your code, passes on f06dadf
+   checked     fails on your code (2 fresh runs), passes on d045462
 
-3. Crashes on a valid input: shop.pricing.average_order  (shop/pricing.py:23)
-   input          average_order([])
-   now            raised ZeroDivisionError: division by zero
-   why it counts  every argument matches the function's type hints
-   checked        fails on your code with ZeroDivisionError
+3. Your new test can't fail: shop.pricing.apply_discount  (shop/pricing.py:4)
+   your test  tests/test_pricing.py::test_apply_discount_accepts_percentages
+   old code   it passes there too, so it cannot catch this change
+   input      apply_discount(2.5, 20.0)
+   before     raised ValueError: rate must be between 0 and 1
+   now        returned 2.0
+   checked    passes on your code (2 fresh runs), fails on d045462
 
 4. Your tests miss a bug: shop.pricing.apply_discount  (shop/pricing.py:6)
    bug           line 6: `if rate > 1:` -> `if rate >= 1:`
-   your tests    2 tests run this line and pass with the bug
+   your tests    3 tests run this line and pass with the bug
    catch         apply_discount(2.5, 1.0) returned 0.0
    with the bug  returned 2.48
-   checked       passes on your code, fails with the bug
+   checked       passes on your code (2 fresh runs), fails with the bug
 
-8 proofs found. Tried 600 inputs and 17 planted bugs (7 caught by your tests) in 37.3s.
+Asked for, so not counted (the intent names these functions):
+   shop.pricing.apply_discount: apply_discount(2.5, 2.5) raised ValueError before; now it returns 2.44
+
+PROVEN: 8 proofs, each a test llmproof ran. Tried 600 inputs and 17 planted bugs (7 caught by your tests) in 23.1s.
 ```
 
 Each finding is an ordinary test that you can read, run and keep:
@@ -62,49 +71,60 @@ def test_bulk_price_changed():
 
 | Finding | What happened | The test it writes |
 |---|---|---|
-| **Behaviour changed** | The old and new versions of a function give different results for the same input. | Pins the old result. It fails on your code and passes on the base commit. If you meant the change, delete the test. |
+| **Behaviour changed** | The old and new versions of a function give different results for the same input, and the intent doesn't ask for that. | Pins the old result. It fails on your code and passes on the base commit. |
 | **Crashes on a valid input** | A new function raises an accidental error, such as `IndexError`, `KeyError`, `ZeroDivisionError` or `TypeError`. The input matches every type hint. A deliberate `raise` doesn't count. | Makes the call. It fails on your code. |
 | **Returns a type it does not declare** | A new function is annotated `-> int` but returns `None`, or returns a `list[str]` that holds an `int`. | Checks the type of the result. It fails on your code. |
+| **Your new test can't fail** | A test the change added passes on the old code too, so it cannot catch the change it was written for. | A test that can. It pins the new behaviour, so it passes on your code and fails on the base commit. |
 | **Your tests miss a bug** | llmproof planted a small bug in a changed line, and your tests still passed. Examples: a moved boundary, a flipped condition, a swapped operator. | Passes on your code and fails with the bug. Add it to your tests. |
 | **No test covers this change** | No test runs the changed line at all. | A test that catches a bug in that line. |
 
 ## How it works
 
-1. **Read the diff.** llmproof finds the functions your change touched.
-   - It also checks functions that use a module-level constant you changed.
-   - It skips edits that only touch docstrings or comments.
+1. **Read the diff, and the intent.** llmproof finds the functions your change touched, including any that use a module-level constant you changed. It skips edits that only touch docstrings or comments. The intent comes from `--intent`, the commit messages, the pull request text, or, in Claude Code, the task the agent was given.
 2. **Call each function a few hundred times.** First comes a typical call, then edge cases, then seeded random inputs.
    - The edge cases include the code's own constants and their neighbours: `quantity >= 10` gets 9, 10 and 11.
-   - Inputs are built from the type hints. That covers numbers, strings, containers, `Optional` and unions, enums, dataclasses, `Decimal`, dates and paths, plus any class it can build from its constructor.
+   - Numbers and quoted values in the intent are tried too: "like 20 for 20%" adds 20.
+   - Inputs are built from the type hints. That covers numbers, strings, containers, `Optional` and unions, enums, dataclasses, `Decimal`, dates and paths, plus any class llmproof can build from its constructor.
 3. **Replay the same inputs on the old version.** The base commit is exported with `git archive` into a temporary folder.
-   - Any difference in behaviour is a behaviour change.
+   - Any difference in behaviour is a behaviour change. If the intent names the function, the change was asked for: llmproof lists it, but doesn't count it.
    - New functions are checked for crashes, and for return values that break their own annotations.
-4. **Plant bugs in the changed lines, and run your tests against each one.** Only the tests that reach the changed line run, so this stays fast.
+4. **Check your new tests against the old code.** Every test function the change added or edited runs against the old version of the source, while the new tests themselves are kept.
+   - A test that passes on both versions proves nothing about the change, so llmproof writes one that does.
+   - Names that are new in the change get stand-ins that fail when called. A test module that imports a new function can still be judged test by test.
+5. **Plant bugs in the changed lines, and run your tests against each one.** Only the tests that reach the changed line run, so this stays fast.
    - For each bug your tests miss, llmproof looks for an input where the bug changes the result.
    - It picks tests greedily, so one test catches as many planted bugs as it can.
    - A bug that changes nothing is probably harmless, and is not reported.
-5. **Write the tests, and run them.** A finding is reported only if its test behaves as claimed. Either it fails on your code (and passes on the old version), or it passes on your code and fails with the bug. Everything else is dropped.
+6. **Shrink, locate, write, and run every test twice.**
+   - Each breaking input is shrunk towards a typical call.
+   - llmproof traces which changed line the input runs: that is the suspect line.
+   - Each test is written, then run twice in fresh processes, and against the old code or the bug where that matters. A finding is reported only if its test does exactly what the report says, every time.
 
 ### Rules it never breaks
 
 - **The expected value in every test comes from running real code.** It comes from the old version, your current code, or the crash itself, never from a model's guess. So a finding can't be a wrong test that fails for the wrong reason.
-- **It never edits your files.** Python's own import machinery loads planted bugs from temporary files. The only thing llmproof writes into your project is `.llmproof/findings/`.
-- **It skips functions that give different answers to the same question.** Every input is called twice, which catches randomness, the clock and shared state.
+- **It never edits your files.** Python's own import machinery loads planted bugs and the old version from temporary files. The only thing llmproof writes into your project is `.llmproof/`.
+- **Your secrets stay out of reach.** The code under test runs without tokens, keys, passwords, cloud credentials or `GITHUB_*` variables in its environment.
+- **No flaky findings.** Every input is called twice, which catches randomness, the clock and shared state, and every test is run twice before it is reported.
 - **It needs no dependencies, no API key and no network.** The harness runs in your project's own Python.
 
 ## Use it
 
 ```text
-llmproof check                     # your uncommitted changes, against HEAD
-llmproof check --base origin/main  # a branch, against where it left main
-llmproof check --no-mutants        # faster: no planted bugs
-llmproof check --json              # for tools and agents
+llmproof check                          # your uncommitted changes, against HEAD
+llmproof check --base origin/main       # a branch, against where it left main
+llmproof check --intent "what you meant to change"
+llmproof check --no-mutants             # faster: no planted bugs
+llmproof check --json                   # a fix packet per finding, for agents and tools
+llmproof review --markdown              # the same check, advisory, as a pull-request comment
 ```
 
 - **What it compares:** with no `--base`, uncommitted Python changes are compared with `HEAD`, and a clean branch with the point where it left `main`.
+- **`--strict`:** count every behaviour change, even ones the intent names.
+- **`--keep-env NAME`:** let one secret-looking environment variable through to your tests. Repeat it for more.
 - **Which Python runs your tests:** the active virtualenv, else `./.venv`, else the one running llmproof. `--python` picks another.
-- **Options:** `llmproof check --help` lists them all.
-- **Exit codes:** `0` means no proof of a bug was found, `1` at least one proof, and `2` that the check could not run.
+- **Exit codes for `check`:** `0` HELD, `1` PROVEN, `2` STOPPED. `review` exits `0` unless it was stopped, so it comments on a pull request without failing it.
+- **The fix packet:** each finding in `--json` carries the input, the expected and actual results, the suspect line, and the test's file, name, source and command.
 
 Add `.llmproof/` to your `.gitignore`, or move the tests you want to keep into your test suite.
 
@@ -122,7 +142,7 @@ To stop the agent saying "done" while llmproof has proof, add a Stop hook to `.c
 {"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "llmproof hook"}]}]}}
 ```
 
-When the agent tries to finish, the hook checks the change and hands any findings back to the agent to fix. If the same findings remain after a retry, the hook lets the agent stop. That way a bug the agent can't fix never traps it in a loop.
+When the agent tries to finish, the hook checks the change, reading the task from the session as the intent, and hands any findings back to the agent to fix. If the same findings remain after a retry, the hook lets the agent stop. That way a bug the agent can't fix never traps it in a loop.
 
 ### In CI
 
@@ -131,7 +151,7 @@ When the agent tries to finish, the hook checks the change and hands any finding
 - run: llmproof check --base origin/main
 ```
 
-The job fails when llmproof has proof. A GitHub Action that posts the failing tests as a pull-request comment is next.
+The job fails when llmproof has proof. The commit messages and the pull-request text are read as the intent. A GitHub Action that posts the findings as a pull-request comment is next.
 
 ## How it differs from other tools
 
@@ -140,14 +160,15 @@ The job fails when llmproof has proof. A GitHub Action that posts the failing te
 - **Mutation testers** score your whole suite and list the bugs that survive it. Then you write the tests yourself, and filter out the survivors that change nothing.
 - **LLM edge-case runners** run tests that a model wrote. Each verdict is only as right as the model's idea of the expected value.
 
-llmproof looks only at what you changed. Its expected values come from running code. For every bug your tests miss, it gives you the test that catches it.
+llmproof looks only at what you changed. Its expected values come from running code. For every bug your tests miss, and for every new test that can't fail, it gives you the test that catches it.
 
 ## Limits
 
 - **Python only for now.** TypeScript is planned.
 - **Some functions are skipped,** with a note saying why. These are properties, methods of nested classes, functions that need a callback or an open file, and methods of classes llmproof can't build.
+- **Intent is matched by name.** A behaviour change counts as asked for only when the intent names its function, for example `apply_discount` or "apply discount". `--strict` turns this off.
 - **Guessed types are handled carefully.** When a parameter has no type hint, llmproof guesses from its default value and its name. On those inputs, behaviour is compared only where the old code accepted the input.
-- **No proof is not a guarantee.** "No proof of a bug found" means only that a few hundred inputs and a few dozen planted bugs found nothing.
+- **No proof is not a guarantee.** HELD means only that a few hundred inputs and a few dozen planted bugs found nothing.
 - **It is not a sandbox.** It runs your code with your permissions. See [SECURITY.md](SECURITY.md).
 
 ## Development

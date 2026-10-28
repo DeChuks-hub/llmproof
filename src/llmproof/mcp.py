@@ -25,10 +25,12 @@ PARSE_ERROR, INVALID_REQUEST, METHOD_NOT_FOUND, INVALID_PARAMS, INTERNAL_ERROR =
 
 INSTRUCTIONS = (
     "llmproof checks Python changes and reports only proof: every finding is a failing test file. "
-    "Call llmproof_check after editing Python code and before saying you are done. For each finding, read its test: "
-    "'changed' means behaviour differs from the base commit (fix the code, or delete the test if the change was "
-    "intended); 'crash' and 'contract' are bugs in new code; 'weak-tests' and 'untested' mean the tests would miss a "
-    "real bug, so add the test llmproof wrote. Then call llmproof_check again until it finds no proof of a bug."
+    "Call llmproof_check after editing Python code and before saying you are done, and pass the user's request as "
+    "'intent'. For each finding, read its test: 'changed' means behaviour differs from the base commit (fix the "
+    "code, or delete the test if the change was intended); 'crash' and 'contract' are bugs in new code; "
+    "'cant-fail' means your new test passes on the old code too, so replace it with the one llmproof wrote; "
+    "'weak-tests' and 'untested' mean the tests would miss a real bug, so add the test llmproof wrote. Then call "
+    "llmproof_check again until the verdict is HELD."
 )
 
 CHECK_TOOL = {
@@ -41,6 +43,8 @@ CHECK_TOOL = {
         "properties": {
             "path": {"type": "string", "description": "Repository folder, inside the server's project (default: the project)."},
             "base": {"type": "string", "description": "Commit, branch or tag to compare with (default: HEAD when there are uncommitted changes, else where the branch left main)."},
+            "intent": {"type": "string", "description": "What the change was meant to do, in plain words (usually the user's request). Behaviour changes in functions it names are listed, not counted as proof."},
+            "strict": {"type": "boolean", "description": "Count every behaviour change, even ones the intent names (default: false)."},
             "mutants": {"type": "boolean", "description": "Plant bugs to test how strong the tests are (default: true; false is faster)."},
             "tests": {"type": "array", "items": {"type": "string"}, "description": "Test files or folders to run (default: the whole suite)."},
             "examples": {"type": "integer", "minimum": 10, "maximum": 2000, "description": "Inputs to try per function (default: 200)."},
@@ -146,7 +150,8 @@ class Server:
         unknown = set(args) - set(CHECK_TOOL["inputSchema"]["properties"])
         if unknown:
             raise _RpcError(INVALID_PARAMS, f"unknown arguments: {', '.join(sorted(unknown))}")
-        for key, kind in (("path", str), ("base", str), ("mutants", bool), ("examples", int), ("tests", list)):
+        for key, kind in (("path", str), ("base", str), ("intent", str), ("strict", bool), ("mutants", bool),
+                          ("examples", int), ("tests", list)):
             if key in args and (not isinstance(args[key], kind) or (kind is int and isinstance(args[key], bool))):
                 raise _RpcError(INVALID_PARAMS, f"{key} must be a {kind.__name__}")
         tests = args.get("tests", [])
@@ -155,7 +160,8 @@ class Server:
         repo = self._inside(args.get("path", "."), "path")
         for t in tests:
             self._inside(str(repo / t), "each test path")
-        options = Options(path=str(repo), base=args.get("base"), mutants=args.get("mutants", True), tests=tests,
+        options = Options(path=str(repo), base=args.get("base"), intent=args.get("intent"),
+                          strict=args.get("strict", False), mutants=args.get("mutants", True), tests=tests,
                           examples=max(10, min(2000, args.get("examples", 200))))
         result = check(options, say=self.say)
         data = report.to_json(result)

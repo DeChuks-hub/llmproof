@@ -1,14 +1,49 @@
-"""Command line interface: llmproof check | demo."""
+"""Command line interface: llmproof check | review | demo | mcp | hook."""
 
 from __future__ import annotations
 
 import argparse
 import json
 import sys
+from pathlib import Path
 
 from . import __version__, report
-from .engine import Options, check
+from .engine import Options, Result, check
 from .errors import EXIT_INTERRUPTED, EXIT_OK, EXIT_PROOF, EXIT_STOPPED
+
+
+def _check_options(p: argparse.ArgumentParser) -> None:
+    p.add_argument("path", nargs="?", default=".", help="the repository (default: the current folder)")
+    p.add_argument("--base", help="commit, branch or tag to compare with (default: HEAD when you have uncommitted "
+                                  "changes, otherwise the point where your branch left main)")
+    p.add_argument("--intent", help="what the change was meant to do; a behaviour change in a function it names "
+                                    "is listed but not counted (commit messages and PR text are read too)")
+    p.add_argument("--strict", action="store_true", help="count every behaviour change, even ones the intent names")
+    out = p.add_mutually_exclusive_group()
+    out.add_argument("--json", action="store_true", help="print the result as JSON (a fix packet per finding)")
+    out.add_argument("--markdown", action="store_true", help="print the result as Markdown, for a pull request")
+    p.add_argument("--json-out", metavar="FILE", help="also write the JSON result to FILE")
+    p.add_argument("--markdown-out", metavar="FILE", help="also write the Markdown result to FILE")
+    p.add_argument("--no-mutants", action="store_true", help="do not plant bugs: faster, but no findings about "
+                                                             "how strong your tests are")
+    p.add_argument("--tests", nargs="+", default=[], metavar="PATH",
+                   help="test files or folders to run (default: your whole suite)")
+    p.add_argument("--examples", type=int, default=200, help="inputs to try per function (default: 200)")
+    p.add_argument("--max-mutants", type=int, default=40, help="most bugs to plant (default: 40)")
+    p.add_argument("--jobs", type=int, default=1, help="planted bugs to test at the same time (default: 1)")
+    p.add_argument("--python", help="the Python that runs your tests (default: the active virtualenv, ./.venv, "
+                                    "or the one running llmproof)")
+    p.add_argument("--keep-env", action="append", default=[], metavar="NAME",
+                   help="let a secret-looking environment variable through to your code (repeat for more)")
+    p.add_argument("--out", default=".llmproof", help="folder for the test files it writes (default: .llmproof)")
+    p.add_argument("--seed", type=int, default=1234, help="seed for the random inputs (default: 1234)")
+    p.add_argument("--timeout", type=float, default=2.0, help="seconds allowed for one call (default: 2)")
+    p.add_argument("--suite-timeout", type=float, default=600.0,
+                   help="seconds allowed for one run of your test suite (default: 600)")
+    p.add_argument("--max-functions", type=int, default=40, help="most changed functions to check (default: 40)")
+    p.add_argument("--no-shrink", action="store_true", help="keep breaking inputs as found, without shrinking them")
+    p.add_argument("--keep", action="store_true", help="keep the temporary working folder, for debugging")
+    p.add_argument("--quiet", action="store_true", help="no progress messages")
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -18,30 +53,14 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"llmproof {__version__}")
     sub = parser.add_subparsers(dest="command", metavar="COMMAND")
 
-    c = sub.add_parser("check", help="check the functions changed in a git repository",
-                       description="Check the Python functions your change touched. Exit code 0: no proof of a bug "
-                                   "found. 1: at least one proof (a failing test). 2: the check could not run.")
-    c.add_argument("path", nargs="?", default=".", help="the repository (default: the current folder)")
-    c.add_argument("--base", help="commit, branch or tag to compare with (default: HEAD when you have uncommitted "
-                                  "changes, otherwise the point where your branch left main)")
-    c.add_argument("--json", action="store_true", help="print the result as JSON")
-    c.add_argument("--no-mutants", action="store_true", help="do not plant bugs: faster, but no findings about "
-                                                             "how strong your tests are")
-    c.add_argument("--tests", nargs="+", default=[], metavar="PATH",
-                   help="test files or folders to run (default: your whole suite)")
-    c.add_argument("--examples", type=int, default=200, help="inputs to try per function (default: 200)")
-    c.add_argument("--max-mutants", type=int, default=40, help="most bugs to plant (default: 40)")
-    c.add_argument("--jobs", type=int, default=1, help="planted bugs to test at the same time (default: 1)")
-    c.add_argument("--python", help="the Python that runs your tests (default: the active virtualenv, ./.venv, "
-                                    "or the one running llmproof)")
-    c.add_argument("--out", default=".llmproof", help="folder for the test files it writes (default: .llmproof)")
-    c.add_argument("--seed", type=int, default=1234, help="seed for the random inputs (default: 1234)")
-    c.add_argument("--timeout", type=float, default=2.0, help="seconds allowed for one call (default: 2)")
-    c.add_argument("--suite-timeout", type=float, default=600.0,
-                   help="seconds allowed for one run of your test suite (default: 600)")
-    c.add_argument("--max-functions", type=int, default=40, help="most changed functions to check (default: 40)")
-    c.add_argument("--keep", action="store_true", help="keep the temporary working folder, for debugging")
-    c.add_argument("--quiet", action="store_true", help="no progress messages")
+    _check_options(sub.add_parser(
+        "check", help="check the functions changed in a git repository (for authors and agents)",
+        description="Check the Python functions your change touched. Exit code 0: HELD, no proof of a bug found. "
+                    "1: PROVEN, at least one failing test. 2: STOPPED, the check could not run."))
+    _check_options(sub.add_parser(
+        "review", help="the same check, advisory: for maintainers and CI comments",
+        description="The same check as 'llmproof check', for reviewing someone else's change. It exits 0 whatever "
+                    "it finds (2 only if it could not run), so a pull request is commented on, not blocked."))
 
     d = sub.add_parser("demo", help="run llmproof on a small bundled project with AI-style bugs (no API key)")
     d.add_argument("--json", action="store_true", help="print the result as JSON")
@@ -69,14 +88,25 @@ def _progress(quiet: bool):
     return say
 
 
-def _finish(result, as_json: bool) -> int:
-    if as_json:
+def _emit(result: Result, args) -> None:
+    if getattr(args, "json_out", None):
+        Path(args.json_out).write_text(json.dumps(report.to_json(result), indent=2), encoding="utf-8")
+    if getattr(args, "markdown_out", None):
+        Path(args.markdown_out).write_text(report.markdown(result), encoding="utf-8")
+    if args.json:
         print(json.dumps(report.to_json(result), indent=2))
+    elif getattr(args, "markdown", False):
+        sys.stdout.write(report.markdown(result))
     else:
         sys.stdout.write(report.text(result))
-    if result.stopped:
-        return EXIT_STOPPED
-    return EXIT_PROOF if result.findings else EXIT_OK
+
+
+def _options(args) -> Options:
+    return Options(path=args.path, base=args.base, intent=args.intent, strict=args.strict, examples=args.examples,
+                   seed=args.seed, call_timeout=args.timeout, mutants=not args.no_mutants,
+                   max_mutants=args.max_mutants, tests=args.tests, suite_timeout=args.suite_timeout,
+                   python=args.python, jobs=args.jobs, out=args.out, max_functions=args.max_functions,
+                   keep_workspace=args.keep, keep_env=args.keep_env, shrink=not args.no_shrink)
 
 
 def main(argv=None) -> int:
@@ -88,7 +118,10 @@ def main(argv=None) -> int:
     if args.command == "demo":
         from . import demo
         result = demo.run(_progress(args.json))
-        return EXIT_STOPPED if result is None else _finish(result, args.json)
+        if result is None:
+            return EXIT_STOPPED
+        _emit(result, args)
+        return EXIT_STOPPED if result.stopped else EXIT_PROOF if result.findings else EXIT_OK
     if args.command == "mcp":
         from . import mcp
         return mcp.run_stdio(args.root)
@@ -96,11 +129,13 @@ def main(argv=None) -> int:
         from . import hook
         return hook.run(sys.stdin.read(), Options(mutants=not args.no_mutants, tests=args.tests,
                                                   examples=args.examples, max_mutants=args.max_mutants))
-    options = Options(path=args.path, base=args.base, examples=args.examples, seed=args.seed,
-                      call_timeout=args.timeout, mutants=not args.no_mutants, max_mutants=args.max_mutants,
-                      tests=args.tests, suite_timeout=args.suite_timeout, python=args.python, jobs=args.jobs,
-                      out=args.out, max_functions=args.max_functions, keep_workspace=args.keep)
-    return _finish(check(options, say=_progress(args.quiet or args.json)), args.json)
+    result = check(_options(args), say=_progress(args.quiet or args.json or args.markdown))
+    _emit(result, args)
+    if result.stopped:
+        return EXIT_STOPPED
+    if args.command == "review":
+        return EXIT_OK  # advisory: a reviewer's job is commented on, never failed, by what it finds
+    return EXIT_PROOF if result.findings else EXIT_OK
 
 
 def entry() -> None:

@@ -43,9 +43,18 @@ def test_mcp_check_returns_findings_as_text_and_structured_content(make_repo):
     _rpc(server, "initialize", {"protocolVersion": "2025-06-18"})
     result = _rpc(server, "tools/call", {"name": "llmproof_check", "arguments": {"mutants": False, "examples": 40}})
     result = result["result"]
-    assert result["isError"] is False and result["structuredContent"]["verdict"] == "proof"
+    assert result["isError"] is False and result["structuredContent"]["verdict"] == "proven"
     assert "Behaviour changed: fees.fee" in result["content"][0]["text"]
-    assert json.loads(result["content"][1]["text"])["findings"][0]["call"] == "fee(3)"
+    assert json.loads(result["content"][1]["text"])["findings"][0]["input"] == "fee(3)"
+
+
+def test_mcp_check_sets_aside_the_change_the_intent_asked_for(make_repo):
+    repo = make_repo({"fees.py": FEES}, {"fees.py": FEES_CHANGED})
+    server = mcp.Server(repo, say=lambda message: None)
+    arguments = {"mutants": False, "examples": 40, "intent": "make fee round up"}
+    data = _rpc(server, "tools/call", {"name": "llmproof_check", "arguments": arguments})["result"]
+    data = json.loads(data["content"][1]["text"])
+    assert data["verdict"] == "held" and data["intended"][0]["function"] == "fees.fee"
 
 
 def test_mcp_serve_writes_one_json_line_per_reply(tmp_path):

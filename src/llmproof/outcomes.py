@@ -114,6 +114,14 @@ def describe(outcome: dict | None, value_text) -> str:
     return outcome.get("why", "could not be run")
 
 
+def present(described: str) -> str:
+    """'returned 25.0' -> 'returns 25.0', for sentences about the code as it is now."""
+    for past, now in (("returned ", "returns "), ("raised ", "raises ")):
+        if described.startswith(past):
+            return now + described[len(past):]
+    return described
+
+
 def _short(text: str, limit: int = 90) -> str:
     text = " ".join(text.split())
     return text if len(text) <= limit else text[: limit - 3] + "..."

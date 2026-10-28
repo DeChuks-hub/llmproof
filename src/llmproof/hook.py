@@ -18,6 +18,7 @@ import json
 import sys
 from pathlib import Path
 
+from . import intent as intent_mod
 from . import report
 from .engine import Options, Result, check
 
@@ -45,8 +46,11 @@ def run(stdin_text: str, options: Options) -> int:
         event = json.loads(stdin_text) if stdin_text.strip() else {}
     except ValueError:
         event = {}
-    if isinstance(event, dict) and event.get("cwd"):
-        options.path = event["cwd"]
+    if isinstance(event, dict):
+        if event.get("cwd"):
+            options.path = event["cwd"]
+        if not options.intent:  # what the person asked the agent to do: changes it names were asked for
+            options.intent = intent_mod.last_prompt(event.get("transcript_path")) or None
     result = check(options)
     if result.stopped or not result.findings:
         return 0

@@ -154,6 +154,41 @@ def _uses(node, names: set[str]) -> str | None:
     return None
 
 
+def _touches(node, lines: set[int]) -> bool:
+    start = min([node.lineno] + [d.lineno for d in node.decorator_list])
+    return any(start <= line <= (node.end_lineno or node.lineno) for line in lines)
+
+
+def changed_tests(root: Path, changes: list[gitdiff.ChangedFile]) -> list[str]:
+    """pytest ids of the test functions the diff added or changed (parametrised ids start with these)."""
+    found = []
+    for change in changes:
+        name = change.path.rsplit("/", 1)[-1]
+        if not (name.startswith("test_") or name.endswith("_test.py")):
+            continue  # helpers and conftest.py are not test modules
+        try:
+            tree = ast.parse((root / change.path).read_text(encoding="utf-8"))
+        except (OSError, SyntaxError, UnicodeDecodeError, ValueError):
+            continue
+        touched = change.lines | change.deletions
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test"):
+                if _touches(node, touched):
+                    found.append(f"{change.path}::{node.name}")
+            elif isinstance(node, ast.ClassDef) and node.name.startswith("Test"):
+                for item in node.body:
+                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name.startswith("test") \
+                            and _touches(item, touched):
+                        found.append(f"{change.path}::{node.name}::{item.name}")
+    return found
+
+
+def top_level_names(tree: ast.Module) -> dict[str, str]:
+    """Functions and classes defined at module level: {name: 'def' | 'async def' | 'class'}."""
+    kinds = {ast.FunctionDef: "def", ast.AsyncFunctionDef: "async def", ast.ClassDef: "class"}
+    return {node.name: kinds[type(node)] for node in tree.body if type(node) in kinds}
+
+
 def find_targets(root: Path, changes: list[gitdiff.ChangedFile], base_sha: str) -> tuple[list[Target], list[str]]:
     """Changed functions in changed, non-test Python files, plus notes about anything skipped."""
     found: list[Target] = []

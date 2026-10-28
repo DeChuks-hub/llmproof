@@ -6,9 +6,10 @@ llmproof copies this file next to its harness and runs pytest with
 LLMPROOF_TRACE        JSON file naming the changed lines; records which tests run each one
 LLMPROOF_OUTCOMES     file to write each test's outcome to
 LLMPROOF_MUTANT       JSON file naming a module, its real file, and a replacement file
-                      holding a mutant; the module loads from the replacement and the
-                      real file is never touched
-LLMPROOF_SELECT       JSON list of test ids; every other test is deselected
+                      (or a list of them); each module loads from its replacement, which
+                      holds a mutant or the old version, and the real files are never touched
+LLMPROOF_SELECT       JSON list of test ids; every other test is deselected (an id also
+                      selects its parametrised variants, id[...])
 LLMPROOF_NO_NETWORK=1 refuse network connections, as the harness does
 """
 
@@ -33,8 +34,9 @@ if os.environ.get("LLMPROOF_NO_NETWORK") == "1":
 
 if _MUTANT:
     with open(_MUTANT, encoding="utf-8") as _fh:
-        _job = json.load(_fh)
-    install_override(_job["module"], _job["file"], _job["replacement"])
+        _swaps = json.load(_fh)
+    for _swap in _swaps if isinstance(_swaps, list) else [_swaps]:
+        install_override(_swap["module"], _swap["file"], _swap["replacement"])
 
 
 def _norm(path: str) -> str:
@@ -116,8 +118,9 @@ def pytest_collection_modifyitems(session, config, items):
         return
     with open(_SELECT, encoding="utf-8") as fh:
         wanted = set(json.load(fh))
-    keep = [item for item in items if item.nodeid in wanted]
-    drop = [item for item in items if item.nodeid not in wanted]
+    chosen = [item.nodeid in wanted or item.nodeid.split("[", 1)[0] in wanted for item in items]
+    keep = [item for item, ok in zip(items, chosen) if ok]
+    drop = [item for item, ok in zip(items, chosen) if not ok]
     if drop:
         config.hook.pytest_deselected(items=drop)
     items[:] = keep

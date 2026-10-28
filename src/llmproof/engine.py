@@ -1,17 +1,21 @@
 """Runs a check from start to finish: changed functions in, verified failing tests out.
 
-1. Call each changed function on a few hundred inputs (typical calls, edge cases
-   from its own constants, seeded random values) and record what it does.
-2. Replay the same inputs on the version at the base commit. A difference is a
-   behaviour change; a crash or a wrong return type in a new function is a bug.
-3. Plant small bugs in the changed lines and run your tests against each one.
-   A bug your tests miss is turned into a test that catches it.
-4. Write every finding as a pytest file and run it. Only findings whose test
-   really fails on your code (or really catches the bug) are reported.
+1. Call each changed function on a few hundred inputs (a typical call, edge cases from its own
+   constants and from the intent, then seeded random values) and record what it does.
+2. Replay the same inputs on the base commit. A difference is a behaviour change. In a new
+   function, a crash or a wrong return type is a bug. Changes the intent asked for are listed,
+   not counted.
+3. Run your tests. A new test that passes on the old code too cannot catch the change. Then
+   plant small bugs in the changed lines, run the tests that reach each one, and turn every
+   bug they miss into a test that catches it.
+4. Shrink each breaking input, find the changed line it runs, write the test, and run it
+   twice in fresh processes. Only findings whose test does exactly what the report says are
+   reported.
 """
 
 from __future__ import annotations
 
+import ast
 import dataclasses
 import json
 import os
@@ -19,13 +23,14 @@ import shutil
 import tarfile
 import time
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
 from . import gitdiff, mutate, render, sandbox
+from . import intent as intent_mod
 from . import outcomes as oc
-from .targets import Target, find_targets, module_name
+from .targets import Target, changed_tests, find_targets, is_test_file, module_name, top_level_names
 
 
 def plural(n: int, word: str, many: str | None = None) -> str:
@@ -36,6 +41,8 @@ def plural(n: int, word: str, many: str | None = None) -> str:
 class Options:
     path: str = "."
     base: str | None = None
+    intent: str | None = None  # what the change was meant to do, added to the commit messages and PR text
+    strict: bool = False  # count every behaviour change, even ones the intent names
     examples: int = 200  # inputs per function
     seed: int = 1234
     call_timeout: float = 2.0  # seconds for one call
@@ -46,18 +53,23 @@ class Options:
     tests: list = field(default_factory=list)  # paths passed to pytest for your own suite
     suite_timeout: float = 600.0
     python: str | None = None
-    jobs: int = 1  # mutants tested at the same time
+    jobs: int = 1  # planted bugs tested at the same time
     out: str = ".llmproof"
     max_findings: int = 20
     max_functions: int = 40
     keep_workspace: bool = False
+    keep_env: list = field(default_factory=list)  # secret-looking variables your tests really need
+    shrink: bool = True
     extra_mutants: Callable | None = None  # (root, targets) -> list of Mutant, e.g. bugs an LLM proposed
 
 
-KIND_ORDER = ("changed", "crash", "contract", "weak-tests", "untested")
+KIND_ORDER = ("changed", "crash", "contract", "cant-fail", "weak-tests", "untested")
+# The end of each test's name says what it shows: test_bulk_price_changed, test_average_order_crash, ...
+SUFFIXES = {"changed": "changed", "crash": "crash", "contract": "returns_declared_type",
+            "cant-fail": "new_behaviour", "weak-tests": "catches_bug", "untested": "covers_change"}
 TITLES = {"changed": "Behaviour changed", "crash": "Crashes on a valid input",
-          "contract": "Returns a type it does not declare", "weak-tests": "Your tests miss a bug",
-          "untested": "No test covers this change"}
+          "contract": "Returns a type it does not declare", "cant-fail": "Your new test can't fail",
+          "weak-tests": "Your tests miss a bug", "untested": "No test covers this change"}
 
 
 @dataclass
@@ -69,15 +81,25 @@ class Finding:
     title: str
     call: str
     facts: list  # (label, text) pairs, in report order
+    expected: str = ""  # what the test asserts
+    actual: str = ""  # what happens instead, on the code the test fails against
+    suspect: dict | None = None  # the changed line the breaking input runs: {"file", "line", "code"}
     test_file: str = ""
+    test_name: str = ""
+    test_source: str = ""
     command: str = ""
     checked: str = ""
     mutant: dict | None = None
 
     def to_json(self) -> dict:
-        data = asdict(self)
-        data["facts"] = [{"label": label, "text": text} for label, text in self.facts]
-        return data
+        """The fix packet: everything an agent needs to act on the finding without reading the report."""
+        return {"kind": self.kind, "title": self.title, "function": self.function, "file": self.file,
+                "line": self.line, "input": self.call, "expected": self.expected, "actual": self.actual,
+                "suspect": self.suspect,
+                "test": {"file": self.test_file, "name": self.test_name, "command": self.command,
+                         "source": self.test_source},
+                "checked": self.checked, "facts": [{"label": label, "text": text} for label, text in self.facts],
+                "mutant": self.mutant}
 
 
 @dataclass
@@ -97,13 +119,16 @@ class Result:
     base: str = ""
     changed: list = field(default_factory=list)
     findings: list = field(default_factory=list)
+    intended: list = field(default_factory=list)  # behaviour changes the intent asked for: listed, not counted
     stats: Stats = field(default_factory=Stats)
     notes: list = field(default_factory=list)
     stopped: str | None = None
+    intent_sources: list = field(default_factory=list)
 
     @property
     def verdict(self) -> str:
-        return "stopped" if self.stopped else "proof" if self.findings else "clean"
+        """PROVEN (failing tests), HELD (a measured absence of proof, never a guarantee) or STOPPED."""
+        return "stopped" if self.stopped else "proven" if self.findings else "held"
 
 
 @dataclass
@@ -113,12 +138,24 @@ class _Candidate:
     meta: dict
     row: list
     expect: dict  # the outcome the test asserts; for a crash, the crash
-    facts: list
-    suffix: str
+    other: dict | None = None  # the outcome it is up against: the new code, the old code, or the bug
     check_args: dict | None = None
     mutant: mutate.Mutant | None = None
-    line: int = 0
     also: list = field(default_factory=list)  # more mutants the same test catches
+    line: int = 0
+    suspect: dict | None = None
+    extra: dict = field(default_factory=dict)
+
+
+@dataclass
+class _Survivor:
+    """A planted bug your tests missed, and the inputs on which it changes behaviour."""
+
+    mutant: mutate.Mutant
+    kind: str  # "weak-tests" (tests run the line) or "untested" (no test does)
+    covering: int  # tests that run the mutated line
+    target: Target  # the function whose behaviour it changes
+    kills: dict  # input index -> (outcome on your code, outcome with the bug)
 
 
 def check(options: Options, say: Callable[[str], None] = lambda _msg: None) -> Result:
@@ -142,9 +179,15 @@ def check(options: Options, say: Callable[[str], None] = lambda _msg: None) -> R
     if not targets:
         result.notes.append("No changed Python functions to check.")
     else:
-        workspace = sandbox.Workspace(keep=options.keep_workspace)
+        intent = intent_mod.gather(root, base.sha, options.intent)
+        result.intent_sources = intent.sources
+        workspace = sandbox.Workspace(keep=options.keep_workspace, keep_env=options.keep_env)
+        if workspace.hidden:
+            names = ", ".join(workspace.hidden[:6]) + (", ..." if len(workspace.hidden) > 6 else "")
+            result.notes.append(f"hid {plural(len(workspace.hidden), 'secret-looking environment variable')} from "
+                                f"your code ({names}); --keep-env NAME lets one through")
         try:
-            _Run(root, base, targets, options, workspace, say, result).go()
+            _Run(root, base, targets, changes, intent, options, workspace, say, result).go()
         finally:
             workspace.cleanup()
         if options.keep_workspace:
@@ -153,9 +196,11 @@ def check(options: Options, say: Callable[[str], None] = lambda _msg: None) -> R
     return result
 
 
-def _arg_changes(ref: dict, other: dict) -> dict | None:
+# ------------------------------------------------------------------ helpers
+
+def _arg_changes(ref: dict, other: dict | None) -> dict | None:
     """Arguments that ``ref`` left in a different state than ``other`` did (functions that change their inputs)."""
-    if ref["k"] != "ok" or other["k"] != "ok":
+    if other is None or ref["k"] != "ok" or other["k"] != "ok":
         return None
     a, b = ref.get("m") or {}, other.get("m") or {}
     changed = {k: a[k] for k in a if k not in b or not oc.same_value(a[k], b[k])}
@@ -168,23 +213,98 @@ def _simplicity(row: list, typical: list) -> tuple:
     return sum(1 for a, b in zip(row, typical) if a != b), len(text), text
 
 
-def _present(described: str) -> str:
-    """'returned 25.0' -> 'returns 25.0', for sentences about the code as it is now."""
-    for past, now in (("returned ", "returns "), ("raised ", "raises ")):
-        if described.startswith(past):
-            return now + described[len(past):]
-    return described
+_present = oc.present
 
 
-@dataclass
-class _Survivor:
-    """A planted bug your tests missed, and the inputs on which it changes behaviour."""
+def _merge_consts(a: dict, b: dict) -> dict:
+    return {k: list(dict.fromkeys(list(a.get(k, [])) + list(b.get(k, []))))[:16] for k in ("int", "float", "str")}
 
-    mutant: mutate.Mutant
-    kind: str  # "weak-tests" (tests run the line) or "untested" (no test does)
-    covering: int  # tests that run the mutated line
-    target: Target  # the function whose behaviour it changes
-    kills: dict  # input index -> (outcome on your code, outcome with the bug)
+
+def _uses_any(recipe, consts: dict) -> bool:
+    """Whether an input contains one of ``consts`` (used to prefer the numbers the intent mentions)."""
+    numbers = set(consts.get("int", [])) | set(consts.get("float", []))
+    texts = set(consts.get("str", []))
+    if isinstance(recipe, list):
+        return any(_uses_any(r, consts) for r in recipe)
+    if not isinstance(recipe, dict) or len(recipe) != 1:
+        return False
+    (key, val), = recipe.items()
+    if key == "v":
+        return (isinstance(val, str) and val in texts) or \
+               (isinstance(val, (int, float)) and not isinstance(val, bool) and val in numbers)
+    if key == "f":
+        try:
+            return float(val) in numbers
+        except ValueError:
+            return False
+    return isinstance(val, list) and any(_uses_any(v, consts) for v in val)
+
+
+def _simpler(recipe: dict) -> list:
+    """Smaller versions of one input value, for shrinking."""
+    (key, val), = recipe.items()
+    out = []
+    if key == "v" and isinstance(val, int) and not isinstance(val, bool):
+        out = [{"v": n} for n in (0, 1, -1, val // 2, val - (1 if val > 0 else -1)) if abs(n) < abs(val)]
+    elif key == "v" and isinstance(val, str) and val:
+        out = [{"v": s} for s in ("", val[: len(val) // 2], val[:-1], val[1:], "a") if len(s) < len(val)]
+    elif key == "f":
+        try:
+            x = float(val)
+        except ValueError:
+            return []
+        if x == x and abs(x) != float("inf"):  # finite
+            out = [{"f": repr(float(v))} for v in (0.0, 1.0, float(round(x)), round(x, 1), x / 2) if repr(float(v)) != val]
+    elif key == "b" and val:
+        out = [{"b": ""}, {"b": val[: len(val) // 2 // 2 * 2]}]
+    elif key in ("l", "s", "fs", "it") and val:
+        out = [{key: val[:i] + val[i + 1:]} for i in range(min(len(val), 6))] + [{key: val[: len(val) // 2]}]
+        out += [{key: [s] + val[1:]} for s in _simpler(val[0])[:3]] if isinstance(val[0], dict) else []
+    elif key == "t" and val:
+        out = [{key: [s] + val[1:]} for s in _simpler(val[0])[:3]] if isinstance(val[0], dict) else []
+    elif key == "d" and val:
+        out = [{key: val[:i] + val[i + 1:]} for i in range(min(len(val), 6))]
+    elif key == "new":
+        for name, inner in list(val[2].items())[:6]:
+            for s in _simpler(inner)[:2]:
+                out.append({"new": [val[0], val[1], dict(val[2], **{name: s})]})
+    elif key == "dec":
+        out = [{"dec": s} for s in ("0", "1") if s != val]
+    return out
+
+
+def _simpler_rows(row: list, typical: list, limit: int = 30) -> list:
+    rows, seen = [], {json.dumps(row)}
+    for i, recipe in enumerate(row):
+        options = ([typical[i]] if i < len(typical) and typical[i] != recipe else []) + _simpler(recipe)
+        for option in options:
+            candidate = list(row)
+            candidate[i] = option
+            text = json.dumps(candidate)
+            if text not in seen:
+                seen.add(text)
+                rows.append(candidate)
+    return rows[:limit]
+
+
+def _stubs(names: dict) -> str:
+    """Stand-ins for functions and classes that are new in the change, appended to the old version of a module.
+
+    A test module that imports a new name can then still be collected on the old code; a test that
+    calls the new name fails there, as it should, while the other tests in the module run normally.
+    """
+    if not names:
+        return ""
+    lines = ["", "", "# Added by llmproof: these names are new in this change, so the old version has none.",
+             "# Calling one fails on purpose: a test that needs it cannot pass on the old code."]
+    for name, kind in sorted(names.items()):
+        message = repr(f"{name} is new in this change")
+        if kind == "class":
+            lines += ["", "", f"class {name}:", "    def __init__(self, *args, **kwargs):",
+                      f"        raise NotImplementedError({message})"]
+        else:
+            lines += ["", "", f"{kind} {name}(*args, **kwargs):", f"    raise NotImplementedError({message})"]
+    return "\n".join(lines) + "\n"
 
 
 def _clear(folder: Path) -> None:
@@ -206,19 +326,35 @@ def _clear(folder: Path) -> None:
             break
 
 
+def _key(spec: dict) -> str:
+    return spec.get("key") or spec["qualname"]
+
+
+def _last_line(text: str) -> str:
+    lines = [line.strip() for line in (text or "").strip().splitlines() if line.strip()]
+    return lines[-1][:200] if lines else "no details"
+
+
+# ------------------------------------------------------------------ the run
+
 class _Run:
-    def __init__(self, root: Path, base: gitdiff.Base, targets: list[Target], options: Options,
-                 ws: sandbox.Workspace, say, result: Result):
-        self.root, self.base, self.targets, self.o, self.ws, self.say = root, base, targets, options, ws, say
-        self.result = result
+    def __init__(self, root: Path, base: gitdiff.Base, targets: list[Target], changes: list, intent,
+                 options: Options, ws: sandbox.Workspace, say, result: Result):
+        self.root, self.base, self.targets, self.changes, self.intent = root, base, targets, changes, intent
+        self.o, self.ws, self.say, self.result = options, ws, say, result
         self.python = sandbox.find_python(root, options.python)
+        self.new_tests = changed_tests(root, changes)
         self.current: dict[str, dict] = {}  # function -> what your code did on each input
         self.old: dict[str, dict] = {}  # function -> what the base version did on the same inputs
         self.changed_inputs: dict[str, set] = {}  # function -> inputs whose behaviour changed
         self.uncovered: dict[str, list] = {}  # function -> survivors whose effect is the change itself
         self.candidates: list[_Candidate] = []
+        self.intended: list[tuple] = []  # (candidate, the words in the intent that name it)
         self.base_dir: Path | None = None
         self.findings_dir = root / options.out / "findings"
+        self.intent_consts = intent.constants()
+        for t in targets:
+            t.consts = _merge_consts(t.consts, self.intent_consts)
 
     def note(self, text: str) -> None:
         self.result.notes.append(text)
@@ -228,8 +364,12 @@ class _Run:
         self._run_current()
         self._run_base()
         self._compare()
-        if self.o.mutants and self.current:
-            self._mutation()
+        self._apply_intent()
+        if self.current:
+            self._tests_phase()
+        if self.o.shrink:
+            self._shrink()
+        self._locate()
         self._finish()
 
     # ---------------------------------------------------------------- running the harness
@@ -259,11 +399,11 @@ class _Run:
                 return merged
             again = []
             for spec in pending:
-                entry = out["targets"].get(spec["qualname"])
+                entry = out["targets"].get(_key(spec))
                 if entry is None:  # not reached: an earlier call hung
                     again.append(spec)
                     continue
-                kept = merged["targets"].setdefault(spec["qualname"], entry)
+                kept = merged["targets"].setdefault(_key(spec), entry)
                 if kept is not entry:
                     for i, outcome in enumerate(entry["outcomes"]):
                         if outcome is not None:
@@ -280,20 +420,24 @@ class _Run:
     def _job(self, module: str, paths: list[str], specs: list[dict]) -> dict:
         return {"module": module, "paths": paths, "seed": self.o.seed, "targets": specs}
 
-    def _spec(self, target: Target, inputs=None, repeat: int = 0) -> dict:
+    def _spec(self, target: Target, inputs=None, repeat: int = 0, **extra) -> dict:
         spec = {"qualname": target.qualname, "call_timeout": self.o.call_timeout, "budget": self.o.function_budget,
-                "repeat": repeat}
+                "repeat": repeat, **extra}
         if inputs is None:
             spec.update(examples=self.o.examples, consts=target.consts)
         else:
             spec["inputs"] = inputs
         return spec
 
-    def _groups(self, targets):
+    @staticmethod
+    def _groups(targets):
         groups: dict[tuple, list[Target]] = {}
         for t in targets:
             groups.setdefault((t.module, t.import_root), []).append(t)
         return groups.items()
+
+    def _base_module(self, t: Target) -> tuple[str, str]:
+        return module_name(self.ws.base, t.base_rel)
 
     def _run_current(self) -> None:
         for (module, import_root), group in self._groups(self.targets):
@@ -328,7 +472,7 @@ class _Run:
         self.base_dir = self.ws.base
         groups: dict[tuple, list[Target]] = {}
         for t in olds:
-            groups.setdefault(module_name(self.ws.base, t.base_rel), []).append(t)
+            groups.setdefault(self._base_module(t), []).append(t)
         for (module, import_root), group in groups.items():
             specs = [self._spec(t, inputs=self.current[t.name]["inputs"], repeat=10) for t in group]
             out = self._harness(self._job(module, self._paths(self.ws.base, import_root), specs))
@@ -347,9 +491,12 @@ class _Run:
         return {"module": t.module, "qualname": t.qualname, "kind": entry["kind"], "params": entry["params"]}
 
     @staticmethod
-    def _pick(meta: dict, rows: list, indices, render_one) -> int | None:
+    def _pick(rows: list, indices, render_one, prefer: Callable | None = None) -> int | None:
         """The simplest input among ``indices`` whose test can be written as plain Python."""
-        for i in sorted(indices, key=lambda i: _simplicity(rows[i], rows[0])):
+        def order(i):
+            return (0 if prefer is None or prefer(rows[i]) else 1, *_simplicity(rows[i], rows[0]))
+
+        for i in sorted(indices, key=order):
             try:
                 render_one(i, render.Imports())
             except render.NotRenderable:
@@ -381,60 +528,195 @@ class _Run:
         self.changed_inputs[t.name] = set(diffs)
         if not diffs:
             return
-
-        def render_one(i, imp):
-            render.body(meta, rows[i], pairs[i][0], imp, _arg_changes(*pairs[i]))
-
-        pick = self._pick(meta, rows, diffs, render_one)
+        pick = self._pick(rows, diffs, lambda i, imp: render.body(meta, rows[i], pairs[i][0], imp,
+                                                                  _arg_changes(*pairs[i])))
         if pick is None:
             return
         before, now = pairs[pick]
-        compared = sum(1 for v in verdicts if v is not None)
-        call_text = render.call(meta, rows[pick], render.Imports())[1]
-        facts = [("input", call_text), ("before", oc.describe(before, render.text)),
-                 ("now", oc.describe(now, render.text)),
-                 ("differs on", f"{len(diffs)} of {compared} inputs tried")]
-        changes = _arg_changes(before, now)
-        if changes:
-            facts.insert(3, ("arguments", "it now leaves its arguments in a different state"))
-        self.candidates.append(_Candidate("changed", t, meta, rows[pick], before, facts, "changed",
-                                          check_args=changes, line=t.lineno))
+        self.candidates.append(_Candidate(
+            "changed", t, meta, rows[pick], before, now, _arg_changes(before, now), line=t.lineno,
+            extra={"differs": len(diffs), "compared": sum(1 for v in verdicts if v is not None), "diffs": diffs}))
 
     def _check_new_function(self, t: Target, cur: dict) -> None:
         meta, rows, outcomes = self._meta(t, cur), cur["inputs"], cur["outcomes"]
         crashes = [i for i, o in enumerate(outcomes) if oc.is_crash(o, self.root)]
-        pick = self._pick(meta, rows, crashes, lambda i, imp: render.crash_lines(meta, rows[i], outcomes[i], imp))
+        pick = self._pick(rows, crashes, lambda i, imp: render.crash_lines(meta, rows[i], outcomes[i], imp))
         if pick is not None:
-            outcome = outcomes[pick]
-            where = outcome.get("at") or ["", 0]
-            try:
-                where_text = f"{Path(where[0]).resolve().relative_to(self.root.resolve()).as_posix()}, line {where[1]}"
-            except ValueError:
-                where_text = f"line {where[1]}"
-            self.candidates.append(_Candidate(
-                "crash", t, meta, rows[pick], outcome,
-                [("input", render.call(meta, rows[pick], render.Imports())[1]),
-                 ("now", oc.describe(outcome, render.text)), ("where", where_text),
-                 ("why it counts", "every argument matches the function's type hints"),
-                 ("crashes on", f"{len(crashes)} of {len(rows)} inputs tried")],
-                "crash", line=int(where[1] or t.lineno)))
+            line = (outcomes[pick].get("at") or [None, t.lineno])[1]
+            self.candidates.append(_Candidate("crash", t, meta, rows[pick], outcomes[pick], line=int(line or t.lineno),
+                                              extra={"count": len(crashes), "total": len(rows)}))
         declared = cur.get("returns") or ""
         wrong = [i for i, o in enumerate(outcomes) if o and o["k"] == "ok" and o.get("c")]
-        pick = self._pick(meta, rows, wrong,
-                          lambda i, imp: render.contract_lines(meta, rows[i], outcomes[i]["c"], declared, imp))
+        pick = self._pick(rows, wrong, lambda i, imp: render.contract_lines(meta, rows[i], outcomes[i]["c"],
+                                                                            declared, imp))
         if pick is not None:
-            outcome = outcomes[pick]
-            got = outcome["c"]
-            returned = render.text(outcome["r"]) if got["where"] == "result" else \
-                f"{render.text(outcome['r'])} (an item of type {got['got']})"
-            self.candidates.append(_Candidate(
-                "contract", t, meta, rows[pick], outcome,
-                [("input", render.call(meta, rows[pick], render.Imports())[1]), ("declared", f"-> {declared}"),
-                 ("returned", returned)], "returns_declared_type", line=t.lineno))
+            self.candidates.append(_Candidate("contract", t, meta, rows[pick], outcomes[pick], line=t.lineno,
+                                              extra={"declared": declared}))
+
+    def _apply_intent(self) -> None:
+        """Set aside the behaviour changes in functions the intent names: the task asked for those."""
+        if self.o.strict or not self.intent:
+            return
+        kept = []
+        for c in self.candidates:
+            phrase = self.intent.mentions(c.target.qualname) if c.kind == "changed" else None
+            if phrase:
+                self.intended.append((c, phrase))
+            else:
+                kept.append(c)
+        self.candidates = kept
+
+    # ---------------------------------------------------------------- your tests
+
+    def _pytest(self, args: list[str]) -> list[str]:
+        return [self.python, "-m", "pytest", "-q", "-p", "llmproof_plugin", "-p", "no:randomly",
+                "-o", f"cache_dir={self.ws.dir / 'pytest-cache'}", "--rootdir", str(self.root), *args]
+
+    def _tests_phase(self) -> None:
+        mutants = self._mutants() if self.o.mutants else []
+        if not mutants and not self.new_tests:
+            return
+        if mutants:
+            self.say(f"Planting {plural(len(mutants), 'small bug')} in the changed lines, one at a time, "
+                     "and running your tests against each")
+        lines = {str(self.root / c.path): sorted(c.lines) for c in self.changes
+                 if c.lines and not is_test_file(c.path)}
+        suite = self._baseline(lines, None if mutants else self.new_tests)
+        if suite is None:
+            return
+        if self.new_tests:
+            self._discriminate(suite)
+        if mutants:
+            self._mutation(mutants, suite)
+
+    def _baseline(self, lines: dict, select: list | None) -> dict | None:
+        """Run your tests once, recording which test runs which changed line."""
+        trace = self.ws.file("trace", {"files": lines})
+        env = {"LLMPROOF_TRACE": str(trace)}
+        args = list(self.o.tests)
+        if select is not None:
+            env["LLMPROOF_SELECT"] = str(self.ws.file("select", select))
+            args = sorted({s.split("::")[0] for s in select})
+        run = sandbox.run(self._pytest(args), self.root, self.ws.env(env), self.o.suite_timeout)
+        traced = Path(str(trace) + ".out")
+        if run.timed_out:
+            self.note(f"your tests took longer than {self.o.suite_timeout:.0f}s, so no bugs were planted "
+                      "(use --tests to run fewer, or --suite-timeout)")
+            return None
+        if run.code == 5:
+            if select is None:
+                self.note("no tests were found, so every planted bug goes unnoticed; llmproof wrote tests that "
+                          "catch some")
+            return {"passed": set(), "hits": {}, "seconds": {}, "by_test": {}}
+        if run.code not in (0, 1) or not traced.exists():
+            self.note(f"could not run your tests (pytest exit code {run.code}): {_last_line(run.output)}")
+            return None
+        data = json.loads(traced.read_text(encoding="utf-8"))
+        passed = {nodeid for nodeid, t in data["tests"].items() if t["outcome"] == "passed"}
+        failing = sum(1 for t in data["tests"].values() if t["outcome"] == "failed")
+        if failing and select is None:
+            self.note(f"{failing} of your tests already fail{'s' if failing == 1 else ''}; llmproof left "
+                      f"{'it' if failing == 1 else 'them'} out")
+        hits: dict[tuple, set] = {}
+        by_test: dict[str, set] = {}
+        for name, line, ids in data["hits"]:
+            for nodeid in ids:
+                if nodeid in passed:
+                    hits.setdefault((name, line), set()).add(nodeid)
+                    by_test.setdefault(nodeid, set()).add((name, line))
+        seconds = {nodeid: t["seconds"] for nodeid, t in data["tests"].items()}
+        return {"passed": passed, "hits": hits, "seconds": seconds, "by_test": by_test}
+
+    def _old_source_swaps(self) -> list[dict]:
+        """The old version of every changed source module, as replacement files (plus stubs for new names)."""
+        swaps = []
+        folder = self.ws.dir / "old-source"
+        for change in self.changes:
+            if is_test_file(change.path):
+                continue
+            module, _ = module_name(self.root, change.path)
+            try:
+                current = ast.parse((self.root / change.path).read_text(encoding="utf-8"))
+            except (OSError, SyntaxError, UnicodeDecodeError, ValueError):
+                continue
+            old_text, old_names = "", {}
+            old_file = self.base_dir / change.old_path if change.old_path else None
+            if old_file is not None and old_file.is_file():
+                old_text = old_file.read_text(encoding="utf-8")
+                try:
+                    old_names = top_level_names(ast.parse(old_text))
+                except SyntaxError:
+                    continue
+            new_names = {n: k for n, k in top_level_names(current).items() if n not in old_names}
+            replacement = folder / change.path
+            replacement.parent.mkdir(parents=True, exist_ok=True)
+            replacement.write_text(old_text + _stubs(new_names), encoding="utf-8")
+            if module:
+                swaps.append({"module": module, "file": str(self.root / change.path), "replacement": str(replacement)})
+        return swaps
+
+    def _functions_at(self, lines: set) -> list[Target]:
+        found = []
+        for t in self.targets:
+            name = os.path.normcase(os.path.abspath(self.root / t.rel))
+            if t.name in self.current and any(f == name and t.lineno <= n <= t.end_lineno for f, n in lines):
+                found.append(t)
+        return found
+
+    def _discriminate(self, suite: dict) -> None:
+        """redfirst's question, per test function: does your new test fail on the old code?"""
+        if self.base_dir is None:
+            return
+        runs: dict[str, set] = {}
+        for nodeid in suite["passed"]:
+            test_id = nodeid.split("[", 1)[0]
+            if test_id in self.new_tests:
+                runs.setdefault(test_id, set()).update(suite["by_test"].get(nodeid, set()))
+        runs = {test_id: lines for test_id, lines in runs.items() if lines}
+        swaps = self._old_source_swaps() if runs else []
+        if not swaps:
+            return
+        job, selection = self.ws.file("old-source", swaps), self.ws.file("select", sorted(runs))
+        files = sorted({test_id.split("::")[0] for test_id in runs})
+        results = []
+        for _ in range(2):  # twice, in fresh processes: a flaky test proves nothing either way
+            record = self.ws.file("outcomes")
+            sandbox.run(self._pytest(files), self.root, self.ws.env({"LLMPROOF_MUTANT": str(job),
+                                                                     "LLMPROOF_SELECT": str(selection),
+                                                                     "LLMPROOF_OUTCOMES": str(record)}),
+                        self.o.suite_timeout)
+            results.append(json.loads(record.read_text(encoding="utf-8"))["tests"] if record.exists() else {})
+        for test_id, lines in sorted(runs.items()):
+            ids = [nodeid for nodeid in results[0] if nodeid.split("[", 1)[0] == test_id]
+            if not ids or not all(r.get(n, {}).get("outcome") == "passed" for r in results for n in ids):
+                continue  # it fails on the old code (or could not run there): it can catch the change
+            for t in self._functions_at(lines):
+                self._cant_fail(test_id, t)
+
+    def _cant_fail(self, test_id: str, t: Target) -> None:
+        for c in self.candidates:
+            if c.target.name == t.name and c.kind in ("changed", "cant-fail"):
+                c.extra.setdefault("weak_new_tests" if c.kind == "changed" else "tests", []).append(test_id)
+                return
+        asked = next(((c, phrase) for c, phrase in self.intended if c.target.name == t.name), None)
+        if asked is None:
+            return  # no behaviour change found here, so a test that passes on both versions may be right
+        changed, phrase = asked
+        cur, old = self.current[t.name], self.old[t.name]
+        rows, meta = cur["inputs"], changed.meta
+        pairs = list(zip(cur["outcomes"], old["outcomes"]))
+        pick = self._pick(rows, changed.extra["diffs"],
+                          lambda i, imp: render.body(meta, rows[i], pairs[i][0], imp, _arg_changes(*pairs[i])),
+                          prefer=lambda row: _uses_any(row, self.intent_consts))
+        if pick is None:
+            return
+        now, before = pairs[pick]
+        self.candidates.append(_Candidate("cant-fail", t, meta, rows[pick], now, before, _arg_changes(now, before),
+                                          line=t.lineno, extra={"tests": [test_id], "phrase": phrase}))
 
     # ---------------------------------------------------------------- mutation testing
 
-    def _mutation(self) -> None:
+    def _mutants(self) -> list:
         targets = [t for t in self.targets if t.name in self.current and t.changed]
         mutants = mutate.generate(self.root, targets, self.o.mutants_per_function, self.o.max_mutants)
         if self.o.extra_mutants is not None:
@@ -445,14 +727,9 @@ class _Run:
                 extra = []
             seen = {m.source for m in mutants}
             mutants += [m for m in extra if m.source not in seen]
-        mutants = [dataclasses.replace(m, id=f"m{i}") for i, m in enumerate(mutants, 1)]
-        if not mutants:
-            return
-        self.say(f"Planting {plural(len(mutants), 'small bug')} in the changed lines, one at a time, "
-                 "and running your tests against each")
-        suite = self._baseline(mutants)
-        if suite is None:
-            return
+        return [dataclasses.replace(m, id=f"m{i}") for i, m in enumerate(mutants, 1)]
+
+    def _mutation(self, mutants: list, suite: dict) -> None:
         self.result.stats.mutants = len(mutants)
         statuses = self._run_mutants(mutants, suite)
         survivors = []
@@ -467,45 +744,9 @@ class _Run:
                     survivors.append(found)
         self._cover(survivors)
         for name, missed in self.uncovered.items():
-            for cand in self.candidates:
-                if cand.kind == "changed" and cand.target.name == name:
-                    cand.facts.append(("your tests", f"no test checks the new behaviour: "
-                                                     f"{plural(len(missed), 'planted bug')} in it went unnoticed"))
-
-    def _pytest(self, args: list[str]) -> list[str]:
-        return [self.python, "-m", "pytest", "-q", "-p", "llmproof_plugin", "-p", "no:randomly",
-                "-o", f"cache_dir={self.ws.dir / 'pytest-cache'}", "--rootdir", str(self.root), *args]
-
-    def _baseline(self, mutants) -> dict | None:
-        files: dict[str, set] = {}
-        for m in mutants:
-            files.setdefault(str(self.root / m.rel), set()).add(m.line)
-        trace = self.ws.file("trace", {"files": {f: sorted(lines) for f, lines in files.items()}})
-        run = sandbox.run(self._pytest(list(self.o.tests)), self.root,
-                          self.ws.env({"LLMPROOF_TRACE": str(trace)}), self.o.suite_timeout)
-        traced = Path(str(trace) + ".out")
-        if run.timed_out:
-            self.note(f"your tests took longer than {self.o.suite_timeout:.0f}s, so no bugs were planted "
-                      "(use --tests to run fewer, or --suite-timeout)")
-            return None
-        if run.code == 5:
-            self.note("no tests were found, so every planted bug goes unnoticed; llmproof wrote tests that catch some")
-            return {"passed": set(), "hits": {}, "seconds": {}}
-        if run.code not in (0, 1) or not traced.exists():
-            self.note(f"could not run your tests (pytest exit code {run.code}), so no bugs were planted: "
-                      f"{_last_line(run.output)}")
-            return None
-        data = json.loads(traced.read_text(encoding="utf-8"))
-        passed = {nodeid for nodeid, t in data["tests"].items() if t["outcome"] == "passed"}
-        failing = sum(1 for t in data["tests"].values() if t["outcome"] == "failed")
-        if failing:
-            self.note(f"{failing} of your tests already fail{'s' if failing == 1 else ''}; llmproof left "
-                      f"{'it' if failing == 1 else 'them'} out")
-        hits: dict[tuple, set] = {}
-        for name, line, ids in data["hits"]:
-            hits.setdefault((name, line), set()).update(i for i in ids if i in passed)
-        seconds = {nodeid: t["seconds"] for nodeid, t in data["tests"].items()}
-        return {"passed": passed, "hits": hits, "seconds": seconds}
+            for c in self.candidates:
+                if c.kind == "changed" and c.target.name == name:
+                    c.extra["uncovered"] = len(missed)
 
     def _mutant_file(self, m: mutate.Mutant) -> Path:
         """The mutated module, written once to a file in the workspace (never into your project)."""
@@ -601,9 +842,8 @@ class _Run:
                 chosen = None
                 for i in sorted(counts, key=lambda i: (-counts[i], *_simplicity(rows[i], rows[0]))):
                     killed = [s for s in remaining if i in s.kills]
-                    expect = killed[0].kills[i][0]
                     try:
-                        render.body(meta, rows[i], expect, render.Imports(), self._args_for(killed, i))
+                        render.body(meta, rows[i], killed[0].kills[i][0], render.Imports(), self._args_for(killed, i))
                     except render.NotRenderable:
                         continue
                     chosen = i
@@ -612,7 +852,13 @@ class _Run:
                     break
                 killed = [s for s in remaining if chosen in s.kills]
                 remaining = [s for s in remaining if chosen not in s.kills]
-                self.candidates.append(self._catch(killed, chosen, meta, rows))
+                first = killed[0]
+                expect, with_bug = first.kills[chosen]
+                self.candidates.append(_Candidate(
+                    "weak-tests" if any(s.kind == "weak-tests" for s in killed) else "untested", first.target, meta,
+                    rows[chosen], expect, with_bug, self._args_for(killed, chosen), mutant=first.mutant,
+                    also=[s.mutant for s in killed[1:]], line=first.mutant.line,
+                    extra={"covering": max(s.covering for s in killed)}))
                 made += 1
             left_over += len(remaining)
         if left_over:
@@ -627,71 +873,233 @@ class _Run:
             merged.update(_arg_changes(*s.kills[i]) or {})
         return merged or None
 
-    def _catch(self, killed: list[_Survivor], i: int, meta: dict, rows: list) -> _Candidate:
-        first = killed[0]
-        m, (expect, with_bug) = first.mutant, first.kills[i]
-        kind = "weak-tests" if any(s.kind == "weak-tests" for s in killed) else "untested"
-        covering = max(s.covering for s in killed)
-        if kind == "untested":
+    # ---------------------------------------------------------------- shrinking and locating
+
+    def _replay(self, groups: dict) -> dict:
+        """Run planned inputs: {(module, paths, replacement, file): [spec, ...]} -> {key: harness entry}."""
+        found: dict = {}
+        for (module, paths, replacement, file), specs in groups.items():
+            out = self._harness(self._job(module, list(paths), specs),
+                                replacement=Path(replacement) if replacement else None,
+                                file=Path(file) if file else None)
+            if not out.get("error"):
+                found.update(out["targets"])
+        return found
+
+    def _references(self, c: _Candidate) -> tuple | None:
+        """Where the version a candidate is compared against lives: (module, paths, replacement, file)."""
+        t = c.target
+        if c.kind in ("changed", "cant-fail") and self.base_dir is not None:
+            module, import_root = self._base_module(t)
+            return module, tuple(self._paths(self.base_dir, import_root)), None, None
+        if c.kind in ("weak-tests", "untested"):
+            return (t.module, tuple(self._paths(self.root, t.import_root)), str(self._mutant_file(c.mutant)),
+                    str(self.root / c.mutant.rel))
+        return None
+
+    def _still_breaks(self, c: _Candidate, row: list, cur: dict | None, ref: dict | None):
+        """(expect, other, check_args) if ``row`` still shows the candidate's problem and can be written down."""
+        if cur is None:
+            return None
+        declared = self.current[c.target.name].get("declared", False)
+        imp = render.Imports()
+        try:
+            if c.kind == "changed" and ref is not None and oc.same_outcome(ref, cur, declared) is False:
+                render.body(c.meta, row, ref, imp, _arg_changes(ref, cur))
+                return ref, cur, _arg_changes(ref, cur)
+            if c.kind == "cant-fail" and ref is not None and oc.same_outcome(ref, cur, declared) is False:
+                render.body(c.meta, row, cur, imp, _arg_changes(cur, ref))
+                return cur, ref, _arg_changes(cur, ref)
+            if c.kind in ("weak-tests", "untested") and ref is not None and oc.same_outcome(cur, ref, declared) is False:
+                render.body(c.meta, row, cur, imp, _arg_changes(cur, ref))
+                return cur, ref, _arg_changes(cur, ref)
+            if c.kind == "crash" and oc.is_crash(cur, self.root) and cur["x"] == c.expect["x"]:
+                render.crash_lines(c.meta, row, cur, imp)
+                return cur, None, None
+            if c.kind == "contract" and cur["k"] == "ok" and cur.get("c"):
+                render.contract_lines(c.meta, row, cur["c"], c.extra.get("declared", ""), imp)
+                return cur, None, None
+        except render.NotRenderable:
+            return None
+        return None
+
+    def _shrink(self, rounds: int = 2) -> None:
+        """Make each breaking input as small and as close to a normal call as it can be."""
+        def typical(c):
+            return self.current[c.target.name]["inputs"][0]
+
+        todo = [c for c in self.candidates if not c.also and
+                (_simplicity(c.row, typical(c))[0] > 1 or len(json.dumps(c.row)) > 60)]
+        for _ in range(rounds):
+            if not todo:
+                return
+            plans = {id(c): _simpler_rows(c.row, typical(c)) for c in todo}
+            here: dict = {}
+            there: dict = {}
+            for n, c in enumerate(todo):
+                t = c.target
+                spec = self._spec(t, inputs=plans[id(c)], key=f"s{n}")
+                here.setdefault((t.module, tuple(self._paths(self.root, t.import_root)), None, None), []).append(spec)
+                where = self._references(c)
+                if where is not None:
+                    there.setdefault(where, []).append(spec)
+            mine, theirs = self._replay(here), self._replay(there)
+            improved = []
+            for n, c in enumerate(todo):
+                cur_entry, ref_entry = mine.get(f"s{n}"), theirs.get(f"s{n}")
+                if cur_entry is None or cur_entry.get("status") != "ran":
+                    continue
+                best = None
+                for j, row in enumerate(plans[id(c)]):
+                    ref = ref_entry["outcomes"][j] if ref_entry and ref_entry.get("status") == "ran" else None
+                    update = self._still_breaks(c, row, cur_entry["outcomes"][j], ref)
+                    if update is not None and (best is None or _simplicity(row, typical(c)) < _simplicity(best[0], typical(c))):
+                        best = (row, update)
+                if best is not None and _simplicity(best[0], typical(c)) < _simplicity(c.row, typical(c)):
+                    c.row = best[0]
+                    c.expect, c.other, c.check_args = best[1]
+                    improved.append(c)
+            todo = improved
+
+    def _line(self, rel: str, lineno: int) -> dict | None:
+        try:
+            text = (self.root / rel).read_text(encoding="utf-8").splitlines()[lineno - 1].strip()
+        except (OSError, IndexError, UnicodeDecodeError):
+            return None
+        return {"file": rel, "line": int(lineno), "code": text}
+
+    def _locate(self) -> None:
+        """The suspect line of each finding: the changed line its breaking input runs."""
+        traced: dict = {}
+        for n, c in enumerate(self.candidates):
+            if c.kind in ("weak-tests", "untested"):
+                c.suspect = self._line(c.mutant.rel, c.mutant.line)
+            elif c.kind == "crash" and c.expect.get("at") and oc.in_project(c.expect["at"][0], self.root):
+                rel = Path(c.expect["at"][0]).resolve().relative_to(self.root.resolve()).as_posix()
+                c.suspect = self._line(rel, c.expect["at"][1])
+            else:
+                t = c.target
+                traced.setdefault((t.module, tuple(self._paths(self.root, t.import_root)), None, None), []).append(
+                    self._spec(t, inputs=[c.row], key=f"l{n}", trace=True))
+        if not traced:
+            return
+        found = self._replay(traced)
+        for n, c in enumerate(self.candidates):
+            entry = found.get(f"l{n}")
+            if entry and entry.get("status") == "ran" and entry["outcomes"][0]:
+                ran = set(entry["outcomes"][0].get("lines", []))
+                hit = sorted(ran & c.target.changed)
+                if hit:
+                    c.suspect = self._line(c.target.rel, hit[0])
+
+    # ---------------------------------------------------------------- writing and checking the tests
+
+    def _facts(self, c: _Candidate) -> list:
+        call = render.call(c.meta, c.row, render.Imports())[1]
+
+        def say(outcome):
+            return oc.describe(outcome, render.text)
+
+        if c.kind == "changed":
+            facts = [("input", call), ("before", say(c.expect)), ("now", say(c.other)),
+                     ("differs on", f"{c.extra['differs']} of {c.extra['compared']} inputs tried")]
+            if c.check_args:
+                facts.insert(3, ("arguments", "it now leaves its arguments in a different state"))
+            if c.extra.get("uncovered"):
+                facts.append(("your tests", f"no test checks the new behaviour: "
+                                            f"{plural(c.extra['uncovered'], 'planted bug')} in it went unnoticed"))
+            for test_id in c.extra.get("weak_new_tests", [])[:3]:
+                facts.append(("your new test", f"{test_id} runs this code but passes on the old version too"))
+            return facts
+        if c.kind == "cant-fail":
+            tests = c.extra["tests"]
+            more = f" (and {plural(len(tests) - 1, 'more')})" if len(tests) > 1 else ""
+            return [("your test", tests[0] + more), ("old code", "it passes there too, so it cannot catch this change"),
+                    ("input", call), ("before", say(c.other)), ("now", say(c.expect)),
+                    ("asked for", f"the intent names {c.extra['phrase']!r}")]
+        if c.kind == "crash":
+            where = c.suspect or {}
+            return [("input", call), ("now", say(c.expect)),
+                    ("where", f"{where.get('file', c.target.rel)}, line {where.get('line', c.line)}"),
+                    ("why it counts", "every argument matches the function's type hints"),
+                    ("crashes on", f"{c.extra['count']} of {c.extra['total']} inputs tried")]
+        if c.kind == "contract":
+            got = c.expect["c"]
+            returned = render.text(c.expect["r"])
+            if got["where"] != "result":
+                returned += f" (an item of type {got['got']})"
+            return [("input", call), ("declared", f"-> {c.extra.get('declared', '')}"), ("returned", returned)]
+        m, covering = c.mutant, c.extra.get("covering", 0)
+        if c.kind == "untested":
             tests = "no test runs this line"
         else:
             tests = (f"{plural(covering, 'test')} {'runs' if covering == 1 else 'run'} this line and "
                      f"{'passes' if covering == 1 else 'pass'} with the bug")
         facts = [("bug", m.description + (f" ({m.why})" if m.why else "")), ("your tests", tests),
-                 ("catch", f"{render.call(meta, rows[i], render.Imports())[1]} {oc.describe(expect, render.text)}"),
-                 ("with the bug", oc.describe(with_bug, render.text))]
-        cand = _Candidate(kind, first.target, meta, rows[i], expect, facts,
-                          "catches_bug" if kind == "weak-tests" else "covers_change",
-                          check_args=self._args_for(killed, i), mutant=m, line=m.line,
-                          also=[s.mutant for s in killed[1:]])
-        self._also_fact(cand)
-        return cand
+                 ("catch", f"{call} {say(c.expect)}"), ("with the bug", say(c.other))]
+        if c.also:
+            more = "; ".join(f"line {x.line}: `{x.after}`" for x in c.also[:3])
+            facts.insert(1, ("also catches", f"{plural(len(c.also), 'more planted bug')} ({more})"))
+        return facts
 
-    @staticmethod
-    def _also_fact(cand: _Candidate) -> None:
-        cand.facts = [f for f in cand.facts if f[0] != "also catches"]
-        if cand.also:
-            more = "; ".join(f"line {x.line}: `{x.after}`" for x in cand.also[:3])
-            cand.facts.insert(1, ("also catches", f"{plural(len(cand.also), 'more planted bug')} ({more})"))
+    def _expected_actual(self, c: _Candidate) -> tuple[str, str]:
+        def say(outcome):
+            return oc.describe(outcome, render.text) if outcome else ""
 
-    # ---------------------------------------------------------------- writing and checking the tests
+        if c.kind == "crash":
+            return "no accidental error", say(c.expect)
+        if c.kind == "contract":
+            return f"a value of type {c.extra.get('declared', '')}", f"returned {render.text(c.expect['r'])}"
+        return say(c.expect), say(c.other)
 
-    def _source(self, cand: _Candidate, name: str, command: str) -> str:
+    def _source(self, c: _Candidate, name: str, command: str) -> str:
         imp = render.Imports()
-        t = cand.target
-        short = self.base.sha[:7]
-        if cand.kind == "changed":
-            lines, call_text = render.body(cand.meta, cand.row, cand.expect, imp, cand.check_args)
-            facts = dict(cand.facts)
+        t, short = c.target, self.base.sha[:7]
+        if c.kind == "changed":
+            lines, call_text = render.body(c.meta, c.row, c.expect, imp, c.check_args)
             doc = [f"llmproof: behaviour changed in {t.name}", "",
-                   f"Before this change ({short}), {call_text} {facts['before']}.", f"Now it {_present(facts['now'])}.", "",
+                   f"Before this change ({short}), {call_text} {oc.describe(c.expect, render.text)}.",
+                   f"Now it {_present(oc.describe(c.other, render.text))}.", "",
                    f"This test pins the old behaviour, so it fails on your code and passes on {short}.",
                    "If you meant to change this, delete the test. If not, it shows the regression."]
-        elif cand.kind == "crash":
-            lines, call_text = render.crash_lines(cand.meta, cand.row, cand.expect, imp)
+        elif c.kind == "cant-fail":
+            lines, call_text = render.body(c.meta, c.row, c.expect, imp, c.check_args)
+            doc = ["llmproof: your new test can't fail", "",
+                   f"{c.extra['tests'][0]} runs {t.name}, but it passes on the old version ({short}) too,",
+                   "so it cannot catch the change you asked for.", "",
+                   f"This test can. Before the change, {call_text} {oc.describe(c.other, render.text)}.",
+                   f"Now it {_present(oc.describe(c.expect, render.text))}. The test pins the new behaviour:",
+                   f"it passes on your code and fails on {short}. Add it to your tests."]
+        elif c.kind == "crash":
+            lines, call_text = render.crash_lines(c.meta, c.row, c.expect, imp)
             doc = [f"llmproof: {t.name} crashes on a valid input", "",
-                   f"{call_text} {oc.describe(cand.expect, render.text)}.",
+                   f"{call_text} {oc.describe(c.expect, render.text)}.",
                    "Every argument matches the function's type hints, so the input is one callers may send."]
-        elif cand.kind == "contract":
-            declared = self.current[t.name].get("returns", "")
-            lines, call_text = render.contract_lines(cand.meta, cand.row, cand.expect["c"], declared, imp)
+        elif c.kind == "contract":
+            declared = c.extra.get("declared", "")
+            lines, call_text = render.contract_lines(c.meta, c.row, c.expect["c"], declared, imp)
             doc = [f"llmproof: {t.name} returns a type it does not declare", "",
-                   f"It is annotated -> {declared}, but {call_text} returned {render.text(cand.expect['r'])}."]
+                   f"It is annotated -> {declared}, but {call_text} returned {render.text(c.expect['r'])}."]
         else:
-            lines, call_text = render.body(cand.meta, cand.row, cand.expect, imp, cand.check_args)
-            m = cand.mutant
-            tests = dict(cand.facts)["your tests"]
-            doc = [f"llmproof: {'your tests miss a bug in' if cand.kind == 'weak-tests' else 'no test covers'} {t.name}",
-                   "", f"If line {m.line} of {m.rel} changed from", f"    {m.before}", "to", f"    {m.after}",
-                   f"your tests would not notice: {tests}.",
+            lines, call_text = render.body(c.meta, c.row, c.expect, imp, c.check_args)
+            m = c.mutant
+            heading = "your tests miss a bug in" if c.kind == "weak-tests" else "no test covers"
+            doc = [f"llmproof: {heading} {t.name}", "", f"If line {m.line} of {m.rel} changed from",
+                   f"    {m.before}", "to", f"    {m.after}",
+                   f"your tests would not notice: {dict(self._facts(c))['your tests']}.",
                    "This test catches that bug: it passes on your code and fails on the changed one.",
                    "Add it to your tests."]
-            for other in cand.also:
+            for other in c.also:
                 doc.append(f"It also catches line {other.line} changing to: {other.after}")
         doc += ["", f"Run it:  {command}"]
         return render.module_text(doc, name, lines, imp)
 
     def _finish(self) -> None:
+        for c, phrase in self.intended:
+            self.result.intended.append({
+                "function": c.target.name, "call": render.call(c.meta, c.row, render.Imports())[1],
+                "before": oc.describe(c.expect, render.text), "now": oc.describe(c.other, render.text),
+                "matched": phrase})
         _clear(self.findings_dir)
         ordered = sorted(self.candidates, key=lambda c: (KIND_ORDER.index(c.kind), c.target.rel, c.line))
         if not ordered:
@@ -701,8 +1109,8 @@ class _Run:
         (self.findings_dir / "conftest.py").write_text(
             render.conftest(os.path.relpath(self.root, self.findings_dir), roots), encoding="utf-8")
         written, used = [], set()
-        for cand in ordered[: self.o.max_findings]:
-            name = stem = render.name_for_test(cand.target.qualname, cand.suffix)
+        for c in ordered[: self.o.max_findings]:
+            name = stem = render.name_for_test(c.target.qualname, SUFFIXES[c.kind])
             n = 2
             while stem in used:
                 stem, n = f"{name}_{n}", n + 1
@@ -711,28 +1119,29 @@ class _Run:
             rel = path.relative_to(self.root).as_posix()
             command = f"python -m pytest {rel}"
             try:
-                path.write_text(self._source(cand, stem, command), encoding="utf-8")
+                path.write_text(self._source(c, stem, command), encoding="utf-8")
             except render.NotRenderable:
                 self.result.stats.dropped += 1
                 continue
-            written.append((cand, path, rel, command))
+            written.append((c, path, rel, command))
         if written:
-            self.say(f"Checking each of the {plural(len(written), 'finding')} by running its test")
+            self.say(f"Checking each of the {plural(len(written), 'finding')} by running its test twice")
         checked = self._verify(written)
-        for cand, path, rel, command in written:
+        for c, path, rel, command in written:
             if rel not in checked:
                 path.unlink()
                 self.result.stats.dropped += 1
                 continue
-            if cand.kind in ("weak-tests", "untested"):  # its "also catches" list may have shrunk
-                self._also_fact(cand)
-                path.write_text(self._source(cand, path.stem, command), encoding="utf-8")
-            m = cand.mutant
+            if c.kind in ("weak-tests", "untested"):  # its "also catches" list may have shrunk
+                path.write_text(self._source(c, path.stem, command), encoding="utf-8")
+            expected, actual = self._expected_actual(c)
+            m = c.mutant
             self.result.findings.append(Finding(
-                cand.kind, cand.target.name, cand.target.rel, cand.line, TITLES[cand.kind],
-                render.call(cand.meta, cand.row, render.Imports())[1], cand.facts, rel, command,
-                checked[rel], None if m is None else {"line": m.line, "before": m.before, "after": m.after,
-                                                      "kind": m.op, "origin": m.origin}))
+                c.kind, c.target.name, c.target.rel, c.line, TITLES[c.kind],
+                render.call(c.meta, c.row, render.Imports())[1], self._facts(c), expected, actual, c.suspect,
+                rel, path.stem, path.read_text(encoding="utf-8"), command, checked[rel],
+                None if m is None else {"line": m.line, "before": m.before, "after": m.after, "kind": m.op,
+                                        "origin": m.origin}))
         if not self.result.findings:
             _clear(self.findings_dir)
 
@@ -752,37 +1161,41 @@ class _Run:
         return {nodeid.split("::")[0]: (t["outcome"], t.get("failure", "")) for nodeid, t in data["tests"].items()}
 
     def _verify(self, written) -> dict[str, str]:
+        """Run every test twice in fresh processes, and against the old code or the bug where that matters."""
         if not written:
             return {}
-        now = self._run_tests([rel for _, _, rel, _ in written], {})
-        changed = [rel for cand, _, rel, _ in written if cand.kind == "changed"]
-        before = self._run_tests(changed, {"LLMPROOF_PROJECT_ROOT": str(self.base_dir)}) \
-            if changed and self.base_dir is not None else {}
+        rels = [rel for _, _, rel, _ in written]
+        runs = [self._run_tests(rels, {}), self._run_tests(rels, {})]
+        against_old = [rel for c, _, rel, _ in written if c.kind in ("changed", "cant-fail")]
+        old = self._run_tests(against_old, {"LLMPROOF_PROJECT_ROOT": str(self.base_dir)}) \
+            if against_old and self.base_dir is not None else {}
         short = self.base.sha[:7]
         checked = {}
-        for cand, _, rel, _ in written:
-            state, failure = now.get(rel, ("missing", ""))
-            if cand.kind == "changed":
-                if state == "failed" and before.get(rel, ("missing", ""))[0] == "passed":
-                    checked[rel] = f"fails on your code, passes on {short}"
-            elif cand.kind == "crash":
-                if state == "failed" and cand.expect["x"][1] in failure:
-                    checked[rel] = f"fails on your code with {oc.exception_name(cand.expect)}"
-            elif cand.kind == "contract":
+        for c, _, rel, _ in written:
+            states = [r.get(rel, ("missing", "")) for r in runs]
+            state, failure = states[0]
+            if states[1][0] != state:
+                continue  # flaky: it did not do the same thing twice
+            before = old.get(rel, ("missing", ""))[0]
+            if c.kind == "changed":
+                if state == "failed" and before == "passed":
+                    checked[rel] = f"fails on your code (2 fresh runs), passes on {short}"
+            elif c.kind == "cant-fail":
+                if state == "passed" and before == "failed":
+                    checked[rel] = f"passes on your code (2 fresh runs), fails on {short}"
+            elif c.kind == "crash":
+                if state == "failed" and c.expect["x"][1] in failure:
+                    checked[rel] = f"fails on your code with {oc.exception_name(c.expect)} (2 fresh runs)"
+            elif c.kind == "contract":
                 if state == "failed":
-                    checked[rel] = "fails on your code"
-            elif state == "passed" and self._fails_with(rel, cand.mutant):
-                cand.also = [other for other in cand.also if self._fails_with(rel, other)]
-                checked[rel] = "passes on your code, fails with the bug" + \
-                    (f" and with {plural(len(cand.also), 'more')}" if cand.also else "")
+                    checked[rel] = "fails on your code (2 fresh runs)"
+            elif state == "passed" and self._fails_with(rel, c.mutant):
+                c.also = [other for other in c.also if self._fails_with(rel, other)]
+                checked[rel] = "passes on your code (2 fresh runs), fails with the bug" + \
+                    (f" and with {plural(len(c.also), 'more')}" if c.also else "")
         return checked
 
     def _fails_with(self, rel: str, m: mutate.Mutant) -> bool:
         """Whether the test file fails when the module is swapped for mutant ``m``."""
         with_bug = self._run_tests([rel], {"LLMPROOF_MUTANT": self._mutant_job(m)})
         return with_bug.get(rel, ("missing", ""))[0] in ("failed", "timeout")
-
-
-def _last_line(text: str) -> str:
-    lines = [line.strip() for line in (text or "").strip().splitlines() if line.strip()]
-    return lines[-1][:200] if lines else "no details"

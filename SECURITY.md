@@ -30,9 +30,14 @@ llmproof finds bugs by running code. Everything it runs, runs with your permissi
   - The base version of your code is exported with `git archive` into a temporary folder. Your working tree and index are never touched.
 - **Your test suite.** It runs once to see which tests reach the changed lines, then once per planted bug, with the network refused the same way.
   - A planted bug is written to a file in a temporary folder. Python's own source loader reads it in place of your module, for that run only. Your files are never edited, so an interrupted run cannot leave a bug behind.
+  - The tests your change added also run against the old version of your source, loaded the same way. For names that are new in the change, llmproof appends stand-ins that raise `NotImplementedError`. They are written to the same temporary file, never to your project.
 - **The tests llmproof writes.** They are written as files in `.llmproof/findings/` and run by pytest in a separate process, in a temporary folder.
 
 llmproof never hands a string of code to the interpreter and never starts a process through a shell. Every process gets an argument list and a time limit.
+
+**Secrets stay out of reach.** Every process llmproof starts gets an environment without the variables that look like credentials. That covers names containing `TOKEN`, `SECRET`, `PASSWORD`, `API_KEY` or `CREDENTIAL`, names ending in `_KEY` or `_DSN`, and `DATABASE_URL`. It also covers everything starting `AWS_`, `AZURE_`, `GCP_`, `GITHUB_`, `GH_`, `NPM_`, `PYPI_` or `TWINE_`. The report lists the names it hid, never their values. `--keep-env NAME` lets one through when your tests really need it.
+
+**Intent text is data.** Commit messages, pull-request text and the agent's task are searched for function names and numbers. They are never run.
 
 **This is not a sandbox.** Refusing network connections stops accidental calls. It does not stop code that is trying to get around it. Only run llmproof on code you would run your own tests on.
 

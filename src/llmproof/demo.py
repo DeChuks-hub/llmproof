@@ -1,9 +1,11 @@
-"""``llmproof demo``: a small shop project, an AI-style change with three bugs, and weak AI-style tests.
+"""``llmproof demo``: a small shop project, an AI-style change, and the AI-style tests that came with it.
 
-The change "adds support for percentage discounts". It also moves the bulk-order
-boundary, breaks a promise the old code kept, and adds a helper that crashes on
-an empty list. The tests still pass, which is the point: llmproof finds all of
-it, and every finding is a test you can run. No API key and no network.
+The task was "apply_discount: accept discounts given as percentages, like 20 for 20%".
+The change does that, and quietly also moves the bulk-order boundary and adds a
+helper that crashes on an empty list. Its new test for percentages cannot fail:
+it passes on the old code too. Every test still passes, which is the point:
+llmproof finds all of it, and every finding is a test you can run. No API key, no
+network.
 """
 
 from __future__ import annotations
@@ -59,11 +61,17 @@ def average_order(totals: list[float]) -> float:
     return round(sum(totals) / len(totals), 2)
 '''
 
+TASK = "apply_discount: accept discounts given as percentages, like 20 for 20%"
+
 TESTS = '''from shop.pricing import apply_discount, average_order, bulk_price
 
 
 def test_apply_discount():
     assert apply_discount(100.0, 0.2) == 80.0
+
+
+def test_apply_discount_accepts_percentages():
+    assert apply_discount(100.0, 0.5) == 50.0
 
 
 def test_bulk_price():
@@ -75,7 +83,17 @@ def test_average_order():
     assert average_order([10.0, 20.0]) == 15.0
 '''
 
-OLD_TESTS = TESTS.replace(", average_order", "").split("\n\ndef test_average_order")[0] + "\n"
+OLD_TESTS = '''from shop.pricing import apply_discount, bulk_price
+
+
+def test_apply_discount():
+    assert apply_discount(100.0, 0.2) == 80.0
+
+
+def test_bulk_price():
+    assert bulk_price(2.0, 20) == 36.0
+    assert bulk_price(2.0, 1) == 2.0
+'''
 
 
 def _git(repo: Path, *args: str) -> None:
@@ -107,6 +125,7 @@ def run(say) -> Result | None:
         return None
     repo = make_project(Path(tempfile.mkdtemp(prefix="llmproof-demo-")))
     say(f"made a demo project with an AI-style change in {repo}")
-    result = check(Options(path=str(repo), python=sys.executable), say=say)
+    say(f"the task was: {TASK}")
+    result = check(Options(path=str(repo), python=sys.executable, intent=TASK), say=say)
     result.notes.append(f"the demo project and its findings are in {repo}")
     return result
