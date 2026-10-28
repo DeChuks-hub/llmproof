@@ -12,8 +12,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        # Every supported Python on Linux, the newest on Windows and macOS (macOS minutes cost ten times more).
+        os: [ubuntu-latest]
         python-version: ["3.9", "3.11", "3.13"]
+        include:
+          - os: windows-latest
+            python-version: "3.13"
+          - os: macos-latest
+            python-version: "3.13"
     steps:
       - uses: actions/checkout@v5
         with:

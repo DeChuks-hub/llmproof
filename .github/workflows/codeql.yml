@@ -13,6 +13,9 @@ permissions:
 
 jobs:
   analyze:
+    # Code scanning on a private repository needs GitHub Advanced Security, so this runs once
+    # the repository is public (scheduled runs carry no repository details and also wait).
+    if: github.event.repository.private == false
     runs-on: ubuntu-latest
     permissions:
       contents: read
