@@ -23,6 +23,7 @@ First version, for Python projects.
 - `llmproof install claude|cursor|vscode|copilot|gemini|aider|codex` connects an agent in one command. There is also a Claude Code plugin.
 - The GitHub Action (`DeChuks-hub/llmproof@v0`) comments on pull requests. It uses two workflows, so pull-request code never runs next to a token that can write. `llmproof render` turns a saved result into the comment.
 - `benchmarks/` measures catches, false alarms and time on patches whose correctness is known.
+- `benchmarks/realrepos.py` and the `real-repos` workflow run llmproof on 20 real repositories' AI-written commits, on GitHub's throwaway machines, with no token permissions and no secrets.
 - `llmproof demo` runs the whole loop on a bundled project, with no API key and no network.
 - `llmproof mcp` is a Model Context Protocol server for coding agents.
 - `llmproof hook` is a Claude Code Stop hook: the agent can't finish while llmproof has proof.

@@ -1,0 +1,73 @@
+"""The real-repository runner: its list, its install guesses, and its summary. Nothing here runs a repository."""
+
+from __future__ import annotations
+
+import json
+import pathlib
+import sys
+
+import pytest
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture
+def realrepos(monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "benchmarks"))
+    import realrepos
+    return realrepos
+
+
+def test_the_list_is_four_batches_of_five_repositories_at_pinned_commits(realrepos):
+    repos = realrepos.load()
+    assert len({r["repo"] for r in repos}) == len(repos) == 20
+    assert [len(realrepos.matrix(batch)) for batch in (1, 2, 3, 4)] == [5, 5, 5, 5]
+    assert all(set(row) == {"id", "repo", "python"} for row in realrepos.matrix(1))
+
+
+@pytest.mark.parametrize("key, bad", [("repo", "a/b; curl x"), ("commit", "main"), ("id", "$(id)"),
+                                      ("python", "3.12 && x"), ("batch", "1")])
+def test_an_entry_a_workflow_should_not_see_is_refused(realrepos, tmp_path, key, bad):
+    entry = {"id": "x", "repo": "a/b", "commit": "0" * 40, "python": "3.12", "batch": 1}
+    cases = tmp_path / "cases.json"
+    cases.write_text(json.dumps({"repos": [dict(entry, **{key: bad})]}), encoding="utf-8")
+    with pytest.raises(ValueError):
+        realrepos.load(cases)
+
+
+@pytest.mark.skipif(sys.version_info < (3, 11), reason="tomllib is new in Python 3.11")
+def test_the_install_plan_finds_test_extras_groups_and_requirement_files(realrepos, tmp_path):
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "p"\ndependencies = ["requests"]\n'
+        '[project.optional-dependencies]\ntest = ["pytest"]\ndocs = ["sphinx"]\n'
+        '[dependency-groups]\ndev = ["pytest-cov"]\n'
+        '[tool.poetry.group.dev.dependencies]\npython = "^3.9"\npytest-mock = "^3.0"\n', encoding="utf-8")
+    (tmp_path / "requirements-dev.txt").write_text("hypothesis\n", encoding="utf-8")
+    assert realrepos.install_plan(tmp_path) == [
+        ["--editable", ".[test]"], ["--group", "dev"], ["pytest-mock"],
+        ["--requirement", "requirements-dev.txt"], ["pytest"]]
+
+
+def test_a_setup_py_project_asks_for_the_usual_test_extras(realrepos, tmp_path):
+    (tmp_path / "setup.py").write_text("", encoding="utf-8")
+    assert realrepos.install_plan(tmp_path) == [["--editable", ".[test,tests,testing]"], ["pytest"]]
+
+
+def test_the_summary_reads_what_the_checks_hand_back_as_data(realrepos):
+    proven = {"id": "a", "repo": "o/r", "commit": "1" * 40, "tool": "claude", "outcome": "proven", "seconds": 61.0,
+              "setup": [{"run": "pip install --editable .", "ok": True}],
+              "result": {"verdict": "proven", "notes": ["<img src=x onerror=alert(1)> | @someone"],
+                         "stats": {"functions": 2, "inputs": 300, "mutants": 10, "killed": 8},
+                         "findings": [{"kind": "changed", "function": "m.f", "input": "f(1)", "suspect": {"line": 3}}]}}
+    broken = {"id": "b", "repo": "o/s", "outcome": "setup failed",
+              "setup": [{"run": "git clone", "ok": False, "tail": "fatal: not found"}]}
+    garbled = {"id": 5, "result": {"findings": "not a list", "stats": [], "notes": [1, 2]}, "seconds": "soon"}
+    rows = [realrepos.row(r) for r in (proven, broken, garbled)]
+    text = realrepos.summary(rows)
+    assert "3 repositories: 1 no result, 1 proven, 1 setup failed. Findings: 1 changed." in text
+    assert "<img" not in text and "&lt;img" in text and "\\|" in text and "@someone" not in text
+    assert rows[0]["findings"] == [{"kind": "changed", "function": "m.f", "input": "f(1)", "expected": "",
+                                    "actual": "", "line": "3"}]
+    assert rows[0]["stats"] == {"functions": 2, "inputs": 300, "mutants": 10, "killed": 8}
+    assert rows[1]["detail"] == "fatal: not found" and rows[1]["installs_failed"] == ["git clone"]
+    assert rows[2]["seconds"] is None and rows[2]["findings"] == []

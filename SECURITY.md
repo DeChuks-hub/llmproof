@@ -58,4 +58,14 @@ The Action splits the work in two, so a pull request's code never runs next to a
 - **Inputs** reach the Action's scripts through environment variables, never by being pasted into the script. A test enforces it.
 - `llmproof mcp` only checks folders inside the project it was started in. It refuses test arguments that look like command-line options.
 
+## The real-repository benchmark
+
+`.github/workflows/real-repos.yml` measures llmproof on other people's repositories, so it runs strangers' code: their setup scripts and their tests. It runs only when started by hand.
+
+- **Only the first job can read this repository,** and it runs nothing but llmproof's own code. It builds llmproof and records the SHA-256 of every file it hands on.
+- **Each repository runs on its own throwaway machine,** with a token that has no permissions and no secrets. The job checks llmproof's files against those hashes before it installs them.
+- **No workflow in this repository uses a cache,** so a malicious repository has none to poison for a later release.
+- **The summary reads what those jobs hand back as data.** Every field is type-checked, cut to length and escaped.
+- `tests/test_security.py` enforces each of these rules.
+
 llmproof makes no network calls of its own, and it stores no secrets.

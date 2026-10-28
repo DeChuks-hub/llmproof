@@ -1,0 +1,129 @@
+name: real-repos
+# Runs llmproof on real repositories' AI-written commits (benchmarks/real-repos.json), one batch of
+# five at a time, only when started by hand: Actions -> real-repos -> Run workflow.
+#
+# This runs strangers' code (their setup scripts and their tests), so:
+#   - only the package job can read this repository, and it runs nothing but llmproof's own code;
+#   - each repository gets its own throwaway machine, a token with no permissions and no secrets,
+#     and no workflow here uses a cache, so there is none for it to poison;
+#   - llmproof's files are checked against the hashes the package job recorded before anything
+#     installs them, and what the checks hand back is read as data.
+on:
+  workflow_dispatch:
+    inputs:
+      batch:
+        description: "Batch of five repositories to check"
+        required: true
+        type: choice
+        options: ["1", "2", "3", "4"]
+
+permissions: {}
+
+concurrency:
+  group: real-repos  # one batch at a time, so the minutes stay predictable
+  cancel-in-progress: false
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      sums: ${{ steps.build.outputs.sums }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false  # nothing here pushes: the token is not left in .git/config
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Build llmproof and record the hash of everything handed on
+        id: build
+        run: |
+          python -m pip wheel --quiet --disable-pip-version-check --no-deps --wheel-dir bundle .
+          cp benchmarks/realrepos.py benchmarks/real-repos.json bundle/
+          echo "sums=$(cd bundle && sha256sum -- * | base64 -w0)" >> "$GITHUB_OUTPUT"
+      - name: Pick the batch
+        id: plan
+        env:
+          BATCH: ${{ inputs.batch }}
+        run: echo "matrix=$(python -I benchmarks/realrepos.py matrix "$BATCH")" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: bundle
+          path: bundle/
+          retention-days: 3
+
+  check:
+    needs: package
+    name: ${{ matrix.repo }}
+    runs-on: ubuntu-latest
+    permissions: {}  # strangers' code runs here: the token can do nothing
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.package.outputs.matrix) }}
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: bundle
+          path: bundle
+      - name: The bundle is what the package job built
+        env:
+          SUMS: ${{ needs.package.outputs.sums }}
+        run: cd bundle && echo "$SUMS" | base64 -d | sha256sum --check --strict
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install llmproof in a virtualenv of its own
+        run: |
+          python -m venv "$RUNNER_TEMP/llmproof"
+          "$RUNNER_TEMP/llmproof/bin/python" -m pip install --quiet --disable-pip-version-check bundle/*.whl
+      - name: Clone the repository at its commit and install its dependencies
+        env:
+          ID: ${{ matrix.id }}
+        run: python -I bundle/realrepos.py setup "$ID" --dir "$RUNNER_TEMP/repo" --venv "$RUNNER_TEMP/project" --out "results/$ID.json"
+      - name: llmproof checks the commit against the one before it
+        env:  # setup records a failed install and carries on, so this step runs unless the bundle check failed
+          ID: ${{ matrix.id }}
+        run: |
+          "$RUNNER_TEMP/llmproof/bin/python" -I bundle/realrepos.py check "$ID" --dir "$RUNNER_TEMP/repo" \
+            --python "$RUNNER_TEMP/project/bin/python" --out "results/$ID.json"
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: result-${{ matrix.id }}
+          path: results/
+          retention-days: 14
+
+  summary:
+    needs: [package, check]
+    if: always() && needs.package.result == 'success'
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: bundle
+          path: bundle
+      - name: The bundle is what the package job built
+        env:
+          SUMS: ${{ needs.package.outputs.sums }}
+        run: cd bundle && echo "$SUMS" | base64 -d | sha256sum --check --strict
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: result-*
+          path: results
+          merge-multiple: true
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: One table for the batch (the results are read as data)
+        run: python -I bundle/realrepos.py summary results --json summary.json >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: summary
+          path: summary.json
+          retention-days: 14

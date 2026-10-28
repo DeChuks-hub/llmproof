@@ -1,0 +1,331 @@
+"""Run llmproof on real repositories' AI-written commits, one repository per throwaway machine.
+
+    python benchmarks/realrepos.py matrix BATCH
+    python benchmarks/realrepos.py setup ID --dir DIR --venv VENV --out RECORD.json
+    python benchmarks/realrepos.py check ID --dir DIR --python PYTHON --out RECORD.json
+    python benchmarks/realrepos.py summary RESULTS_DIR [--json SUMMARY.json]
+
+The repositories, and the rules they were picked by, are in real-repos.json. Each commit is
+checked against the commit before it, the way `llmproof check` sees a change, with the intent
+taken from the commit message.
+
+``setup`` and ``check`` run a stranger's code. .github/workflows/real-repos.yml runs them on
+GitHub's machines, in jobs whose token has no permissions and that see no secrets; don't run
+them on your own machine. ``matrix`` and ``summary`` only read files, and ``summary`` reads what
+the checks hand back as data.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+CASES = HERE / "real-repos.json"
+# The settings llmproof's Claude Code hook uses: what an agent sees before it says "done".
+LLMPROOF_ARGS = ["--examples", "150", "--max-mutants", "20", "--suite-timeout", "300", "--jobs", "2"]
+TEST_EXTRAS = ("test", "tests", "testing", "dev")
+REQUIREMENTS = ("requirements.txt", "requirements-dev.txt", "requirements-test.txt", "requirements_dev.txt",
+                "requirements_test.txt", "dev-requirements.txt", "test-requirements.txt",
+                "requirements/dev.txt", "requirements/test.txt", "requirements/tests.txt")
+_ID = re.compile(r"[a-z0-9][a-z0-9_.-]{0,80}")
+_REPO = re.compile(r"[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}")
+_SHA = re.compile(r"[0-9a-f]{40}")
+_PYTHON = re.compile(r"3\.\d{1,2}")
+
+
+def load(path: Path = CASES) -> list[dict]:
+    """The repositories, each entry checked to be safe to hand to a workflow."""
+    repos = json.loads(path.read_text(encoding="utf-8"))["repos"]
+    for entry in repos:
+        bad = [key for key, pattern in (("id", _ID), ("repo", _REPO), ("commit", _SHA), ("python", _PYTHON))
+               if not (isinstance(entry.get(key), str) and pattern.fullmatch(entry[key]))]
+        if not isinstance(entry.get("batch"), int):
+            bad.append("batch")
+        if bad:
+            raise ValueError(f"{entry.get('id')!r} has a bad {', '.join(bad)}")
+    ids = [entry["id"] for entry in repos]
+    if len(set(ids)) != len(ids):
+        raise ValueError("two repositories share an id")
+    return repos
+
+
+def entry_for(repo_id: str, path: Path = CASES) -> dict:
+    for entry in load(path):
+        if entry["id"] == repo_id:
+            return entry
+    raise SystemExit(f"no repository with id {repo_id!r} in {path.name}")
+
+
+def matrix(batch: int, path: Path = CASES) -> list[dict]:
+    return [{"id": e["id"], "repo": e["repo"], "python": e["python"]} for e in load(path) if e["batch"] == batch]
+
+
+def _pyproject(root: Path) -> dict:
+    try:
+        import tomllib
+    except ImportError:  # Python 3.10 and older: no TOML reader, so only the plain install is tried
+        return {}
+    try:
+        data = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _table(value) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def _strings(value) -> list[str]:
+    return [v for v in value if isinstance(v, str)] if isinstance(value, list) else []
+
+
+def install_plan(root: Path) -> list[list[str]]:
+    """The pip installs that give a checkout its dependencies and its test tools, in order."""
+    meta = _pyproject(root)
+    project, tool = _table(meta.get("project")), _table(meta.get("tool"))
+    plan = []
+    if any((root / name).is_file() for name in ("pyproject.toml", "setup.py", "setup.cfg")):
+        if project:
+            declared = _table(project.get("optional-dependencies"))
+            extras = [e for e in TEST_EXTRAS if e in declared]
+        else:  # setup.py or Poetry: the extras can't be read, and pip skips the ones that don't exist
+            extras = ["test", "tests", "testing"]
+        plan.append(["--editable", "." + (f"[{','.join(extras)}]" if extras else "")])
+    groups = _table(meta.get("dependency-groups"))
+    plan += [["--group", group] for group in TEST_EXTRAS if group in groups]
+    loose = _strings(_table(tool.get("uv")).get("dev-dependencies"))
+    for specs in _table(_table(tool.get("pdm")).get("dev-dependencies")).values():
+        loose += _strings(specs)
+    poetry = _table(tool.get("poetry"))
+    tables = [_table(poetry.get("dev-dependencies"))]
+    tables += [_table(_table(group).get("dependencies")) for group in _table(poetry.get("group")).values()]
+    for table in tables:
+        loose += [name for name in table if name.lower() != "python"]  # names only: Poetry's "^1.2" isn't pip's
+    envs = _table(_table(tool.get("hatch")).get("envs"))
+    for env in ("default", "test", "tests", "dev"):
+        loose += _strings(_table(envs.get(env)).get("dependencies"))
+    if loose:
+        plan.append(sorted(set(loose)))
+    plan += [["--requirement", name] for name in REQUIREMENTS if (root / name).is_file()]
+    plan.append(["pytest"])
+    return plan
+
+
+def _venv_python(venv: Path) -> Path:
+    return venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+
+
+def _run(cmd: list[str], timeout: float, cwd: Path | None = None, env: dict | None = None):
+    try:
+        return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                              timeout=timeout, stdin=subprocess.DEVNULL, env=env)
+    except subprocess.TimeoutExpired:
+        return None
+
+
+def _step(record: dict, label: str, cmd: list[str], timeout: float, cwd: Path | None = None) -> bool:
+    started = time.monotonic()
+    done = _run(cmd, timeout, cwd=cwd)
+    ok = done is not None and done.returncode == 0
+    step = {"run": label, "ok": ok, "seconds": round(time.monotonic() - started, 1)}
+    if not ok:
+        step["tail"] = "timed out" if done is None else (done.stderr or done.stdout)[-1500:]
+    record["setup"].append(step)
+    return ok
+
+
+def setup(entry: dict, directory: Path, venv: Path) -> dict:
+    """Clone the repository at its commit and install what its tests need into a new virtualenv."""
+    record = {key: entry.get(key) for key in ("id", "repo", "commit", "tool", "title", "batch")}
+    record["setup"] = []
+    url = f"https://github.com/{entry['repo']}.git"
+    if not (_step(record, "git clone", ["git", "clone", "--quiet", "--no-tags", url, str(directory)], 600)
+            and _step(record, "git checkout", ["git", "-C", str(directory), "checkout", "--quiet", "--detach",
+                                               entry["commit"]], 120)):
+        record["outcome"] = "setup failed"
+        return record
+    if not _step(record, "venv", [sys.executable, "-m", "venv", str(venv)], 300):
+        return record
+    pip = [str(_venv_python(venv)), "-m", "pip", "install", "--quiet", "--disable-pip-version-check"]
+    _step(record, "pip install --upgrade pip", [*pip, "--upgrade", "pip"], 300)  # dependency groups need pip 25.1
+    for args in install_plan(directory):
+        label = "pip install " + " ".join(args)
+        if not _step(record, label[:200], [*pip, *args], 900, cwd=directory) and args[0] == "--editable":
+            # The project itself would not build: install what it depends on, and let the tests import it in place.
+            needs = _strings(_table(_pyproject(directory).get("project")).get("dependencies"))
+            if needs:
+                _step(record, "pip install the project's dependencies", [*pip, *needs], 900, cwd=directory)
+    return record
+
+
+def check(record: dict, directory: Path, python: Path, timeout: float = 900) -> dict:
+    """Run llmproof on the checked-out commit, against its parent; the result goes into the record."""
+    if record.get("outcome") == "setup failed" or not (directory / ".git").exists():
+        record["outcome"] = "setup failed"
+        return record
+    out = directory.parent / f"{record['id']}.llmproof.json"
+    cmd = [sys.executable, "-m", "llmproof", "check", str(directory), "--base", f"{record['commit']}~1",
+           "--json-out", str(out), "--python", str(python), *LLMPROOF_ARGS]
+    # Without the dispatch event, the intent comes only from the commit message, as on a developer's machine.
+    env = {k: v for k, v in os.environ.items() if k != "GITHUB_EVENT_PATH"}
+    env["PYTHONUTF8"] = "1"
+    started = time.monotonic()
+    done = _run(cmd, timeout, env=env)
+    record["seconds"] = round(time.monotonic() - started, 1)
+    record["log"] = "" if done is None else done.stderr[-4000:]
+    if done is None:
+        record["outcome"] = "timeout"
+        return record
+    record["exit"] = done.returncode
+    try:
+        record["result"] = json.loads(out.read_text(encoding="utf-8"))
+        record["outcome"] = record["result"]["verdict"]
+    except (OSError, ValueError, KeyError, TypeError):
+        record["outcome"] = "error"
+        record["error"] = (done.stderr or done.stdout)[-3000:]
+    return record
+
+
+def _text(value, limit: int = 160) -> str:
+    """A value read from a result, which strangers' code could have written: plain, short text."""
+    if not isinstance(value, (str, int, float)) or isinstance(value, bool):
+        return ""
+    return " ".join(str(value).split())[:limit]
+
+
+def _cell(value, limit: int = 160) -> str:
+    text = _text(value, limit)
+    for raw, safe in (("&", "&amp;"), ("<", "&lt;"), (">", "&gt;"), ("|", "\\|"), ("`", "'"), ("@", "@​")):
+        text = text.replace(raw, safe)
+    return text
+
+
+def row(record: dict) -> dict:
+    """One repository's outcome, with every field type-checked and cut to length."""
+    result = _table(record.get("result"))
+    stats = _table(result.get("stats"))
+    findings = [f for f in result.get("findings", []) if isinstance(f, dict)][:20] \
+        if isinstance(result.get("findings"), list) else []
+    notes = [n for n in _strings(result.get("notes")) if not n.startswith("hid ")]  # in CI: always the GITHUB_* names
+    failed = [s for s in record.get("setup", []) if isinstance(s, dict) and not s.get("ok")] \
+        if isinstance(record.get("setup"), list) else []
+    outcome = _text(record.get("outcome"), 20) or "no result"
+    detail = notes[0] if notes else ""
+    if outcome in ("error", "setup failed", "timeout", "no result"):
+        tail = _text(record.get("error"), 4000) or (_text(failed[0].get("tail"), 4000) if failed else "")
+        detail = tail[-200:]
+    return {
+        "id": _text(record.get("id"), 80), "repo": _text(record.get("repo"), 120), "tool": _text(record.get("tool"), 40),
+        "commit": _text(record.get("commit"), 40)[:9], "outcome": outcome,
+        "seconds": record.get("seconds") if isinstance(record.get("seconds"), (int, float)) else None,
+        "installs_failed": [_text(s.get("run"), 120) for s in failed],
+        "stats": {k: stats[k] for k in ("functions", "inputs", "mutants", "killed", "survived", "unproven", "dropped")
+                  if isinstance(stats.get(k), int)},
+        "findings": [{k: _text(f.get(k), 300) for k in ("kind", "function", "input", "expected", "actual")}
+                     | {"line": _text(_table(f.get("suspect")).get("line"), 10)} for f in findings],
+        "intended": len(result.get("intended")) if isinstance(result.get("intended"), list) else 0,
+        "detail": detail,
+    }
+
+
+def summary(rows: list[dict]) -> str:
+    counts = {}
+    for r in rows:
+        counts[r["outcome"]] = counts.get(r["outcome"], 0) + 1
+    kinds = {}
+    for r in rows:
+        for f in r["findings"]:
+            kinds[f["kind"]] = kinds.get(f["kind"], 0) + 1
+    minutes = sum(r["seconds"] or 0 for r in rows) / 60
+    lines = ["### llmproof on real repositories' AI-written commits", "",
+             f"{len(rows)} repositories: " + ", ".join(f"{n} {k}" for k, n in sorted(counts.items())) +
+             f". Findings: {', '.join(f'{n} {k}' for k, n in sorted(kinds.items())) or 'none'}. "
+             f"llmproof ran for {minutes:.1f} minutes in all.", "",
+             "| repository | AI tool | commit | verdict | findings | functions | inputs | bugs planted / caught | time | note |",
+             "|---|---|---|---|---|---|---|---|---|---|"]
+    for r in rows:
+        s = r["stats"]
+        found = ", ".join(sorted(f"{f['kind']}" for f in r["findings"])) or "-"
+        planted = f"{s.get('mutants', 0)} / {s.get('killed', 0)}" if s else "-"
+        seconds = f"{r['seconds']:.0f}s" if r["seconds"] is not None else "-"
+        lines.append(f"| {_cell(r['repo'])} | {_cell(r['tool'])} | {_cell(r['commit'])} | {_cell(r['outcome'])} | "
+                     f"{_cell(found)} | {s.get('functions', '-')} | {s.get('inputs', '-')} | {planted} | {seconds} | "
+                     f"{_cell(r['detail'], 120)} |")
+    return "\n".join(lines) + "\n"
+
+
+def _read_records(folder: Path) -> list[dict]:
+    records = []
+    for path in sorted(folder.glob("*.json")):
+        if path.name.endswith(".llmproof.json"):
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict):
+            records.append(data)
+    return records
+
+
+def _write(path: Path, record: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(record, indent=1), encoding="utf-8")
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description="Run llmproof on real repositories' AI-written commits.")
+    sub = parser.add_subparsers(dest="command", required=True)
+    m = sub.add_parser("matrix", help="print one batch as a GitHub Actions matrix")
+    m.add_argument("batch", type=int)
+    s = sub.add_parser("setup", help="clone one repository and install its dependencies (strangers' code)")
+    s.add_argument("id")
+    s.add_argument("--dir", required=True, type=Path)
+    s.add_argument("--venv", required=True, type=Path)
+    s.add_argument("--out", required=True, type=Path)
+    c = sub.add_parser("check", help="run llmproof on one set-up repository (strangers' code)")
+    c.add_argument("id")
+    c.add_argument("--dir", required=True, type=Path)
+    c.add_argument("--python", required=True, type=Path)
+    c.add_argument("--out", required=True, type=Path)
+    c.add_argument("--timeout", type=float, default=900, help="seconds llmproof may take (default: 900)")
+    t = sub.add_parser("summary", help="a Markdown table of every record in a folder")
+    t.add_argument("folder", type=Path)
+    t.add_argument("--json", type=Path, help="also write the rows as JSON")
+    args = parser.parse_args(argv)
+    if args.command == "matrix":
+        print(json.dumps(matrix(args.batch)))
+    elif args.command == "setup":
+        record = setup(entry_for(args.id), args.dir.resolve(), args.venv.resolve())
+        _write(args.out, record)
+        print(f"{record['id']}: " + ", ".join(f"{s['run']} {'ok' if s['ok'] else 'FAILED'}" for s in record["setup"]))
+    elif args.command == "check":
+        try:
+            record = json.loads(args.out.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            entry = entry_for(args.id)
+            record = {key: entry.get(key) for key in ("id", "repo", "commit", "tool", "title", "batch")}
+            record["outcome"] = "setup failed"
+        record = check(record, args.dir.resolve(), args.python, args.timeout)
+        _write(args.out, record)
+        print(f"{record['id']}: {record['outcome']}" + (f" in {record['seconds']}s" if "seconds" in record else ""))
+        if record.get("error"):
+            print(record["error"])
+    else:
+        rows = [row(r) for r in _read_records(args.folder)]
+        sys.stdout.write(summary(rows))
+        if args.json:
+            args.json.write_text(json.dumps(rows, indent=1), encoding="utf-8")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

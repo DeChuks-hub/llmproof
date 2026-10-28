@@ -183,6 +183,68 @@ def test_the_job_that_runs_pull_request_code_has_a_read_only_token():
     assert "persist-credentials: false" in text
 
 
+def _jobs(text: str) -> dict:
+    """A workflow's jobs, by name, as text: enough for rules about what each job may do."""
+    body = text.split("\njobs:\n", 1)[1]
+    parts = re.split(r"^  ([a-z][a-z0-9_-]*):\n", body, flags=re.M)
+    return dict(zip(parts[1::2], parts[2::2]))
+
+
+def _scripts(text: str) -> list:
+    """Every run: script in a workflow or action, one-line or block."""
+    scripts, lines = [], text.splitlines()
+    for i, line in enumerate(lines):
+        match = re.match(r"^(\s*)(?:- )?run: (.*)$", line)
+        if not match:
+            continue
+        if match.group(2).strip() not in ("|", ">"):
+            scripts.append(match.group(2))
+            continue
+        indent, block = len(match.group(1)), []
+        for later in lines[i + 1:]:
+            if later.strip() and len(later) - len(later.lstrip()) <= indent:
+                break
+            block.append(later)
+        scripts.append("\n".join(block))
+    return scripts
+
+
+def test_the_real_repository_runs_give_strangers_code_no_token_and_no_secrets():
+    # real-repos.yml runs other people's setup scripts and tests (benchmarks/realrepos.py).
+    path = ROOT / ".github" / "workflows" / "real-repos.yml"
+    if not path.exists():
+        pytest.skip("the source archive has no workflows")
+    text = path.read_text(encoding="utf-8")
+    assert re.search(r"^on:\n  workflow_dispatch:\n", text, re.M) and "\n  push:" not in text  # started by hand
+    assert re.search(r"^permissions: \{\}$", text, re.M)
+    assert "secrets." not in text and "github.token" not in text and "id-token" not in text
+    jobs = _jobs(text)
+    for name, job in jobs.items():
+        runs_strangers_code = "realrepos.py setup" in job or "realrepos.py check" in job
+        if runs_strangers_code or "realrepos.py summary" in job:
+            assert "    permissions: {}" in job, name
+        if "actions/checkout" in job:
+            assert "persist-credentials: false" in job and not runs_strangers_code, name
+        if "name: bundle" in job and "download-artifact" in job:  # checked before anything from it is used
+            assert job.index("sha256sum --check --strict") < job.index("bundle/"), name
+            used = job[job.index("sha256sum --check --strict"):]
+            assert "if: always()" not in used.split("upload-artifact")[0], name  # nor used when the check failed
+    assert "contents: read" in jobs["package"] and "realrepos.py setup" not in jobs["package"]
+
+
+def test_no_workflow_uses_a_cache():
+    # Strangers' code runs on this repository's machines (real-repos.yml). A cache it wrote could be
+    # restored by a later workflow on the same branch, such as a release, so no workflow keeps one.
+    for path in _workflow_files():
+        text = path.read_text(encoding="utf-8")
+        assert "actions/cache" not in text and not re.search(r"^\s+cache:", text, re.M), path.name
+
+
+def test_workflows_pass_values_through_the_environment_never_into_scripts():
+    for path in _workflow_files():
+        assert all("${{" not in script for script in _scripts(path.read_text(encoding="utf-8"))), path.name
+
+
 def test_actions_pass_inputs_through_the_environment_never_into_scripts():
     # ${{ inputs.x }} written inside run: is pasted into the script before bash reads it: script injection.
     for path in (ROOT / "action.yml", ROOT / "comment" / "action.yml"):
