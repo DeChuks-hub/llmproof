@@ -152,10 +152,42 @@ def test_releases_wait_for_the_security_scan():
     assert re.search(r"publish:\s*\n\s*needs: \[[^\]]*\bsecurity\b", release)
 
 
+def _workflow_files():
+    return sorted((ROOT / ".github" / "workflows").glob("*.yml")) + sorted((ROOT / "examples").rglob("*.yml"))
+
+
 def test_ci_never_runs_untrusted_code_with_secrets():
     # pull_request_target runs a fork's code with the base repository's secrets and a write token.
-    workflows = ROOT / ".github" / "workflows"
-    if not workflows.is_dir():
+    files = _workflow_files()
+    if not files:
         pytest.skip("the source archive has no workflows")
-    for path in workflows.glob("*.yml"):
+    for path in files:
         assert "pull_request_target" not in path.read_text(encoding="utf-8"), path.name
+
+
+def test_the_comment_workflow_never_touches_the_pull_requests_code():
+    # It holds a token that can write comments, so it must not check out or run what the PR brings.
+    path = ROOT / "examples" / "workflows" / "llmproof-comment.yml"
+    if not path.exists():
+        pytest.skip("the source archive has no examples")
+    text = path.read_text(encoding="utf-8")
+    assert "actions/checkout" not in text and "head_sha" not in text and "pip install -e" not in text
+
+
+def test_the_job_that_runs_pull_request_code_has_a_read_only_token():
+    path = ROOT / "examples" / "workflows" / "llmproof.yml"
+    if not path.exists():
+        pytest.skip("the source archive has no examples")
+    text = path.read_text(encoding="utf-8")
+    assert re.search(r"^permissions:\n  contents: read\n", text, re.M) and "write" not in text
+    assert "persist-credentials: false" in text
+
+
+def test_actions_pass_inputs_through_the_environment_never_into_scripts():
+    # ${{ inputs.x }} written inside run: is pasted into the script before bash reads it: script injection.
+    for path in (ROOT / "action.yml", ROOT / "comment" / "action.yml"):
+        if not path.exists():
+            continue
+        blocks = re.findall(r"run: \|\n((?:        .*\n?|\n)+)", path.read_text(encoding="utf-8"))
+        assert blocks, path
+        assert all("${{" not in block for block in blocks), path

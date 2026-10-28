@@ -1,0 +1,84 @@
+name: "llmproof"
+description: "Proof, not opinions, for AI-written code: every finding is a failing test. Comments on a pull request without blocking it."
+author: "Chukwu Nzubechi"
+branding:
+  icon: "check-square"
+  color: "green"
+
+# Run it after setting up Python and installing your project's dependencies: llmproof runs
+# your tests with the job's Python. Check out with fetch-depth: 0 so the base commit exists.
+# This step runs the pull request's code, so give its job a read-only token (see SECURITY.md).
+
+inputs:
+  base:
+    description: "Commit, branch or tag to compare with (default: the pull request's base commit, else HEAD~1)"
+    required: false
+    default: ""
+  args:
+    description: "Extra arguments for llmproof review, split on spaces, e.g. '--tests tests/unit --no-mutants'"
+    required: false
+    default: ""
+  version:
+    description: "llmproof version to install from PyPI (e.g. 0.1.0). Leave empty to install from this action's own source."
+    required: false
+    default: ""
+  fail-on-proof:
+    description: "Fail the step when llmproof has proof. The default, false, comments on the pull request without failing it."
+    required: false
+    default: "false"
+  report-dir:
+    description: "Folder for report.json (for the comment workflow) and report.md"
+    required: false
+    default: "llmproof-report"
+
+outputs:
+  verdict:
+    description: "proven, held or stopped"
+    value: ${{ steps.review.outputs.verdict }}
+  findings:
+    description: "Number of proofs found"
+    value: ${{ steps.review.outputs.findings }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Install llmproof
+      shell: bash
+      env:
+        ACTION_VERSION: ${{ inputs.version }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        if [ -n "$ACTION_VERSION" ]; then
+          python -m pip install --disable-pip-version-check --quiet "llmproof==$ACTION_VERSION"
+        else
+          python -m pip install --disable-pip-version-check --quiet "$ACTION_PATH"
+        fi
+
+    - name: Check the pull request with llmproof
+      id: review
+      shell: bash
+      env:
+        BASE: ${{ inputs.base }}
+        PR_BASE: ${{ github.event.pull_request.base.sha }}
+        ARGS: ${{ inputs.args }}
+        REPORT_DIR: ${{ inputs.report-dir }}
+        FAIL_ON_PROOF: ${{ inputs.fail-on-proof }}
+      run: |
+        base="${BASE:-${PR_BASE:-HEAD~1}}"
+        mkdir -p "$REPORT_DIR"
+        set -f  # the extra arguments are split into words, never expanded
+        read -r -a extra <<< "$ARGS"
+        set +f
+        code=0
+        llmproof review --base "$base" --json-out "$REPORT_DIR/report.json" \
+          --markdown-out "$REPORT_DIR/report.md" --outputs "$GITHUB_OUTPUT" "${extra[@]}" || code=$?
+        if [ -f "$REPORT_DIR/report.md" ]; then
+          cat "$REPORT_DIR/report.md" >> "$GITHUB_STEP_SUMMARY"
+        fi
+        if [ "$code" -ne 0 ]; then
+          exit "$code"
+        fi
+        if [ "$FAIL_ON_PROOF" = "true" ] && grep -q '^verdict=proven$' "$GITHUB_OUTPUT"; then
+          echo "::error title=llmproof::llmproof has proof of a bug in this change (see the job summary)"
+          exit 1
+        fi

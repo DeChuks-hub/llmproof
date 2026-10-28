@@ -18,6 +18,11 @@ First version, for Python projects.
 - `--json` gives a fix packet per finding.
 - `llmproof review` is the same check, advisory, with `--markdown` for pull-request comments.
 - Secret-looking environment variables never reach the code under test.
+- Inputs come from the project's own tests (literal calls to changed functions), as well as typical calls, edge cases and seeded random values.
+- Planted-bug results are cached, and planted bugs run in parallel.
+- `llmproof install claude|cursor|vscode|copilot|gemini|aider|codex` connects an agent in one command. There is also a Claude Code plugin.
+- The GitHub Action (`DeChuks-hub/llmproof@v0`) comments on pull requests. It uses two workflows, so pull-request code never runs next to a token that can write. `llmproof render` turns a saved result into the comment.
+- `benchmarks/` measures catches, false alarms and time on patches whose correctness is known.
 - `llmproof demo` runs the whole loop on a bundled project, with no API key and no network.
 - `llmproof mcp` is a Model Context Protocol server for coding agents.
 - `llmproof hook` is a Claude Code Stop hook: the agent can't finish while llmproof has proof.

@@ -1,0 +1,29 @@
+name: llmproof comment
+# Posts llmproof's findings on the pull request. It runs after the "llmproof" workflow, in your
+# repository with permission to comment, so it never checks out or runs the pull request's code:
+# it downloads the report and lets llmproof render the comment from it.
+on:
+  workflow_run:
+    workflows: [llmproof]
+    types: [completed]
+
+permissions:
+  actions: read
+  contents: read
+  pull-requests: write
+
+jobs:
+  comment:
+    if: github.event.workflow_run.event == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v7
+        with:
+          name: llmproof-report
+          path: llmproof-report
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+      - uses: DeChuks-hub/llmproof/comment@v0

@@ -1,0 +1,60 @@
+name: "llmproof comment"
+description: "Post llmproof's findings on the pull request, from the trusted comment workflow."
+author: "Chukwu Nzubechi"
+branding:
+  icon: "message-square"
+  color: "green"
+
+# Use it in a workflow_run workflow, after downloading the report artifact. It never runs the
+# pull request's code. The report is treated as untrusted: llmproof re-renders the comment from
+# its JSON, so the pull request cannot choose the comment's text. The pull request's number comes
+# from GitHub, never from the artifact.
+
+inputs:
+  report:
+    description: "Path to the report.json the llmproof step wrote"
+    required: false
+    default: "llmproof-report/report.json"
+  version:
+    description: "llmproof version to install from PyPI. Leave empty to install from this action's own source."
+    required: false
+    default: ""
+
+runs:
+  using: "composite"
+  steps:
+    - name: Install llmproof
+      shell: bash
+      env:
+        ACTION_VERSION: ${{ inputs.version }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        if [ -n "$ACTION_VERSION" ]; then
+          python -m pip install --disable-pip-version-check --quiet "llmproof==$ACTION_VERSION"
+        else
+          python -m pip install --disable-pip-version-check --quiet "$ACTION_PATH/.."
+        fi
+
+    - name: Post or update the comment
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        REPO: ${{ github.repository }}
+        HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        REPORT: ${{ inputs.report }}
+      run: |
+        pr=$(gh api "repos/$REPO/commits/$HEAD_SHA/pulls" --jq '.[0].number // empty')
+        if [ -z "$pr" ]; then
+          echo "No pull request has commit $HEAD_SHA; nothing to comment on."
+          exit 0
+        fi
+        llmproof render "$REPORT" > comment.md
+        marker='<!-- llmproof -->'
+        id=$(gh api "repos/$REPO/issues/$pr/comments" --paginate \
+          --jq ".[] | select(.user.type == \"Bot\" and (.body | startswith(\"$marker\"))) | .id" | tail -n 1)
+        if [ -n "$id" ]; then
+          gh api -X PATCH "repos/$REPO/issues/comments/$id" -F body=@comment.md > /dev/null
+        else
+          gh api -X POST "repos/$REPO/issues/$pr/comments" -F body=@comment.md > /dev/null
+        fi
+        echo "llmproof commented on pull request #$pr"

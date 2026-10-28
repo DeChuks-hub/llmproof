@@ -24,6 +24,8 @@ def _check_options(p: argparse.ArgumentParser) -> None:
     out.add_argument("--markdown", action="store_true", help="print the result as Markdown, for a pull request")
     p.add_argument("--json-out", metavar="FILE", help="also write the JSON result to FILE")
     p.add_argument("--markdown-out", metavar="FILE", help="also write the Markdown result to FILE")
+    p.add_argument("--outputs", metavar="FILE", help="append verdict=... and findings=N lines to FILE "
+                                                     "(GitHub Actions: $GITHUB_OUTPUT)")
     p.add_argument("--no-mutants", action="store_true", help="do not plant bugs: faster, but no findings about "
                                                              "how strong your tests are")
     p.add_argument("--tests", nargs="+", default=[], metavar="PATH",
@@ -62,6 +64,13 @@ def _parser() -> argparse.ArgumentParser:
         "review", help="the same check, advisory: for maintainers and CI comments",
         description="The same check as 'llmproof check', for reviewing someone else's change. It exits 0 whatever "
                     "it finds (2 only if it could not run), so a pull request is commented on, not blocked."))
+
+    r = sub.add_parser("render", help="turn a saved JSON result into a pull-request comment",
+                       description="Render a result written by --json-out as the Markdown comment llmproof posts on "
+                                   "pull requests. The file is treated as untrusted: every value is cut to length "
+                                   "and written inside code spans.")
+    r.add_argument("report", help="a JSON file written by --json-out")
+    r.add_argument("--text", action="store_true", help="plain text instead of Markdown")
 
     d = sub.add_parser("demo", help="run llmproof on a small bundled project with AI-style bugs (no API key)")
     d.add_argument("--json", action="store_true", help="print the result as JSON")
@@ -103,6 +112,9 @@ def _emit(result: Result, args) -> None:
         Path(args.json_out).write_text(json.dumps(report.to_json(result), indent=2), encoding="utf-8")
     if getattr(args, "markdown_out", None):
         Path(args.markdown_out).write_text(report.markdown(result), encoding="utf-8")
+    if getattr(args, "outputs", None):
+        with open(args.outputs, "a", encoding="utf-8") as fh:
+            fh.write(f"verdict={result.verdict}\nfindings={len(result.findings)}\n")
     if args.json:
         print(json.dumps(report.to_json(result), indent=2))
     elif getattr(args, "markdown", False):
@@ -135,6 +147,14 @@ def main(argv=None) -> int:
     if args.command == "mcp":
         from . import mcp
         return mcp.run_stdio(args.root)
+    if args.command == "render":
+        try:
+            result = report.from_json(json.loads(Path(args.report).read_text(encoding="utf-8")))
+        except (OSError, ValueError, TypeError, AttributeError, KeyError) as exc:
+            sys.stderr.write(f"llmproof: cannot read {args.report} as an llmproof result: {exc}\n")
+            return EXIT_STOPPED
+        sys.stdout.write(report.text(result) if args.text else report.comment(result))
+        return EXIT_OK
     if args.command == "install":
         from . import install
         try:

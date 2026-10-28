@@ -6,7 +6,7 @@ import re
 from dataclasses import asdict
 
 from . import __version__
-from .engine import Result, plural
+from .engine import Finding, Result, plural
 from .outcomes import present
 
 
@@ -79,7 +79,21 @@ def _fence(text: str, language: str = "") -> str:
     return f"{ticks}{language}\n{text.rstrip()}\n{ticks}"
 
 
-def markdown(result: Result) -> str:
+COMMENT_MARKER = "<!-- llmproof -->"
+COMMENT_LIMIT = 60000  # GitHub refuses comments over 65536 characters
+
+
+def comment(result: Result) -> str:
+    """The Markdown for a pull-request comment, marked so a later run updates it, and short enough to post."""
+    text = markdown(result)
+    if len(text) > COMMENT_LIMIT:
+        text = markdown(result, with_tests=False)
+    if len(text) > COMMENT_LIMIT:
+        text = text[:COMMENT_LIMIT] + "\n\n(The rest is in the job's report.json.)\n"
+    return f"{COMMENT_MARKER}\n{text}"
+
+
+def markdown(result: Result, with_tests: bool = True) -> str:
     """A pull-request comment: the verdict first, then each finding with its test folded underneath."""
     verdict, _, rest = summary(result).partition(": ")
     out = [f"### llmproof: {verdict}", "", rest.replace("@", "&#64;")]
@@ -92,9 +106,11 @@ def markdown(result: Result) -> str:
         out += [f"| {label} | {_code(value)} |" for label, value in f.facts]
         if f.suspect:
             out.append(f"| suspect | {_code(_suspect(f))} |")
-        out += [f"| checked | {_code(f.checked)} |", "",
-                f"<details><summary>The test, {_code(f.test_file)}</summary>", "", _fence(f.test_source, "python"),
-                "", "</details>", "", f"Run it: {_code(f.command)}"]
+        out += [f"| checked | {_code(f.checked)} |", ""]
+        if with_tests:
+            out += [f"<details><summary>The test, {_code(f.test_file)}</summary>", "",
+                    _fence(f.test_source, "python"), "", "</details>", ""]
+        out.append(f"Run it: {_code(f.command)}")
     if result.intended:
         out += ["", "Asked for, so not counted: the intent names these functions.", ""]
         out += [f"- {_code(i['function'])}: {_code(i['call'])} {_code(i['before'])} before, now "
@@ -103,6 +119,51 @@ def markdown(result: Result) -> str:
         out += ["", "<details><summary>Notes</summary>", ""] + [f"- {_code(note)}" for note in result.notes]
         out += ["", "</details>"]
     return "\n".join(out) + "\n"
+
+
+def _text(value, limit: int) -> str:
+    return "" if value is None else str(value)[:limit]
+
+
+def _number(value) -> float:
+    return value if isinstance(value, (int, float)) and not isinstance(value, bool) else 0
+
+
+def from_json(data) -> Result:
+    """A result read back from llmproof's JSON, for rendering a comment in a separate, trusted job.
+
+    The JSON may come from a job that ran a stranger's pull request, so nothing in it is trusted:
+    every field is type-checked and cut to length, and the renderer puts it all in code spans.
+    """
+    if not isinstance(data, dict) or data.get("tool") != "llmproof":
+        raise ValueError("not an llmproof report")
+    result = Result(base=_text(data.get("base"), 200), stopped=_text(data.get("stopped"), 500) or None,
+                    changed=[_text(c, 300) for c in list(data.get("changed") or [])[:200]],
+                    notes=[_text(n, 500) for n in list(data.get("notes") or [])[:20]],
+                    intent_sources=[_text(s, 40) for s in list(data.get("intent_sources") or [])[:5]])
+    for item in list(data.get("intended") or [])[:20]:
+        if isinstance(item, dict):
+            result.intended.append({k: _text(item.get(k), 500) for k in ("function", "call", "before", "now", "matched")})
+    stats = data.get("stats") if isinstance(data.get("stats"), dict) else {}
+    for name in asdict(result.stats):
+        setattr(result.stats, name, _number(stats.get(name)))
+    for f in list(data.get("findings") or [])[:20]:
+        if not isinstance(f, dict):
+            continue
+        test = f.get("test") if isinstance(f.get("test"), dict) else {}
+        suspect = f.get("suspect") if isinstance(f.get("suspect"), dict) else None
+        facts = [(_text(x.get("label"), 40), _text(x.get("text"), 2000))
+                 for x in list(f.get("facts") or [])[:12] if isinstance(x, dict)]
+        result.findings.append(Finding(
+            _text(f.get("kind"), 40), _text(f.get("function"), 300), _text(f.get("file"), 300),
+            int(_number(f.get("line"))), _text(f.get("title"), 100), _text(f.get("input"), 2000), facts,
+            _text(f.get("expected"), 2000), _text(f.get("actual"), 2000),
+            None if suspect is None else {"file": _text(suspect.get("file"), 300),
+                                          "line": int(_number(suspect.get("line"))),
+                                          "code": _text(suspect.get("code"), 500)},
+            _text(test.get("file"), 300), _text(test.get("name"), 200), _text(test.get("source"), 20000),
+            _text(test.get("command"), 400), _text(f.get("checked"), 300)))
+    return result
 
 
 def to_json(result: Result) -> dict:

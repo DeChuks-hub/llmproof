@@ -43,6 +43,19 @@ llmproof never hands a string of code to the interpreter and never starts a proc
 
 - For code you don't trust (a pull request from a stranger), run llmproof in a container, or in a CI job that has no secrets.
 - In GitHub Actions, run it on `pull_request`, not `pull_request_target`. On `pull_request`, a pull request from a fork gets no secrets and only a read-only token.
+
+## The GitHub Action
+
+The Action splits the work in two, so a pull request's code never runs next to a token that can write.
+
+- **The check** (`examples/workflows/llmproof.yml`) runs the pull request's code.
+  - Its token has `contents: read`, and checkout doesn't leave the token in `.git/config`.
+  - It writes nothing to GitHub but an artifact holding `report.json`.
+- **The comment** (`examples/workflows/llmproof-comment.yml`) runs on `workflow_run`, with permission to comment, and treats the artifact as untrusted.
+  - It never checks out or runs the pull request.
+  - It asks GitHub which pull request the commit belongs to; the artifact is never asked.
+  - llmproof re-renders the comment from the JSON. Every field is type-checked and cut to length, and every value goes inside a code span. So a malicious report can't mention people, inject HTML, or post text of its choosing.
+- **Inputs** reach the Action's scripts through environment variables, never by being pasted into the script. A test enforces it.
 - `llmproof mcp` only checks folders inside the project it was started in. It refuses test arguments that look like command-line options.
 
 llmproof makes no network calls of its own, and it stores no secrets.

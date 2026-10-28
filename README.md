@@ -159,12 +159,24 @@ llmproof install cursor     # or: vscode, copilot, gemini, aider, codex
 
 ### In CI
 
+The GitHub Action comments on each pull request with llmproof's findings. Each finding comes with its test, folded underneath. It uses two workflows, so the code from a pull request never runs next to a token that can write:
+
+- [`examples/workflows/llmproof.yml`](examples/workflows/llmproof.yml) **checks the pull request.**
+  - It runs the pull request's code, so its token is read-only and isn't left in `.git/config`.
+  - llmproof also hides `GITHUB_*` variables from that code.
+  - It uploads `report.json` as an artifact.
+- [`examples/workflows/llmproof-comment.yml`](examples/workflows/llmproof-comment.yml) **posts the comment.**
+  - It can write comments, so it never checks out or runs the pull request.
+  - It asks GitHub for the pull request's number, never the artifact.
+  - It renders the comment from the JSON with llmproof itself, so the pull request can't choose the comment's text.
+
 ```yaml
-- run: pip install "git+https://github.com/DeChuks-hub/llmproof" pytest
-- run: llmproof check --base origin/main
+- uses: DeChuks-hub/llmproof@v0          # after setting up Python and your dependencies
+  with:
+    fail-on-proof: "false"               # "true" blocks the merge instead of commenting
 ```
 
-The job fails when llmproof has proof. The commit messages and the pull-request text are read as the intent. A GitHub Action that posts the findings as a pull-request comment is next.
+The commit messages and the pull-request text are read as the intent. Without the Action, `llmproof check --base origin/main` fails the job when it has proof.
 
 ## Benchmarks
 
