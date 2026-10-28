@@ -118,6 +118,52 @@ def test_a_finding_that_depends_on_the_machine_says_so(make_repo):
         assert "pins what it does on the machine" in result.findings[0].test_source
 
 
+def test_a_change_that_breaks_an_import_is_proven_with_a_test_that_imports_it(make_repo):
+    # Found on a real repository: an agent deleted a helper that the package's __init__ still imported.
+    util = "def helper() -> int:\n    return 1\n\n\ndef scale(x: int) -> int:\n    return x * 2\n"
+    repo = make_repo({"pkg/__init__.py": "from .util import helper, scale\n", "pkg/util.py": util},
+                     {"pkg/util.py": "def scale(x: int) -> int:\n    return x * 3\n"})
+    result = check(Options(path=str(repo), python=sys.executable, examples=20, mutants=False))
+    assert result.verdict == "proven", result.notes
+    finding, = result.findings
+    assert (finding.kind, finding.function, finding.call) == ("changed", "pkg.util", "import pkg.util")
+    assert finding.suspect == {"file": "pkg/__init__.py", "line": 1, "code": "from .util import helper, scale"}
+    assert finding.actual.startswith("raised ImportError: cannot import name 'helper'")
+    assert "fails on your code" in finding.checked and "passes on" in finding.checked
+
+
+def test_when_the_changed_code_cannot_be_imported_at_all_the_check_stops_and_says_why(make_repo):
+    # Found on a real repository: llmproof said HELD after checking nothing, because a dependency was missing.
+    old = "import not_installed_anywhere\n\n\ndef f(x: int) -> int:\n    return x\n"
+    repo = make_repo({"m.py": old}, {"m.py": old.replace("return x", "return x + 1")})
+    result = check(Options(path=str(repo), python=sys.executable, examples=10, mutants=False))
+    assert result.verdict == "stopped"
+    assert "No module named 'not_installed_anywhere' (raised at m.py:1)" in result.stopped
+    assert "--python" in result.stopped
+
+
+def test_a_function_that_passes_on_kwargs_is_not_blamed_for_arguments_it_was_not_given(make_repo):
+    # Found on a real repository: def _create_deviation(self, **kwargs): return Deviation(id=..., **kwargs).
+    new = ("VERSION = 1\n\n\nclass Point:\n    def __init__(self, x: int, y: int) -> None:\n"
+           "        self.x, self.y = x, y\n\n\ndef make_point(**fields) -> Point:\n    return Point(**fields)\n\n\n"
+           "def per_item(total: int, items: int) -> int:\n    return total // items\n")
+    repo = make_repo({"geo.py": "VERSION = 1\n"}, {"geo.py": new})
+    result = check(Options(path=str(repo), python=sys.executable, examples=40, mutants=False))
+    assert [(f.kind, f.function.rsplit(".", 1)[1]) for f in result.findings] == [("crash", "per_item")]
+
+
+def test_a_change_only_on_a_value_the_intent_names_is_listed_not_counted(make_repo):
+    # Found on a real repository: "Add IMX500 Converter 3.19 ..." made get_tpc('3.19') return instead of raise.
+    old = "def tpc(version: str) -> int:\n    table = {\n        '3.18': 5,\n    }\n    return table[version]\n"
+    new = old.replace("        '3.18': 5,\n", "        '3.18': 5,\n        '3.19': 6,\n")
+    test = "from tpcs import tpc\n\n\ndef test_the_new_converter():\n    assert tpc('3.19') == 6\n"
+    repo = make_repo({"tpcs.py": old}, {"tpcs.py": new, "test_tpcs.py": test})
+    result = check(Options(path=str(repo), python=sys.executable, examples=40, mutants=False,
+                           intent="Add IMX500 Converter 3.19 test badges"))
+    assert [(i["call"], i["matched"]) for i in result.intended] == [("tpc('3.19')", "3.19")]
+    assert result.verdict == "held" and not result.findings
+
+
 def test_the_cli_prints_a_fix_packet_and_exits_1_when_it_has_proof(make_repo, capsys):
     repo = make_repo({"fees.py": FEE}, {"fees.py": FEE_CHANGED})
     code = cli.main(["check", str(repo), "--json", "--no-mutants", "--examples", "40", "--python", sys.executable])

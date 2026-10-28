@@ -96,6 +96,21 @@ def text(recipe: dict, limit: int = 80) -> str:
     return out if len(out) <= limit else out[: limit - 3] + "..."
 
 
+def contrast(a: dict, b: dict, limit: int = 80) -> tuple[str, str]:
+    """Two values as short text. If they start alike for longer than ``limit`` allows, each is shown
+    from near the first place they differ, so the reader sees the difference instead of a shared start."""
+    full_a, full_b = text(a, 10**9), text(b, 10**9)
+    same = next((i for i, (x, y) in enumerate(zip(full_a, full_b)) if x != y), min(len(full_a), len(full_b)))
+    if (len(full_a) <= limit and len(full_b) <= limit) or same < limit - 20:
+        return text(a, limit), text(b, limit)
+    start, width = same - limit // 3, limit - 6
+
+    def cut(full: str) -> str:
+        return "..." + full[start:start + width] + ("..." if start + width < len(full) else "")
+
+    return cut(full_a), cut(full_b)
+
+
 def _same(a, b) -> bool:
     return json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
 

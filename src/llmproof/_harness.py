@@ -959,6 +959,20 @@ def _params_of(func, skip_first: bool):
     return params, hints.get("return", inspect.Parameter.empty)
 
 
+def forwards_arguments(module, qualname: str) -> bool:
+    """Whether the function takes *args or **kwargs. llmproof leaves those empty, so it can't know
+    what the function passes on through them, or what the callee needs."""
+    obj = module
+    try:
+        for part in qualname.split("."):
+            obj = inspect.getattr_static(obj, part) if inspect.isclass(obj) else getattr(obj, part)
+        func = obj.__func__ if isinstance(obj, (staticmethod, classmethod)) else obj
+        sig = inspect.signature(inspect.unwrap(func))
+    except (AttributeError, TypeError, ValueError):
+        return False
+    return any(p.kind in (p.VAR_POSITIONAL, p.VAR_KEYWORD) for p in sig.parameters.values())
+
+
 def resolve_target(module, qualname: str) -> Target:
     parts = qualname.split(".")
     if len(parts) == 1:
@@ -1233,6 +1247,7 @@ def main(job_path: str) -> None:
             entry.update(status="skipped", reason=f"{type(exc).__name__}: {_safe_str(exc)}")
             continue
         entry["kind"] = target.kind
+        entry["forwards"] = forwards_arguments(module, spec["qualname"])
         entry["params"] = [p.meta() for p in target.params]
         entry["declared"] = all(p.declared for p in target.params)
         entry["returns"] = _annotation_text(target.returns)

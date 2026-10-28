@@ -61,3 +61,15 @@ def test_a_proposed_bug_is_applied_to_exactly_one_place(tmp_path):
     assert m is not None and m.after == "return int(total)" and m.origin == "llm"
     assert mutate.from_line_edit(tmp_path, target, 3, "0.9", "0.8", "unchanged line") is None
     assert mutate.from_line_edit(tmp_path, target, 2, "nothing like this", "x", "no match") is None
+
+
+def test_an_entry_added_to_a_table_can_be_deleted(tmp_path):
+    # Found on a real repository: the only changed line in the function was a new entry in a lookup table.
+    source = "def price(code):\n    table = {\n        'a': 1,\n        'b': 2,  # new\n    }\n    return table[code]\n"
+    mutants = _mutants(tmp_path, source, {4}, per_function=30, total=30)
+    assert [(m.op, m.line, m.after) for m in mutants] == [("entry", 4, "# new")]
+    assert "'b'" not in mutants[0].source and mutants[0].description == "line 4: `'b': 2,  # new` -> `# new`"
+    ast.parse(mutants[0].source)
+    same_line = _mutants(tmp_path, "def price(code):\n    return {'a': 1, 'b': 2}[code]\n", {2}, per_function=30,
+                         total=30)
+    assert same_line and "entry" not in {m.op for m in same_line}  # entries that share a line are left alone

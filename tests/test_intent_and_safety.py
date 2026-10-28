@@ -29,6 +29,15 @@ def test_a_task_that_keeps_behaviour_never_hides_a_change():
     assert Intent("Speed up bulk_price.\nbulk_price: accept a currency").mentions("bulk_price") == "bulk_price"
 
 
+def test_the_intent_names_a_value_only_as_a_whole_word():
+    # Found on a real repository: "Add IMX500 Converter 3.19 test badges" was the change on input '3.19'.
+    intent = Intent("Add IMX500 Converter 3.19 test badges.\nRefactor the 3.20 loader.")
+    assert intent.names_value("3.19") == intent.names_value(3.19) == "3.19"
+    assert intent.names_value("3.1") is None  # not a value inside 3.19
+    assert intent.names_value("3.20") is None  # that sentence says the behaviour stays the same
+    assert intent.names_value("a") is None and intent.names_value(True) is None
+
+
 def test_numbers_and_quoted_values_in_the_intent_become_inputs():
     consts = Intent('Accept "EUR" too, and round to 2 places; 0.5 means half').constants()
     assert consts == {"int": [2], "float": [0.5], "str": ["EUR"]}

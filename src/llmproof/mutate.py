@@ -35,6 +35,8 @@ class Mutant:
 
     @property
     def description(self) -> str:
+        if not self.after:
+            return f"line {self.line}: `{self.before}` deleted"
         return f"line {self.line}: `{self.before}` -> `{self.after}`"
 
 
@@ -90,7 +92,7 @@ _SWAP_ATTRS = {"startswith": "endswith", "endswith": "startswith", "lstrip": "rs
                "lower": "upper", "upper": "lower", "floor": "ceil", "ceil": "floor"}
 _QUIET_CALL = re.compile(r"^(print|log|logger|logging|warnings|_log|LOG|LOGGER)\b")
 _PRIORITY = {"boundary": 0, "negate": 1, "logic": 1, "constant": 1, "arithmetic": 2, "swap": 2, "bool": 2,
-             "return": 3, "delete": 3, "flow": 3, "llm": 0}
+             "entry": 2, "return": 3, "delete": 3, "flow": 3, "llm": 0}
 
 
 def _gap_token(src: Source, a: int, b: int, token: str):
@@ -111,6 +113,23 @@ def _int_constant(node, src: Source):
         a, b = src.start(node), src.end(node)
         for delta in (1, -1):
             yield _Edit(a, b, str(node.value + delta), "constant")
+
+
+def _entries(node, src: Source):
+    """Delete one entry of a list, set or dict written one entry per line: the registration a change forgets."""
+    if isinstance(node, ast.Dict):
+        spans = [(src.start(k), src.end(v)) for k, v in zip(node.keys, node.values) if k is not None]
+    else:
+        spans = [(src.start(e), src.end(e)) for e in node.elts if not isinstance(e, ast.Starred)]
+    if len(spans) < 2:
+        return
+    for a, b in spans:
+        start, end = src._line_span(src.line_of(a))
+        if src.text[start:a].strip() or b > end:
+            continue  # it shares its line with code before it, or spans lines
+        comma = re.match(r"[ \t]*,?", src.text[b:end])
+        if re.fullmatch(r"[ \t]*(#.*)?\s*", src.text[b + comma.end():end]):
+            yield _Edit(a, b + comma.end(), "", "entry")
 
 
 def _annotation_ids(fn) -> set[int]:
@@ -212,6 +231,8 @@ def _edits(fn, src: Source):
             a, b = src.start(node), src.end(node)
             if not _QUIET_CALL.match(src.text[a:b]):
                 yield _Edit(a, b, "pass", "delete")
+        elif isinstance(node, (ast.Dict, ast.List, ast.Set)):
+            yield from _entries(node, src)
         elif isinstance(node, ast.Break):
             yield _Edit(src.start(node), src.end(node), "continue", "flow")
         elif isinstance(node, ast.Continue):

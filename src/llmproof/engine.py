@@ -387,6 +387,55 @@ def _last_line(text: str) -> str:
     return lines[-1][:200] if lines else "no details"
 
 
+_FRAME = re.compile(r'File "(?P<file>[^"]+)", line (?P<line>\d+)|^(?P<file2>[^\s:"]+\.py):(?P<line2>\d+): in ', re.M)
+
+
+def _frame(text: str, root: Path) -> tuple[str, int] | None:
+    """Where a traceback (Python's or pytest's) was raised: its innermost frame in the project, if any."""
+    frames = []
+    for match in _FRAME.finditer(text or ""):
+        name = match.group("file") or match.group("file2")
+        path = Path(name) if Path(name).is_absolute() else root / name
+        frames.append((path, int(match.group("line") or match.group("line2"))))
+    ours = [(path, line) for path, line in frames if oc.in_project(str(path), root)]
+    if not ours:
+        return None
+    path, line = ours[-1]
+    return path.resolve().relative_to(root.resolve()).as_posix(), line
+
+
+def _raised_at(text: str, root: Path) -> str:
+    where = _frame(text, root)
+    return f" (raised at {where[0]}:{where[1]})" if where else ""
+
+
+# TypeError messages about the arguments a call was given, rather than about what the code did with them.
+_ARGUMENT_ERROR = re.compile(r"missing \d+ required (?:positional|keyword-only) argument|unexpected keyword argument|"
+                             r"takes \d+ positional arguments? but|got multiple values for argument|"
+                             r"takes no (?:keyword )?arguments")
+
+
+def _describe_pair(a: dict | None, b: dict | None) -> tuple[str, str]:
+    """Two outcomes as text. Long values that start alike are shown from near where they differ."""
+    if a and b and a.get("k") == b.get("k") == "ok":
+        text_a, text_b = render.contrast(a["r"], b["r"])
+        return oc.describe(a, lambda _r: text_a), oc.describe(b, lambda _r: text_b)
+    return (oc.describe(a, render.text) if a else "", oc.describe(b, render.text) if b else "")
+
+
+def _scalars(recipe):
+    """The plain values (text and numbers) an input is made of."""
+    if isinstance(recipe, list):
+        for item in recipe:
+            yield from _scalars(item)
+    elif isinstance(recipe, dict) and len(recipe) == 1:
+        (key, val), = recipe.items()
+        if key == "v" and isinstance(val, (str, int, float)) and not isinstance(val, bool):
+            yield val
+        elif isinstance(val, (list, dict)):
+            yield from _scalars(val if isinstance(val, list) else list(val.values()))
+
+
 # ------------------------------------------------------------------ the run
 
 class _Run:
@@ -403,6 +452,8 @@ class _Run:
         self.candidates: list[_Candidate] = []
         self.intended: list[tuple] = []  # (candidate, the words in the intent that name it)
         self.base_dir: Path | None = None
+        self.base_failed = False
+        self.import_errors: list[tuple] = []  # (module, import root, its targets, traceback) for modules that did not import
         self.findings_dir = root / options.out / "findings"
         self.intent_consts = intent.constants()
         for t in targets:
@@ -415,6 +466,13 @@ class _Run:
     def go(self) -> None:
         self.say(f"Checking {plural(len(self.targets), 'changed function')} against {self.base.label}")
         self._run_current()
+        self._import_regressions()
+        if not self.current and not self.candidates and self.import_errors:
+            module, _, _, detail = self.import_errors[0]
+            self.result.stopped = (f"could not import the changed code: {module}: {_last_line(detail)}"
+                                   f"{_raised_at(detail, self.root)}. Install your project's dependencies in the "
+                                   f"Python llmproof runs it with ({self.python}), or choose one with --python.")
+            return
         self._run_base()
         self._compare()
         self._apply_intent()
@@ -497,7 +555,9 @@ class _Run:
             out = self._harness(self._job(module, self._paths(self.root, import_root),
                                           [self._spec(t, repeat=25, seeds=self.seeds.get(t.key, [])) for t in group]))
             if out.get("error"):
-                self.note(f"could not import {module}: {_last_line(out['error']['detail'])}")
+                detail = out["error"]["detail"]
+                self.import_errors.append((module, import_root, group, detail))
+                self.note(f"could not import {module}: {_last_line(detail)}{_raised_at(detail, self.root)}")
                 continue
             for t in group:
                 entry = out["targets"].get(t.qualname)
@@ -513,16 +573,49 @@ class _Run:
                     self.result.stats.inputs += sum(1 for o in entry["outcomes"] if o and o["k"] != "skip")
         self.result.stats.functions = len(self.current)
 
+    def _export_base(self) -> bool:
+        """The base version of the project, exported once into the workspace."""
+        if self.base_dir is None and not self.base_failed:
+            try:
+                gitdiff.export_tree(self.root, self.base.sha, self.ws.base)
+            except (gitdiff.GitError, OSError, tarfile.TarError) as exc:
+                self.note(f"could not read the base version, so behaviour was not compared: {exc}")
+                self.base_failed = True
+                return False
+            self.base_dir = self.ws.base
+        return self.base_dir is not None
+
+    def _project_module(self, name: str, import_root: str) -> bool:
+        top = name.split(".")[0]
+        folder = self.root / import_root
+        return (folder / top).is_dir() or (folder / f"{top}.py").is_file()
+
+    def _import_regressions(self) -> None:
+        """A changed module that no longer imports, where the old version did, is a behaviour change."""
+        for module, import_root, group, detail in self.import_errors:
+            olds = [t for t in group if t.in_base]
+            error = _last_line(detail)
+            missing = re.match(r"(?:ModuleNotFoundError: )?No module named '([\w.]+)'", error)
+            if not olds or (missing and not self._project_module(missing.group(1), import_root)):
+                continue  # new code, or a package that isn't installed here: not something the change broke
+            where = _frame(detail, self.root)
+            if where is None or not self._export_base():
+                continue  # raised outside your project: more likely this machine than the change
+            base_module, base_root = self._base_module(olds[0])
+            if self._harness(self._job(base_module, self._paths(self.ws.base, base_root), [])).get("error"):
+                continue  # the old version doesn't import here either
+            name, _, message = error.partition(": ")
+            exc_module, _, exc_name = name.rpartition(".")
+            self.candidates.append(_Candidate(
+                "changed", olds[0], {"module": module, "qualname": "", "kind": "import", "params": []}, [],
+                {"k": "ok", "r": {"v": None}}, {"k": "raise", "x": [exc_module or "builtins", exc_name], "msg": message},
+                line=where[1], suspect=self._line(where[0], where[1]),
+                extra={"import": module, "error": error, "differs": 1, "compared": 1}))
+
     def _run_base(self) -> None:
         olds = [t for t in self.targets if t.in_base and t.key in self.current]
-        if not olds:
+        if not olds or not self._export_base():
             return
-        try:
-            gitdiff.export_tree(self.root, self.base.sha, self.ws.base)
-        except (gitdiff.GitError, OSError, tarfile.TarError) as exc:
-            self.note(f"could not read the base version, so behaviour was not compared: {exc}")
-            return
-        self.base_dir = self.ws.base
         groups: dict[tuple, list[Target]] = {}
         for t in olds:
             groups.setdefault(self._base_module(t), []).append(t)
@@ -530,7 +623,9 @@ class _Run:
             specs = [self._spec(t, inputs=self.current[t.key]["inputs"], repeat=10) for t in group]
             out = self._harness(self._job(module, self._paths(self.ws.base, import_root), specs))
             if out.get("error"):
-                self.note(f"could not import the base version of {module}: {_last_line(out['error']['detail'])}")
+                detail = out["error"]["detail"]
+                self.note(f"could not import the base version of {module}: {_last_line(detail)}"
+                          f"{_raised_at(detail, self.ws.base)}")
                 continue
             for t in group:
                 entry = out["targets"].get(t.qualname)
@@ -624,7 +719,11 @@ class _Run:
 
     def _check_new_function(self, t: Target, cur: dict) -> None:
         meta, rows, outcomes = self._meta(t, cur), cur["inputs"], cur["outcomes"]
-        crashes = [i for i, o in enumerate(outcomes) if oc.is_crash(o, self.root)]
+        # A function that passes on *args or **kwargs needs callers to supply them: llmproof leaves them
+        # empty, so the callee complaining about its arguments proves nothing.
+        forwards = cur.get("forwards", False)
+        crashes = [i for i, o in enumerate(outcomes) if oc.is_crash(o, self.root)
+                   and not (forwards and o["x"][1] == "TypeError" and _ARGUMENT_ERROR.search(o.get("msg") or ""))]
         pick = self._pick(rows, crashes, lambda i, imp: render.crash_lines(meta, rows[i], outcomes[i], imp))
         if pick is not None:
             line = (outcomes[pick].get("at") or [None, t.lineno])[1]
@@ -639,17 +738,31 @@ class _Run:
                                               extra={"declared": declared}))
 
     def _apply_intent(self) -> None:
-        """Set aside the behaviour changes in functions the intent names: the task asked for those."""
+        """Set aside the behaviour changes the task asked for: in a function the intent names, or only
+        on inputs that use values it names (a commit that adds support for version '3.19')."""
         if self.o.strict or not self.intent:
             return
         kept = []
         for c in self.candidates:
-            phrase = self.intent.mentions(c.target.qualname) if c.kind == "changed" else None
+            phrase = None
+            if c.kind == "changed" and not c.extra.get("import"):
+                phrase = self.intent.mentions(c.target.qualname) or self._names_every_changed_input(c)
             if phrase:
                 self.intended.append((c, phrase))
             else:
                 kept.append(c)
         self.candidates = kept
+
+    def _names_every_changed_input(self, c: _Candidate) -> str | None:
+        """The intent's words for a value in each input whose behaviour changed, if it names one in each."""
+        rows = self.current[c.target.key]["inputs"]
+        phrase = None
+        for i in c.extra.get("diffs", []):
+            found = next(filter(None, (self.intent.names_value(v) for v in _scalars(rows[i]))), None)
+            if found is None:
+                return None
+            phrase = phrase or found
+        return phrase
 
     # ---------------------------------------------------------------- your tests
 
@@ -668,6 +781,8 @@ class _Run:
 
     def _tests_phase(self) -> None:
         mutants = self._mutants() if self.o.mutants else []
+        if self.o.mutants and not mutants:
+            self.note("no bugs were planted: llmproof knows no small edit to make in the changed lines")
         if not mutants and not self.new_tests:
             return
         if mutants:
@@ -703,7 +818,8 @@ class _Run:
                           "catch some")
             return {"passed": set(), "hits": {}, "seconds": {}, "by_test": {}}
         if run.code not in (0, 1) or not traced.exists():
-            self.note(f"could not run your tests (pytest exit code {run.code}): {_last_line(run.output)}")
+            self.note(f"could not run your tests (pytest exit code {run.code}): {_last_line(run.output)}"
+                      f"{_raised_at(run.output, self.root)}")
             return None
         data = json.loads(traced.read_text(encoding="utf-8"))
         passed = {nodeid for nodeid, t in data["tests"].items() if t["outcome"] == "passed"}
@@ -1055,7 +1171,7 @@ class _Run:
         def typical(c):
             return self.current[c.target.key]["inputs"][0]
 
-        todo = [c for c in self.candidates if not c.also and
+        todo = [c for c in self.candidates if not c.also and not c.extra.get("import") and
                 (_simplicity(c.row, typical(c))[0] > 1 or len(json.dumps(c.row)) > 60)]
         for _ in range(rounds):
             if not todo:
@@ -1099,6 +1215,8 @@ class _Run:
         """The suspect line of each finding: the changed line its breaking input runs."""
         traced: dict = {}
         for n, c in enumerate(self.candidates):
+            if c.extra.get("import"):
+                continue  # its suspect is the line the import failed on
             if c.kind in ("weak-tests", "untested"):
                 c.suspect = self._line(c.mutant.rel, c.mutant.line)
             elif c.kind == "crash" and c.expect.get("at") and oc.in_project(c.expect["at"][0], self.root):
@@ -1137,14 +1255,23 @@ class _Run:
             facts.append(("depends on", f"{reads}: the test pins what the code does on this machine"))
         return facts
 
+    def _call_text(self, c: _Candidate) -> str:
+        return f"import {c.extra['import']}" if c.extra.get("import") else render.call(c.meta, c.row, render.Imports())[1]
+
     def _kind_facts(self, c: _Candidate) -> list:
-        call = render.call(c.meta, c.row, render.Imports())[1]
+        if c.extra.get("import"):
+            where = c.suspect or {}
+            return [("input", f"import {c.extra['import']}"), ("before", "imported"),
+                    ("now", f"raises {c.extra['error']}"),
+                    ("where", f"{where.get('file', c.target.rel)}, line {where.get('line', c.line)}")]
+        call = self._call_text(c)
 
         def say(outcome):
             return oc.describe(outcome, render.text)
 
         if c.kind == "changed":
-            facts = [("input", call), ("before", say(c.expect)), ("now", say(c.other)),
+            before, now = _describe_pair(c.expect, c.other)
+            facts = [("input", call), ("before", before), ("now", now),
                      ("differs on", f"{c.extra['differs']} of {c.extra['compared']} inputs tried")]
             if c.check_args:
                 facts.insert(3, ("arguments", "it now leaves its arguments in a different state"))
@@ -1157,8 +1284,9 @@ class _Run:
         if c.kind == "cant-fail":
             tests = c.extra["tests"]
             more = f" (and {plural(len(tests) - 1, 'more')})" if len(tests) > 1 else ""
+            now, before = _describe_pair(c.expect, c.other)
             return [("your test", tests[0] + more), ("old code", "it passes there too, so it cannot catch this change"),
-                    ("input", call), ("before", say(c.other)), ("now", say(c.expect)),
+                    ("input", call), ("before", before), ("now", now),
                     ("asked for", f"the intent names {c.extra['phrase']!r}")]
         if c.kind == "crash":
             where = c.suspect or {}
@@ -1178,40 +1306,50 @@ class _Run:
         else:
             tests = (f"{plural(covering, 'test')} {'runs' if covering == 1 else 'run'} this line and "
                      f"{'passes' if covering == 1 else 'pass'} with the bug")
+        caught, with_bug = _describe_pair(c.expect, c.other)
         facts = [("bug", m.description + (f" ({m.why})" if m.why else "")), ("your tests", tests),
-                 ("catch", f"{call} {say(c.expect)}"), ("with the bug", say(c.other))]
+                 ("catch", f"{call} {caught}"), ("with the bug", with_bug)]
         if c.also:
-            more = "; ".join(f"line {x.line}: `{x.after}`" for x in c.also[:3])
+            more = "; ".join(f"line {x.line}: `{x.after}`" if x.after else f"line {x.line} deleted" for x in c.also[:3])
             facts.insert(1, ("also catches", f"{plural(len(c.also), 'more planted bug')} ({more})"))
         return facts
 
     def _expected_actual(self, c: _Candidate) -> tuple[str, str]:
-        def say(outcome):
-            return oc.describe(outcome, render.text) if outcome else ""
-
+        if c.extra.get("import"):
+            return "imports without an error", f"raised {c.extra['error']}"
         if c.kind == "crash":
-            return "no accidental error", say(c.expect)
+            return "no accidental error", oc.describe(c.expect, render.text)
         if c.kind == "contract":
             return f"a value of type {c.extra.get('declared', '')}", f"returned {render.text(c.expect['r'])}"
-        return say(c.expect), say(c.other)
+        return _describe_pair(c.expect, c.other)
 
     def _source(self, c: _Candidate, name: str, command: str) -> str:
         imp = render.Imports()
         t, short = c.target, self.base.sha[:7]
-        if c.kind == "changed":
+        if c.extra.get("import"):
+            module, where = c.extra["import"], c.suspect or {}
+            lines = [f"import {module}  # on your code this raises {c.extra['error'][:90]}"]
+            doc = [f"llmproof: {module} no longer imports", "",
+                   f"Before this change ({short}), `import {module}` worked. Now it raises",
+                   f"{c.extra['error']}",
+                   f"at {where.get('file', t.rel)}, line {where.get('line', c.line)}.", "",
+                   f"This test imports it, so it fails on your code and passes on {short}."]
+        elif c.kind == "changed":
             lines, call_text = render.body(c.meta, c.row, c.expect, imp, c.check_args)
+            before, now = _describe_pair(c.expect, c.other)
             doc = [f"llmproof: behaviour changed in {t.name}", "",
-                   f"Before this change ({short}), {call_text} {oc.describe(c.expect, render.text)}.",
-                   f"Now it {_present(oc.describe(c.other, render.text))}.", "",
+                   f"Before this change ({short}), {call_text} {before}.",
+                   f"Now it {_present(now)}.", "",
                    f"This test pins the old behaviour, so it fails on your code and passes on {short}.",
                    "If you meant to change this, delete the test. If not, it shows the regression."]
         elif c.kind == "cant-fail":
             lines, call_text = render.body(c.meta, c.row, c.expect, imp, c.check_args)
+            now, before = _describe_pair(c.expect, c.other)
             doc = ["llmproof: your new test can't fail", "",
                    f"{c.extra['tests'][0]} runs {t.name}, but it passes on the old version ({short}) too,",
                    "so it cannot catch the change you asked for.", "",
-                   f"This test can. Before the change, {call_text} {oc.describe(c.other, render.text)}.",
-                   f"Now it {_present(oc.describe(c.expect, render.text))}. The test pins the new behaviour:",
+                   f"This test can. Before the change, {call_text} {before}.",
+                   f"Now it {_present(now)}. The test pins the new behaviour:",
                    f"it passes on your code and fails on {short}. Add it to your tests."]
         elif c.kind == "crash":
             lines, call_text = render.crash_lines(c.meta, c.row, c.expect, imp)
@@ -1227,13 +1365,15 @@ class _Run:
             lines, call_text = render.body(c.meta, c.row, c.expect, imp, c.check_args)
             m = c.mutant
             heading = "your tests miss a bug in" if c.kind == "weak-tests" else "no test covers"
-            doc = [f"llmproof: {heading} {t.name}", "", f"If line {m.line} of {m.rel} changed from",
-                   f"    {m.before}", "to", f"    {m.after}",
+            change = ([f"If line {m.line} of {m.rel} changed from", f"    {m.before}", "to", f"    {m.after}"] if m.after
+                      else [f"If line {m.line} of {m.rel} were deleted:", f"    {m.before}"])
+            doc = [f"llmproof: {heading} {t.name}", "", *change,
                    f"your tests would not notice: {dict(self._facts(c))['your tests']}.",
                    "This test catches that bug: it passes on your code and fails on the changed one.",
                    "Add it to your tests."]
             for other in c.also:
-                doc.append(f"It also catches line {other.line} changing to: {other.after}")
+                doc.append(f"It also catches line {other.line} changing to: {other.after}" if other.after
+                           else f"It also catches line {other.line} being deleted")
         reads = self._environment(t)
         if reads:
             doc += ["", f"Note: {t.name} reads {reads}, so this test pins what it does on the machine that",
@@ -1243,10 +1383,9 @@ class _Run:
 
     def _finish(self) -> None:
         for c, phrase in self.intended:
-            self.result.intended.append({
-                "function": c.target.name, "call": render.call(c.meta, c.row, render.Imports())[1],
-                "before": oc.describe(c.expect, render.text), "now": oc.describe(c.other, render.text),
-                "matched": phrase})
+            before, now = _describe_pair(c.expect, c.other)
+            self.result.intended.append({"function": c.target.name, "call": self._call_text(c), "before": before,
+                                         "now": now, "matched": phrase})
         _clear(self.findings_dir)
         ordered = sorted(self.candidates, key=lambda c: (KIND_ORDER.index(c.kind), c.target.rel, c.line))
         if not ordered:
@@ -1257,7 +1396,7 @@ class _Run:
             render.conftest(os.path.relpath(self.root, self.findings_dir), roots), encoding="utf-8")
         written, used = [], set()
         for c in ordered[: self.o.max_findings]:
-            name = stem = render.name_for_test(c.target.qualname, SUFFIXES[c.kind])
+            name = stem = render.name_for_test(c.extra.get("import") or c.target.qualname, SUFFIXES[c.kind])
             n = 2
             while stem in used:
                 stem, n = f"{name}_{n}", n + 1
@@ -1283,10 +1422,12 @@ class _Run:
                 path.write_text(self._source(c, path.stem, command), encoding="utf-8")
             expected, actual = self._expected_actual(c)
             m = c.mutant
+            function, file = c.target.name, c.target.rel
+            if c.extra.get("import"):  # the module is what broke, at the line its import failed on
+                function, file = c.extra["import"], (c.suspect or {}).get("file", file)
             self.result.findings.append(Finding(
-                c.kind, c.target.name, c.target.rel, c.line, TITLES[c.kind],
-                render.call(c.meta, c.row, render.Imports())[1], self._facts(c), expected, actual, c.suspect,
-                rel, path.stem, path.read_text(encoding="utf-8"), command, checked[rel],
+                c.kind, function, file, c.line, TITLES[c.kind], self._call_text(c), self._facts(c), expected, actual,
+                c.suspect, rel, path.stem, path.read_text(encoding="utf-8"), command, checked[rel],
                 None if m is None else {"line": m.line, "before": m.before, "after": m.after, "kind": m.op,
                                         "origin": m.origin}))
         if not self.result.findings:

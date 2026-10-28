@@ -24,6 +24,14 @@ First version, for Python projects.
 - The GitHub Action (`DeChuks-hub/llmproof@v0`) comments on pull requests. It uses two workflows, so pull-request code never runs next to a token that can write. `llmproof render` turns a saved result into the comment.
 - `benchmarks/` measures catches, false alarms and time on patches whose correctness is known.
 - `benchmarks/realrepos.py` and the `real-repos` workflow run llmproof on 20 real repositories' AI-written commits, on GitHub's throwaway machines, with no token permissions and no secrets.
+- From the first batch of those repositories:
+  - A changed module that no longer imports, where the old version did, is proven with a test that imports it. A merged agent pull request had deleted a helper its package's `__init__` still imported.
+  - When none of the changed code can be imported, the check stops and says why. It used to report HELD after checking nothing.
+  - A function that passes on `*args` or `**kwargs` is not blamed for argument errors, since llmproof leaves those empty.
+  - A change that shows only on inputs using a value the intent names ("Converter 3.19") is listed as asked for.
+  - Long values that start alike are shown from where they differ.
+  - A new kind of planted bug deletes an entry of a list, set or dict written one per line. llmproof says when it can plant no bugs at all.
+  - Notes about errors say the file and line they were raised at.
 - `llmproof demo` runs the whole loop on a bundled project, with no API key and no network.
 - `llmproof mcp` is a Model Context Protocol server for coding agents.
 - `llmproof hook` is a Claude Code Stop hook: the agent can't finish while llmproof has proof.

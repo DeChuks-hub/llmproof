@@ -48,6 +48,16 @@ def test_the_install_plan_finds_test_extras_groups_and_requirement_files(realrep
         ["--requirement", "requirements-dev.txt"], ["pytest"]]
 
 
+@pytest.mark.skipif(sys.version_info < (3, 11), reason="tomllib is new in Python 3.11")
+def test_an_extra_named_after_a_changed_folder_is_installed_too(realrepos, tmp_path):
+    # Found on a real repository: the changed module needed sqlalchemy, from the project's "fleet" extra.
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "p"\n[project.optional-dependencies]\ndev = ["pytest"]\nfleet = ["sqlalchemy"]\n'
+        'docs = ["sphinx"]\n', encoding="utf-8")
+    plan = realrepos.install_plan(tmp_path, ["src/fleet/fleet_tools.py", "docs.md"])
+    assert plan[0] == ["--editable", ".[dev,fleet]"]
+
+
 def test_a_setup_py_project_asks_for_the_usual_test_extras(realrepos, tmp_path):
     (tmp_path / "setup.py").write_text("", encoding="utf-8")
     assert realrepos.install_plan(tmp_path) == [["--editable", ".[test,tests,testing]"], ["pytest"]]

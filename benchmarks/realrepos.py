@@ -87,15 +87,21 @@ def _strings(value) -> list[str]:
     return [v for v in value if isinstance(v, str)] if isinstance(value, list) else []
 
 
-def install_plan(root: Path) -> list[list[str]]:
-    """The pip installs that give a checkout its dependencies and its test tools, in order."""
+def install_plan(root: Path, changed: list[str] | tuple = ()) -> list[list[str]]:
+    """The pip installs that give a checkout its dependencies and its test tools, in order.
+
+    Besides the test extras, an extra named after a folder the commit changes is installed: whoever
+    works on src/fleet/ has the project's "fleet" extra.
+    """
     meta = _pyproject(root)
     project, tool = _table(meta.get("project")), _table(meta.get("tool"))
     plan = []
     if any((root / name).is_file() for name in ("pyproject.toml", "setup.py", "setup.cfg")):
         if project:
             declared = _table(project.get("optional-dependencies"))
+            folders = {part.lower().replace("-", "_") for path in changed for part in Path(path).parts[:-1]}
             extras = [e for e in TEST_EXTRAS if e in declared]
+            extras += [e for e in declared if e not in extras and e.lower().replace("-", "_") in folders]
         else:  # setup.py or Poetry: the extras can't be read, and pip skips the ones that don't exist
             extras = ["test", "tests", "testing"]
         plan.append(["--editable", "." + (f"[{','.join(extras)}]" if extras else "")])
@@ -154,9 +160,11 @@ def setup(entry: dict, directory: Path, venv: Path) -> dict:
         return record
     if not _step(record, "venv", [sys.executable, "-m", "venv", str(venv)], 300):
         return record
+    diff = _run(["git", "-C", str(directory), "diff", "--name-only", f"{entry['commit']}~1", entry["commit"]], 120)
+    changed = diff.stdout.split() if diff is not None and diff.returncode == 0 else []
     pip = [str(_venv_python(venv)), "-m", "pip", "install", "--quiet", "--disable-pip-version-check"]
     _step(record, "pip install --upgrade pip", [*pip, "--upgrade", "pip"], 300)  # dependency groups need pip 25.1
-    for args in install_plan(directory):
+    for args in install_plan(directory, changed):
         label = "pip install " + " ".join(args)
         if not _step(record, label[:200], [*pip, *args], 900, cwd=directory) and args[0] == "--editable":
             # The project itself would not build: install what it depends on, and let the tests import it in place.

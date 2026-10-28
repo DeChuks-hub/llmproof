@@ -31,6 +31,10 @@ _SAME_BEHAVIOUR = re.compile(
     r"behaviou?r[- ]preserving|without changing)\b", re.IGNORECASE)
 
 
+def _sentences(text: str) -> list[str]:
+    return re.split(r"(?<=[.!?])\s+|\n+", text)
+
+
 @dataclass
 class Intent:
     text: str = ""
@@ -56,7 +60,7 @@ class Intent:
         if name.startswith("__") and cls:
             name = cls  # Cart.__init__ is named by "Cart"
         candidates = sorted({qualname, name, name.replace("_", " ").strip()}, key=len, reverse=True)
-        for sentence in re.split(r"(?<=[.!?])\s+|\n+", self.text):
+        for sentence in _sentences(self.text):
             if _SAME_BEHAVIOUR.search(sentence):
                 continue
             lowered = sentence.lower()
@@ -64,6 +68,23 @@ class Intent:
                 phrase = phrase.lower()
                 if len(phrase) >= 3 and re.search(r"(?<![\w.])" + re.escape(phrase) + r"(?:e?s)?(?!\w)", lowered):
                     return phrase
+        return None
+
+    def names_value(self, value) -> str | None:
+        """The value as the intent writes it, if a sentence names it ('3.19', 20, "gold"), or None.
+
+        One-character values ("a", 0, 1) mean nothing on their own and never count, nor do sentences
+        that say the behaviour stays the same.
+        """
+        if not self or isinstance(value, bool) or not isinstance(value, (str, int, float)):
+            return None
+        text = str(value).strip()
+        if len(text) < 2 or not re.search(r"\w", text):
+            return None
+        pattern = re.compile(r"(?<![\w.])" + re.escape(text) + r"(?!\w|\.\d)")
+        for sentence in _sentences(self.text):
+            if not _SAME_BEHAVIOUR.search(sentence) and pattern.search(sentence):
+                return text
         return None
 
     def constants(self) -> dict:

@@ -74,3 +74,12 @@ def test_inputs_the_reference_rejected_are_only_compared_when_their_types_were_d
     assert oc.same_outcome(raised, ok, declared=True) is False
     assert oc.same_outcome(raised, ok, declared=False) is None
     assert oc.same_outcome({"k": "timeout"}, ok) is None
+
+
+def test_long_values_that_start_alike_are_shown_from_where_they_differ():
+    # Found on a real repository: two lists of experts read the same for their first 80 characters.
+    old, new = {"v": "x" * 200 + "old"}, {"v": "x" * 200 + "new"}
+    before, now = render.contrast(old, new)
+    assert before.startswith("...") and "old" in before and "new" in now and len(before) <= 86
+    assert render.text(old) == render.text(new)  # what a report showed before
+    assert render.contrast({"v": 1}, {"v": 2}) == ("1", "2")

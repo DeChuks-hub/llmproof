@@ -8,10 +8,17 @@ from pathlib import Path
 import pytest
 
 
-@pytest.fixture(autouse=True)
-def _no_ci_event(monkeypatch):
-    """In GitHub Actions the pull request being tested would be read as intent; tests set their own."""
-    monkeypatch.delenv("GITHUB_EVENT_PATH", raising=False)
+@pytest.fixture(autouse=True, scope="session")
+def _no_ci_event():
+    """In GitHub Actions the pull request being tested would be read as intent; tests set their own.
+
+    Session-wide, so it also covers the fixtures a whole module shares: on a Dependabot pull request,
+    the version numbers in its text once changed the inputs the demo test expects.
+    """
+    patch = pytest.MonkeyPatch()
+    patch.delenv("GITHUB_EVENT_PATH", raising=False)
+    yield
+    patch.undo()
 
 
 def git(repo: Path, *args: str) -> str:

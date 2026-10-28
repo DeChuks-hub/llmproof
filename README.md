@@ -71,11 +71,11 @@ def test_bulk_price_changed():
 
 | Finding | What happened | The test it writes |
 |---|---|---|
-| **Behaviour changed** | The old and new versions of a function give different results for the same input, and the intent doesn't ask for that. | Pins the old result. It fails on your code and passes on the base commit. |
-| **Crashes on a valid input** | A new function raises an accidental error, such as `IndexError`, `KeyError`, `ZeroDivisionError` or `TypeError`. The input matches every type hint. A deliberate `raise` doesn't count. | Makes the call. It fails on your code. |
+| **Behaviour changed** | The old and new versions of a function give different results for the same input, and the intent doesn't ask for that. This includes a changed module that no longer imports, such as a package whose `__init__` imports a helper the change deleted. | Pins the old result, or imports the module. It fails on your code and passes on the base commit. |
+| **Crashes on a valid input** | A new function raises an accidental error, such as `IndexError`, `KeyError`, `ZeroDivisionError` or `TypeError`. The input matches every type hint. A deliberate `raise` doesn't count, nor does an argument error from a function that passes on `*args` or `**kwargs`, which llmproof leaves empty. | Makes the call. It fails on your code. |
 | **Returns a type it does not declare** | A new function is annotated `-> int` but returns `None`, or returns a `list[str]` that holds an `int`. | Checks the type of the result. It fails on your code. |
 | **Your new test can't fail** | A test the change added passes on the old code too, so it cannot catch the change it was written for. | A test that can. It pins the new behaviour, so it passes on your code and fails on the base commit. |
-| **Your tests miss a bug** | llmproof planted a small bug in a changed line, and your tests still passed. Examples: a moved boundary, a flipped condition, a swapped operator. | Passes on your code and fails with the bug. Add it to your tests. |
+| **Your tests miss a bug** | llmproof planted a small bug in a changed line, and your tests still passed. Examples: a moved boundary, a flipped condition, a swapped operator, a deleted table entry. | Passes on your code and fails with the bug. Add it to your tests. |
 | **No test covers this change** | No test runs the changed line at all. | A test that catches a bug in that line. |
 
 ## How it works
@@ -87,7 +87,8 @@ def test_bulk_price_changed():
    - Numbers and quoted values in the intent are tried too: "like 20 for 20%" adds 20.
    - Inputs are built from the type hints. That covers numbers, strings, containers, `Optional` and unions, enums, dataclasses, `Decimal`, dates and paths, plus any class llmproof can build from its constructor.
 3. **Replay the same inputs on the old version.** The base commit is exported with `git archive` into a temporary folder.
-   - Any difference in behaviour is a behaviour change. If the intent names the function, the change was asked for: llmproof lists it, but doesn't count it.
+   - Any difference in behaviour is a behaviour change. If the intent names the function, the change was asked for: llmproof lists it, but doesn't count it. The same goes for a change that shows only on inputs using a value the intent names: "Add converter 3.19" asks for a change to `tpc('3.19')`.
+   - If a changed module no longer imports but its old version does, that is a behaviour change too. If neither version imports, the check stops and says why, instead of reporting a clean result it never measured.
    - New functions are checked for crashes, and for return values that break their own annotations.
 4. **Check your new tests against the old code.** Every test function the change added or edited runs against the old version of the source, while the new tests themselves are kept.
    - A test that passes on both versions proves nothing about the change, so llmproof writes one that does.
