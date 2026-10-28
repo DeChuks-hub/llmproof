@@ -1,0 +1,262 @@
+"""Writes findings as small pytest files that anyone can read and run."""
+
+from __future__ import annotations
+
+import ast
+import datetime
+import json
+import keyword
+import re
+
+MARKER = "Written by llmproof."
+
+
+class NotRenderable(Exception):
+    """This value or outcome cannot be written as plain Python in a test."""
+
+
+class Imports:
+    """The imports a generated test needs, collected while its code is written."""
+
+    def __init__(self):
+        self._names: set[tuple[str, str]] = set()
+        self._modules: set[str] = set()
+
+    def name(self, module: str, qualname: str) -> str:
+        if module == "builtins":
+            return "type(None)" if qualname == "NoneType" else qualname
+        if "<locals>" in qualname or module == "__main__":
+            raise NotRenderable(f"{module}.{qualname} cannot be imported by a test")
+        self._names.add((module, qualname.split(".")[0]))
+        return qualname
+
+    def module(self, name: str) -> str:
+        self._modules.add(name)
+        return name
+
+    def lines(self) -> list[str]:
+        out = [f"import {m}" for m in sorted(self._modules)]
+        grouped: dict[str, list[str]] = {}
+        for module, name in sorted(self._names):
+            grouped.setdefault(module, []).append(name)
+        return out + [f"from {module} import {', '.join(names)}" for module, names in grouped.items()]
+
+
+def value(recipe: dict, imp: Imports) -> str:
+    """Python source that rebuilds a recorded value."""
+    (key, val), = recipe.items()
+    if key == "v":
+        return repr(val)
+    if key == "f":
+        return f'float("{val}")' if val in ("nan", "inf", "-inf") else val
+    if key == "b":
+        return repr(bytes.fromhex(val))
+    if key in ("l", "it"):
+        inner = "[" + ", ".join(value(x, imp) for x in val) + "]"
+        return f"iter({inner})" if key == "it" else inner
+    if key == "t":
+        items = [value(x, imp) for x in val]
+        return f"({items[0]},)" if len(items) == 1 else "(" + ", ".join(items) + ")"
+    if key == "s":
+        return "{" + ", ".join(value(x, imp) for x in val) + "}" if val else "set()"
+    if key == "fs":
+        return "frozenset({" + ", ".join(value(x, imp) for x in val) + "})" if val else "frozenset()"
+    if key == "d":
+        return "{" + ", ".join(f"{value(k, imp)}: {value(v, imp)}" for k, v in val) + "}"
+    if key == "e":
+        return f"{imp.name(val[0], val[1])}.{val[2]}"
+    if key in ("new", "dc"):
+        args = ", ".join(f"{k}={value(v, imp)}" for k, v in val[2].items())
+        return f"{imp.name(val[0], val[1])}({args})"
+    if key == "nt":
+        return f"{imp.name(val[0], val[1])}(" + ", ".join(value(x, imp) for x in val[2]) + ")"
+    if key == "dec":
+        return f"{imp.name('decimal', 'Decimal')}({val!r})"
+    if key == "frac":
+        return f"{imp.name('fractions', 'Fraction')}({val!r})"
+    if key == "date":
+        day = datetime.date.fromisoformat(val)
+        return f"{imp.name('datetime', 'date')}({day.year}, {day.month}, {day.day})"
+    if key == "dt":
+        return f"{imp.name('datetime', 'datetime')}.fromisoformat({val!r})"
+    if key == "td":
+        return f"{imp.name('datetime', 'timedelta')}(seconds={val!r})"
+    if key == "path":
+        return f"{imp.name('pathlib', 'Path')}({val!r})"
+    raise NotRenderable(f"a recorded {key!r} value cannot be written as code")
+
+
+def text(recipe: dict, limit: int = 80) -> str:
+    """A value as short readable text for reports."""
+    try:
+        out = value(recipe, Imports())
+    except NotRenderable:
+        (key, val), = recipe.items()
+        out = f"<{val[1]} object>" if key == "o" else val if key == "r" else "<value>"
+    return out if len(out) <= limit else out[: limit - 3] + "..."
+
+
+def _same(a, b) -> bool:
+    return json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
+
+
+def _var(name: str, taken: set[str]) -> str:
+    base = name if name.isidentifier() and not keyword.iskeyword(name) else "arg"
+    candidate, n = base, 2
+    while candidate in taken:
+        candidate, n = f"{base}{n}", n + 1
+    taken.add(candidate)
+    return candidate
+
+
+def call(meta: dict, row: list, imp: Imports, as_vars=()) -> tuple[list[str], str, dict[int, str]]:
+    """Setup lines, the call expression, and variable names for the arguments listed in ``as_vars``."""
+    module, qualname, kind, params = meta["module"], meta["qualname"], meta["kind"], meta["params"]
+    setup: list[str] = []
+    names: dict[int, str] = {}
+    taken = {"obj", "result", "pytest", "math"}
+    start = 0
+    if kind == "method":
+        cls, method = qualname.split(".")
+        setup.append(f"obj = {value(row[0], imp)}")
+        names[0], callee, start = "obj", f"obj.{method}", 1
+        imp.name(module, cls)
+    elif kind == "init":
+        callee = imp.name(module, qualname.split(".")[0])
+    else:
+        callee = imp.name(module, qualname)
+    args, by_name = [], False
+    for i in range(start, len(params)):
+        param, recipe = params[i], row[i]
+        if i in as_vars:
+            names[i] = _var(param["name"], taken)
+            setup.append(f"{names[i]} = {value(recipe, imp)}")
+            source = names[i]
+        elif param["kind"] != "POSITIONAL_ONLY" and param.get("default") is not None and _same(recipe, param["default"]):
+            by_name = True  # left at its default, so later arguments are passed by name
+            continue
+        else:
+            source = value(recipe, imp)
+        if param["kind"] == "KEYWORD_ONLY" or (by_name and param["kind"] != "POSITIONAL_ONLY"):
+            args.append(f"{param['name']}={source}")
+        else:
+            args.append(source)
+    return setup, f"{callee}({', '.join(args)})", names
+
+
+def _has_nan(recipe) -> bool:
+    if isinstance(recipe, dict):
+        if recipe.get("f") == "nan":
+            return True
+        return any(_has_nan(v) for v in recipe.values())
+    if isinstance(recipe, list):
+        return any(_has_nan(v) for v in recipe)
+    return False
+
+
+def assertion(expr: str, outcome: dict, imp: Imports) -> list[str]:
+    """Lines asserting that ``expr`` behaves as ``outcome`` recorded."""
+    if outcome["k"] == "raise":
+        return [f"with {imp.module('pytest')}.raises({imp.name(*outcome['x'])}):", f"    {expr}"]
+    if outcome["k"] != "ok":
+        raise NotRenderable(f"a {outcome['k']} outcome cannot be asserted")
+    result = outcome["r"]
+    (key, val), = result.items()
+    if key == "f" and val == "nan":
+        return [f"assert {imp.module('math')}.isnan({expr})"]
+    if _has_nan(result):
+        raise NotRenderable("NaN inside a container never equals itself")
+    if key == "o":
+        if val[2] is None:
+            raise NotRenderable("an object without readable attributes")
+        return [f"assert vars({expr}) == {value(val[2], imp)}"]
+    if key == "r":
+        return [f"assert repr({expr}) == {val!r}"]
+    if key == "it":
+        return [f"assert list({expr}) == {value({'l': val}, imp)}"]
+    if key == "v" and (val is None or isinstance(val, bool)):
+        return [f"assert {expr} is {val!r}"]
+    return [f"assert {expr} == {value(result, imp)}"]
+
+
+def body(meta: dict, row: list, expect: dict, imp: Imports, check_args: dict | None = None) -> tuple[list[str], str]:
+    """Test body asserting ``expect``, plus the call as readable text.
+
+    ``check_args`` maps argument positions to the state each should be left in,
+    for functions whose behaviour is a change to their arguments.
+    """
+    positions = {int(k): v for k, v in (check_args or {}).items()}
+    setup, expr, names = call(meta, row, imp, as_vars=set(positions) - {0})
+    if not positions:
+        return setup + assertion(expr, expect, imp), expr
+    lines = setup + [f"result = {expr}"] + assertion("result", expect, imp)
+    for index, state in sorted(positions.items()):
+        lines += assertion(names.get(index, "obj"), {"k": "ok", "r": state}, imp)
+    return lines, expr
+
+
+def module_text(doc: list[str], name: str, lines: list[str], imp: Imports) -> str:
+    """A complete test file. Raises NotRenderable if the result would not be valid Python."""
+    doc_text = "\n".join(doc).replace('"""', "'''").rstrip("\\")
+    parts = ['r"""' + doc_text, '"""', ""]
+    imports = imp.lines()
+    if imports:
+        parts += imports + ["", ""]
+    parts += [f"def {name}():"] + [("    " + line) if line else "" for line in lines]
+    source = "\n".join(parts) + "\n"
+    try:
+        ast.parse(source)
+    except SyntaxError as exc:
+        raise NotRenderable(f"the generated test would not parse: {exc.msg}") from None
+    return source
+
+
+def crash_lines(meta: dict, row: list, outcome: dict, imp: Imports) -> tuple[list[str], str]:
+    """A test body that just makes the call: on your code it raises, so the test fails."""
+    setup, expr, _ = call(meta, row, imp)
+    note = outcome["x"][1] + (f": {' '.join(outcome['msg'].split())[:70]}" if outcome.get("msg") else "")
+    return setup + [f"{expr}  # raises {note}"], expr
+
+
+def contract_lines(meta: dict, row: list, wrong: dict, declared: str, imp: Imports) -> tuple[list[str], str]:
+    """A test body checking the result against the function's own return annotation."""
+    setup, expr, _ = call(meta, row, imp)
+    classes = [imp.name(module, name) for module, name in wrong["expected"]]
+    kinds = classes[0] if len(classes) == 1 else "(" + ", ".join(classes) + ")"
+    message = repr(f"declared to return {declared}")
+    check = {"result": f"isinstance(result, {kinds})",
+             "items": f"all(isinstance(item, {kinds}) for item in result)",
+             "keys": f"all(isinstance(key, {kinds}) for key in result)",
+             "values": f"all(isinstance(item, {kinds}) for item in result.values())"}[wrong["where"]]
+    return setup + [f"result = {expr}", f"assert {check}, {message}"], expr
+
+
+def name_for_test(qualname: str, suffix: str) -> str:
+    slug = re.sub(r"[^0-9a-zA-Z_]+", "_", qualname.replace(".", "_")).strip("_").lower()
+    return f"test_{slug}_{suffix}"
+
+
+def conftest(relative_root: str, import_roots: list[str]) -> str:
+    """conftest.py for the findings folder: puts the project on sys.path for these tests."""
+    roots = sorted(set(import_roots))
+    return "\n".join([
+        f'"""{MARKER} Lets these tests import your project when you run them on their own.',
+        "",
+        "LLMPROOF_PROJECT_ROOT points them at another copy of the project: llmproof uses",
+        "it to check each test against the old version of your code.",
+        '"""',
+        "",
+        "import os",
+        "import sys",
+        "from pathlib import Path",
+        "",
+        "ROOT = Path(os.environ.get(\"LLMPROOF_PROJECT_ROOT\") or "
+        f"Path(__file__).resolve().parent / {relative_root.replace(chr(92), '/')!r})",
+        "",
+        f"for folder in reversed({roots!r}):",
+        "    path = str((ROOT / folder).resolve())",
+        "    if path in sys.path:",
+        "        sys.path.remove(path)",
+        "    sys.path.insert(0, path)",
+        "",
+    ])

@@ -1,0 +1,160 @@
+"""The harness: reading type hints, planning inputs, recording behaviour, and swapping in a mutant."""
+
+from __future__ import annotations
+
+import dataclasses
+import enum
+import importlib
+import json
+import os
+import socket
+import sys
+import types
+import typing
+from decimal import Decimal
+
+import pytest
+
+from llmproof import _harness as h
+
+
+class Tier(enum.Enum):
+    BASIC = 1
+    GOLD = 2
+
+
+@dataclasses.dataclass
+class Point:
+    x: int
+    y: int = 0
+
+
+class Counter:
+    def __init__(self, start: int = 0):
+        self.value = start
+
+    def add(self, n: int) -> int:
+        self.value += n
+        return self.value
+
+
+def _target(fn, name=None):
+    module = types.ModuleType("scratch")
+    setattr(module, name or fn.__name__, fn)
+    return h.resolve_target(module, name or fn.__name__)
+
+
+def _call(target, row):
+    return h.call_once(target, row, h.Watchdog(lambda: None), 2.0)
+
+
+def test_describe_reads_common_annotations():
+    assert h.describe(int) == (("int",), True)
+    assert h.describe(typing.Optional[str]) == (("union", [("str",), ("none",)]), True)
+    assert h.describe(typing.List[float]) == (("list", ("float",)), True)
+    assert h.describe(typing.Dict[str, int]) == (("dict", ("str",), ("int",)), True)
+    assert h.describe(Tier) == (("enum", Tier), True)
+    spec, declared = h.describe(Point)
+    assert spec[0] == "class" and [f[0] for f in spec[2]] == ["x", "y"] and declared
+    assert h.describe(typing.Callable[[int], int]) == (None, False)  # cannot be generated
+    assert h.describe(typing.Any) == (("any",), False)  # can be guessed, but is not declared
+
+
+def test_plan_starts_with_a_typical_call_then_the_boundaries_the_code_names():
+    params = [h.Param("quantity", "POSITIONAL_OR_KEYWORD", ("int",), True, None, "int")]
+    rows = h.plan(params, 50, h.Gen(1, {"int": [10]}))
+    values = [row[0]["v"] for row in rows]
+    assert values[0] == 3
+    assert values[1:4] == [10, 9, 11]
+    assert len(rows) == len({json.dumps(r) for r in rows}) == 50
+
+
+def test_plans_are_reproducible_from_the_seed():
+    params = [h.Param("s", "POSITIONAL_OR_KEYWORD", ("str",), True, None, "str")]
+    assert h.plan(params, 80, h.Gen(7)) == h.plan(params, 80, h.Gen(7))
+
+
+def test_values_survive_the_round_trip_through_a_recipe():
+    for value in [None, True, 3, -0.0, float("inf"), "héllo", b"\x00\xff", [1, (2, 3)], {"a": {1, 2}},
+                  frozenset({"x"}), Decimal("1.10"), Tier.GOLD]:
+        assert h.build(h.to_recipe(value)) == value
+
+
+def test_type_contracts_say_exactly_what_is_wrong():
+    assert h.check_type(3, int) is None
+    assert h.check_type(3, float) is None  # an int is fine where a float is declared
+    assert h.check_type(None, typing.Optional[int]) is None
+    assert h.check_type(None, int) == {"where": "result", "expected": [["builtins", "int"]], "got": "NoneType"}
+    assert h.check_type(["a", 1], typing.List[str])["where"] == "items"
+
+
+def test_a_crash_records_where_it_happened_and_whether_it_was_on_purpose():
+    def divide(a: int, b: int) -> float:
+        return a / b
+
+    def refuse(a: int) -> int:
+        raise ValueError("no")
+
+    crash = _call(_target(divide), [{"v": 1}, {"v": 0}])
+    assert crash["k"] == "raise" and crash["x"] == ["builtins", "ZeroDivisionError"]
+    assert crash["deliberate"] is False and crash["at"][0] == __file__
+    assert _call(_target(refuse), [{"v": 1}])["deliberate"] is True
+
+
+def test_methods_record_the_state_they_leave_the_object_in():
+    module = types.ModuleType("scratch")
+    module.Counter = Counter
+    target = h.resolve_target(module, "Counter.add")
+    assert [p.name for p in target.params] == ["self", "n"]
+    outcome = _call(target, [{"new": [__name__, "Counter", {"start": {"v": 5}}]}, {"v": 2}])
+    assert outcome["r"] == {"v": 7}
+    assert outcome["m"]["0"] == {"o": [__name__, "Counter", {"d": [[{"v": "value"}, {"v": 7}]]}]}
+
+
+def test_the_return_annotation_is_checked_on_every_call():
+    def parse(text: str) -> int:
+        return None if not text else len(text)
+
+    assert _call(_target(parse), [{"v": ""}])["c"]["expected"] == [["builtins", "int"]]
+    assert "c" not in _call(_target(parse), [{"v": "abc"}])
+
+
+def test_a_swapped_module_loads_from_the_replacement_and_ignores_stale_bytecode(tmp_path, monkeypatch):
+    package = tmp_path / "swapdemo"
+    package.mkdir()
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    real = package / "mod.py"
+    real.write_text("def answer():\n    return 1\n", encoding="utf-8")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setattr(sys, "dont_write_bytecode", False)
+    importlib.import_module("swapdemo.mod")  # leaves a .pyc for the real file
+    assert list((package / "__pycache__").glob("mod.*.pyc"))
+    for name in ("swapdemo.mod", "swapdemo"):
+        sys.modules.pop(name)
+    replacement = tmp_path / "mutant.py"  # same size as the real file, so only the loader can tell them apart
+    replacement.write_text("def answer():\n    return 2\n", encoding="utf-8")
+    h.install_override("swapdemo.mod", str(real), str(replacement))
+    try:
+        module = importlib.import_module("swapdemo.mod")
+        assert module.answer() == 2
+        assert os.path.samefile(module.__file__, real)  # tracebacks still name the real file
+        assert real.read_text(encoding="utf-8") == "def answer():\n    return 1\n"
+    finally:
+        del sys.meta_path[0]
+        for name in ("swapdemo.mod", "swapdemo"):
+            sys.modules.pop(name, None)
+
+
+def test_network_is_blocked_but_this_machine_is_not(monkeypatch):
+    for owner, name in ((socket.socket, "connect"), (socket.socket, "connect_ex"), (socket, "getaddrinfo")):
+        monkeypatch.setattr(owner, name, getattr(owner, name))  # restored after the test
+    h.block_network()
+    with pytest.raises(OSError, match="llmproof blocked"):
+        socket.create_connection(("example.com", 80), timeout=1)
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen(1)
+    try:
+        socket.create_connection(server.getsockname(), timeout=2).close()
+    finally:
+        server.close()

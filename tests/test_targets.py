@@ -1,0 +1,94 @@
+"""Reading the diff and finding the functions it changed."""
+
+from __future__ import annotations
+
+import pytest
+
+from llmproof import gitdiff
+from llmproof.targets import find_targets, module_name
+
+DIFF = """diff --git a/shop/pricing.py b/shop/pricing.py
+index 1111111..2222222 100644
+--- a/shop/pricing.py
++++ b/shop/pricing.py
+@@ -3 +3,2 @@ def total():
+-    return 1
++    x = 2
++    return x
+@@ -10,2 +11,0 @@ def other():
+-    pass
+-    pass
+diff --git a/new.py b/new.py
+new file mode 100644
+--- /dev/null
++++ b/new.py
+@@ -0,0 +1,3 @@
++a = 1
++b = 2
++c = 3
+"""
+
+
+def test_parse_diff_reads_added_changed_and_removed_lines():
+    files = gitdiff.parse_diff(DIFF)
+    assert [(f.path, f.old_path) for f in files] == [("shop/pricing.py", "shop/pricing.py"), ("new.py", None)]
+    assert files[0].lines == {3, 4} and files[0].deletions == {11}
+    assert files[1].lines == {1, 2, 3}
+
+
+def test_module_names_follow_packages(tmp_path):
+    (tmp_path / "src" / "app" / "core").mkdir(parents=True)
+    for rel in ("src/app/__init__.py", "src/app/core/__init__.py"):
+        (tmp_path / rel).write_text("", encoding="utf-8")
+    assert module_name(tmp_path, "src/app/core/rules.py") == ("app.core.rules", "src")
+    assert module_name(tmp_path, "src/app/__init__.py") == ("app", "src")
+    assert module_name(tmp_path, "tools/run.py") == ("run", "tools")
+
+
+CALC = '''RATE = 2
+
+
+def double(x: int) -> int:
+    """Twice x."""
+    return x * RATE
+
+
+def same(x: int) -> int:
+    """Old words."""
+    return x
+
+
+def untouched(x: int) -> int:
+    return x + 1
+'''
+
+
+def test_changed_functions_include_users_of_a_changed_constant_but_not_docstring_edits(make_repo):
+    repo = make_repo({"pkg/__init__.py": "", "pkg/calc.py": CALC},
+                     {"pkg/calc.py": CALC.replace("RATE = 2", "RATE = 3").replace("Old words.", "New words.")})
+    base = gitdiff.resolve_base(repo)
+    assert base.ref == "HEAD"
+    found, notes = find_targets(repo, gitdiff.changed_files(repo, base.sha), base.sha)
+    assert [t.qualname for t in found] == ["double"] and notes == []
+    double = found[0]
+    assert double.reason == "uses RATE, which changed"
+    assert double.module == "pkg.calc" and double.in_base and double.consts["int"] == []
+
+
+def test_test_files_and_files_that_do_not_parse_are_not_targets(make_repo):
+    repo = make_repo({"app.py": "def f():\n    return 1\n"},
+                     {"app.py": "def f(:\n", "tests/test_app.py": "def test_f():\n    assert True\n"})
+    base = gitdiff.resolve_base(repo)
+    found, notes = find_targets(repo, gitdiff.changed_files(repo, base.sha), base.sha)
+    assert found == []
+    assert notes and "app.py does not parse" in notes[0]
+
+
+def test_virtualenvs_and_llmproof_output_never_count_as_changes(make_repo):
+    repo = make_repo({"app.py": "def f():\n    return 1\n"},
+                     {".venv/Lib/site-packages/lib.py": "def g():\n    pass\n",
+                      ".llmproof/findings/test_x.py": "x = 1\n"})
+    head = gitdiff.git(repo, "rev-parse", "HEAD").strip()
+    assert gitdiff.changed_files(repo, head, exclude=[".llmproof"]) == []
+    with pytest.raises(gitdiff.GitError, match="nothing to compare"):
+        gitdiff.resolve_base(repo, exclude=[".llmproof"])

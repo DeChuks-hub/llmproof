@@ -1,0 +1,71 @@
+"""The agent loop: the MCP server, and the Claude Code Stop hook."""
+
+from __future__ import annotations
+
+import io
+import json
+import sys
+
+from llmproof import hook, mcp
+from llmproof.engine import Options
+
+FEES = "def fee(amount: int) -> int:\n    return amount // 10\n"
+FEES_CHANGED = "def fee(amount: int) -> int:\n    return amount // 10 + 1\n"
+
+
+def _rpc(server, method, params=None, rid=1):
+    return server.handle({"jsonrpc": "2.0", "id": rid, "method": method, "params": params or {}})
+
+
+def test_mcp_handshake_and_tool_list(tmp_path):
+    server = mcp.Server(tmp_path, say=lambda message: None)
+    init = _rpc(server, "initialize", {"protocolVersion": "2025-06-18", "clientInfo": {"name": "tests"}})["result"]
+    assert init["protocolVersion"] == "2025-06-18" and "llmproof_check" in init["instructions"]
+    assert _rpc(server, "initialize", {"protocolVersion": "1999-01-01"})["result"]["protocolVersion"] == "2025-06-18"
+    assert server.handle({"jsonrpc": "2.0", "method": "notifications/initialized"}) is None
+    assert [t["name"] for t in _rpc(server, "tools/list")["result"]["tools"]] == ["llmproof_check"]
+    assert _rpc(server, "resources/list")["error"]["code"] == mcp.METHOD_NOT_FOUND
+
+
+def test_mcp_only_checks_inside_its_project_and_takes_no_options_as_paths(tmp_path):
+    server = mcp.Server(tmp_path / "project", say=lambda message: None)
+    escape = _rpc(server, "tools/call", {"name": "llmproof_check", "arguments": {"path": ".."}})
+    assert escape["error"]["code"] == mcp.INVALID_PARAMS and "inside the project" in escape["error"]["message"]
+    option = _rpc(server, "tools/call", {"name": "llmproof_check", "arguments": {"tests": ["-p", "evil"]}})
+    assert "not options" in option["error"]["message"]
+    typo = _rpc(server, "tools/call", {"name": "llmproof_check", "arguments": {"mutant": False}})
+    assert "unknown arguments: mutant" in typo["error"]["message"]
+
+
+def test_mcp_check_returns_findings_as_text_and_structured_content(make_repo):
+    repo = make_repo({"fees.py": FEES}, {"fees.py": FEES_CHANGED})
+    server = mcp.Server(repo, say=lambda message: None)
+    _rpc(server, "initialize", {"protocolVersion": "2025-06-18"})
+    result = _rpc(server, "tools/call", {"name": "llmproof_check", "arguments": {"mutants": False, "examples": 40}})
+    result = result["result"]
+    assert result["isError"] is False and result["structuredContent"]["verdict"] == "proof"
+    assert "Behaviour changed: fees.fee" in result["content"][0]["text"]
+    assert json.loads(result["content"][1]["text"])["findings"][0]["call"] == "fee(3)"
+
+
+def test_mcp_serve_writes_one_json_line_per_reply(tmp_path):
+    reader = io.BytesIO(b'{"jsonrpc":"2.0","id":1,"method":"ping"}\n\nnot json\n')
+    writer = io.BytesIO()
+    mcp.Server(tmp_path, say=lambda message: None).serve(reader, writer)
+    replies = [json.loads(line) for line in writer.getvalue().splitlines()]
+    assert replies[0] == {"jsonrpc": "2.0", "id": 1, "result": {}}
+    assert replies[1]["error"]["code"] == mcp.PARSE_ERROR and len(replies) == 2
+
+
+def test_the_stop_hook_keeps_the_agent_working_but_never_traps_it(make_repo, capsys):
+    repo = make_repo({"fees.py": FEES}, {"fees.py": FEES_CHANGED})
+
+    def stop(active: bool) -> int:
+        event = {"hook_event_name": "Stop", "cwd": str(repo), "stop_hook_active": active}
+        return hook.run(json.dumps(event), Options(mutants=False, examples=40, python=sys.executable))
+
+    assert stop(False) == hook.BLOCK
+    assert "llmproof found 1 proof" in capsys.readouterr().err
+    assert stop(True) == 0  # the same proof after a retry: let the agent stop and tell the human
+    (repo / "fees.py").write_text(FEES, encoding="utf-8")  # the agent fixes the code
+    assert stop(False) == 0

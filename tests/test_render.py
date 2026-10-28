@@ -1,0 +1,76 @@
+"""Writing findings as readable pytest code, and comparing recorded behaviour."""
+
+from __future__ import annotations
+
+import ast
+
+import pytest
+
+from llmproof import outcomes as oc
+from llmproof import render
+
+META = {"module": "shop.pricing", "qualname": "total", "kind": "function",
+        "params": [{"name": "price", "kind": "POSITIONAL_OR_KEYWORD", "default": None},
+                   {"name": "tax", "kind": "POSITIONAL_OR_KEYWORD", "default": {"f": "0.2"}},
+                   {"name": "currency", "kind": "KEYWORD_ONLY", "default": {"v": "USD"}}]}
+
+
+def test_calls_leave_defaults_out_and_name_the_arguments_after_them():
+    imp = render.Imports()
+    assert render.call(META, [{"f": "9.5"}, {"f": "0.2"}, {"v": "EUR"}], imp)[1] == "total(9.5, currency='EUR')"
+    assert render.call(META, [{"f": "9.5"}, {"f": "0.5"}, {"v": "USD"}], imp)[1] == "total(9.5, 0.5)"
+    assert imp.lines() == ["from shop.pricing import total"]
+
+
+def test_methods_build_their_object_first():
+    meta = {"module": "shop.cart", "qualname": "Cart.add", "kind": "method",
+            "params": [{"name": "self", "kind": "SELF", "default": None},
+                       {"name": "qty", "kind": "POSITIONAL_OR_KEYWORD", "default": None}]}
+    imp = render.Imports()
+    setup, expr, _ = render.call(meta, [{"new": ["shop.cart", "Cart", {"owner": {"v": "ann"}}]}, {"v": 2}], imp)
+    assert setup == ["obj = Cart(owner='ann')"] and expr == "obj.add(2)"
+
+
+def test_values_are_written_as_plain_python():
+    imp = render.Imports()
+    assert render.value({"l": [{"f": "nan"}, {"t": [{"v": 1}]}, {"s": []}]}, imp) == '[float("nan"), (1,), set()]'
+    assert render.value({"dec": "1.10"}, imp) == "Decimal('1.10')"
+    assert render.value({"date": "2024-02-29"}, imp) == "date(2024, 2, 29)"
+    assert render.value({"e": ["shop.models", "Tier", "GOLD"]}, imp) == "Tier.GOLD"
+    assert imp.lines() == ["from datetime import date", "from decimal import Decimal", "from shop.models import Tier"]
+    with pytest.raises(render.NotRenderable):
+        render.value({"o": ["shop", "Cart", None]}, imp)
+
+
+def test_each_kind_of_outcome_gets_the_right_assertion():
+    imp = render.Imports()
+    assert render.assertion("f()", {"k": "ok", "r": {"v": None}}, imp) == ["assert f() is None"]
+    assert render.assertion("f()", {"k": "ok", "r": {"f": "nan"}}, imp) == ["assert math.isnan(f())"]
+    assert render.assertion("f()", {"k": "raise", "x": ["builtins", "ValueError"]}, imp) == \
+        ["with pytest.raises(ValueError):", "    f()"]
+    with pytest.raises(render.NotRenderable):  # NaN never equals itself, so this could never pass
+        render.assertion("f()", {"k": "ok", "r": {"l": [{"f": "nan"}]}}, imp)
+
+
+def test_generated_files_are_valid_python_whatever_the_text():
+    imp = render.Imports()
+    lines, _ = render.body(META, [{"v": 'quote """ and \\ backslash'}, {"f": "0.2"}, {"v": "USD"}],
+                           {"k": "ok", "r": {"v": 1}}, imp)
+    source = render.module_text(['doc with """ quotes and a trailing \\'], "test_total", lines, imp)
+    ast.parse(source)
+
+
+def test_values_compare_the_way_python_equality_does():
+    assert oc.same_value({"v": 2}, {"f": "2.0"})
+    assert oc.same_value({"f": "0.30000000000000004"}, {"f": "0.3"})
+    assert oc.same_value({"f": "nan"}, {"f": "nan"})
+    assert not oc.same_value({"f": "1.0"}, {"f": "1.1"})
+    assert not oc.same_value({"v": "1"}, {"v": 1})
+
+
+def test_inputs_the_reference_rejected_are_only_compared_when_their_types_were_declared():
+    raised = {"k": "raise", "x": ["builtins", "TypeError"]}
+    ok = {"k": "ok", "r": {"v": 1}}
+    assert oc.same_outcome(raised, ok, declared=True) is False
+    assert oc.same_outcome(raised, ok, declared=False) is None
+    assert oc.same_outcome({"k": "timeout"}, ok) is None

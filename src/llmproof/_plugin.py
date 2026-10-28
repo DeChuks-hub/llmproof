@@ -1,0 +1,158 @@
+"""pytest plugin that llmproof loads into the project's own test runs.
+
+llmproof copies this file next to its harness and runs pytest with
+``-p llmproof_plugin``. Environment variables choose what it does:
+
+LLMPROOF_TRACE        JSON file naming the changed lines; records which tests run each one
+LLMPROOF_OUTCOMES     file to write each test's outcome to
+LLMPROOF_MUTANT       JSON file naming a module, its real file, and a replacement file
+                      holding a mutant; the module loads from the replacement and the
+                      real file is never touched
+LLMPROOF_SELECT       JSON list of test ids; every other test is deselected
+LLMPROOF_NO_NETWORK=1 refuse network connections, as the harness does
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import threading
+
+import pytest
+
+from llmproof_harness import block_network, install_override
+
+_TRACE = os.environ.get("LLMPROOF_TRACE")
+_OUTCOMES = os.environ.get("LLMPROOF_OUTCOMES")
+_MUTANT = os.environ.get("LLMPROOF_MUTANT")
+_SELECT = os.environ.get("LLMPROOF_SELECT")
+
+if os.environ.get("LLMPROOF_NO_NETWORK") == "1":
+    block_network()
+
+if _MUTANT:
+    with open(_MUTANT, encoding="utf-8") as _fh:
+        _job = json.load(_fh)
+    install_override(_job["module"], _job["file"], _job["replacement"])
+
+
+def _norm(path: str) -> str:
+    return os.path.normcase(os.path.abspath(path))
+
+
+class _LineRecorder:
+    """Remembers which test was running each time a changed line ran."""
+
+    def __init__(self, files: dict):
+        self.files = {_norm(f): set(lines) for f, lines in files.items()}
+        self.current = None
+        self.hits: dict = {}
+        self._codes: dict = {}
+
+    def _info(self, code):
+        try:
+            return self._codes[code]
+        except KeyError:
+            name = _norm(code.co_filename)
+            lines = self.files.get(name)
+            info = (name, lines) if lines is not None else None
+            self._codes[code] = info
+            return info
+
+    def _hit(self, name, line):
+        if self.current is not None:
+            self.hits.setdefault((name, line), set()).add(self.current)
+
+    def start(self) -> None:
+        monitoring = getattr(sys, "monitoring", None)
+        if monitoring is not None:  # Python 3.12+: cheap, per-location events
+            tool = next((t for t in (3, 4, 0, 2, 5, 1) if monitoring.get_tool(t) is None), None)
+            if tool is not None:
+                monitoring.use_tool_id(tool, "llmproof")
+
+                def on_line(code, line):
+                    info = self._info(code)
+                    if info is None or line not in info[1]:
+                        return monitoring.DISABLE
+                    self._hit(info[0], line)
+                    return None
+
+                monitoring.register_callback(tool, monitoring.events.LINE, on_line)
+                monitoring.set_events(tool, monitoring.events.LINE)
+                return
+
+        def local(frame, event, arg):
+            if event == "line":
+                info = self._info(frame.f_code)
+                if info is not None and frame.f_lineno in info[1]:
+                    self._hit(info[0], frame.f_lineno)
+            return local
+
+        def global_trace(frame, event, arg):
+            return local if self._info(frame.f_code) is not None else None
+
+        threading.settrace(global_trace)
+        sys.settrace(global_trace)
+
+
+_recorder = None
+_outcomes: dict = {}
+_seconds: dict = {}
+_failures: dict = {}
+
+
+def pytest_configure(config):
+    global _recorder
+    if _TRACE:
+        with open(_TRACE, encoding="utf-8") as fh:
+            spec = json.load(fh)
+        _recorder = _LineRecorder(spec["files"])
+        _recorder.start()
+
+
+def pytest_collection_modifyitems(session, config, items):
+    if not _SELECT:
+        return
+    with open(_SELECT, encoding="utf-8") as fh:
+        wanted = set(json.load(fh))
+    keep = [item for item in items if item.nodeid in wanted]
+    drop = [item for item in items if item.nodeid not in wanted]
+    if drop:
+        config.hook.pytest_deselected(items=drop)
+    items[:] = keep
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_protocol(item, nextitem):
+    if _recorder is not None:
+        _recorder.current = item.nodeid
+    try:
+        yield
+    finally:
+        if _recorder is not None:
+            _recorder.current = None
+
+
+def pytest_runtest_logreport(report):
+    state = _outcomes.get(report.nodeid, "passed")
+    if report.failed:
+        state = "failed"
+        _failures[report.nodeid] = (getattr(report, "longreprtext", "") or "")[-1500:]
+    elif report.skipped and state == "passed":
+        state = "skipped"
+    _outcomes[report.nodeid] = state
+    _seconds[report.nodeid] = _seconds.get(report.nodeid, 0.0) + report.duration
+
+
+def pytest_sessionfinish(session, exitstatus):
+    tests = {nodeid: {"outcome": outcome, "seconds": round(_seconds.get(nodeid, 0.0), 4),
+                      "failure": _failures.get(nodeid, "")}
+             for nodeid, outcome in _outcomes.items()}
+    if _OUTCOMES:
+        with open(_OUTCOMES, "w", encoding="utf-8") as fh:
+            json.dump({"tests": tests}, fh)
+    if _TRACE and _recorder is not None:
+        hits = [[name, line, sorted(ids)] for (name, line), ids in _recorder.hits.items()]
+        with open(_TRACE + ".out", "w", encoding="utf-8") as fh:
+            json.dump({"tests": tests, "hits": hits}, fh)

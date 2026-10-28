@@ -1,0 +1,1199 @@
+"""Calls changed functions on generated inputs and records exactly what they do.
+
+llmproof copies this file into a temporary folder and runs it with the project's
+own Python, so it uses only the standard library and never imports llmproof.
+
+    python llmproof_harness.py JOB.json
+
+The job names a module and the functions to call. The harness either plans new
+inputs or replays the inputs it is given, calls each function, and writes what
+happened to the job's "out" file. Inputs and results are small JSON "recipes",
+so the same input can be rebuilt in another process (the old version of the
+code, or a mutant) and written into a test file.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import collections
+import collections.abc as cabc
+import dataclasses
+import datetime
+import decimal
+import enum
+import fractions
+import importlib
+import importlib.abc
+import importlib.machinery
+import inspect
+import itertools
+import json
+import os
+import pathlib
+import random
+import re
+import sys
+import threading
+import time
+import traceback
+import types
+import typing
+
+# ------------------------------------------------------------------ safety
+
+_LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1", ""}
+
+
+def _is_local(host: object) -> bool:
+    if isinstance(host, bytes):
+        host = host.decode("ascii", "replace")
+    host = str(host)
+    return host in _LOCAL_HOSTS or host.startswith("127.")
+
+
+def block_network() -> None:
+    """Refuse connections to anything but this machine.
+
+    This stops accidental network calls from the code under test. It is not a
+    security boundary: code that is trying to get around it can.
+    """
+    import socket
+
+    real_connect = socket.socket.connect
+    real_connect_ex = socket.socket.connect_ex
+    real_getaddrinfo = socket.getaddrinfo
+
+    def check(address):
+        if isinstance(address, tuple) and address and not _is_local(address[0]):
+            raise OSError(f"llmproof blocked a network connection to {address[0]}")
+
+    def connect(self, address):
+        check(address)
+        return real_connect(self, address)
+
+    def connect_ex(self, address):
+        check(address)
+        return real_connect_ex(self, address)
+
+    def getaddrinfo(host, *args, **kwargs):
+        if host is not None and not _is_local(host):
+            raise socket.gaierror(f"llmproof blocked a network lookup of {host}")
+        return real_getaddrinfo(host, *args, **kwargs)
+
+    socket.socket.connect = connect
+    socket.socket.connect_ex = connect_ex
+    socket.getaddrinfo = getaddrinfo
+
+
+def _same_file(a: str, b: str) -> bool:
+    return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+
+
+class _SwappedFileLoader(importlib.machinery.SourceFileLoader):
+    """Python's own source loader, reading the module's text from a replacement file.
+
+    The module keeps its real name and path (so tracebacks, relative imports and
+    ``__file__`` work), but its source comes from the replacement written by
+    llmproof. Bytecode caches are neither read nor written: a stale ``.pyc`` of
+    the real file must never stand in for the replacement.
+    """
+
+    def __init__(self, fullname: str, path: str, replacement: str):
+        super().__init__(fullname, path)
+        self._replacement = replacement
+
+    def get_data(self, path):
+        if _same_file(path, self.path):
+            with open(self._replacement, "rb") as fh:
+                return fh.read()
+        return super().get_data(path)
+
+    def path_stats(self, path):
+        raise OSError("llmproof: skip the bytecode cache for a swapped module")
+
+    def set_data(self, *args, **kwargs):
+        return None
+
+
+class _SwapFinder(importlib.abc.MetaPathFinder):
+    def __init__(self, module: str, path: str, replacement: str):
+        self.module, self.path, self.replacement = module, path, replacement
+
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname != self.module:
+            return None
+        spec = importlib.machinery.PathFinder.find_spec(fullname, path)
+        if spec is None or not spec.origin or not _same_file(spec.origin, self.path):
+            return None
+        spec.loader = _SwappedFileLoader(fullname, spec.origin, self.replacement)
+        return spec
+
+
+def install_override(module: str, path: str, replacement: str) -> None:
+    """Make ``import module`` load the source in file ``replacement`` instead of ``path``.
+
+    Neither file is changed. llmproof uses this to run your tests against a
+    mutant without touching your working tree.
+    """
+    sys.meta_path.insert(0, _SwapFinder(module, path, replacement))
+
+
+# ------------------------------------------------------------------ types -> specs
+#
+# A spec says how to make values for a parameter: ("int",), ("list", ("str",)),
+# ("class", Cls, fields, hashable) and so on. ("any",) means the type was not
+# declared and llmproof will guess.
+
+_UNION_TYPES = (typing.Union,) + ((types.UnionType,) if hasattr(types, "UnionType") else ())
+_LIST_LIKE = (list, cabc.Sequence, cabc.MutableSequence, cabc.Collection, cabc.Iterable, cabc.Reversible)
+_ITER_LIKE = (cabc.Iterator, cabc.Generator)
+_DICT_LIKE = (dict, cabc.Mapping, cabc.MutableMapping, collections.OrderedDict)
+_SET_LIKE = (set, cabc.Set, cabc.MutableSet)
+_ANY = ("any",)
+_ANYKEY = ("anykey",)
+_HASHABLE_KINDS = {"int", "float", "bool", "str", "bytes", "none", "decimal", "fraction", "date",
+                   "datetime", "timedelta", "path", "enum", "literal", "anykey"}
+
+
+def _hashable(spec) -> bool:
+    kind = spec[0]
+    if kind in _HASHABLE_KINDS:
+        return True
+    if kind == "tuple" or kind == "union":
+        return all(_hashable(s) for s in spec[1])
+    if kind in ("tuplevar", "frozenset"):
+        return _hashable(spec[1])
+    if kind == "class":
+        return spec[3]
+    return False
+
+
+def _key_spec(spec):
+    return _ANYKEY if spec == _ANY else spec
+
+
+def describe(tp, depth: int = 0):
+    """Turn a type annotation into a spec.
+
+    Returns (spec, declared). spec is None when llmproof cannot make values of
+    this type. declared is False when part of the type had to be guessed, so a
+    crash on such an input does not prove a bug.
+    """
+    if depth > 4:
+        return _ANY, False
+    if tp is inspect.Parameter.empty or tp is typing.Any or tp is object or isinstance(tp, str):
+        return _ANY, False
+    if tp is None or tp is type(None):
+        return ("none",), True
+    if isinstance(tp, typing.TypeVar):
+        if tp.__bound__ is not None:
+            return describe(tp.__bound__, depth + 1)
+        if tp.__constraints__:
+            return _union([describe(c, depth + 1) for c in tp.__constraints__])
+        return _ANY, False
+    if getattr(tp, "__supertype__", None) is not None:  # typing.NewType
+        return describe(tp.__supertype__, depth + 1)
+    origin, args = typing.get_origin(tp), typing.get_args(tp)
+    if origin is getattr(typing, "Annotated", object()):
+        return describe(args[0], depth + 1)
+    if origin in _UNION_TYPES:
+        return _union([describe(a, depth + 1) for a in args])
+    if origin is typing.Literal:
+        values = [a for a in args if isinstance(a, (bool, int, str, bytes, type(None), enum.Enum))]
+        return (("literal", values), True) if values else (None, False)
+    if origin is tuple:
+        if not args or args == ((),):
+            return ("tuple", []), True
+        if len(args) == 2 and args[1] is Ellipsis:
+            inner, ok = describe(args[0], depth + 1)
+            return (("tuplevar", inner), ok) if inner else (None, False)
+        parts = [describe(a, depth + 1) for a in args]
+        if any(p[0] is None for p in parts):
+            return None, False
+        return ("tuple", [p[0] for p in parts]), all(p[1] for p in parts)
+    if origin in _ITER_LIKE or origin in _SET_LIKE or origin is frozenset or origin in _LIST_LIKE:
+        inner, ok = describe(args[0], depth + 1) if args else (_ANY, False)
+        if inner is None:
+            return None, False
+        if origin in _ITER_LIKE:
+            return ("iter", inner), ok
+        if origin in _SET_LIKE or origin is frozenset:
+            inner = _key_spec(inner)
+            if not _hashable(inner):
+                return None, False
+            return ("frozenset" if origin is frozenset else "set", inner), ok
+        return ("list", inner), ok
+    if origin in _DICT_LIKE:
+        key, kok = describe(args[0], depth + 1) if args else (_ANY, False)
+        val, vok = describe(args[1], depth + 1) if len(args) > 1 else (_ANY, False)
+        if key is None or val is None:
+            return None, False
+        key = _key_spec(key)
+        if not _hashable(key):
+            return None, False
+        return ("dict", key, val), kok and vok
+    if origin is not None:
+        return None, False  # Callable, type[...] and generics llmproof cannot build
+    if isinstance(tp, type):
+        return _describe_class(tp, depth)
+    return None, False
+
+
+def _union(parts):
+    usable = [p for p in parts if p[0] is not None]
+    if not usable:
+        return None, False
+    flat = []
+    for spec, _ in usable:
+        flat.extend(spec[1] if spec[0] == "union" else [spec])
+    return (("union", flat) if len(flat) > 1 else flat[0]), all(p[1] for p in usable)
+
+
+def _describe_class(tp, depth):
+    simple = {bool: "bool", int: "int", float: "float", str: "str", bytes: "bytes",
+              decimal.Decimal: "decimal", fractions.Fraction: "fraction", datetime.datetime: "datetime",
+              datetime.date: "date", datetime.timedelta: "timedelta"}
+    if tp in simple:
+        return (simple[tp],), True
+    if tp is list:
+        return ("list", _ANY), False
+    if tp is tuple:
+        return ("tuplevar", _ANY), False
+    if tp is set:
+        return ("set", _ANYKEY), False
+    if tp is frozenset:
+        return ("frozenset", _ANYKEY), False
+    if tp is dict:
+        return ("dict", _ANYKEY, _ANY), False
+    if issubclass(tp, pathlib.PurePath):
+        return ("path",), True
+    if issubclass(tp, enum.Enum):
+        return (("enum", tp), True) if len(tp) else (None, False)
+    if tp.__module__ == "builtins" or inspect.isabstract(tp) or getattr(tp, "_is_protocol", False):
+        return None, False
+    return _describe_init(tp, depth)
+
+
+_NO_DEFAULT = object()
+
+
+def _describe_init(tp, depth):
+    """Describe a class by the arguments its constructor takes."""
+    if dataclasses.is_dataclass(tp):
+        hints = _hints(tp)
+        params = [(f.name, hints.get(f.name, inspect.Parameter.empty), _field_default(f))
+                  for f in dataclasses.fields(tp) if f.init]
+    elif issubclass(tp, tuple) and hasattr(tp, "_fields"):  # NamedTuple
+        hints = _hints(tp)
+        defaults = getattr(tp, "_field_defaults", {})
+        params = [(n, hints.get(n, inspect.Parameter.empty), defaults.get(n, _NO_DEFAULT)) for n in tp._fields]
+    else:
+        try:
+            sig = inspect.signature(tp)
+        except (TypeError, ValueError):
+            return None, False
+        hints = _hints(tp.__init__)
+        params = []
+        for p in sig.parameters.values():
+            if p.kind in (p.VAR_POSITIONAL, p.VAR_KEYWORD):
+                continue
+            if p.kind is p.POSITIONAL_ONLY:
+                return None, False
+            params.append((p.name, hints.get(p.name, p.annotation),
+                           p.default if p.default is not p.empty else _NO_DEFAULT))
+    fields, declared = [], True
+    for name, ann, default in params:
+        spec, ok = describe(ann, depth + 1)
+        if ann is inspect.Parameter.empty:
+            spec, ok = (_spec_of_value(default) if default is not _NO_DEFAULT else _spec_from_name(name)), False
+        recipe = to_recipe(default) if default is not _NO_DEFAULT else None
+        if spec is None:
+            if default is _NO_DEFAULT:
+                return None, False
+            continue  # leave it at its default
+        fields.append((name, spec, recipe))
+        declared = declared and ok
+    frozen = issubclass(tp, tuple) or (dataclasses.is_dataclass(tp) and tp.__dataclass_params__.frozen)
+    return ("class", tp, fields, bool(frozen)), declared
+
+
+def _field_default(f):
+    if f.default is not dataclasses.MISSING:
+        return f.default
+    if f.default_factory is not dataclasses.MISSING:
+        try:
+            return f.default_factory()
+        except Exception:
+            return _NO_DEFAULT
+    return _NO_DEFAULT
+
+
+class _OneHint:
+    """Holds a single annotation, so typing can resolve it on its own when its neighbours fail."""
+
+    def __init__(self, name: str, value, namespace: dict):
+        self.__annotations__ = {name: value}
+        self.__globals__ = namespace
+
+
+def _hints(obj) -> dict:
+    """Type hints of a function or class. If one annotation cannot be resolved, the others still are."""
+    try:
+        return typing.get_type_hints(obj)
+    except Exception:
+        pass
+    namespace = getattr(obj, "__globals__", None)
+    if namespace is None:
+        module = sys.modules.get(getattr(obj, "__module__", ""))
+        namespace = vars(module) if module is not None else {}
+    out = {}
+    for key, value in (getattr(obj, "__annotations__", None) or {}).items():
+        try:
+            out[key] = typing.get_type_hints(_OneHint(key, value, namespace))[key]
+        except Exception:
+            out[key] = inspect.Parameter.empty if isinstance(value, str) else value
+    return out
+
+
+def _spec_of_value(value):
+    """Guess a spec from a default value (used when a parameter has no annotation)."""
+    if isinstance(value, enum.Enum):
+        return ("enum", type(value))
+    for kind, cls in (("bool", bool), ("int", int), ("float", float), ("str", str), ("bytes", bytes)):
+        if type(value) is cls:
+            return (kind,)
+    if isinstance(value, (list, tuple)):
+        return ("list", _ANY) if isinstance(value, list) else ("tuplevar", _ANY)
+    if isinstance(value, dict):
+        return ("dict", _ANYKEY, _ANY)
+    return _ANY
+
+
+_NAME_HINTS = (
+    (re.compile(r"(^|_)(is|has|can|should|allow|enable|use)(_|$)|^(flag|verbose|strict|enabled|debug|force)$"), ("bool",)),
+    (re.compile(r"(^|_)(n|i|j|k|count|num|size|index|idx|limit|offset|age|year|port|qty|quantity|level|depth|width|height|length|retries|days|hours|minutes|seconds)$"), ("int",)),
+    (re.compile(r"(^|_)(price|amount|rate|ratio|score|weight|total|percent|percentage|x|y|z|lat|lon|lng|temperature|balance|fee|tax|discount)$"), ("float",)),
+    (re.compile(r"(^|_)(s|name|text|string|msg|message|word|title|label|key|url|email|prefix|suffix|sep|separator|line|code|slug|token|query|username|password|path|filename|currency|value)$"), ("str",)),
+    (re.compile(r"(^|_)(items|values|xs|nums|numbers|elements|lst|list|arr|array|rows|scores|prices|amounts)$"), ("list", ("int",))),
+    (re.compile(r"(^|_)(mapping|config|options|params|headers|data|record|row|payload|d|dct)$"), ("dict", ("str",), _ANY)),
+)
+
+
+def _spec_from_name(name: str):
+    lowered = name.lower()
+    for pattern, spec in _NAME_HINTS:
+        if pattern.search(lowered):
+            return spec
+    return _ANY
+
+
+# ------------------------------------------------------------------ recipes
+#
+# A recipe is a one-key dict: {"v": 3}, {"f": "0.1"}, {"l": [...]}, {"new": [module,
+# qualname, {arg: recipe}]} and so on. build() turns it into a value; llmproof's
+# renderer turns the same recipe into Python source for a test.
+
+def _resolve(module: str, qualname: str):
+    obj = importlib.import_module(module)
+    for part in qualname.split("."):
+        obj = getattr(obj, part)
+    return obj
+
+
+def build(recipe):
+    (key, val), = recipe.items()
+    if key == "v":
+        return val
+    if key == "f":
+        return float(val)
+    if key == "b":
+        return bytes.fromhex(val)
+    if key == "l":
+        return [build(x) for x in val]
+    if key == "t":
+        return tuple(build(x) for x in val)
+    if key == "s":
+        return {build(x) for x in val}
+    if key == "fs":
+        return frozenset(build(x) for x in val)
+    if key == "d":
+        return {build(k): build(v) for k, v in val}
+    if key == "it":
+        return iter([build(x) for x in val])
+    if key == "e":
+        return getattr(_resolve(val[0], val[1]), val[2])
+    if key == "new":
+        return _resolve(val[0], val[1])(**{k: build(v) for k, v in val[2].items()})
+    if key == "dec":
+        return decimal.Decimal(val)
+    if key == "frac":
+        return fractions.Fraction(val)
+    if key == "date":
+        return datetime.date.fromisoformat(val)
+    if key == "dt":
+        return datetime.datetime.fromisoformat(val)
+    if key == "td":
+        return datetime.timedelta(seconds=val)
+    if key == "path":
+        return pathlib.Path(val)
+    raise ValueError(f"unknown recipe {key!r}")
+
+
+_BUILDABLE = {"v", "f", "b", "l", "t", "s", "fs", "d", "it", "e", "new", "dec", "frac", "date", "dt", "td", "path"}
+
+
+def _buildable(recipe) -> bool:
+    (key, val), = recipe.items()
+    if key not in _BUILDABLE:
+        return False
+    if key in ("l", "t", "s", "fs", "it"):
+        return all(_buildable(x) for x in val)
+    if key == "d":
+        return all(_buildable(k) and _buildable(v) for k, v in val)
+    return True
+
+
+def to_recipe(value):
+    """A recipe that rebuilds ``value``, or None if llmproof cannot write it down."""
+    try:
+        recipe = canon(value)
+    except Exception:
+        return None
+    if "dc" in recipe or "nt" in recipe:
+        return None
+    return recipe if _buildable(recipe) else None
+
+
+def canon(x, depth: int = 0, budget=None):
+    """A JSON form of a value, for comparing results across processes and writing them into tests."""
+    if budget is None:
+        budget = [4000]
+    budget[0] -= 1
+    if budget[0] < 0 or depth > 8:
+        return {"trunc": type(x).__name__}
+    if x is None or isinstance(x, bool):
+        return {"v": x}
+    if isinstance(x, str):
+        return {"v": x} if len(x) <= 20000 else {"trunc": "str"}
+    if isinstance(x, enum.Enum):
+        return {"e": [type(x).__module__, type(x).__qualname__, x.name]}
+    if isinstance(x, int):
+        return {"v": int(x)}
+    if isinstance(x, float):
+        return {"f": repr(float(x))}
+    if isinstance(x, (bytes, bytearray)):
+        return {"b": bytes(x).hex()}
+    if isinstance(x, decimal.Decimal):
+        return {"dec": str(x)}
+    if isinstance(x, fractions.Fraction):
+        return {"frac": str(x)}
+    if isinstance(x, datetime.datetime):
+        return {"dt": x.isoformat()}
+    if isinstance(x, datetime.date):
+        return {"date": x.isoformat()}
+    if isinstance(x, datetime.timedelta):
+        return {"td": x.total_seconds()}
+    if isinstance(x, pathlib.PurePath):
+        return {"path": str(x)}
+    sub = depth + 1
+    if dataclasses.is_dataclass(x) and not isinstance(x, type):
+        cls = type(x)
+        return {"dc": [cls.__module__, cls.__qualname__,
+                       {f.name: canon(getattr(x, f.name), sub, budget) for f in dataclasses.fields(x)}]}
+    if isinstance(x, tuple) and hasattr(x, "_fields"):
+        cls = type(x)
+        return {"nt": [cls.__module__, cls.__qualname__, [canon(v, sub, budget) for v in x]]}
+    if isinstance(x, tuple):
+        return {"t": [canon(v, sub, budget) for v in x]}
+    if isinstance(x, list):
+        return {"l": [canon(v, sub, budget) for v in x]}
+    if isinstance(x, (set, frozenset)):
+        items = sorted((canon(v, sub, budget) for v in x), key=_sort_key)
+        return {"fs" if isinstance(x, frozenset) else "s": items}
+    if isinstance(x, dict):
+        items = sorted(([canon(k, sub, budget), canon(v, sub, budget)] for k, v in x.items()),
+                       key=lambda kv: _sort_key(kv[0]))
+        return {"d": items}
+    if isinstance(x, BaseException):
+        return {"exc": [type(x).__module__, type(x).__qualname__, _safe_str(x)]}
+    if isinstance(x, (types.GeneratorType, cabc.Iterator)):
+        items = list(itertools.islice(x, 1001))
+        return {"it": [canon(v, sub, budget) for v in items[:1000]]} if len(items) <= 1000 else {"trunc": "iterator"}
+    if hasattr(x, "__dict__") and not isinstance(x, (type, types.ModuleType, types.FunctionType, types.MethodType)):
+        cls = type(x)
+        return {"o": [cls.__module__, cls.__qualname__, canon(dict(vars(x)), sub, budget)]}
+    try:
+        text = repr(x)
+    except Exception:
+        text = " at 0x"
+    if " at 0x" in text:
+        return {"o": [type(x).__module__, type(x).__qualname__, None]}
+    return {"r": text[:2000]}
+
+
+def _sort_key(recipe) -> str:
+    return json.dumps(recipe, sort_keys=True)
+
+
+def _safe_str(exc: BaseException) -> str:
+    try:
+        return str(exc)[:300]
+    except Exception:
+        return ""
+
+
+def _mutable(value) -> bool:
+    if isinstance(value, (list, dict, set, bytearray)):
+        return True
+    return hasattr(value, "__dict__") and not isinstance(value, (type, types.ModuleType, types.FunctionType, enum.Enum))
+
+
+# ------------------------------------------------------------------ input planning
+
+_INT_EDGES = (0, 1, -1, 2, 10, -10, 100, 255, 256, 1000, -1000, 65535, 2**31 - 1, -(2**31), 2**63, 10**18)
+_FLOAT_EDGES = ("0.0", "1.0", "-1.0", "0.5", "-0.5", "0.1", "100.0", "1e-09", "1000000000.0", "3.14159",
+                "-0.0", "inf", "-inf", "nan")
+_STR_EDGES = ("", "a", "0", "1", "-1", " ", "abc", "A", "Hello World", " padded ", "a,b,c", "1,000.50", "3.14",
+              "None", "true", "\n", "\t", "ünïcödé", "\U0001f600", "<b>", "'\"\\", "a  b", "x" * 50)
+_BYTES_EDGES = ("", "61", "00", "616263", "fffe")
+_DATE_EDGES = ("2024-02-29", "2023-12-31", "2024-01-01", "1970-01-01", "2000-02-29", "1999-12-31", "2100-03-01")
+_DATETIME_EDGES = ("2024-02-29T23:59:59", "2024-01-01T00:00:00", "1970-01-01T00:00:00", "2023-12-31T12:30:00",
+                   "2024-03-10T02:30:00")
+_TIMEDELTA_EDGES = (0.0, 1.0, -1.0, 0.5, 60.0, 3600.0, 86400.0, -86400.0)
+_DECIMAL_EDGES = ("0", "1", "-1", "0.01", "0.5", "1.005", "2.675", "100", "-100.50", "1E+3", "12345678.90")
+_FRACTION_EDGES = ("0", "1", "-1", "1/2", "1/3", "-2/3", "22/7")
+_PATH_EDGES = ("data.txt", "a/b/c.txt", "no_extension", "UPPER.TXT", ".hidden", "file.tar.gz", "with space.txt")
+_ANY_POOL = ({"v": 0}, {"v": 1}, {"v": -1}, {"f": "2.5"}, {"v": ""}, {"v": "a"}, {"v": "abc"}, {"v": None},
+             {"v": True}, {"l": []}, {"l": [{"v": 1}, {"v": 2}]}, {"d": [[{"v": "a"}, {"v": 1}]]})
+_ANYKEY_POOL = ({"v": 0}, {"v": 1}, {"v": -1}, {"v": ""}, {"v": "a"}, {"v": "abc"}, {"v": None}, {"v": True})
+_LETTERS = "abcdefghijklmnopqrstuvwxyz"
+_CHARS = _LETTERS + _LETTERS.upper() + "0123456789 .,-_/:@#'\"éß"
+
+
+def _f(x: float) -> dict:
+    return {"f": repr(float(x))}
+
+
+def _enum_recipe(member) -> dict:
+    cls = type(member)
+    return {"e": [cls.__module__, cls.__qualname__, member.name]}
+
+
+def _literal_recipe(value) -> dict:
+    if isinstance(value, enum.Enum):
+        return _enum_recipe(value)
+    if isinstance(value, bytes):
+        return {"b": value.hex()}
+    return {"v": value}
+
+
+def _new(spec, kwargs) -> dict:
+    cls = spec[1]
+    return {"new": [cls.__module__, cls.__qualname__, kwargs]}
+
+
+def _dedupe(recipes):
+    seen, out = set(), []
+    for r in recipes:
+        key = _sort_key(r)
+        if key not in seen:
+            seen.add(key)
+            out.append(r)
+    return out
+
+
+class Gen:
+    """Makes inputs for one function: typical values, edge cases, then seeded random ones."""
+
+    def __init__(self, seed: int, consts: dict | None = None):
+        self.rng = random.Random(seed)
+        self.consts = consts or {}
+
+    # -- typical values: what a normal call looks like
+    def typical(self, spec, depth=0):
+        kind = spec[0]
+        plain = {"int": {"v": 3}, "float": {"f": "2.5"}, "bool": {"v": True}, "str": {"v": "hello"},
+                 "bytes": {"b": "64617461"}, "none": {"v": None}, "decimal": {"dec": "19.99"},
+                 "fraction": {"frac": "1/2"}, "date": {"date": "2024-03-15"},
+                 "datetime": {"dt": "2024-03-15T10:30:00"}, "timedelta": {"td": 60.0},
+                 "path": {"path": "data.txt"}, "any": {"v": 3}, "anykey": {"v": "a"}}
+        if kind in plain:
+            return plain[kind]
+        if depth > 3:
+            return {"l": []} if kind == "list" else self.typical(_ANY)
+        if kind == "list":
+            return {"l": self.samples(spec[1], 3, depth + 1)}
+        if kind == "iter":
+            return {"it": self.samples(spec[1], 3, depth + 1)}
+        if kind in ("set", "frozenset"):
+            return {"s" if kind == "set" else "fs": _dedupe(self.samples(spec[1], 2, depth + 1))}
+        if kind == "tuplevar":
+            return {"t": self.samples(spec[1], 2, depth + 1)}
+        if kind == "tuple":
+            return {"t": [self.typical(s, depth + 1) for s in spec[1]]}
+        if kind == "dict":
+            return {"d": [[self.typical(spec[1], depth + 1), self.typical(spec[2], depth + 1)]]}
+        if kind == "union":
+            members = [s for s in spec[1] if s[0] != "none"] or spec[1]
+            return self.typical(members[0], depth)
+        if kind == "literal":
+            return _literal_recipe(spec[1][0])
+        if kind == "enum":
+            return _enum_recipe(next(iter(spec[1])))
+        if kind == "class":
+            return _new(spec, {n: d if d is not None else self.typical(s, depth + 1) for n, s, d in spec[2]})
+        return {"v": None}
+
+    def samples(self, spec, count, depth=0):
+        """A few distinct, simple values: the contents of a typical list."""
+        kind = spec[0]
+        if kind == "int":
+            return [{"v": n} for n in (1, 2, 3)[:count]]
+        if kind == "float":
+            return [{"f": s} for s in ("1.5", "2.5", "4.0")[:count]]
+        if kind == "str":
+            return [{"v": s} for s in ("a", "b", "c")[:count]]
+        edges = self.edges(spec, depth)
+        return (edges[:count] or [self.typical(spec, depth)])
+
+    # -- edge cases: boundaries first, using the constants in the code
+    def edges(self, spec, depth=0):
+        kind = spec[0]
+        consts = self.consts
+        if kind == "int":
+            near = []
+            for c in consts.get("int", []):
+                near += [c, c - 1, c + 1]
+            return _dedupe([{"v": n} for n in near + list(_INT_EDGES)])
+        if kind == "float":
+            near = []
+            for c in consts.get("float", []) + consts.get("int", []):
+                near += [_f(c), _f(c + 0.5), _f(c - 0.5)]
+            return _dedupe(near + [{"f": s} for s in _FLOAT_EDGES])
+        if kind == "str":
+            near = []
+            for c in consts.get("str", []):
+                near += [c, c.upper(), c.lower(), c + " ", " " + c, c[:-1]]
+            return _dedupe([{"v": s} for s in near + list(_STR_EDGES)])
+        if kind == "bool":
+            return [{"v": False}, {"v": True}]
+        if kind == "bytes":
+            return [{"b": h} for h in _BYTES_EDGES]
+        if kind == "none":
+            return [{"v": None}]
+        if kind == "decimal":
+            return [{"dec": s} for s in _DECIMAL_EDGES]
+        if kind == "fraction":
+            return [{"frac": s} for s in _FRACTION_EDGES]
+        if kind == "date":
+            return [{"date": s} for s in _DATE_EDGES]
+        if kind == "datetime":
+            return [{"dt": s} for s in _DATETIME_EDGES]
+        if kind == "timedelta":
+            return [{"td": s} for s in _TIMEDELTA_EDGES]
+        if kind == "path":
+            return [{"path": s} for s in _PATH_EDGES]
+        if kind == "any":
+            return list(_ANY_POOL)
+        if kind == "anykey":
+            return list(_ANYKEY_POOL)
+        if kind == "literal":
+            return [_literal_recipe(v) for v in spec[1]]
+        if kind == "enum":
+            return [_enum_recipe(m) for m in spec[1]]
+        if depth > 3:
+            return [self.typical(spec, depth)]
+        if kind == "union":
+            lists = [self.edges(s, depth + 1) for s in spec[1]]
+            mixed = [r for group in itertools.zip_longest(*lists) for r in group if r is not None]
+            return _dedupe(mixed)
+        if kind in ("list", "iter", "set", "frozenset", "tuplevar"):
+            es = self.edges(spec[1], depth + 1)[:6]
+            t = self.typical(spec[1], depth + 1)
+            shapes = [[], [t]]
+            if len(es) >= 2:
+                shapes += [[es[1], es[0]], es[:4], list(reversed(es[:4]))]
+            shapes += [[t, t], [t] * 12]
+            tag = {"list": "l", "iter": "it", "set": "s", "frozenset": "fs", "tuplevar": "t"}[kind]
+            if kind in ("set", "frozenset"):
+                shapes = [_dedupe(s) for s in shapes]
+            return _dedupe([{tag: s} for s in shapes])
+        if kind == "tuple":
+            base = [self.typical(s, depth + 1) for s in spec[1]]
+            out = [{"t": base}]
+            for i, s in enumerate(spec[1]):
+                for e in self.edges(s, depth + 1)[:4]:
+                    row = list(base)
+                    row[i] = e
+                    out.append({"t": row})
+            return _dedupe(out)
+        if kind == "dict":
+            k, v = self.typical(spec[1], depth + 1), self.typical(spec[2], depth + 1)
+            keys = self.edges(spec[1], depth + 1)[:3]
+            vals = self.edges(spec[2], depth + 1)[:3]
+            out = [{"d": []}, {"d": [[k, v]]}]
+            out += [{"d": [[k, e]]} for e in vals]
+            if len(keys) >= 2:
+                out.append({"d": [[keys[0], v], [keys[1], v]]})
+            return _dedupe([{"d": _dedupe_keys(r["d"])} for r in out])
+        if kind == "class":
+            base = {n: d if d is not None else self.typical(s, depth + 1) for n, s, d in spec[2]}
+            out = [_new(spec, base)]
+            for name, fspec, _ in spec[2]:
+                for e in self.edges(fspec, depth + 1)[:3]:
+                    kwargs = dict(base)
+                    kwargs[name] = e
+                    out.append(_new(spec, kwargs))
+            return _dedupe(out)[:12]
+        return [self.typical(spec, depth)]
+
+    # -- random values
+    def rand(self, spec, depth=0):
+        rng, kind = self.rng, spec[0]
+        if kind == "int":
+            roll = rng.random()
+            if roll < 0.45:
+                return {"v": rng.randint(-10, 10)}
+            if roll < 0.85:
+                return {"v": rng.randint(-1000, 1000)}
+            if roll < 0.95:
+                return {"v": rng.randint(-2**40, 2**40)}
+            return rng.choice(self.edges(spec))
+        if kind == "float":
+            roll = rng.random()
+            if roll < 0.5:
+                return _f(round(rng.uniform(-1000, 1000), 2))
+            if roll < 0.7:
+                return _f(round(rng.uniform(-1, 1), 4))
+            if roll < 0.85:
+                return _f(rng.randint(-100, 100))
+            return rng.choice(self.edges(spec))
+        if kind == "str":
+            if rng.random() < 0.2:
+                return rng.choice(self.edges(spec))
+            alphabet = _LETTERS if rng.random() < 0.6 else _CHARS
+            return {"v": "".join(rng.choice(alphabet) for _ in range(rng.choice((0, 1, 2, 3, 5, 8, 13))))}
+        if kind == "bytes":
+            return {"b": bytes(rng.randrange(256) for _ in range(rng.choice((0, 1, 3, 8)))).hex()}
+        if kind == "decimal":
+            return {"dec": str(decimal.Decimal(rng.randint(-100000, 100000)) / 100)}
+        if kind == "fraction":
+            return {"frac": f"{rng.randint(-20, 20)}/{rng.randint(1, 20)}"}
+        if kind == "date":
+            return {"date": datetime.date.fromordinal(rng.randint(719163, 767010)).isoformat()}
+        if kind == "datetime":
+            day = datetime.date.fromordinal(rng.randint(719163, 767010))
+            moment = datetime.datetime(day.year, day.month, day.day) + datetime.timedelta(seconds=rng.randrange(86400))
+            return {"dt": moment.isoformat()}
+        if kind == "timedelta":
+            return {"td": float(rng.randint(-100000, 100000))}
+        if kind == "any":
+            return rng.choice(_ANY_POOL)
+        if kind == "anykey":
+            return rng.choice(_ANYKEY_POOL)
+        if kind in ("bool", "none", "path", "literal", "enum"):
+            return rng.choice(self.edges(spec))
+        if kind == "union":
+            return self.rand(rng.choice(spec[1]), depth)
+        if depth > 3:
+            return self.typical(spec, depth)
+        if kind in ("list", "iter", "set", "frozenset", "tuplevar"):
+            items = [self.rand(spec[1], depth + 1) for _ in range(rng.choice((0, 1, 2, 3, 4, 6, 8)))]
+            tag = {"list": "l", "iter": "it", "set": "s", "frozenset": "fs", "tuplevar": "t"}[kind]
+            return {tag: _dedupe(items) if kind in ("set", "frozenset") else items}
+        if kind == "tuple":
+            return {"t": [self.rand(s, depth + 1) for s in spec[1]]}
+        if kind == "dict":
+            pairs = [[self.rand(spec[1], depth + 1), self.rand(spec[2], depth + 1)] for _ in range(rng.choice((0, 1, 2, 3)))]
+            return {"d": _dedupe_keys(pairs)}
+        if kind == "class":
+            kwargs = {}
+            for name, fspec, default in spec[2]:
+                kwargs[name] = default if default is not None and rng.random() < 0.3 else self.rand(fspec, depth + 1)
+            return _new(spec, kwargs)
+        return self.typical(spec, depth)
+
+
+def _dedupe_keys(pairs):
+    seen, out = set(), []
+    for k, v in pairs:
+        key = _sort_key(k)
+        if key not in seen:
+            seen.add(key)
+            out.append([k, v])
+    return out
+
+
+def plan(params, count: int, gen: Gen):
+    """Inputs for one function: a typical call, then each parameter's edge cases, then random calls."""
+    if not params:
+        return [[]]
+    typical = [p.default if p.default is not None else gen.typical(p.spec) for p in params]
+    rows = [typical]
+    edge_lists = [gen.edges(p.spec) or [gen.typical(p.spec)] for p in params]
+    for k in range(max(len(e) for e in edge_lists)):
+        for i, es in enumerate(edge_lists):
+            if k < len(es):
+                row = list(typical)
+                row[i] = es[k]
+                rows.append(row)
+    for _ in range(count * 3):
+        if len(rows) >= count * 2:
+            break
+        rows.append([gen.rand(p.spec) if gen.rng.random() < 0.75 else gen.rng.choice(es)
+                     for p, es in zip(params, edge_lists)])
+    out, seen = [], set()
+    for row in rows:
+        key = _sort_key(row)
+        if key not in seen:
+            seen.add(key)
+            out.append(row)
+        if len(out) >= count:
+            break
+    return out
+
+
+# ------------------------------------------------------------------ calling
+
+class _Skip(Exception):
+    """This function cannot be called by the harness; the message says why."""
+
+
+class Param:
+    def __init__(self, name, kind, spec, declared, default, annotation):
+        self.name, self.kind, self.spec, self.declared = name, kind, spec, declared
+        self.default, self.annotation = default, annotation
+
+    def meta(self) -> dict:
+        return {"name": self.name, "kind": self.kind, "declared": self.declared,
+                "default": self.default, "annotation": self.annotation}
+
+
+class Target:
+    def __init__(self, kind, call, params, returns, attr=None, is_generator=False):
+        self.kind, self.call, self.params, self.returns = kind, call, params, returns
+        self.attr, self.is_generator = attr, is_generator
+
+    def bind(self, values):
+        call, rest, params = self.call, values, self.params
+        if self.kind == "method":
+            call = getattr(values[0], self.attr)
+            rest, params = values[1:], params[1:]
+        args, kwargs = [], {}
+        for p, v in zip(params, rest):
+            if p.kind == "KEYWORD_ONLY":
+                kwargs[p.name] = v
+            else:
+                args.append(v)
+        return call, args, kwargs
+
+
+def _annotation_text(ann) -> str:
+    if ann is inspect.Parameter.empty:
+        return ""
+    if isinstance(ann, str):
+        return ann
+    try:
+        return inspect.formatannotation(ann)
+    except Exception:
+        return repr(ann)
+
+
+def _params_of(func, skip_first: bool):
+    try:
+        sig = inspect.signature(func)
+    except (TypeError, ValueError) as exc:
+        raise _Skip(f"cannot read its signature ({exc})") from None
+    hints = _hints(inspect.unwrap(func))
+    params = []
+    items = list(sig.parameters.values())
+    if skip_first and items:
+        items = items[1:]
+    for p in items:
+        if p.kind in (p.VAR_POSITIONAL, p.VAR_KEYWORD):
+            continue
+        ann = hints.get(p.name, p.annotation)
+        has_default = p.default is not p.empty
+        if ann is inspect.Parameter.empty:
+            spec = _spec_of_value(p.default) if has_default else _spec_from_name(p.name)
+            declared = False
+        else:
+            spec, declared = describe(ann)
+        default = to_recipe(p.default) if has_default else None
+        if spec is None:
+            if has_default:
+                continue  # leave it at its default
+            raise _Skip(f"llmproof cannot make values for '{p.name}: {_annotation_text(ann)}' yet")
+        params.append(Param(p.name, p.kind.name, spec, declared, default, _annotation_text(ann)))
+    return params, hints.get("return", inspect.Parameter.empty)
+
+
+def resolve_target(module, qualname: str) -> Target:
+    parts = qualname.split(".")
+    if len(parts) == 1:
+        fn = getattr(module, parts[0], None)
+        if fn is None or not callable(fn):
+            raise _Skip("not found in the module")
+        params, returns = _params_of(fn, skip_first=False)
+        raw = inspect.unwrap(fn)
+        return Target("function", fn, params, returns,
+                      is_generator=inspect.isgeneratorfunction(raw) or inspect.isasyncgenfunction(raw))
+    if len(parts) != 2:
+        raise _Skip("functions inside nested classes are not supported yet")
+    cls = getattr(module, parts[0], None)
+    if not isinstance(cls, type):
+        raise _Skip(f"class {parts[0]} not found in the module")
+    attr = parts[1]
+    if attr == "__init__":
+        params, _ = _params_of(cls.__init__, skip_first=True)
+        return Target("init", cls, params, inspect.Parameter.empty)
+    raw = inspect.getattr_static(cls, attr, None)
+    if raw is None:
+        raise _Skip("not found on the class")
+    if isinstance(raw, property):
+        raise _Skip("properties are not supported yet")
+    if isinstance(raw, (staticmethod, classmethod)):
+        func = raw.__func__
+        params, returns = _params_of(func, skip_first=isinstance(raw, classmethod))
+        return Target("static" if isinstance(raw, staticmethod) else "classmethod", getattr(cls, attr),
+                      params, returns, is_generator=inspect.isgeneratorfunction(func))
+    if not callable(raw):
+        raise _Skip("not callable")
+    spec, declared = _describe_class(cls, 0)
+    if spec is None or spec[0] != "class":
+        raise _Skip(f"llmproof cannot build a {cls.__name__} to call this method on")
+    params, returns = _params_of(raw, skip_first=True)
+    params.insert(0, Param("self", "SELF", spec, declared, None, cls.__qualname__))
+    return Target("method", None, params, returns, attr=attr, is_generator=inspect.isgeneratorfunction(raw))
+
+
+def _runtime_classes(tp):
+    """[[module, qualname], ...] for an isinstance() check in a test, or None if it cannot be written."""
+    if tp is None or tp is type(None):
+        return [["builtins", "NoneType"]]
+    if getattr(tp, "__supertype__", None) is not None:
+        return _runtime_classes(tp.__supertype__)
+    origin = typing.get_origin(tp)
+    if origin in _UNION_TYPES:
+        out = []
+        for arg in typing.get_args(tp):
+            part = _runtime_classes(arg)
+            if part is None:
+                return None
+            out += part
+        return out
+    if origin is not None:
+        tp = origin
+    if not isinstance(tp, type):
+        return None
+    if tp is float:
+        return [["builtins", "int"], ["builtins", "float"]]
+    return [[tp.__module__, tp.__qualname__]]
+
+
+def check_type(value, tp):
+    """None if ``value`` fits annotation ``tp`` (or llmproof cannot tell); otherwise what is wrong."""
+    wrong = _mismatch(value, tp)
+    if wrong is not None:
+        return {"where": "result", "expected": wrong, "got": type(value).__qualname__}
+    origin, args = typing.get_origin(tp), typing.get_args(tp)
+    if origin in (list, set, frozenset, cabc.Sequence, cabc.MutableSequence, cabc.Set) and args:
+        if isinstance(value, (list, set, frozenset, tuple)):
+            for item in itertools.islice(value, 200):
+                wrong = _mismatch(item, args[0])
+                if wrong is not None:
+                    return {"where": "items", "expected": wrong, "got": type(item).__qualname__}
+    if origin in (dict, cabc.Mapping, cabc.MutableMapping) and len(args) == 2 and isinstance(value, dict):
+        for part, values in (("keys", value.keys()), ("values", value.values())):
+            for item in itertools.islice(values, 200):
+                wrong = _mismatch(item, args[0] if part == "keys" else args[1])
+                if wrong is not None:
+                    return {"where": part, "expected": wrong, "got": type(item).__qualname__}
+    return None
+
+
+def _mismatch(value, tp):
+    """The classes ``value`` should have been, if it does not fit ``tp`` at the top level."""
+    if tp is inspect.Parameter.empty or tp is typing.Any or tp is object or isinstance(tp, (str, typing.TypeVar)):
+        return None
+    if getattr(tp, "__supertype__", None) is not None:
+        return _mismatch(value, tp.__supertype__)
+    origin, args = typing.get_origin(tp), typing.get_args(tp)
+    if origin is getattr(typing, "Annotated", object()):
+        return _mismatch(value, args[0])
+    if origin in _UNION_TYPES:
+        if any(_mismatch(value, a) is None for a in args):
+            return None
+        return _runtime_classes(tp)
+    if origin is typing.Literal:
+        return None
+    classes = _runtime_classes(tp)
+    if classes is None:
+        return None
+    if tp in (float, complex) and isinstance(value, (int, float)) or tp is complex and isinstance(value, complex):
+        return None
+    if tp is bytes and isinstance(value, (bytes, bytearray, memoryview)):
+        return None
+    try:
+        runtime = tuple(_resolve(m, q) if m != "builtins" or q != "NoneType" else type(None) for m, q in classes)
+        return None if isinstance(value, runtime) else classes
+    except Exception:
+        return None
+
+
+def _raised(exc: BaseException) -> dict:
+    frames = traceback.extract_tb(exc.__traceback__)
+    last = frames[-1] if frames else None
+    line = (last.line or "").strip() if last else ""
+    return {"k": "raise", "x": [type(exc).__module__, type(exc).__qualname__], "msg": _safe_str(exc),
+            "deliberate": line == "raise" or line.startswith("raise "),
+            "at": [last.filename, last.lineno] if last else None}
+
+
+async def _await(awaitable):
+    return await awaitable
+
+
+class Watchdog(threading.Thread):
+    """Ends the process when one call runs too long, after saving what has been recorded."""
+
+    def __init__(self, on_timeout):
+        super().__init__(daemon=True)
+        self.deadline = None
+        self.on_timeout = on_timeout
+
+    def run(self):
+        while True:
+            time.sleep(0.02)
+            deadline = self.deadline
+            if deadline is not None and time.monotonic() > deadline:
+                try:
+                    self.on_timeout()
+                finally:
+                    os._exit(0)
+
+
+def call_once(target: Target, row, watchdog: Watchdog, timeout: float) -> dict:
+    try:
+        values = [build(r) for r in row]
+    except BaseException as exc:  # a constructor in the project rejected the input
+        return {"k": "skip", "why": f"could not build the input: {type(exc).__name__}: {_safe_str(exc)}"}
+    call, args, kwargs = target.bind(values)
+    watchdog.deadline = time.monotonic() + timeout
+    try:
+        result = call(*args, **kwargs)
+        if inspect.isawaitable(result):
+            result = asyncio.run(_await(result))
+        out = {"k": "ok", "r": canon(result)}
+        if target.returns is not inspect.Parameter.empty and not target.is_generator:
+            wrong = check_type(result, target.returns)
+            if wrong is not None:
+                out["c"] = wrong
+    except KeyboardInterrupt:
+        raise
+    except BaseException as exc:  # SystemExit too: it is behaviour worth recording
+        out = _raised(exc)
+    finally:
+        watchdog.deadline = None
+    if out["k"] == "ok":
+        changed = {str(i): canon(v) for i, v in enumerate(values) if _mutable(v)}
+        if changed:
+            out["m"] = changed
+    return out
+
+
+def same(a: dict, b: dict) -> bool:
+    """Whether two outcomes count as the same behaviour (used for the determinism check)."""
+    if a["k"] != b["k"]:
+        return False
+    if a["k"] == "raise":
+        return a["x"] == b["x"]
+    if a["k"] == "ok":
+        return _sort_key(a.get("r")) == _sort_key(b.get("r")) and _sort_key(a.get("m")) == _sort_key(b.get("m"))
+    return True
+
+
+# ------------------------------------------------------------------ main
+
+def main(job_path: str) -> None:
+    with open(job_path, encoding="utf-8") as fh:
+        job = json.load(fh)
+    result = {"targets": {}, "error": None}
+    state = {"target": None, "index": None}
+
+    def flush():
+        tmp = job["out"] + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(result, fh)
+        os.replace(tmp, job["out"])
+
+    def on_timeout():
+        name, index = state["target"], state["index"]
+        if name is not None:
+            entry = result["targets"][name]
+            entry["outcomes"][index] = {"k": "timeout"}
+            entry["stopped_at"] = index
+        flush()
+
+    if job.get("no_network", True):
+        block_network()
+    sys.dont_write_bytecode = True
+    os.chdir(job["sandbox"])
+    for path in reversed(job["paths"]):
+        sys.path.insert(0, path)
+    override = job.get("override")
+    if override:
+        install_override(job["module"], override["file"], override["replacement"])
+    watchdog = Watchdog(on_timeout)
+    watchdog.start()
+    try:
+        module = importlib.import_module(job["module"])
+    except BaseException as exc:  # includes SystemExit from module-level code
+        detail = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))[-3000:]
+        result["error"] = {"kind": "import", "detail": detail}
+        flush()
+        return
+    for spec in job["targets"]:
+        name = spec["qualname"]
+        entry = {"status": "ran", "inputs": [], "outcomes": [], "params": []}
+        result["targets"][name] = entry
+        try:
+            target = resolve_target(module, name)
+        except _Skip as exc:
+            entry.update(status="skipped", reason=str(exc))
+            continue
+        except Exception as exc:
+            entry.update(status="skipped", reason=f"{type(exc).__name__}: {_safe_str(exc)}")
+            continue
+        entry["kind"] = target.kind
+        entry["params"] = [p.meta() for p in target.params]
+        entry["declared"] = all(p.declared for p in target.params)
+        entry["returns"] = _annotation_text(target.returns)
+        inputs = spec.get("inputs")
+        if inputs is None:
+            inputs = plan(target.params, spec.get("examples", 200), Gen(job.get("seed", 0), spec.get("consts")))
+        entry["inputs"] = inputs
+        entry["outcomes"] = [None] * len(inputs)
+        repeat = spec.get("repeat", 0)
+        timeout = spec.get("call_timeout", 2.0)
+        stop_at = time.monotonic() + spec.get("budget", 20.0)
+        for i in range(spec.get("start", 0), len(inputs)):
+            if time.monotonic() > stop_at:
+                entry["stopped_at"], entry["budget_hit"] = i, True
+                break
+            state["target"], state["index"] = name, i
+            outcome = call_once(target, inputs[i], watchdog, timeout)
+            if i < repeat and not entry.get("nondeterministic"):
+                again = call_once(target, inputs[i], watchdog, timeout)
+                if not same(outcome, again):
+                    entry["nondeterministic"] = True
+            entry["outcomes"][i] = outcome
+        state["target"] = None
+    flush()
+
+
+if __name__ == "__main__":
+    main(sys.argv[1])
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(0)  # do not wait for threads the code under test may have started

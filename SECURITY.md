@@ -1,0 +1,43 @@
+# Security
+
+## Reporting a vulnerability
+
+Please report it privately through GitHub: open the repository's **Security** tab and choose **Report a vulnerability**. Please don't open a public issue for it.
+
+The report goes only to the maintainer. Fixes ship in a new release, and the CHANGELOG names the advisory.
+
+Only the latest release gets security fixes.
+
+## How llmproof is kept safe
+
+- **Tests on every run.** `tests/test_security.py` runs with the rest of the tests, including from the source archive. It fails if llmproof's own code:
+  - uses `exec`, `eval`, `compile` or `__import__`, or contains such a call even as text;
+  - imports code by name anywhere except the harness (see below);
+  - starts a process through a shell, or from a single command string instead of a list;
+  - uses pickle, an unsafe YAML loader, `tempfile.mktemp`, or turns off certificate checks;
+  - contains `0.0.0.0` or hidden bidirectional text;
+  - lets the harness or the pytest plugin depend on anything outside the standard library.
+- **Scans on every push and pull request, and every Monday.** The `security` workflow runs [Bandit](https://bandit.readthedocs.io/) (any medium or high finding fails the run), `pip-audit`, and the tests above. GitHub's CodeQL scans the Python code and the workflows.
+- **Releases wait for the scans.** `release.yml` runs the same scans and publishes to PyPI only if they pass. Releases use PyPI trusted publishing, so no upload token exists to leak.
+- **Dependency updates.** Dependabot opens a pull request each week for updated actions. llmproof has no runtime dependencies.
+
+## Code that llmproof runs on purpose
+
+llmproof finds bugs by running code. Everything it runs, runs with your permissions.
+
+- **Your changed functions.** A separate Python process (the harness) imports the module you changed, the way pytest imports your tests, and calls the changed functions on generated inputs.
+  - Each call has a time limit. The process runs in a temporary folder, writes no `.pyc` files, and refuses network connections to anything but your own machine.
+  - The base version of your code is exported with `git archive` into a temporary folder. Your working tree and index are never touched.
+- **Your test suite.** It runs once to see which tests reach the changed lines, then once per planted bug, with the network refused the same way.
+  - A planted bug is written to a file in a temporary folder. Python's own source loader reads it in place of your module, for that run only. Your files are never edited, so an interrupted run cannot leave a bug behind.
+- **The tests llmproof writes.** They are written as files in `.llmproof/findings/` and run by pytest in a separate process, in a temporary folder.
+
+llmproof never hands a string of code to the interpreter and never starts a process through a shell. Every process gets an argument list and a time limit.
+
+**This is not a sandbox.** Refusing network connections stops accidental calls. It does not stop code that is trying to get around it. Only run llmproof on code you would run your own tests on.
+
+- For code you don't trust (a pull request from a stranger), run llmproof in a container, or in a CI job that has no secrets.
+- In GitHub Actions, run it on `pull_request`, not `pull_request_target`. On `pull_request`, a pull request from a fork gets no secrets and only a read-only token.
+- `llmproof mcp` only checks folders inside the project it was started in. It refuses test arguments that look like command-line options.
+
+llmproof makes no network calls of its own, and it stores no secrets.

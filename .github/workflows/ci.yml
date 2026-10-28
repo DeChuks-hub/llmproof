@@ -1,0 +1,37 @@
+name: ci
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python-version: ["3.9", "3.11", "3.13"]
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false  # nothing here pushes: the token is not left in .git/config
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python-version }}
+      - run: python -m pip install -e ".[dev]"
+      - name: Run the tests
+        shell: bash  # runs with -eo pipefail: the step fails when pytest does
+        run: python -m pytest -q -rfE 2>&1 | tee pytest.log
+      - name: Name the failing tests in annotations (readable without signing in)
+        if: failure()
+        shell: bash
+        run: grep -E "^(FAILED|ERROR) " pytest.log | head -n 20 | sed -e 's/%/%25/g' -e 's/^/::error title=pytest::/' || true
+      - name: The demo proves its planted bugs (exit code 1 means proof was found)
+        shell: bash
+        run: |
+          code=0
+          llmproof demo || code=$?
+          test "$code" -eq 1

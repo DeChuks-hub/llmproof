@@ -1,0 +1,160 @@
+"""Security rules for llmproof's own code, checked on every test run.
+
+llmproof runs code by design, so automated scanners will read it closely. These
+tests fail on the patterns such scanners report, before a release can carry one.
+Where llmproof runs code on purpose (your functions, your tests, the tests it
+writes), SECURITY.md says so, and the rules below pin down how.
+"""
+
+from __future__ import annotations
+
+import ast
+import pathlib
+import re
+import sys
+
+import pytest
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+PACKAGE = ROOT / "src" / "llmproof"
+OWN_CODE = sorted(PACKAGE.rglob("*.py"))
+# Everything the source archive ships, which is what scanners of PyPI releases read.
+SHIPPED = OWN_CODE + sorted((ROOT / "tests").rglob("*.py"))
+
+BANNED_BUILTINS = {"exec", "eval", "compile", "__import__", "execfile"}
+BANNED_ATTRIBUTES = {
+    ("os", "system"), ("os", "popen"), ("os", "startfile"), ("subprocess", "getoutput"), ("subprocess", "getstatusoutput"),
+    ("os", "execl"), ("os", "execlp"), ("os", "execv"), ("os", "execvp"), ("os", "spawnl"), ("os", "spawnv"),
+    ("pickle", "load"), ("pickle", "loads"), ("marshal", "load"), ("marshal", "loads"), ("shelve", "open"),
+    ("yaml", "load"), ("yaml", "load_all"), ("yaml", "unsafe_load"), ("yaml", "full_load"),
+    ("tempfile", "mktemp"), ("ssl", "_create_unverified_context"),
+    ("importlib", "import_module"), ("runpy", "run_path"), ("runpy", "run_module"),
+}
+# The one place that imports code by name on purpose: the harness imports the module whose
+# functions you changed, in its own process, the way pytest imports your tests (see SECURITY.md).
+DYNAMIC_IMPORT_ALLOWED = {"_harness.py"}
+PROCESS_STARTERS = {"run", "Popen", "call", "check_call", "check_output"}
+
+
+def _calls(path: pathlib.Path):
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            yield node
+
+
+def _where(path: pathlib.Path, node: ast.AST) -> str:
+    return f"{path.relative_to(PACKAGE).as_posix()}:{node.lineno}"
+
+
+def test_no_dynamic_code_execution():
+    hits = []
+    for path in OWN_CODE:
+        rel = path.relative_to(PACKAGE).as_posix()
+        for call in _calls(path):
+            func = call.func
+            if isinstance(func, ast.Name) and func.id in BANNED_BUILTINS:
+                hits.append(f"{_where(path, call)} {func.id}")
+            elif isinstance(func, ast.Attribute):
+                base = ast.unparse(func.value).split(".")[-1]
+                if (base, func.attr) in BANNED_ATTRIBUTES and not (func.attr == "import_module" and rel in DYNAMIC_IMPORT_ALLOWED):
+                    hits.append(f"{_where(path, call)} {base}.{func.attr}")
+                if func.attr in ("exec_module", "spec_from_file_location"):
+                    hits.append(f"{_where(path, call)} {func.attr}")
+    assert hits == []
+
+
+def test_no_shell_and_no_unverified_connections():
+    hits = []
+    for path in OWN_CODE:
+        for call in _calls(path):
+            for kw in call.keywords:
+                if kw.arg == "shell" and not (isinstance(kw.value, ast.Constant) and kw.value.value is False):
+                    hits.append(f"{_where(path, call)} shell={ast.unparse(kw.value)}")
+                if kw.arg == "verify" and isinstance(kw.value, ast.Constant) and kw.value.value is False:
+                    hits.append(f"{_where(path, call)} verify=False")
+            func = call.func
+            if isinstance(func, ast.Attribute) and func.attr in ("md5", "sha1") and not any(k.arg == "usedforsecurity" for k in call.keywords):
+                hits.append(f"{_where(path, call)} {func.attr} without usedforsecurity=False")
+    assert hits == []
+
+
+def test_processes_start_from_argument_lists():
+    # A command written as one string is how shell injection starts; every process gets a list.
+    hits = []
+    for path in OWN_CODE:
+        for call in _calls(path):
+            func = call.func
+            if isinstance(func, ast.Attribute) and func.attr in PROCESS_STARTERS and ast.unparse(func.value) == "subprocess":
+                first = call.args[0] if call.args else None
+                if isinstance(first, (ast.Constant, ast.JoinedStr, ast.BinOp)):
+                    hits.append(f"{_where(path, call)} subprocess.{func.attr} with a string command")
+    assert hits == []
+
+
+@pytest.mark.skipif(sys.version_info < (3, 10), reason="sys.stdlib_module_names is new in Python 3.10")
+def test_harness_and_plugin_use_only_the_standard_library():
+    # They run inside your project's environment, which llmproof must not depend on.
+    allowed = set(sys.stdlib_module_names) | {"__future__", "pytest", "llmproof_harness"}
+    for name in ("_harness.py", "_plugin.py"):
+        tree = ast.parse((PACKAGE / name).read_text(encoding="utf-8"))
+        imported = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imported.update(alias.name.split(".")[0] for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                imported.add(node.module.split(".")[0])
+        assert imported <= allowed, (name, imported - allowed)
+
+
+def test_no_bind_all_interfaces_literal():
+    hits = [
+        _where(path, node)
+        for path in OWN_CODE
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
+        if isinstance(node, ast.Constant) and node.value == "0.0.0.0"
+    ]
+    assert hits == []
+
+
+def test_no_exec_or_eval_text_in_anything_shipped():
+    # Some scanners match text, not syntax: a call written inside a string or a help message
+    # counts. This covers the tests too, since the source archive ships them.
+    pattern = re.compile(r"\b(?:exec|eval)\s*\(")
+    hits = [
+        f"{path.relative_to(ROOT).as_posix()}:{n}"
+        for path in SHIPPED
+        for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1)
+        if pattern.search(line)
+    ]
+    assert hits == []
+
+
+def test_no_hidden_bidirectional_text():
+    # "Trojan Source": direction overrides make code read differently from how it runs.
+    bidi = {chr(c) for c in [*range(0x202A, 0x202F), *range(0x2066, 0x206A)]}
+    hits = [
+        f"{path.relative_to(ROOT).as_posix()}:{n}"
+        for path in SHIPPED
+        for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1)
+        if bidi & set(line)
+    ]
+    assert hits == []
+
+
+def test_releases_wait_for_the_security_scan():
+    workflows = ROOT / ".github" / "workflows"
+    if not workflows.is_dir():
+        pytest.skip("the source archive has no workflows")
+    release = (workflows / "release.yml").read_text(encoding="utf-8")
+    assert "uses: ./.github/workflows/security.yml" in release
+    assert re.search(r"publish:\s*\n\s*needs: \[[^\]]*\bsecurity\b", release)
+
+
+def test_ci_never_runs_untrusted_code_with_secrets():
+    # pull_request_target runs a fork's code with the base repository's secrets and a write token.
+    workflows = ROOT / ".github" / "workflows"
+    if not workflows.is_dir():
+        pytest.skip("the source archive has no workflows")
+    for path in workflows.glob("*.yml"):
+        assert "pull_request_target" not in path.read_text(encoding="utf-8"), path.name
