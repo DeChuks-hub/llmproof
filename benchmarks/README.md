@@ -146,6 +146,37 @@ All 20 ran on llmproof at commit `59c8596`. The five repositories that later fix
 - **Compiled packages.** The old version of a package with compiled parts (scikit-learn, matplotlib) couldn't be imported from a copy of the base commit, because git doesn't keep built files. It now runs where the package is installed, with each changed file swapped back to its old text.
 - **Test runners.** SWE-bench's sympy environments have no pytest. The benchmark installs it offline in those; before that, llmproof could plant no bugs in 14 of the tasks.
 
+### Compared with mutmut and CrossHair, 29 October 2026
+
+The same 27 patches and their fixes, in the same containers, with each tool given the same test files (the task's existing ones) and the same 240 seconds per case. llmproof was at `aea14f5`.
+- **mutmut 2.4.5** plants bugs in the changed lines only (`--use-patch-file`) and runs those tests against each one. As anyone setting it up would, the benchmark deselects the tests that already fail, since mutmut only starts from a clean run. llmproof sets them aside by itself.
+- **CrossHair 0.0.111** runs `diffbehavior` on up to six of the changed functions: it searches for an input on which the old and new versions differ.
+
+To run it: Actions → swebench → Run workflow, with stage `run`. The `tools` input names the tools, and runs all three by default. mutmut is built from source in a job that can read nothing, so the job that can read this repository runs only llmproof's code.
+
+| | llmproof | mutmut | CrossHair |
+|---|---|---|---|
+| Wrong patches flagged | 6 of 27 | 21 of 27 | 2 of 27 |
+| – flags that show what is wrong | 3 | none | none |
+| Accepted fixes flagged | 5 of 27 | 14 of 27 | 2 of 27 |
+| – flags that are not true problems | 1: a change the fix makes on purpose | not separated: mutmut doesn't tell a test gap from a bug that changes nothing | 2: both on inputs the function never gets |
+| What a flag comes with | a test, run twice, and the input that breaks the code | how many planted bugs survived, per file | an input where the versions differ |
+| Median time per case | 8 s | 11 s | 1 s |
+| Slowest case | 98 s | 96 s | 18 s |
+
+**What the flags show:**
+- **llmproof's three that show what is wrong:**
+  - sphinx-8593, the proven regression above.
+  - sympy-15017, both agents. The accepted fix changes the immutable array only. Both patches also change the mutable and sparse arrays, and llmproof proves the difference: a rank-0 mutable array's length goes from 0 to 1. That is probably what PatchDiff's failing developer test checks; the benchmark doesn't see that test, so this is not confirmed.
+- **llmproof's other flags are test gaps,** each with a test that proves no test runs the changed line (sympy-19346 for both agents, sympy-20801), on wrong patches and fixes alike.
+- **mutmut flags most patches, right or wrong** (78% of the wrong ones, 52% of the fixes). A surviving planted bug says the tests are weak where the patch changed code, which is true of wrong patches and fixes alike. mutmut doesn't separate the planted bugs that change no result, which no test could catch, from real test gaps, and it writes no tests.
+- **CrossHair's four flags are all on inputs the code never gets.** Three are a different exception for nonsense input (strings passed as matrices, `method=10` in requests). The fourth is an integer passed to astropy's float formatter. These projects have no type hints, so CrossHair can only guess what each argument is.
+
+**The projects' own tests catch two more.** On sympy-22456 and sympy-24443, an existing test (`test_ast_replace`, `test_check_homomorphism`) fails on the wrong patch and passes on the accepted fix. llmproof and mutmut both set such tests aside as already failing. A test that fails on the change and passes on the base is proof in itself, and llmproof doesn't report it yet.
+
+**Getting mutmut to run took three of the four runs.** mutmut 2 stops unless it finds the tests in `./tests` or `./test`, while most of these projects keep theirs inside the package (pass `--tests-dir`). `--use-patch-file` needs the optional `whatthepatch` package. And it needs every test to pass before it plants anything. The four runs used 260 job-minutes.
+
 **Still to do:**
-- The comparison with mutmut and CrossHair on the same patches.
+- Report an existing test that fails on the change and passes on the base, as a proof of its own.
 - Inputs for objects like sympy's expressions, which untyped scientific code takes.
+- Show what differs between two objects whose text is the same, such as `<MutableDenseNDimArray object>` before and after.

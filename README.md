@@ -226,11 +226,13 @@ llmproof has also been run on 20 real repositories, each at a commit an AI tool 
 
 **SWE-bench.** llmproof also ran on 30 SWE-bench Verified patches that pass the official tests but that PatchDiff (2025) found wrong, each next to its accepted fix, in SWE-bench's own containers. 27 ran:
 - **One clear regression, proven.** sphinx-8593: `extract_metadata(':meta ')` returned `{}` and now returns `{'': ''}`. That is the function whose developer test the patch fails.
-- **Two differences from the accepted fix**, which may be no bug.
+- **Two differences from the accepted fix** (sympy-15017, two agents). Both patches also change the mutable array, which the fix leaves alone. That is probably what their failing developer test checks.
 - **Three changes no test covers.**
 - **On the accepted fixes:** four test gaps, and one change the issue asked for in functions it doesn't name.
 
-Most of these patches are wrong in the way the issue defines, and llmproof can't know what the issue expects. It proves what changed and what is untested. Details are in [benchmarks/README.md](benchmarks/README.md#swe-bench-patches-that-pass-the-official-tests-but-are-wrong).
+Most of these patches are wrong in the way the issue defines, and llmproof can't know what the issue expects. It proves what changed and what is untested.
+
+On the same patches, with the same tests and time, mutmut flagged 21 of the 27 wrong patches and 14 of the 27 fixes: its surviving planted bugs say the tests are weak, right patch or wrong. CrossHair flagged 2 and 2, all on inputs the code never gets. Only llmproof's flags showed what was wrong, in 3 patches. Details, and how to run all three, are in [benchmarks/README.md](benchmarks/README.md#swe-bench-patches-that-pass-the-official-tests-but-are-wrong).
 
 ## How it differs from other tools
 
