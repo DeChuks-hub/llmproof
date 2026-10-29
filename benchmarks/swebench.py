@@ -305,10 +305,22 @@ def _changed_sources(base: str) -> list[str]:
     return [f for f in files if "test" not in Path(f).name and (Path("/testbed") / f).exists()]
 
 
+def _failing(tests: list) -> list[str]:
+    """The tests in ``tests`` that fail or error with no planted bug in place: test ids, and the files
+    that fail to collect at all."""
+    import re
+
+    text, _ = _in_group([TESTBED, "-m", "pytest", "-q", "-rfE", "--color=no", "--continue-on-collection-errors",
+                         "-p", "no:cacheprovider", *tests], LIMIT)
+    text = re.sub(r"\x1b\[[0-9;]*m", "", text)
+    return sorted({m.group(1) for m in re.finditer(r"^(?:FAILED|ERROR) (.+?)(?: - .*)?$", text, re.M)})
+
+
 def _mutmut(base: str, tests: list, out: Path, case: str) -> dict:
     """mutmut 2.4 on the changed lines only (--use-patch-file), with the task's test files as the runner. It
     flags a patch when a mutant of the changed lines survives those tests."""
     import re
+    import shlex
 
     sources = _changed_sources(base)
     if not sources or not tests:
@@ -316,14 +328,23 @@ def _mutmut(base: str, tests: list, out: Path, case: str) -> dict:
     patch = out / f"{case}.diff"
     patch.write_text(_git("diff", base, "HEAD").stdout, encoding="utf-8")
     (Path("/testbed") / ".mutmut-cache").unlink(missing_ok=True)  # a project may ignore it: never reuse a result
-    runner = f"{TESTBED} -m pytest -x -q -p no:cacheprovider " + " ".join(tests)
+    # mutmut starts only from a clean run of the tests, so the ones that already fail are deselected, as
+    # anyone setting mutmut up would do (llmproof leaves them out by itself). They are kept in the result:
+    # a test that fails on the wrong patch but passes on the fix is the project's own tests catching it.
+    failing = _failing(tests)
+    kept = [t for t in tests if t not in failing]  # a file that fails to import is left out whole
+    if not kept:
+        return {"stopped": "none of the task's test files imports", "already_failing": failing[:100]}
+    runner = " ".join([f"{TESTBED} -m pytest -x -q -p no:cacheprovider", *kept,
+                       *(f"--deselect {shlex.quote(test)}" for test in failing if "::" in test)])
     # mutmut stops unless it finds the tests, and looks only in ./tests and ./test by default: most of these
     # projects keep theirs inside the package (sympy/core/tests).
     folders = ",".join(sorted({str(Path(t).parent) for t in tests}))
     text, finished = _in_group([TESTBED, "-m", "mutmut", "run", "--paths-to-mutate", ",".join(sources), "--runner",
                                 runner, "--use-patch-file", str(patch), "--tests-dir", folders], LIMIT)
     _git("reset", "-q", "--hard")  # mutmut plants each bug in the file itself: one cut short is still there
-    found = {"finished": finished, "tail": _plain(text.replace("\r", "\n").strip()[-300:], 300)}
+    found = {"finished": finished, "tail": _plain(text.replace("\r", "\n").strip()[-300:], 300),
+             "already_failing": failing[:100]}
     progress = re.findall(r"(\d+)/(\d+)\s+🎉 (\d+)\s+⏰ (\d+)\s+🤔 (\d+)\s+🙁 (\d+)", text)  # its counters, as they last stood
     if progress:
         tried, planted, killed, timed_out, _suspicious, survived = (int(n) for n in progress[-1])
