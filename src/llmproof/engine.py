@@ -117,6 +117,7 @@ class Stats:
     unproven: int = 0  # survived, but no input showed a difference: probably harmless
     dropped: int = 0  # candidate findings whose test did not behave as claimed
     cached: int = 0  # planted-bug results reused from the cache
+    skipped: int = 0  # planted bugs that changed no result on any input, so no test run could make them a finding
     seconds: float = 0.0
 
 
@@ -1132,15 +1133,21 @@ class _Run:
 
     def _mutation(self, mutants: list, suite: dict) -> None:
         self.result.stats.mutants = len(mutants)
-        statuses = self._run_mutants(mutants, suite)
+        # Replay first: a planted bug that changes no result on any input can never become a finding, so
+        # running your tests against it would cost a whole run for nothing.
+        with ThreadPoolExecutor(max_workers=self._workers()) as pool:
+            replays = dict(zip((m.id for m in mutants), pool.map(self._replay_bug, mutants)))
+        observable = [m for m in mutants if replays[m.id]]
+        self.result.stats.skipped = len(mutants) - len(observable)
+        statuses = self._run_mutants(observable, suite)
         survivors = []
-        for m in mutants:
+        for m in observable:
             status, covering = statuses.get(m.id, ("error", 0))
             if status == "killed":
                 self.result.stats.killed += 1
             elif status in ("survived", "untested"):
                 self.result.stats.survived += 1
-                found = self._survivor(m, status, covering)
+                found = self._survivor(m, status, covering, replays[m.id])
                 if found is not None:
                     survivors.append(found)
         self._cover(survivors)
@@ -1232,32 +1239,40 @@ class _Run:
                 digest.update(b"-")
         return digest.hexdigest()
 
-    def _survivor(self, m: mutate.Mutant, status: str, covering: int) -> _Survivor | None:
-        """Replay your inputs with the surviving bug in place, and keep the ones where behaviour changes."""
+    def _replay_bug(self, m: mutate.Mutant) -> dict | None:
+        """Your inputs replayed with the planted bug in place: {target key: (target, {input: (yours, with
+        the bug)})} for each changed function whose behaviour it changes. None when it changes none (or
+        can't be replayed), so no test could ever be written to catch it."""
         group = [t for t in self.targets if t.rel == m.rel and t.key in self.current]
         if not group:
-            self.result.stats.unproven += 1
             return None
         specs = [self._spec(t, inputs=self.current[t.key]["inputs"]) for t in group]
         out = self._harness(self._job(m.module, self._paths(self.root, group[0].import_root), specs),
                             replacement=self._mutant_file(m), file=self.root / m.rel)
         if out.get("error"):
-            self.result.stats.unproven += 1
             return None
-        in_change = None
+        found = {}
         for t in sorted(group, key=lambda t: t.qualname != m.qualname):  # the mutated function first
             cur, mut = self.current[t.key], out["targets"].get(t.qualname)
             if not mut or mut["status"] != "ran":
                 continue
-            changed = self.changed_inputs.get(t.key, set())
             pairs = list(zip(cur["outcomes"], mut["outcomes"]))
             differ = [i for i, (a, b) in enumerate(pairs) if oc.same_outcome(a, b, cur.get("declared", False)) is False]
+            if differ:
+                found[t.key] = (t, {i: pairs[i] for i in differ})
+        return found or None
+
+    def _survivor(self, m: mutate.Mutant, status: str, covering: int, replay: dict) -> _Survivor | None:
+        """The inputs where the surviving bug changes behaviour, from its replay."""
+        in_change = None
+        for t, pairs in replay.values():
+            changed = self.changed_inputs.get(t.key, set())
             # Inputs whose behaviour the change itself altered are left out: a test there would
             # pin the new behaviour, which is the human's call (see the behaviour-change finding).
-            stable = {i: pairs[i] for i in differ if i not in changed}
+            stable = {i: pair for i, pair in pairs.items() if i not in changed}
             if stable:
                 return _Survivor(m, "untested" if status == "untested" else "weak-tests", covering, t, stable)
-            if differ and in_change is None:
+            if in_change is None:
                 in_change = t
         if in_change is not None:
             self.uncovered.setdefault(in_change.key, []).append(m)

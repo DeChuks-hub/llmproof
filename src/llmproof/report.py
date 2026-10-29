@@ -14,7 +14,8 @@ def _tried(result: Result) -> str:
     s = result.stats
     parts = [plural(s.inputs, "input")]
     if s.mutants:
-        parts.append(f"{plural(s.mutants, 'planted bug')} ({s.killed} caught by your tests)")
+        skipped = f", {s.skipped} changed no result" if getattr(s, "skipped", 0) else ""
+        parts.append(f"{plural(s.mutants, 'planted bug')} ({s.killed} caught by your tests{skipped})")
     return " and ".join(parts)
 
 

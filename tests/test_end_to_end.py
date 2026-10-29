@@ -9,7 +9,7 @@ import sys
 
 import pytest
 
-from llmproof import cli, demo
+from llmproof import cli, demo, report
 from llmproof.engine import Options, check
 
 
@@ -116,6 +116,18 @@ def test_a_finding_that_depends_on_the_machine_says_so(make_repo):
         facts = dict(result.findings[0].facts)
         assert facts["depends on"].startswith("os.name: this test pins what the code does on")
         assert "@pytest.mark.skipif(sys.platform != " in result.findings[0].test_source
+
+
+def test_a_planted_bug_that_changes_no_result_never_costs_a_test_run(make_repo):
+    # From the llmshift run: a planted bug whose replay showed no change still cost a full 173-test run.
+    test = "from calc import f\n\n\ndef test_f():\n    assert f(1) == 2\n"
+    repo = make_repo({"calc.py": "def f(x: int) -> int:\n    return x\n", "test_calc.py": test},
+                     {"calc.py": "def f(x: int) -> int:\n    str(x)\n    return x + 1\n"})
+    result = check(Options(path=str(repo), python=sys.executable, examples=10, jobs=1))
+    s = result.stats
+    assert s.skipped >= 1 and s.killed >= 1  # deleting `str(x)` changes nothing; the rest were run and caught
+    assert s.killed + s.survived + s.skipped <= s.mutants
+    assert "changed no result" in report.summary(result)
 
 
 def test_a_test_for_code_that_asks_which_system_it_runs_on_runs_only_there(make_repo):
