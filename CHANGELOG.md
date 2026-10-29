@@ -69,3 +69,21 @@ First version, for Python projects.
 - `llmproof demo` runs the whole loop on a bundled project, with no API key and no network.
 - `llmproof mcp` is a Model Context Protocol server for coding agents.
 - `llmproof hook` is a Claude Code Stop hook: the agent can't finish while llmproof has proof.
+- **Faster, from a run on llmshift** (llmproof's sister project):
+  - **Where the time went.** Every report ends with a line such as `time: inputs 43.7s, baseline 304.0s, replay 167.3s, planted bugs 33.8s, checks 11.5s, other 38.0s`. It is in the JSON too.
+  - **Replay before the suite.** Each planted bug runs on the inputs first. One that changes no result can never become a finding, so your tests never run against it: 17 of the 40 on llmshift.
+  - **Only the tests that matter.** llmproof keeps a map of which test reached which of your files (`.llmproof/cache/reach.json`), and the next run traces only the tests that reached the changed files, plus test files that are new or edited. The map is kept per test, not per file: on llmshift, 33 of 34 test files hold some test that reaches the change.
+  - **Switched modules.** All of a file's planted bugs go into one module, where each mutated function's body is picked by a flag. A few processes, about one per worker, replay them and run your tests against them, instead of one process each. A bug that survives runs again in a process of its own before it counts.
+  - **Idle workers share a planted bug's tests** when fewer bugs are waiting than there are workers.
+  - **`--budget SECONDS`:** stop after that long, or once there are `--max-findings` proofs, and say how many planted bugs were left unchecked.
+- **Findings that hold everywhere.** When a changed line asks which system it runs on (`os.name`, `sys.platform`, `platform.system()`), the finding says "on Windows, your tests would not notice", and its test runs only on that system. Of the planted bugs one test catches, the report leads with one that slips past on every system.
+- **Big branches over several runs.** A run checks up to `--max-functions` changed functions; the next run on the same code picks up where it stopped and lists everything found so far. So does a run that `--budget` cut short. The progress is in `.llmproof/session.sqlite`; `--fresh` starts over.
+- **Past findings first.** Each finding is kept with the input that broke the code, and every later run tries those inputs first. `llmproof replay` runs earlier findings' tests again and says which still fail.
+- **Your team's bugs.** `[[tool.llmproof.operators]]` in `pyproject.toml` lists bugs to plant (`find`, `replace`, `why`), ahead of llmproof's own.
+- **Objects made the way your code makes them.** Where a class can't be built from its type hints, llmproof uses its factory methods, calls to it in your tests, or your functions that return one. unifi-mcp-server's `ControllerRegistry` was the case that needed it.
+- **SARIF** for GitHub code scanning: `--sarif-out FILE`, `llmproof render --sarif`, and `sarif: "true"` in the comment action.
+- `llmproof browse` pages through the last check's findings: read a test, run it, move on.
+- **The session's score.** When a coding agent finishes, the Claude Code hook tells you what llmproof caught along the way: "llmproof caught 3 bugs in this session; the agent fixed all 3." `llmproof badge` prints a "proof-checked" README badge (`--stats` adds what it caught).
+- **`--min-score PERCENT`** fails `check`, and even `review`, when your tests catch fewer than that share of the planted bugs that change a result: a mutation-score gate on the changed lines. llmproof's own pull requests must reach 80%.
+- **Release files you can trace.** Each wheel and source archive carries PEP 740 attestations on PyPI and GitHub build provenance, with a CycloneDX bill of materials; `gh attestation verify <file> --repo DeChuks-hub/llmproof` checks one.
+- **Property tests** (Hypothesis) on the diff parser, the guard on file names from git, the recipes that carry values into tests, and the input plans. Names Windows reads as devices (`CON`, `nul.py`) are no longer written when the old version is exported.
