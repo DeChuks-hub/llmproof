@@ -134,4 +134,7 @@ def test_the_gallery_shows_each_test_and_nothing_can_break_out_of_its_code(realr
     assert "[111111111](https://github.com/o/r/commit/" + "1" * 40 + ")" in text
     assert "````python\n" + source + "````" in text  # a fence longer than the backticks inside
     assert "`m.f'x`" in text and "- Expected `1`; got `2`" in text and "- Run: `python -m pytest t.py`" in text
+    gap = dict(found, result={"findings": [{"kind": "untested", "title": "No test covers this change", "function": "m.g",
+                                            "input": "g(0)", "expected": "returned 0", "actual": "returned 1"}]})
+    assert "- Your code: `returned 0`; with the planted bug `returned 1`" in realrepos.gallery([gap])
     assert realrepos.gallery([]) == "No findings.\n"

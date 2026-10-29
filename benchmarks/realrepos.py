@@ -387,6 +387,11 @@ def _fence(code: str) -> str:
     return f"{ticks}python\n{code.rstrip()}\n{ticks}"
 
 
+# What a finding's two values are: the old and new behaviour, or your code and the planted bug it catches.
+_PAIR_WORDS = {"changed": ("Before:", "now"), "cant-fail": ("Before:", "now"),
+               "weak-tests": ("Your code:", "with the planted bug"), "untested": ("Your code:", "with the planted bug")}
+
+
 def gallery(records: list[dict]) -> str:
     """Every finding in the records, each under the repository and commit it was found in, with its input
     and the test that proves it. The records are read as data, since strangers' code ran where they
@@ -407,7 +412,8 @@ def gallery(records: list[dict]) -> str:
             lines += [f"### {number}. {_text(f.get('title'), 80)}: {_span(f.get('function'), 160)}", "",
                       f"- Input: {_span(f.get('input'))}"]
             if f.get("expected") or f.get("actual"):
-                lines.append(f"- Expected {_span(f.get('expected'))}; got {_span(f.get('actual'))}")
+                first, then = _PAIR_WORDS.get(f.get("kind"), ("Expected", "got"))
+                lines.append(f"- {first} {_span(f.get('expected'))}; {then} {_span(f.get('actual'))}")
             lines += [f"- Checked: {_text(f.get('checked'), 200)}", f"- Run: {_span(test.get('command'), 400)}", "",
                       _fence(test.get("source") if isinstance(test.get("source"), str) else ""), ""]
     return "\n".join(lines) + "\n" if lines else "No findings.\n"
