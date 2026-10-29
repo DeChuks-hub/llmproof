@@ -7,6 +7,8 @@ import json
 import subprocess
 import sys
 
+import pytest
+
 from llmproof import mutate
 from llmproof.targets import Target
 
@@ -183,6 +185,7 @@ def test_a_planted_bug_outside_a_body_is_not_switched(tmp_path):
     assert ids == [m.id for m in mutants if m.after == "return None" and m.qualname == "flag"]
 
 
+@pytest.mark.skipif(sys.version_info < (3, 11), reason="pyproject.toml is read with tomllib, new in 3.11")
 def test_your_operators_come_from_pyproject_and_only_as_plain_text(tmp_path):
     (tmp_path / "pyproject.toml").write_text(
         '[tool.llmproof]\noperators = [\n'

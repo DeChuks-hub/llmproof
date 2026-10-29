@@ -467,6 +467,7 @@ def test_a_big_branch_is_checked_over_several_runs_and_each_reports_all_found_so
     assert [f.function for f in run().findings] == ["calc.f0"]  # new code, new session
 
 
+@pytest.mark.skipif(sys.version_info < (3, 11), reason="pyproject.toml is read with tomllib, new in 3.11")
 def test_your_teams_operators_plant_the_bugs_it_knows_and_say_why(make_repo):
     pyproject = '[tool.llmproof]\noperators = [{find = "timezone.utc", replace = "None", why = "a naive datetime"}]\n'
     clock = ("from datetime import datetime, timezone\n\n\ndef stamp(year: int) -> str:\n"
