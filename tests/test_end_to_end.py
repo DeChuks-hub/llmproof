@@ -119,17 +119,23 @@ def test_a_finding_that_depends_on_the_machine_says_so(make_repo):
 
 
 def test_the_next_run_starts_with_only_the_tests_that_reached_the_change(make_repo):
-    # From the llmshift run: 174 of 758 tests reached the changed files, and the rest ran for nothing.
+    # From the llmshift run: 174 of 758 tests reached the changed files, but 33 of its 34 test files did,
+    # so the map has to be kept test by test: here one file holds a test that reaches the change and one that doesn't.
+    tests = ("from calc import double\nfrom other import same\n\n\n"
+             "def test_double():\n    assert double(2) == 4\n\n\ndef test_same():\n    assert same(3) == 3\n")
     files = {"calc.py": "def double(x: int) -> int:\n    return x * 2\n",
-             "other.py": "def same(x: int) -> int:\n    return x\n",
-             "test_calc.py": "from calc import double\n\n\ndef test_double():\n    assert double(2) == 4\n",
-             "test_other.py": "from other import same\n\n\ndef test_same():\n    assert same(3) == 3\n"}
+             "other.py": "def same(x: int) -> int:\n    return x\n", "test_both.py": tests}
     repo = make_repo(files, {"calc.py": "def double(x: int) -> int:\n    return x + x\n"})
     options = Options(path=str(repo), python=sys.executable, examples=5, jobs=1, fresh=True)  # a real second run
     first, again = check(options), check(options)
     assert not any("last time" in note for note in first.notes)  # no map yet: the whole suite ran
-    assert any(note.startswith("ran 1 test file of 2") for note in again.notes)
+    assert any(note.startswith("traced 1 of 2 tests: the ones that reached the changed files") for note in again.notes)
     assert (again.stats.mutants, again.stats.killed) == (first.stats.mutants, first.stats.killed)
+    kept = json.loads((repo / ".llmproof" / "cache" / "reach.json").read_text(encoding="utf-8"))
+    assert sorted(kept["tests"]["test_both.py"]["tests"]) == ["test_both.py::test_double", "test_both.py::test_same"]
+    (repo / "test_both.py").write_text(tests + "\n\ndef test_more():\n    assert double(1) == 2\n", encoding="utf-8")
+    third = check(options)  # an edited test file runs whole, and the map learns its new test
+    assert not any("traced" in note for note in third.notes) and third.stats.killed >= first.stats.killed
 
 
 def test_idle_workers_share_one_planted_bugs_tests_and_agree_with_one_worker(make_repo):

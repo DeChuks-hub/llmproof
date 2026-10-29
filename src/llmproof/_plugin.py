@@ -9,7 +9,8 @@ LLMPROOF_MUTANT       JSON file naming a module, its real file, and a replacemen
                       (or a list of them); each module loads from its replacement, which
                       holds a mutant or the old version, and the real files are never touched
 LLMPROOF_SELECT       JSON list of test ids; every other test is deselected (an id also
-                      selects its parametrised variants, id[...])
+                      selects its parametrised variants, id[...], and a file path every
+                      test in the file)
 LLMPROOF_SWITCH       JSON file listing planted bugs held by switched modules (see
                       mutate.switch), each with its tests: the session picks each bug in
                       turn and runs its tests until one fails, writing each verdict to a
@@ -167,7 +168,8 @@ def pytest_collection_modifyitems(session, config, items):
         return
     with open(_SELECT, encoding="utf-8") as fh:
         order = {nodeid: i for i, nodeid in enumerate(json.load(fh))}  # the list is in priority order
-    rank = [order.get(item.nodeid, order.get(item.nodeid.split("[", 1)[0])) for item in items]
+    rank = [order.get(item.nodeid, order.get(item.nodeid.split("[", 1)[0], order.get(item.nodeid.split("::", 1)[0])))
+            for item in items]
     keep = [item for item, r in sorted(zip(items, rank), key=lambda pair: pair[1] if pair[1] is not None else 0)
             if r is not None]  # the likeliest catchers run first, so -x stops early
     drop = [item for item, r in zip(items, rank) if r is None]

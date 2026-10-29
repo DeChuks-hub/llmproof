@@ -1181,8 +1181,8 @@ class _Run:
         return digest.hexdigest()
 
     def _reached_before(self) -> list[str] | None:
-        """The test files that reached a changed file the last time they ran (and any test file that is
-        new or edited since), from the map the previous run kept. None: run them all."""
+        """The tests that reached a changed file the last time they ran, and every test file that is new
+        or edited since (whole), from the map the previous run kept. None: run them all."""
         if self.o.tests or gitdiff.tracked(self.root, self.o.out):
             return None
         try:
@@ -1192,21 +1192,28 @@ class _Run:
         if not isinstance(data, dict) or data.get("config") != self._config_hash() or not isinstance(data.get("tests"), dict):
             return None
         changed = {os.path.normcase(c.path) for c in self.changes}
-        every = seeds_mod.test_files(self.root)
-        chosen = []
-        for rel in every:
+        chosen, whole, known = [], 0, 0
+        for rel in seeds_mod.test_files(self.root):
             entry = data["tests"].get(rel)
-            if (not isinstance(entry, dict) or entry.get("hash") != _file_hash(self.root / rel)
-                    or os.path.normcase(rel) in changed or changed & set(entry.get("files") or [])):
-                chosen.append(rel)
-        if not chosen or len(chosen) >= len(every):
+            tests = entry.get("tests") if isinstance(entry, dict) else None
+            if (not isinstance(tests, dict) or entry.get("hash") != _file_hash(self.root / rel)
+                    or os.path.normcase(rel) in changed):
+                chosen.append(rel)  # new, edited, or never run whole: all of it
+                whole += 1
+                continue
+            known += len(tests)
+            chosen += [nodeid for nodeid, files in tests.items() if isinstance(files, list) and changed & set(files)]
+        if not chosen or (not known and whole):
             return None
-        self.note(f"ran {plural(len(chosen), 'test file')} of {len(every)}: the ones that reached the changed files "
-                  f"last time ({self.o.out}/cache/reach.json)")
+        picked = len(chosen) - whole
+        self.note(f"traced {picked} of {plural(known, 'test')}: the ones that reached the changed files last time "
+                  f"({self.o.out}/cache/reach.json)" + (f", and {plural(whole, 'test file')} new or edited since"
+                                                         if whole else ""))
         return chosen
 
-    def _remember_reach(self, data: dict) -> None:
-        """Keep which of your files each test file reached, for the next run to start from."""
+    def _remember_reach(self, data: dict, chosen: list[str] | None) -> None:
+        """Keep which of your files each test reached, for the next run to start from. ``chosen`` is what
+        this run selected (None: every test): a test file run in part keeps the entries of the rest."""
         if self.o.tests or gitdiff.tracked(self.root, self.o.out):
             return  # like the planted-bug cache, a map git tracks is never trusted
         config, path = self._config_hash(), self._reach_path()
@@ -1216,12 +1223,19 @@ class _Run:
             old = {}
         tests = old["tests"] if isinstance(old, dict) and old.get("config") == config and isinstance(old.get("tests"), dict) else {}
         root = os.path.normcase(os.path.abspath(self.root)) + os.sep
-        reached: dict[str, set] = {}
+        whole = None if chosen is None else {c for c in chosen if "::" not in c}
+        broken = {nodeid.split("::")[0] for nodeid in data.get("broken") or {}}  # no record: run whole next time
+        renewed: set[str] = set()  # test files whose entry this run starts again
         for nodeid, files in (data.get("reached") or {}).items():
-            into = reached.setdefault(nodeid.split("::")[0], set())
-            into.update(f[len(root):] for f in files if f.startswith(root))
-        for test_file, files in reached.items():
-            tests[test_file] = {"hash": _file_hash(self.root / test_file), "files": sorted(files)}
+            test_file = nodeid.split("::")[0]
+            if test_file in broken:
+                continue
+            entry = tests.get(test_file)
+            stale = not isinstance(entry, dict) or not isinstance(entry.get("tests"), dict)
+            if test_file not in renewed and (whole is None or test_file in whole or stale):
+                entry = tests[test_file] = {"hash": _file_hash(self.root / test_file), "tests": {}}
+                renewed.add(test_file)
+            entry["tests"][nodeid] = sorted(f[len(root):] for f in files if f.startswith(root))
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(json.dumps({"config": config, "tests": tests}), encoding="utf-8")
@@ -1232,9 +1246,11 @@ class _Run:
         """Run your tests once, recording which test runs which changed line."""
         trace = self.ws.file("trace", {"files": lines, "root": os.path.abspath(self.root)})
         env = {"LLMPROOF_TRACE": str(trace)}
-        if select is None and files is None:
-            files = self._reached_before()
+        reach = self._reached_before() if select is None and files is None else None
         args = list(files or self.o.tests)
+        if reach is not None:  # the tests (and new test files) that reached the changed files last time
+            env["LLMPROOF_SELECT"] = str(self.ws.file("select", reach))
+            args = sorted({item.split("::")[0] for item in reach})
         if select is not None:
             env["LLMPROOF_SELECT"] = str(self.ws.file("select", select))
             args = sorted({s.split("::")[0] for s in select})
@@ -1266,7 +1282,7 @@ class _Run:
             return None
         data = json.loads(traced.read_text(encoding="utf-8"))
         if select is None:
-            self._remember_reach(data)
+            self._remember_reach(data, reach if files is None else files)
         passed = {nodeid for nodeid, t in data["tests"].items() if t["outcome"] == "passed"}
         failing = sum(1 for t in data["tests"].values() if t["outcome"] == "failed")
         if failing and select is None:
