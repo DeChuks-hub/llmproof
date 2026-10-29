@@ -126,6 +126,8 @@ def test_a_test_for_code_that_asks_which_system_it_runs_on_runs_only_there(make_
                      {"rules.py": "import os\n\n\ndef windows_rules() -> bool:\n    return bool(os.name == 'nt')\n"})
     result = check(Options(path=str(repo), python=sys.executable, examples=5, jobs=1))
     finding = next(f for f in result.findings if f.kind == "weak-tests")
+    # It leads with the bug that slips past on every system, not the flip another system's tests catch.
+    assert finding.mutant["after"] == "return None" and "os.name != 'nt'" in finding.test_source
     assert "@pytest.mark.skipif(sys.platform != " in finding.test_source
     assert "your tests would not notice" in finding.test_source
     assert dict(finding.facts)["depends on"].startswith("os.name: this test pins what the code does on")

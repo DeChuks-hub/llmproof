@@ -359,6 +359,12 @@ _PLATFORM = re.compile(r"\bos\.name\b|\bsys\.platform\b|\bplatform\.system\s*\("
 SYSTEM = {"win32": "Windows", "cygwin": "Windows", "darwin": "macOS", "linux": "Linux"}.get(sys.platform, sys.platform)
 
 
+def _flips_platform(m: mutate.Mutant) -> bool:
+    """Whether a planted bug turns a check of which system this is around (os.name == 'nt' -> !=).
+    Tests on another system notice that one; a bug like `return None` slips past on all of them."""
+    return m.op in ("negate", "boundary", "logic", "constant", "swap") and bool(_PLATFORM.search(m.before))
+
+
 class MutantCache:
     """Results of planted-bug runs, so the next check after a small fix only reruns what changed.
 
@@ -1285,7 +1291,9 @@ class _Run:
                     break
                 if chosen is None:
                     break
-                killed = [s for s in remaining if chosen in s.kills]
+                # Lead with a bug that slips past on every system: flipping a platform check is caught by
+                # tests that run on the other systems (llmshift's Linux CI), `return None` by none of them.
+                killed = sorted((s for s in remaining if chosen in s.kills), key=lambda s: _flips_platform(s.mutant))
                 remaining = [s for s in remaining if chosen not in s.kills]
                 first = killed[0]
                 expect, with_bug = first.kills[chosen]
