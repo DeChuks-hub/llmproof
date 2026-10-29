@@ -708,3 +708,45 @@ def test_a_planted_bug_is_replayed_only_on_the_inputs_that_run_its_line(make_rep
                      sum(replayed)))
     assert seen[0][:2] == seen[1][:2] and seen[0][0][2] > 0, seen  # the same verdicts and the same proofs
     assert 0 < seen[0][2] < seen[1][2], seen  # from fewer replayed inputs
+
+
+STORE = ("class Store:\n    def __init__(self) -> None:\n        self.data = {}\n        self.cache = {}\n\n"
+         "    def get(self, key: str) -> int:\n        if key not in self.cache:\n"
+         "            self.cache[key] = self.data.get(key, 0)\n        return self.cache[key]\n\n"
+         "    def put(self, key: str, value: int) -> None:\n        self.data[key] = value\n"
+         "        self.cache.pop(key, None)\n")
+
+
+def test_a_change_seen_only_through_the_calls_after_it_is_proven_with_a_sequence(make_repo):
+    # put() no longer clears the cache. On a fresh object the cache is empty either way, so put() alone
+    # leaves the same object behind, and get() didn't change: only get(); put(); get() shows the stale value.
+    new = STORE.replace("        self.cache.pop(key, None)\n", "")
+    repo = make_repo({"store.py": STORE}, {"store.py": new})
+    result = check(Options(path=str(repo), python=sys.executable, examples=20, jobs=1, mutants=False))
+    found = [f for f in result.findings if f.kind == "changed"]
+    assert len(found) == 1 and found[0].function == "store.Store.put", [(f.kind, f.call) for f in result.findings]
+    assert found[0].call.startswith("obj = Store(); obj.get("), found[0].call
+    assert "; obj.put(" in found[0].call and found[0].call.split("; ")[-1].startswith("obj.get("), found[0].call
+    assert "alone" in dict(found[0].facts) and found[0].checked.startswith("fails on your code (2 fresh runs), passes on")
+
+
+def test_a_rewrite_that_keeps_what_the_object_holds_needs_no_sequence(make_repo):
+    new = STORE.replace("        self.cache.pop(key, None)\n", "        if key in self.cache:\n            del self.cache[key]\n")
+    repo = make_repo({"store.py": STORE}, {"store.py": new})
+    result = check(Options(path=str(repo), python=sys.executable, examples=20, jobs=1, mutants=False))
+    assert not result.findings, [(f.kind, f.call) for f in result.findings]
+    assert result.stats.phases.get("sequences", 0) > 0  # the sequences ran, and found nothing
+
+
+def test_a_sequence_never_blames_a_method_for_another_that_changed_alone(make_repo):
+    # rate() changed, which one call shows. label() didn't change but calls rate(), so it differs alone
+    # too. bump() was only rewritten. A sequence bump(); label() differs, but not because of bump().
+    base = ("class Price:\n    def __init__(self) -> None:\n        self.base = 10\n\n"
+            "    def rate(self) -> int:\n        return 2\n\n"
+            "    def label(self) -> str:\n        return str(self.base * self.rate())\n\n"
+            "    def bump(self, n: int) -> None:\n        self.base += n\n")
+    new = base.replace("        return 2\n", "        return 3\n").replace("        self.base += n\n",
+                                                                       "        self.base = self.base + n\n")
+    repo = make_repo({"price.py": base}, {"price.py": new})
+    result = check(Options(path=str(repo), python=sys.executable, examples=20, jobs=1, mutants=False))
+    assert [(f.kind, f.function, f.call) for f in result.findings] == [("changed", "price.Price.rate", "obj.rate()")]

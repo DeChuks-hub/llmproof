@@ -215,6 +215,18 @@ def body(meta: dict, row: list, expect: dict, imp: Imports, check_args: dict | N
     return lines, expr
 
 
+def sequence(self_recipe, steps: list, expect: dict, imp: Imports) -> tuple[list[str], str]:
+    """A test body that builds one object, calls its methods in turn, and asserts what the last call
+    gives: ``steps`` are (meta, arguments) for each call. Also the calls as one line of text."""
+    lines = [f"obj = {value(self_recipe, imp)}"]
+    exprs = []
+    for n, (meta, args) in enumerate(steps):
+        _, expr, _ = call(dict(meta, kind="method"), [self_recipe, *args], imp)
+        exprs.append(expr)
+        lines += assertion(expr, expect, imp) if n == len(steps) - 1 else [expr]
+    return lines, "; ".join([lines[0], *exprs])
+
+
 def module_text(doc: list[str], name: str, lines: list[str], imp: Imports, decorators: list[str] = ()) -> str:
     """A complete test file. Raises NotRenderable if the result would not be valid Python."""
     doc_text = "\n".join(doc).replace('"""', "'''").rstrip("\\")

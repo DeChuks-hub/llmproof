@@ -1380,6 +1380,12 @@ def call_once(target: Target, row, watchdog: Watchdog, timeout: float, trace: st
         values = [build(r) for r in row]
     except BaseException as exc:  # a constructor in the project rejected the input
         return {"k": "skip", "why": f"could not build the input: {type(exc).__name__}: {_safe_str(exc)}"}
+    return call_with(target, values, watchdog, timeout, trace, only)
+
+
+def call_with(target: Target, values: list, watchdog: Watchdog, timeout: float, trace: str | None = None,
+              only=None) -> dict:
+    """One call on values already built: what it returned or raised, as call_once records it."""
     call, args, kwargs = target.bind(values)
     tracer = LineTrace(trace, only) if trace else None
     watchdog.deadline = time.monotonic() + timeout
@@ -1409,6 +1415,32 @@ def call_once(target: Target, row, watchdog: Watchdog, timeout: float, trace: st
         if changed:
             out["m"] = changed
     return out
+
+
+_METHODS: dict = {}  # (class, method) -> its Target, for sequences
+
+
+def run_sequence(module, cls_name: str, sequence: dict, watchdog: Watchdog, timeout: float) -> dict:
+    """One object, then its methods called on it in turn: {"k": "seq", "steps": [each step's outcome, as
+    call_once records it]}. A step that can't be made ends the sequence there."""
+    try:
+        obj = build(sequence["self"])
+    except BaseException as exc:  # the class's constructor rejected the input
+        return {"k": "skip", "why": f"could not build the object: {type(exc).__name__}: {_safe_str(exc)}"}
+    steps = []
+    for name, row in sequence["steps"]:
+        try:
+            if (cls_name, name) not in _METHODS:
+                _METHODS[cls_name, name] = resolve_target(module, f"{cls_name}.{name}")
+            values = [build(r) for r in row]
+        except BaseException as exc:
+            steps.append({"k": "skip", "why": f"{type(exc).__name__}: {_safe_str(exc)}"})
+            break
+        outcome = call_with(_METHODS[cls_name, name], [obj, *values], watchdog, timeout)
+        outcome.pop("m", None)  # what a step leaves in the object shows in the steps after it
+        outcome.pop("c", None)
+        steps.append(outcome)
+    return {"k": "seq", "steps": steps}
 
 
 def same(a: dict, b: dict) -> bool:
@@ -1477,6 +1509,19 @@ def main(job_path: str) -> None:
         os.chdir(here)
         entry = {"status": "ran", "inputs": [], "outcomes": [], "params": []}
         result["targets"][name] = entry
+        if spec.get("sequence"):  # a class's methods called in turn on one object (run_sequence)
+            inputs = spec.get("inputs") or []
+            entry.update(kind="sequence", inputs=inputs, outcomes=[None] * len(inputs))
+            stop_at = time.monotonic() + spec.get("budget", 20.0)
+            for i in range(spec.get("start", 0), len(inputs)):
+                if time.monotonic() > stop_at:
+                    entry["stopped_at"], entry["budget_hit"] = i, True
+                    break
+                state["target"], state["index"] = name, i
+                entry["outcomes"][i] = run_sequence(module, spec["qualname"], inputs[i], watchdog,
+                                                    spec.get("call_timeout", 2.0))
+            state["target"] = None
+            continue
         try:
             target = resolve_target(module, spec["qualname"])
         except _Skip as exc:

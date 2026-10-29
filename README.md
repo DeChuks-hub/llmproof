@@ -104,6 +104,7 @@ Linux and macOS CI would catch a flipped switch. A switch that is always off, su
 3. **Replay the same inputs on the old version.** Every file of the base commit is copied into a temporary folder, byte for byte as git stores it, so the old code finds the same templates and data the new code does.
    - Any difference in behaviour is a behaviour change. If the intent names the function, the change was asked for: llmproof lists it, but doesn't count it. The same goes for a change that shows only on inputs using a value the intent names: "Add converter 3.19" asks for a change to `tpc('3.19')`.
    - If a changed module no longer imports but its old version does, that is a behaviour change too. So is an import that fails on a name the change deleted, even where the old version can't be imported (the report says the test ran on your code only). Otherwise, if nothing imports, the check stops and says why, instead of reporting a clean result it never measured.
+   - For a class, short sequences of method calls on one object are compared too. Every call in a sequence uses an input on which that method, alone on a fresh object, behaves as before. So a difference shows a change that lives in what the earlier calls left behind, such as a cache that `put` no longer clears. The test makes those calls: `obj.get('abc')`, `obj.put('abc', 3)`, then `assert obj.get('abc') == 3`.
    - New functions are checked for crashes, and for return values that break their own annotations.
 4. **Check your new tests against the old code.** Every test function the change added or edited runs against the old version of the source, while the new tests themselves are kept.
    - A test that passes on both versions proves nothing about the change, so llmproof writes one that does.
@@ -279,6 +280,7 @@ Go, Java, C#, Rust and the rest are not supported yet; each needs its own harnes
 - **Python, JavaScript and TypeScript for now.** See the table above for what each language gets.
 - **Some functions are skipped,** with a note saying why. These are properties, methods of nested classes, functions that need a callback or an open file, and methods of classes llmproof can't build.
 - **Intent is matched by name.** A behaviour change counts as asked for only when a sentence of the intent names its function, for example `apply_discount` or "apply discount", and doesn't say the behaviour stays the same. Words like "refactor", "tidy up", "rename" or "speed up" say it should. `--strict` turns intent off.
+- **Sequences of calls are compared between versions, but planted bugs are judged one call at a time.** A planted bug that shows only after other calls on the same object is not found yet.
 - **Guessed types are handled carefully.** When a parameter has no type hint, llmproof guesses from its default value and its name. On those inputs, behaviour is compared only where the old code accepted the input.
 - **No proof is not a guarantee.** HELD means only that a few hundred inputs and a few dozen planted bugs found nothing.
 - **It is not a sandbox.** It runs your code with your permissions. See [SECURITY.md](SECURITY.md).

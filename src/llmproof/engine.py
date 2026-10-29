@@ -23,6 +23,7 @@ import functools
 import hashlib
 import json
 import os
+import random
 import re
 import shutil
 import sqlite3
@@ -575,7 +576,7 @@ class _Clock:
                 self.open[-1][1] = now
 
 
-PHASES = ("setup", "inputs", "making bugs", "baseline", "new tests", "replay", "planted bugs", "shrinking", "checks",
+PHASES = ("setup", "inputs", "sequences", "making bugs", "baseline", "new tests", "replay", "planted bugs", "shrinking", "checks",
           "javascript", "cleanup")
 OLD_IN_PLACE = "<the old version, in place>"  # a replay against the old code, run where your package is installed
 # Decorators that make a method run without its name being written where it is used.
@@ -759,6 +760,8 @@ def _invented_attribute(outcome: dict, row: list) -> bool:
 
 _ON_NONE = re.compile(r"'NoneType' object has no attribute '(\w+)'")
 _TEST_DEF = re.compile(r"^\s*(?:async\s+)?def test", re.M)  # roughly how many tests a file holds
+SEQUENCES = 40  # sequences of method calls tried on each class with a changed method
+SIBLING_INPUTS = 12  # inputs made for each of the class's other public methods, to use as steps
 _UNREACHED = {"status": "unreached"}  # a function none of whose inputs runs a planted bug's line: nothing to replay
 
 
@@ -901,6 +904,8 @@ class _Run:
         with self.clock("inputs"):
             self._run_base()
             self._compare()
+            with self.clock("sequences"):
+                self._compare_sequences()
             self._apply_intent()
         if self.current:
             self._tests_phase()
@@ -1258,6 +1263,136 @@ class _Run:
         self.candidates.append(_Candidate(
             "changed", t, meta, rows[pick], before, now, _arg_changes(before, now), line=t.lineno,
             extra={"differs": len(diffs), "compared": sum(1 for v in verdicts if v is not None), "diffs": diffs}))
+
+    def _compare_sequences(self) -> None:
+        """What a changed method leaves in an object, seen through the calls after it: short sequences of
+        method calls on one object, old version against new. Every step uses an input on which its method,
+        called alone on a fresh object, behaves the same in both versions, so a difference shows only
+        through state, which the checks of one call at a time can't see."""
+        classes: dict[tuple, list] = {}
+        for t in self.targets:
+            cur, old = self.current.get(t.key), self.old.get(t.key)
+            if cur and old and cur.get("kind") == "method" and t.key not in self.in_place \
+                    and self._comparable(old, cur) is not None:
+                classes.setdefault((t.module, t.import_root, t.qualname.split(".")[0]), []).append(t)
+        for (module, import_root, cls), changed in classes.items():
+            self._class_sequences(module, import_root, cls, changed)
+
+    def _class_sequences(self, module: str, import_root: str, cls: str, changed: list) -> None:
+        pool: dict[str, tuple] = {}  # method -> (meta, the inputs it can take as a step, declared)
+        for t in changed:
+            cur, old = self.current[t.key], self.old[t.key]
+            same = set(self._comparable(old, cur) or ()) - self.changed_inputs.get(t.key, set())
+            rows = [row for i, row in enumerate(cur["inputs"])
+                    if i in same and (cur["outcomes"][i] or {}).get("k") == "ok"]
+            if rows:
+                pool[t.qualname.split(".")[1]] = (self._meta(t, cur), rows, cur.get("declared", False))
+        if not pool:
+            return
+        starts = sorted(pool)  # every sequence starts with a changed method, or calls one second
+        targeted = {t.qualname for t in self.targets}
+        others = [m for m in self._public_methods(changed[0].rel, cls) if f"{cls}.{m}" not in targeted]
+        if others:  # the class's other public methods, which can show what the changed one left behind
+            specs = [{"qualname": f"{cls}.{m}", "call_timeout": self.o.call_timeout, "budget": self.o.function_budget,
+                      "examples": SIBLING_INPUTS, "consts": changed[0].consts, "repeat": 5} for m in others]
+            out = self._harness(self._job(module, self._paths(self.root, import_root), specs))
+            made = {}
+            for m in others:
+                entry = (out.get("targets") or {}).get(f"{cls}.{m}")
+                if entry and entry.get("status") == "ran" and entry.get("kind") == "method" and not entry.get("nondeterministic"):
+                    made[m] = entry
+            # They may call changed code, so their inputs too must behave the same in both versions alone.
+            base_module, base_root = self._base_module(changed[0])
+            old = self._harness(self._job(base_module, self._paths(self.ws.base, base_root),
+                                          [{"qualname": f"{cls}.{m}", "inputs": entry["inputs"], "repeat": 0,
+                                            "call_timeout": self.o.call_timeout, "budget": self.o.function_budget}
+                                           for m, entry in made.items()])) if made else {}
+            for m, entry in made.items():
+                then = (old.get("targets") or {}).get(f"{cls}.{m}") or {}
+                if then.get("status") != "ran":
+                    continue
+                declared = entry.get("declared", False)
+                rows = [row for row, o, b in zip(entry["inputs"], entry["outcomes"], then["outcomes"])
+                        if (o or {}).get("k") == "ok" and oc.same_outcome(b, o, declared) is True]
+                if rows:
+                    meta = {"module": module, "qualname": f"{cls}.{m}", "kind": "method", "params": entry["params"]}
+                    pool[m] = (meta, rows, declared)
+        rng, names = random.Random(f"{self.o.seed}/{module}.{cls}"), sorted(pool)
+        # Every short pattern with a changed method first or second (get, put, get), taken in turn; a large
+        # class gets a sample. Each step prefers an input that reuses a value an earlier step used: a key
+        # written and then read again is what shows a stale cache.
+        plans = [[c, x, *y] for c in starts for x in names for y in ([], *([z] for z in names))] + \
+                [[x, c, y] for c in starts for x in names if x != c for y in names]
+        rng.shuffle(plans)
+        sequences, seen = [], set()
+        for n in range(SEQUENCES * 3):
+            if len(sequences) >= SEQUENCES:
+                break
+            plan, rows = plans[n % len(plans)], []
+            for m in plan:
+                used = {json.dumps(a, sort_keys=True) for row in rows for a in row[1:]}
+                linked = [r for r in pool[m][1] if any(json.dumps(a, sort_keys=True) in used for a in r[1:])]
+                rows.append(rng.choice(linked if linked and rng.random() < 0.8 else pool[m][1]))
+            sequence = {"self": rows[0][0], "steps": [[m, row[1:]] for m, row in zip(plan, rows)]}
+            text = json.dumps(sequence, sort_keys=True)
+            if text not in seen:
+                seen.add(text)
+                sequences.append(sequence)
+        spec = {"qualname": cls, "key": f"q/{cls}", "sequence": True, "inputs": sequences,
+                "call_timeout": self.o.call_timeout, "budget": self.o.function_budget * 2}
+        base_module, base_root = self._base_module(changed[0])
+        now = self._harness(self._job(module, self._paths(self.root, import_root), [spec]))
+        before = self._harness(self._job(base_module, self._paths(self.ws.base, base_root), [spec]))
+        mine, theirs = (now.get("targets") or {}).get(spec["key"]), (before.get("targets") or {}).get(spec["key"])
+        if now.get("error") or before.get("error") or not mine or not theirs:
+            return
+        differ, compared = [], 0
+        for i, sequence in enumerate(sequences):
+            a, b = theirs["outcomes"][i], mine["outcomes"][i]
+            if (a or {}).get("k") != "seq" or (b or {}).get("k") != "seq":
+                continue
+            compared += 1
+            for k, (x, y) in enumerate(zip(a["steps"], b["steps"])):
+                verdict = oc.same_outcome(x, y, pool[sequence["steps"][k][0]][2])
+                if verdict is None:
+                    break
+                if verdict is False:
+                    if k > 0 and any(m in starts for m, _ in sequence["steps"][:k]):
+                        differ.append((i, k))
+                    break
+        if not differ:
+            return
+        again = self._harness(self._job(module, self._paths(self.root, import_root),
+                                        [dict(spec, inputs=[sequences[i] for i, _ in differ])]))
+        repeat = (again.get("targets") or {}).get(spec["key"]) or {"outcomes": []}
+        steady = [(i, k) for (i, k), o in zip(differ, repeat["outcomes"])  # the same thing twice, or nothing
+                  if (o or {}).get("k") == "seq" and len(o["steps"]) > k
+                  and oc.same_outcome(mine["outcomes"][i]["steps"][k], o["steps"][k]) is True]
+        for i, k in sorted(steady, key=lambda pair: (pair[1], len(json.dumps(sequences[pair[0]])))):
+            sequence, plan = sequences[i], [m for m, _ in sequences[i]["steps"][:k + 1]]
+            steps = [(pool[m][0], args) for m, args in sequences[i]["steps"][:k + 1]]
+            before_k, now_k = theirs["outcomes"][i]["steps"][k], mine["outcomes"][i]["steps"][k]
+            try:
+                _, text = render.sequence(sequence["self"], steps, before_k, render.Imports())
+            except render.NotRenderable:
+                continue
+            cause = next(t for t in changed if t.qualname == f"{cls}.{next(m for m in plan if m in starts)}")
+            meta = pool[plan[k]][0]
+            self.candidates.append(_Candidate(
+                "changed", cause, meta, [sequence["self"], *steps[-1][1]], before_k, now_k, line=cause.lineno,
+                extra={"sequence": {"self": sequence["self"], "steps": steps}, "text": text,
+                       "differs": len(steady), "compared": compared, "unit": "call sequence"}))
+            return
+
+    def _public_methods(self, rel: str, cls: str) -> list[str]:
+        """The plain public methods a class defines itself: what a sequence can call besides the changed ones."""
+        try:
+            tree = ast.parse((self.root / rel).read_text(encoding="utf-8"))
+        except (OSError, SyntaxError, UnicodeDecodeError, ValueError):
+            return []
+        node = next((n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == cls), None)
+        return [f.name for f in (node.body if node else []) if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and not f.name.startswith("_") and not f.decorator_list]
 
     def _check_new_function(self, t: Target, cur: dict) -> None:
         meta, rows, outcomes = self._meta(t, cur), cur["inputs"], cur["outcomes"]
@@ -2188,7 +2323,7 @@ class _Run:
         def typical(c):
             return self.current[c.target.key]["inputs"][0]
 
-        todo = [c for c in self.candidates if not c.also and not c.extra.get("import") and
+        todo = [c for c in self.candidates if not c.also and not c.extra.get("import") and not c.extra.get("sequence") and
                 (_simplicity(c.row, typical(c))[0] > 1 or len(json.dumps(c.row)) > 60)]
         for _ in range(rounds):
             if not todo:
@@ -2232,8 +2367,8 @@ class _Run:
         """The suspect line of each finding: the changed line its breaking input runs."""
         traced: dict = {}
         for n, c in enumerate(self.candidates):
-            if c.extra.get("import"):
-                continue  # its suspect is the line the import failed on
+            if c.extra.get("import") or c.extra.get("sequence"):
+                continue  # its suspect is the line the import failed on; a sequence has no one call to trace
             if c.kind in ("weak-tests", "untested"):
                 c.suspect = self._line(c.mutant.rel, c.mutant.line)
             elif c.kind == "crash" and c.expect.get("at") and oc.in_project(c.expect["at"][0], self.root):
@@ -2284,6 +2419,8 @@ class _Run:
         return facts
 
     def _call_text(self, c: _Candidate) -> str:
+        if c.extra.get("sequence"):
+            return c.extra["text"]
         return f"import {c.extra['import']}" if c.extra.get("import") else render.call(c.meta, c.row, render.Imports())[1]
 
     def _kind_facts(self, c: _Candidate) -> list:
@@ -2305,8 +2442,12 @@ class _Run:
 
         if c.kind == "changed":
             before, now = _describe_pair(c.expect, c.other)
+            unit = c.extra.get("unit", "input")
             facts = [("input", call), ("before", before), ("now", now),
-                     ("differs on", f"{c.extra['differs']} of {c.extra['compared']} inputs tried")]
+                     ("differs on", f"{c.extra['differs']} of {plural(c.extra['compared'], unit)} tried")]
+            if c.extra.get("sequence"):
+                facts.insert(3, ("alone", "each call behaves as before on a fresh object: the change shows only "
+                                          "through what the earlier calls left in it"))
             if c.check_args:
                 facts.insert(3, ("arguments", "it now leaves its arguments in a different state"))
             if c.extra.get("uncovered"):
@@ -2376,6 +2517,17 @@ class _Run:
                         f"({c.extra['old_error']}), so this test was only run on your code, where it fails."]
             else:
                 doc += [f"This test imports it, so it fails on your code and passes on {short}."]
+        elif c.kind == "changed" and c.extra.get("sequence"):
+            sequence = c.extra["sequence"]
+            lines, _ = render.sequence(sequence["self"], sequence["steps"], c.expect, imp)
+            before, now = _describe_pair(c.expect, c.other)
+            doc = [f"llmproof: behaviour changed in {t.name}, seen through the calls after it", "",
+                   f"Before this change ({short}), on one object:", *(f"    {line}" for line in c.extra["text"].split("; ")),
+                   f"the last call {before}. Now it {_present(now)}.",
+                   "Each call alone, on a fresh object, behaves as before: the change shows only through",
+                   "what the earlier calls left in the object.", "",
+                   f"This test pins the old behaviour, so it fails on your code and passes on {short}.",
+                   "If you meant to change this, delete the test. If not, it shows the regression."]
         elif c.kind == "changed":
             lines, call_text = render.body(c.meta, c.row, c.expect, imp, c.check_args)
             before, now = _describe_pair(c.expect, c.other)
@@ -2481,7 +2633,7 @@ class _Run:
                 c.kind, function, file, c.line, TITLES[c.kind], self._call_text(c), self._facts(c), expected, actual,
                 c.suspect, rel, path.stem, path.read_text(encoding="utf-8"), command, checked[rel],
                 None if m is None else {"line": m.line, "before": m.before, "after": m.after, "kind": m.op,
-                                        "origin": m.origin}, c.row))
+                                        "origin": m.origin}, None if c.extra.get("sequence") else c.row))
         if not self.result.findings:
             _clear(self.findings_dir)
 
