@@ -582,7 +582,7 @@ class _Clock:
                 self.open[-1][1] = now
 
 
-PHASES = ("setup", "inputs", "sequences", "making bugs", "baseline", "new tests", "replay", "planted bugs", "shrinking", "checks",
+PHASES = ("setup", "inputs", "sequences", "faults", "making bugs", "baseline", "new tests", "replay", "planted bugs", "shrinking", "checks",
           "javascript", "go", "cleanup")
 OLD_IN_PLACE = "<the old version, in place>"  # a replay against the old code, run where your package is installed
 # Decorators that make a method run without its name being written where it is used.
@@ -767,6 +767,28 @@ def _invented_attribute(outcome: dict, row: list) -> bool:
 _ON_NONE = re.compile(r"'NoneType' object has no attribute '(\w+)'")
 _TEST_DEF = re.compile(r"^\s*(?:async\s+)?def test", re.M)  # roughly how many tests a file holds
 SEQUENCES = 40  # sequences of method calls tried on each class with a changed method
+FAULT_INPUTS = 8  # inputs each failure is tried on, the simplest on which both versions agree
+FAULT_MESSAGE = "made to fail by llmproof"  # what _harness.fault_patch raises with, so the tests say the same
+# Calls that fail in ordinary use, as the code names them, and how the real call fails: what unittest.mock.patch
+# names, the exception it raises (and its arguments, when one message isn't enough), and when that happens.
+FAULTS = {
+    "open": ("{module}.open", "FileNotFoundError", None, "the file is missing"),
+    "read_text": ("pathlib.Path.read_text", "FileNotFoundError", None, "the file is missing"),
+    "read_bytes": ("pathlib.Path.read_bytes", "FileNotFoundError", None, "the file is missing"),
+    "write_text": ("pathlib.Path.write_text", "PermissionError", None, "the file can't be written"),
+    "json.load": ("json.load", "json.JSONDecodeError", [FAULT_MESSAGE, "", 0], "the JSON is malformed"),
+    "json.loads": ("json.loads", "json.JSONDecodeError", [FAULT_MESSAGE, "", 0], "the JSON is malformed"),
+    "os.listdir": ("os.listdir", "FileNotFoundError", None, "the folder is missing"),
+    "os.remove": ("os.remove", "FileNotFoundError", None, "the file is already gone"),
+    "os.makedirs": ("os.makedirs", "PermissionError", None, "the folder can't be made"),
+    "shutil.copyfile": ("shutil.copyfile", "FileNotFoundError", None, "the file is missing"),
+    "subprocess.run": ("subprocess.run", "FileNotFoundError", None, "the program isn't installed"),
+    "subprocess.check_output": ("subprocess.check_output", "FileNotFoundError", None, "the program isn't installed"),
+    "urlopen": ("urllib.request.urlopen", "urllib.error.URLError", None, "the server can't be reached"),
+    "urllib.request.urlopen": ("urllib.request.urlopen", "urllib.error.URLError", None, "the server can't be reached"),
+    **{f"requests.{verb}": (f"requests.{verb}", "requests.exceptions.ConnectionError", None,
+                            "the server can't be reached") for verb in ("get", "post", "put", "patch", "delete", "request")},
+}
 SIBLING_INPUTS = 12  # inputs made for each of the class's other public methods, to use as steps
 _UNREACHED = {"status": "unreached"}  # a function none of whose inputs runs a planted bug's line: nothing to replay
 
@@ -912,6 +934,8 @@ class _Run:
             self._compare()
             with self.clock("sequences"):
                 self._compare_sequences()
+            with self.clock("faults"):
+                self._compare_faults()
             self._apply_intent()
         if self.current:
             self._tests_phase()
@@ -1389,6 +1413,76 @@ class _Run:
                 extra={"sequence": {"self": sequence["self"], "steps": steps}, "text": text,
                        "differs": len(steady), "compared": compared, "unit": "call sequence"}))
             return
+
+    def _fault_points(self, t: Target) -> list[str]:
+        """The calls in a changed function that fail in ordinary use (keys of FAULTS), first ones first."""
+        try:
+            tree = ast.parse((self.root / t.rel).read_text(encoding="utf-8"))
+        except (OSError, SyntaxError, UnicodeDecodeError, ValueError):
+            return []
+        fn = next((node for name, node in mutate.functions_in(tree) if name == t.qualname), None)
+        found = []
+        for node in ast.walk(fn) if fn is not None else ():
+            if isinstance(node, ast.Call):
+                name = ast.unparse(node.func)
+                method = name.rsplit(".", 1)[-1] if "." in name else ""
+                key = name if name in FAULTS else method if method in ("read_text", "read_bytes", "write_text") else None
+                if key and key not in found:
+                    found.append(key)
+        return found[:4]
+
+    def _compare_faults(self) -> None:
+        """What a changed function does when something it calls fails, old version against new: the same
+        failure, raised as the real call raises it (a missing file, malformed JSON, a server that can't be
+        reached), on inputs where both versions agree when nothing fails. A difference is a change in how
+        the failure is handled, which a rewrite makes when it drops or narrows a try/except."""
+        for t in self.targets:
+            cur, old = self.current.get(t.key), self.old.get(t.key)
+            usable = self._comparable(old, cur) if cur and old and t.key not in self.in_place else None
+            points = self._fault_points(t) if usable is not None else []
+            if not points:
+                continue
+            same = set(usable) - self.changed_inputs.get(t.key, set())
+            rows = sorted((i for i in same if (cur["outcomes"][i] or {}).get("k") == "ok"),
+                          key=lambda i: _simplicity(cur["inputs"][i], cur["inputs"][0]))[:FAULT_INPUTS]
+            if not rows:
+                continue
+            base_module, base_root = self._base_module(t)
+
+            def specs(module: str) -> list:
+                return [self._spec(t, inputs=[cur["inputs"][i] for i in rows], key=f"F{n}/{t.qualname}",
+                                   fault=self._fault(key, module)) for n, key in enumerate(points)]
+
+            now = self._harness(self._job(t.module, self._paths(self.root, t.import_root), specs(t.module)))
+            before = self._harness(self._job(base_module, self._paths(self.ws.base, base_root), specs(base_module)))
+            if now.get("error") or before.get("error"):
+                continue
+            meta, declared = self._meta(t, cur), cur.get("declared", False)
+            for n, key in enumerate(points):
+                a = (before.get("targets") or {}).get(f"F{n}/{t.qualname}") or {}
+                b = (now.get("targets") or {}).get(f"F{n}/{t.qualname}") or {}
+                if a.get("status") != "ran" or b.get("status") != "ran":
+                    continue
+                diffs = [j for j, (x, y) in enumerate(zip(a["outcomes"], b["outcomes"]))
+                         if oc.same_outcome(x, y, declared) is False]
+                for j in diffs:  # the inputs are simplest first
+                    row, was, now_ = cur["inputs"][rows[j]], a["outcomes"][j], b["outcomes"][j]
+                    try:
+                        render.body(meta, row, was, render.Imports(), _arg_changes(was, now_))
+                    except render.NotRenderable:
+                        continue
+                    self.candidates.append(_Candidate(
+                        "changed", t, meta, row, was, now_, _arg_changes(was, now_), line=t.lineno,
+                        extra={"fault": self._fault(key, t.module), "when": f"{key}() fails: {FAULTS[key][3]}",
+                               "differs": len(diffs), "compared": len(rows)}))
+                    break
+                if diffs:
+                    break  # one failure is enough to show the change, for each function
+
+    @staticmethod
+    def _fault(key: str, module: str) -> dict:
+        where, exception, args, _ = FAULTS[key]
+        return {"where": where.format(module=module), "raise": exception, "args": args, "create": key == "open"}
 
     def _public_methods(self, rel: str, cls: str) -> list[str]:
         """The plain public methods a class defines itself: what a sequence can call besides the changed ones."""
@@ -2329,7 +2423,8 @@ class _Run:
         def typical(c):
             return self.current[c.target.key]["inputs"][0]
 
-        todo = [c for c in self.candidates if not c.also and not c.extra.get("import") and not c.extra.get("sequence") and
+        todo = [c for c in self.candidates if not c.also and not c.extra.get("import") and not c.extra.get("sequence")
+                and not c.extra.get("fault") and
                 (_simplicity(c.row, typical(c))[0] > 1 or len(json.dumps(c.row)) > 60)]
         for _ in range(rounds):
             if not todo:
@@ -2373,7 +2468,7 @@ class _Run:
         """The suspect line of each finding: the changed line its breaking input runs."""
         traced: dict = {}
         for n, c in enumerate(self.candidates):
-            if c.extra.get("import") or c.extra.get("sequence"):
+            if c.extra.get("import") or c.extra.get("sequence") or c.extra.get("fault"):
                 continue  # its suspect is the line the import failed on; a sequence has no one call to trace
             if c.kind in ("weak-tests", "untested"):
                 c.suspect = self._line(c.mutant.rel, c.mutant.line)
@@ -2454,6 +2549,9 @@ class _Run:
             if c.extra.get("sequence"):
                 facts.insert(3, ("alone", "each call behaves as before on a fresh object: the change shows only "
                                           "through what the earlier calls left in it"))
+            if c.extra.get("fault"):
+                facts.insert(1, ("when", f"{c.extra['when']} (made to happen, as the real call fails)"))
+                facts.insert(4, ("otherwise", "with nothing failing, both versions behave the same on this input"))
             if c.check_args:
                 facts.insert(3, ("arguments", "it now leaves its arguments in a different state"))
             if c.extra.get("uncovered"):
@@ -2523,6 +2621,22 @@ class _Run:
                         f"({c.extra['old_error']}), so this test was only run on your code, where it fails."]
             else:
                 doc += [f"This test imports it, so it fails on your code and passes on {short}."]
+        elif c.kind == "changed" and c.extra.get("fault"):
+            fault = c.extra["fault"]
+            body, call_text = render.body(c.meta, c.row, c.expect, imp, c.check_args)
+            exc_module, _, exc_name = fault["raise"].rpartition(".")
+            raised = f"{imp.module(exc_module)}.{exc_name}" if exc_module else imp.name("builtins", exc_name)
+            args = ", ".join(repr(a) for a in (fault.get("args") or [FAULT_MESSAGE]))
+            create = ", create=True" if fault.get("create") else ""
+            lines = [f"with {imp.name('unittest', 'mock')}.patch({fault['where']!r}, side_effect={raised}({args}){create}):",
+                     *(f"    {line}" for line in body)]
+            before, now = _describe_pair(c.expect, c.other)
+            doc = [f"llmproof: behaviour changed in {t.name} when {c.extra['when']}", "",
+                   f"When that happens, before this change ({short}), {call_text} {before}.",
+                   f"Now it {_present(now)}. With nothing failing, both versions behave the same on this input.", "",
+                   "This test makes the same failure happen, raised the way the real call raises it, and pins the",
+                   f"old behaviour: it fails on your code and passes on {short}.",
+                   "If you meant to change this, delete the test. If not, it shows the regression."]
         elif c.kind == "changed" and c.extra.get("sequence"):
             sequence = c.extra["sequence"]
             lines, _ = render.sequence(sequence["self"], sequence["steps"], c.expect, imp)
@@ -2639,7 +2753,7 @@ class _Run:
                 c.kind, function, file, c.line, TITLES[c.kind], self._call_text(c), self._facts(c), expected, actual,
                 c.suspect, rel, path.stem, path.read_text(encoding="utf-8"), command, checked[rel],
                 None if m is None else {"line": m.line, "before": m.before, "after": m.after, "kind": m.op,
-                                        "origin": m.origin}, None if c.extra.get("sequence") else c.row))
+                                        "origin": m.origin}, None if c.extra.get("sequence") or c.extra.get("fault") else c.row))
         if not self.result.findings:
             _clear(self.findings_dir)
 

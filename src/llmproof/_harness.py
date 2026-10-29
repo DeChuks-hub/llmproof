@@ -15,8 +15,10 @@ code, or a mutant) and written into a test file.
 from __future__ import annotations
 
 import asyncio
+import builtins
 import collections
 import collections.abc as cabc
+import contextlib
 import dataclasses
 import datetime
 import decimal
@@ -31,6 +33,7 @@ import itertools
 import json
 import os
 import pathlib
+import pkgutil
 import random
 import re
 import sys
@@ -1386,17 +1389,51 @@ class LineTrace:
             sys.settrace(None)
 
 
-def call_once(target: Target, row, watchdog: Watchdog, timeout: float, trace: str | None = None, only=None) -> dict:
+FAULT_MESSAGE = "made to fail by llmproof"
+
+
+def fault_patch(fault: dict):
+    """A patch under which one thing the function calls fails: fault["where"] (named as unittest.mock.patch
+    names it, such as "json.loads" or "app.config.open") raises fault["raise"], a built-in exception or one
+    named by its module path ("requests.exceptions.ConnectionError")."""
+    from unittest import mock
+
+    name = fault["raise"]
+    exc = getattr(builtins, name, None) if "." not in name else pkgutil.resolve_name(name)
+    if not (isinstance(exc, type) and issubclass(exc, BaseException)):
+        raise _Skip(f"{name} is not an exception")
+    args = fault.get("args") or [FAULT_MESSAGE]  # json.JSONDecodeError takes (msg, doc, pos)
+    return mock.patch(fault["where"], side_effect=exc(*args), create=bool(fault.get("create")))
+
+
+def call_once(target: Target, row, watchdog: Watchdog, timeout: float, trace: str | None = None, only=None,
+              fault: dict | None = None) -> dict:
     try:
         values = [build(r) for r in row]
     except BaseException as exc:  # a constructor in the project rejected the input
         return {"k": "skip", "why": f"could not build the input: {type(exc).__name__}: {_safe_str(exc)}"}
-    return call_with(target, values, watchdog, timeout, trace, only)
+    return call_with(target, values, watchdog, timeout, trace, only, fault)
 
 
 def call_with(target: Target, values: list, watchdog: Watchdog, timeout: float, trace: str | None = None,
-              only=None) -> dict:
-    """One call on values already built: what it returned or raised, as call_once records it."""
+              only=None, fault: dict | None = None) -> dict:
+    """One call on values already built: what it returned or raised, as call_once records it. With
+    ``fault``, one thing the function calls fails while it runs (see fault_patch)."""
+    patch = contextlib.nullcontext()
+    if fault is not None:
+        try:
+            patch = fault_patch(fault)
+            patch.__enter__()
+        except BaseException as exc:  # the fault could not be set up: no outcome of the function's own
+            return {"k": "skip", "why": f"could not make {fault['where']} fail: {type(exc).__name__}: {_safe_str(exc)}"}
+    try:
+        return _call_with(target, values, watchdog, timeout, trace, only)
+    finally:
+        if fault is not None:
+            patch.__exit__(None, None, None)
+
+
+def _call_with(target: Target, values: list, watchdog: Watchdog, timeout: float, trace, only) -> dict:
     call, args, kwargs = target.bind(values)
     tracer = LineTrace(trace, only) if trace else None
     watchdog.deadline = time.monotonic() + timeout
@@ -1564,7 +1601,7 @@ def main(job_path: str) -> None:
                 entry["stopped_at"], entry["budget_hit"] = i, True
                 break
             state["target"], state["index"] = name, i
-            outcome = call_once(target, inputs[i], watchdog, timeout, trace, only)
+            outcome = call_once(target, inputs[i], watchdog, timeout, trace, only, spec.get("fault"))
             if i < repeat and not entry.get("nondeterministic"):
                 again = call_once(target, inputs[i], watchdog, timeout)
                 if not same(outcome, again):

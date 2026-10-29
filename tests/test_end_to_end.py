@@ -752,3 +752,35 @@ def test_a_sequence_never_blames_a_method_for_another_that_changed_alone(make_re
     repo = make_repo({"price.py": base}, {"price.py": new})
     result = check(Options(path=str(repo), python=sys.executable, examples=20, jobs=1, mutants=False))
     assert [(f.kind, f.function, f.call) for f in result.findings] == [("changed", "price.Price.rate", "obj.rate()")]
+
+
+RETRIES = ("import json\n\nDEFAULTS = '{\"retries\": 3}'\n\n\n"
+           "def retries(extra: int) -> int:\n    try:\n        settings = json.loads(DEFAULTS)\n"
+           "    except ValueError:\n        settings = {\"retries\": 1}\n    return settings[\"retries\"] + extra\n")
+
+
+def test_a_dropped_try_except_is_proven_by_making_the_call_fail(make_repo):
+    # The JSON is always valid, so no input reaches the fallback: only a failure made to happen shows
+    # that the rewrite dropped it.
+    new = RETRIES.replace("    try:\n        settings = json.loads(DEFAULTS)\n"
+                          "    except ValueError:\n        settings = {\"retries\": 1}\n",
+                          "    settings = json.loads(DEFAULTS)\n")
+    repo = make_repo({"cfg.py": RETRIES}, {"cfg.py": new})
+    result = check(Options(path=str(repo), python=sys.executable, examples=20, jobs=1, mutants=False))
+    found = [f for f in result.findings if f.kind == "changed"]
+    assert len(found) == 1 and found[0].function == "cfg.retries", [(f.kind, f.call) for f in result.findings]
+    facts = dict(found[0].facts)
+    assert facts["when"].startswith("json.loads() fails: the JSON is malformed") and "otherwise" in facts
+    assert found[0].expected.startswith("returned ") and "JSONDecodeError" in found[0].actual
+    assert "mock.patch('json.loads', side_effect=json.JSONDecodeError(" in found[0].test_source
+    assert found[0].checked.startswith("fails on your code (2 fresh runs), passes on")
+
+
+def test_a_narrower_except_that_still_catches_the_real_failure_is_no_change(make_repo):
+    # json.loads raises JSONDecodeError, so catching it instead of ValueError handles the real failure the
+    # same way. llmproof raises what the real call raises, so it reports nothing here.
+    new = RETRIES.replace("    except ValueError:\n", "    except json.JSONDecodeError:\n")
+    repo = make_repo({"cfg.py": RETRIES}, {"cfg.py": new})
+    result = check(Options(path=str(repo), python=sys.executable, examples=20, jobs=1, mutants=False))
+    assert not result.findings, [(f.kind, f.call, f.actual) for f in result.findings]
+    assert result.stats.phases.get("faults", 0) > 0  # the failures were made to happen, and changed nothing
