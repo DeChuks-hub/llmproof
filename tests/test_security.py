@@ -230,9 +230,12 @@ def _scripts(text: str) -> list:
     return scripts
 
 
-def test_the_real_repository_runs_give_strangers_code_no_token_and_no_secrets():
-    # real-repos.yml runs other people's setup scripts and tests (benchmarks/realrepos.py).
-    path = ROOT / ".github" / "workflows" / "real-repos.yml"
+@pytest.mark.parametrize("workflow, strangers, summary", [
+    ("real-repos.yml", ("realrepos.py setup", "realrepos.py check"), "realrepos.py summary"),  # their setup and tests
+    ("swebench.yml", ("swebench.py check",), "swebench.py summary"),  # patched projects and their tests
+])
+def test_the_runs_of_strangers_code_get_no_token_and_no_secrets(workflow, strangers, summary):
+    path = ROOT / ".github" / "workflows" / workflow
     if not path.exists():
         pytest.skip("the source archive has no workflows")
     text = path.read_text(encoding="utf-8")
@@ -241,8 +244,8 @@ def test_the_real_repository_runs_give_strangers_code_no_token_and_no_secrets():
     assert "secrets." not in text and "github.token" not in text and "id-token" not in text
     jobs = _jobs(text)
     for name, job in jobs.items():
-        runs_strangers_code = "realrepos.py setup" in job or "realrepos.py check" in job
-        if runs_strangers_code or "realrepos.py summary" in job:
+        runs_strangers_code = any(command in job for command in strangers)
+        if runs_strangers_code or summary in job:
             assert "    permissions: {}" in job, name
         if "actions/checkout" in job:
             assert "persist-credentials: false" in job and not runs_strangers_code, name
@@ -250,7 +253,7 @@ def test_the_real_repository_runs_give_strangers_code_no_token_and_no_secrets():
             assert job.index("sha256sum --check --strict") < job.index("bundle/"), name
             used = job[job.index("sha256sum --check --strict"):]
             assert "if: always()" not in used.split("upload-artifact")[0], name  # nor used when the check failed
-    assert "contents: read" in jobs["package"] and "realrepos.py setup" not in jobs["package"]
+    assert "contents: read" in jobs["package"] and not any(command in jobs["package"] for command in strangers)
 
 
 def test_no_workflow_uses_a_cache():

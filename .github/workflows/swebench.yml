@@ -7,7 +7,7 @@ name: swebench
 #   - every patch runs inside SWE-bench's own container for its task, with no network, on a
 #     throwaway machine whose token has no permissions and no secrets;
 #   - llmproof's files are checked against the hashes the package job recorded before anything
-#     installs them, and what the checks hand back is read as data.
+#     uses them, and what the checks hand back is read as data.
 on:
   workflow_dispatch:
     inputs:
@@ -33,6 +33,9 @@ jobs:
     permissions:
       contents: read
     timeout-minutes: 20
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      sums: ${{ steps.build.outputs.sums }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
         with:
@@ -45,3 +48,84 @@ jobs:
       - name: Show what the results hold
         if: inputs.stage == 'explore'
         run: python -I benchmarks/swebench.py explore "$RUNNER_TEMP/data"
+      - name: Choose the patches, build llmproof, and record the hash of everything handed on
+        id: build
+        if: inputs.stage == 'run'
+        env:
+          COUNT: ${{ inputs.count }}
+        run: |
+          mkdir bundle
+          python -I benchmarks/swebench.py select "$RUNNER_TEMP/data" --count "$COUNT" > bundle/pilot.json
+          python -m pip wheel --quiet --disable-pip-version-check --no-deps --wheel-dir bundle .
+          cp benchmarks/swebench.py bundle/
+          echo "sums=$(cd bundle && sha256sum -- * | base64 -w0)" >> "$GITHUB_OUTPUT"
+      - name: Plan one check per patch
+        id: plan
+        if: inputs.stage == 'run'
+        run: echo "matrix=$(python -I benchmarks/swebench.py matrix bundle/pilot.json)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f  # v6.0.0
+        if: inputs.stage == 'run'
+        with:
+          name: bundle
+          path: bundle/
+          retention-days: 7
+
+  check:
+    needs: package
+    if: inputs.stage == 'run'
+    name: ${{ matrix.task }}
+    runs-on: ubuntu-latest
+    permissions: {}  # strangers' code runs here: the token can do nothing
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.package.outputs.matrix) }}
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131  # v7.0.0
+        with:
+          name: bundle
+          path: bundle
+      - name: The bundle is what the package job built
+        env:
+          SUMS: ${{ needs.package.outputs.sums }}
+        run: cd bundle && echo "$SUMS" | base64 -d | sha256sum --check --strict
+      - name: llmproof on the accepted fix and on the wrong patch, in the task's container
+        env:
+          SLOT: ${{ matrix.slot }}
+        run: python3 -I bundle/swebench.py check "$SLOT" bundle/pilot.json bundle "out/$SLOT"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f  # v6.0.0
+        if: always()
+        with:
+          name: result-${{ matrix.slot }}
+          path: out/
+          retention-days: 14
+
+  summary:
+    needs: [package, check]
+    if: always() && inputs.stage == 'run'
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131  # v7.0.0
+        with:
+          pattern: result-*
+          path: results
+          merge-multiple: true
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131  # v7.0.0
+        with:
+          name: bundle
+          path: bundle
+      - name: The bundle is what the package job built
+        env:
+          SUMS: ${{ needs.package.outputs.sums }}
+        run: cd bundle && echo "$SUMS" | base64 -d | sha256sum --check --strict
+      - name: The table
+        run: python3 -I bundle/swebench.py summary results | tee summary.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f  # v6.0.0
+        with:
+          name: summary
+          path: |
+            summary.md
+            results/
+          retention-days: 30
