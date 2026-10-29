@@ -231,6 +231,25 @@ def install_override(module: str, path: str, replacement: str) -> None:
     sys.meta_path.insert(0, _SwapFinder(module, path, replacement))
 
 
+SWITCH = "_llmproof_active"  # the global a switched module reads to pick a planted bug (mutate.ACTIVE)
+
+
+def pick_bug(module, pick) -> None:
+    """Make a switched module run planted bug ``pick`` (None: your code). What its functions cached
+    with functools is forgotten first, so no planted bug's results carry over to the next."""
+    if getattr(module, SWITCH, None) == pick:
+        return
+    for value in list(vars(module).values()):
+        try:  # a module can hold objects that raise on any look inside, such as proxies
+            for obj in list(vars(value).values()) if isinstance(value, type) else [value]:
+                obj = obj.__func__ if isinstance(obj, (staticmethod, classmethod)) else obj
+                if type(obj).__name__ == "_lru_cache_wrapper":
+                    obj.cache_clear()
+        except Exception:
+            continue
+    setattr(module, SWITCH, pick)
+
+
 # ------------------------------------------------------------------ types -> specs
 #
 # A spec says how to make values for a parameter: ("int",), ("list", ("str",)),
@@ -1330,6 +1349,8 @@ def main(job_path: str) -> None:
         return
     for number, spec in enumerate(job["targets"]):
         name = spec.get("key") or spec["qualname"]  # a key lets one job hold several plans for a function
+        if "pick" in spec:  # a switched module: one process tries several planted bugs in turn
+            pick_bug(module, spec["pick"])
         # Each function runs in an empty folder of its own: a file one function writes where it runs
         # (a session, a cache) must not change what the next one reads.
         here = os.path.join(job["sandbox"], f"f{number}")

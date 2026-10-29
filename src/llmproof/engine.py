@@ -613,6 +613,7 @@ class _Run:
         self.deadline: float | None = None  # when --budget runs out (time.monotonic)
         self.stopped_by: str | None = None  # "time" or "proofs", when --budget stopped the search early
         self.clock = _Clock(result.stats.phases)
+        self.switchable: dict[str, tuple] = {}  # file -> (its switched module, the planted bugs it holds)
         self.findings_dir = root / options.out / "findings"
         self.intent_consts = intent.constants()
         for t in targets:
@@ -1286,11 +1287,8 @@ class _Run:
         self.result.stats.mutants = len(mutants)
         # Replay first: a planted bug that changes no result on any input can never become a finding, so
         # running your tests against it would cost a whole run for nothing.
-        def replay(m):
-            return "unchecked" if self._out_of_time() else self._replay_bug(m)
-
-        with self.clock("replay"), ThreadPoolExecutor(max_workers=self._workers()) as pool:
-            replays = dict(zip((m.id for m in mutants), pool.map(replay, mutants)))
+        with self.clock("replay"):
+            replays = self._replay_all(mutants)
         observable = [m for m in mutants if replays[m.id] and replays[m.id] != "unchecked"]
         self.result.stats.unchecked = sum(1 for m in mutants if replays[m.id] == "unchecked")
         self.result.stats.skipped = len(mutants) - len(observable) - self.result.stats.unchecked
@@ -1372,10 +1370,13 @@ class _Run:
                 return "killed"  # a hang counts: your tests did not let the bug through
             return "survived" if run.code == 0 else "error"
 
+        # First a few shared sessions, about one per worker, try every planted bug a switched module
+        # holds: a bug they catch is settled. One that survives runs again on its own below, since
+        # one session can carry state from one planted bug to the next, and so can't prove a miss.
+        verdict: dict[str, str] = self._switch_sessions(work, suite, likeliest_first)
         workers = self._workers()
-        pending, running = collections.deque(work), {}  # future -> mutant id
+        pending, running = collections.deque((m, t) for m, t in work if m.id not in verdict), {}  # future -> id
         parts_left: dict[str, int] = {}
-        verdict: dict[str, str] = {}
         survived = 0  # with --budget, enough proofs stop the search
         with ThreadPoolExecutor(max_workers=workers) as pool:
             while pending or running:
@@ -1416,6 +1417,52 @@ class _Run:
         cache.save()
         return statuses
 
+    def _switch_sessions(self, work: list, suite: dict, order) -> dict:
+        """The planted bugs that shared pytest sessions caught ({id: "killed"}), trying every bug in
+        ``work`` that a switched module holds, in about one session per worker instead of one each."""
+        runs = [(m, tests) for m, tests in work if m.id in self.switchable.get(m.rel, (None, ()))[1]]
+        if not runs:
+            return {}
+        cost = {m.id: 5 + 3 * sum(suite["seconds"].get(n, 1.0) for n in tests) for m, tests in runs}
+        groups: list[list] = [[] for _ in range(min(self._workers(), len(runs)))]
+        totals = [0.0] * len(groups)
+        for m, tests in sorted(runs, key=lambda run: -cost[run[0].id]):
+            i = totals.index(min(totals))
+            groups[i].append((m, tests))
+            totals[i] += cost[m.id]
+
+        def session(group: list) -> dict:
+            if self._out_of_time():
+                return {}
+            rels = dict.fromkeys(m.rel for m, _ in group)
+            swaps = [{"module": next(m.module for m, _ in group if m.rel == rel), "file": str(self.root / rel),
+                      "replacement": str(self.switchable[rel][0])} for rel in rels]
+            progress = self.ws.file("progress")
+            job = {"progress": str(progress), "runs": [{"id": m.id, "module": m.module, "tests": order(m, tests),
+                                                       "limit": cost[m.id]} for m, tests in group]}
+            if self.deadline is not None:
+                job["stop_after"] = max(0.0, self.deadline - min(10.0, 0.2 * self.o.budget) - time.monotonic())
+            tests = sorted({n for _, t in group for n in t})
+            env = self._suite_env({"LLMPROOF_MUTANT": str(self.ws.file("mutant", swaps)),
+                                   "LLMPROOF_SELECT": str(self.ws.file("select", tests)),
+                                   "LLMPROOF_SWITCH": str(self.ws.file("switch", job))})
+            sandbox.run(self._pytest(sorted({n.split("::")[0] for n in tests})), self.root, env,
+                        30 + sum(cost[m.id] for m, _ in group))
+            try:
+                done = json.loads(progress.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return {}
+            caught = {i: "killed" for i, status in done.items() if status == "killed"}
+            if isinstance(done.get("hung"), str):
+                caught[done["hung"]] = "killed"  # a hang counts: your tests did not let the bug through
+            return caught
+
+        caught: dict = {}
+        with ThreadPoolExecutor(max_workers=len(groups)) as pool:
+            for found in pool.map(session, groups):
+                caught.update(found)
+        return caught
+
     def _workers(self) -> int:
         """--jobs, or by default half the CPU cores (at most 4): each planted bug is its own pytest run."""
         return self.o.jobs if self.o.jobs > 0 else max(1, min(4, (os.cpu_count() or 2) // 2))
@@ -1446,9 +1493,77 @@ class _Run:
                             replacement=self._mutant_file(m), file=self.root / m.rel)
         if out.get("error"):
             return None
+        return self._replayed(m, group, out["targets"])
+
+    def _replay_all(self, mutants: list) -> dict:
+        """Each planted bug replayed on your inputs: {id: what _replay_bug gives, or "unchecked"}.
+
+        The planted bugs of one file share a switched module (see mutate.switch), so a few processes,
+        about one per worker, replay them all instead of one process each. A planted bug the module
+        can't hold, or whose shared run fails, is replayed in a process of its own."""
+        by_rel: dict[str, list] = {}
+        for m in mutants:
+            by_rel.setdefault(m.rel, []).append(m)
+        work, switched = [], []
+        for rel, group in by_rel.items():
+            path, ids = self._switched(rel, group)
+            if ids:
+                self.switchable[rel] = (path, set(ids))
+                switched.append((path, [m for m in group if m.id in ids]))
+            work += [(None, [m]) for m in group if m.id not in ids]
+        total = sum(len(group) for _, group in switched)
+        for path, group in switched:
+            parts = max(1, min(len(group), round(self._workers() * len(group) / total)))
+            work += [(path, group[i::parts]) for i in range(parts)]
+
+        def replay(item) -> dict:
+            path, group = item
+            if self._out_of_time():
+                return {m.id: "unchecked" for m in group}
+            found = self._replay_switched(path, group) if path is not None else {}
+            return {m.id: found[m.id] if m.id in found else self._replay_bug(m) for m in group}
+
+        replays: dict = {}
+        with ThreadPoolExecutor(max_workers=self._workers()) as pool:
+            for found in pool.map(replay, work):
+                replays.update(found)
+        return replays
+
+    def _switched(self, rel: str, group: list) -> tuple[Path | None, list[str]]:
+        """The switched module holding a file's planted bugs, written once, and the ids it holds."""
+        text, ids = mutate.switch((self.root / rel).read_text(encoding="utf-8"), group)
+        if not ids:
+            return None, []
+        path = self.ws.dir / "mutants" / f"switched-{group[0].id}.py"
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        return path, ids
+
+    def _replay_switched(self, path: Path, group: list) -> dict:
+        """Several planted bugs of one file replayed in one process, each picked in turn by the switched
+        module's flag: {id: what _replay_bug gives}, leaving out any the run didn't reach."""
+        m = group[0]
+        targets = [t for t in self.targets if t.rel == m.rel and t.key in self.current]
+        if not targets:
+            return {m.id: None for m in group}
+        specs = [self._spec(t, inputs=self.current[t.key]["inputs"], key=f"{bug.id}/{t.qualname}", pick=bug.id)
+                 for bug in group for t in targets]
+        out = self._harness(self._job(m.module, self._paths(self.root, targets[0].import_root), specs),
+                            replacement=path, file=self.root / m.rel)
+        if out.get("error"):
+            return {}
+        found = {}
+        for bug in group:
+            entries = {t.qualname: out["targets"].get(f"{bug.id}/{t.qualname}") for t in targets}
+            if all(entry is not None for entry in entries.values()):
+                found[bug.id] = self._replayed(bug, targets, entries)
+        return found
+
+    def _replayed(self, m: mutate.Mutant, group: list, entries: dict) -> dict | None:
+        """What _replay_bug gives, from the planted bug's outcomes ({qualname: harness entry})."""
         found = {}
         for t in sorted(group, key=lambda t: t.qualname != m.qualname):  # the mutated function first
-            cur, mut = self.current[t.key], out["targets"].get(t.qualname)
+            cur, mut = self.current[t.key], entries.get(t.qualname)
             if not mut or mut["status"] != "ran":
                 continue
             pairs = list(zip(cur["outcomes"], mut["outcomes"]))

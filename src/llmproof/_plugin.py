@@ -10,6 +10,10 @@ LLMPROOF_MUTANT       JSON file naming a module, its real file, and a replacemen
                       holds a mutant or the old version, and the real files are never touched
 LLMPROOF_SELECT       JSON list of test ids; every other test is deselected (an id also
                       selects its parametrised variants, id[...])
+LLMPROOF_SWITCH       JSON file listing planted bugs held by switched modules (see
+                      mutate.switch), each with its tests: the session picks each bug in
+                      turn and runs its tests until one fails, writing each verdict to a
+                      progress file, instead of the usual single pass over the tests
 LLMPROOF_NO_NETWORK=1 refuse network connections, as the harness does
 """
 
@@ -19,15 +23,17 @@ import json
 import os
 import sys
 import threading
+import time
 
 import pytest
 
-from llmproof_harness import block_network, install_override
+from llmproof_harness import SWITCH, Watchdog, block_network, install_override, pick_bug
 
 _TRACE = os.environ.get("LLMPROOF_TRACE")
 _OUTCOMES = os.environ.get("LLMPROOF_OUTCOMES")
 _MUTANT = os.environ.get("LLMPROOF_MUTANT")
 _SELECT = os.environ.get("LLMPROOF_SELECT")
+_SWITCH = os.environ.get("LLMPROOF_SWITCH")
 
 if os.environ.get("LLMPROOF_NO_NETWORK") == "1":
     block_network()
@@ -144,6 +150,7 @@ _outcomes: dict = {}
 _seconds: dict = {}
 _failures: dict = {}
 _broken: dict = {}  # test files that could not be collected -> why
+_failed = [False]  # whether a test has failed since a switched run last cleared it
 
 
 def pytest_configure(config):
@@ -180,7 +187,75 @@ def pytest_runtest_protocol(item, nextitem):
             _recorder.end()
 
 
+def _teardown_all(session) -> bool:
+    """Tear down every fixture still set up, as pytest does after the last test. Running the teardown
+    hook a second time instead fails inside pytest's own plugins. False if this pytest can't."""
+    try:
+        session._setupstate.teardown_exact(None)
+    except Exception:
+        return False
+    return True
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtestloop(session):
+    """LLMPROOF_SWITCH: try several planted bugs in this one session. Each is picked in turn in its
+    switched module, and its tests run, likeliest catcher first, until one fails. Fixtures are torn
+    down between planted bugs, so none is built with one bug and used with the next."""
+    if not _SWITCH or session.config.option.collectonly:
+        return None
+    with open(_SWITCH, encoding="utf-8") as fh:
+        job = json.load(fh)
+    by_id = {item.nodeid: item for item in session.items}
+    done: dict = {}
+    running = [None]
+
+    def save(**extra) -> None:
+        tmp = job["progress"] + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(dict(done, **extra), fh)
+        os.replace(tmp, job["progress"])
+
+    watchdog = Watchdog(lambda: save(hung=running[0]))  # a hang counts as caught, as in a run of its own
+    watchdog.start()
+    stop_at = time.monotonic() + job.get("stop_after", 1e9)
+    clean = True
+    for run in job["runs"]:
+        module = sys.modules.get(run["module"])
+        items = [by_id[nodeid] for nodeid in run["tests"] if nodeid in by_id]
+        if time.monotonic() > stop_at or not clean:
+            break  # what is left runs in processes of its own
+        if module is None or not hasattr(module, SWITCH) or len(items) < len(run["tests"]):
+            done[run["id"]] = "error"  # llmproof runs it in a process of its own
+            continue
+        running[0] = run["id"]
+        pick_bug(module, run["id"])
+        watchdog.deadline = time.monotonic() + run["limit"]
+        verdict = "survived"
+        try:
+            for i, item in enumerate(items):
+                nextitem = items[i + 1] if i + 1 < len(items) else None
+                _failed[0] = False
+                item.ihook.pytest_runtest_protocol(item=item, nextitem=nextitem)
+                if _failed[0]:
+                    verdict = "killed"
+                    if nextitem is not None:  # it kept fixtures for a test that won't run now
+                        clean = _teardown_all(session)
+                    break
+        except Exception:
+            verdict = "error"
+        finally:
+            watchdog.deadline = None
+            pick_bug(module, None)
+        done[run["id"]] = verdict
+        save()
+    save()
+    return True
+
+
 def pytest_runtest_logreport(report):
+    if report.failed:
+        _failed[0] = True
     state = _outcomes.get(report.nodeid, "passed")
     if report.failed:
         state = "failed"

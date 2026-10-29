@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import ast
+import json
+import subprocess
+import sys
 
 from llmproof import mutate
 from llmproof.targets import Target
@@ -73,3 +76,108 @@ def test_an_entry_added_to_a_table_can_be_deleted(tmp_path):
     same_line = _mutants(tmp_path, "def price(code):\n    return {'a': 1, 'b': 2}[code]\n", {2}, per_function=30,
                          total=30)
     assert same_line and "entry" not in {m.op for m in same_line}  # entries that share a line are left alone
+
+
+SWITCHY = '''"""Prices."""
+from __future__ import annotations
+
+NOTE = """
+  kept as written
+"""
+
+
+def price(total: float, quantity: int) -> float:
+    """The price after the bulk discount."""
+    if quantity >= 10 and total > 0:
+        total = total * 0.9
+    return round(total, 2)
+
+
+def banner(width: int) -> str:
+    text = """
+    Box
+      shop"""
+    return text * (width > 0)
+
+
+class Base:
+    def size(self) -> int:
+        return 1
+
+
+class Box(Base):
+    @staticmethod
+    def double(x: int) -> int:
+        return x * 2
+
+    def size(self) -> int:
+        return super().size() + 1 if self else 0
+
+    def items(self, n: int):
+        for i in range(n):
+            if i % 2 == 0:
+                yield i
+'''
+
+DRIVER = '''import importlib, json, sys
+
+
+def calls(m):
+    return [lambda: m.price(100.0, 10), lambda: m.price(100.0, 9), lambda: m.price(0.0, 12),
+            lambda: m.price(-1.0, 10), lambda: m.banner(2), lambda: m.banner(0), lambda: m.Box.double(3),
+            lambda: m.Box().size(), lambda: list(m.Box().items(5)), lambda: m.price.__doc__, lambda: m.NOTE]
+
+
+def results(m):
+    row = []
+    for call in calls(m):
+        try:
+            row.append(repr(call()))
+        except Exception as exc:
+            row.append(type(exc).__name__)
+    return row
+
+
+switched = importlib.import_module("switched")
+out = {}
+for pick in sys.argv[1:] + [None]:
+    alone = importlib.import_module("original" if pick is None else "mutant_" + pick)
+    switched._llmproof_active = pick
+    out[str(pick)] = [results(switched), results(alone)]
+print(json.dumps(out))
+'''
+
+
+def _targets(source: str, header: bool = False) -> list[Target]:
+    """Every function in ``source`` but Base.size, with its body (and its def line, if ``header``) changed."""
+    tree = ast.parse(source)
+    return [Target("shop.py", "shop", "", qualname, fn.lineno, fn.end_lineno,
+                   changed=set(range(fn.lineno + (not header), fn.end_lineno + 1)))
+            for qualname, fn in mutate.functions_in(tree) if qualname != "Base.size"]
+
+
+def test_one_switched_module_runs_each_planted_bug_by_its_flag(tmp_path):
+    (tmp_path / "shop.py").write_text(SWITCHY, encoding="utf-8")
+    mutants = mutate.generate(tmp_path, _targets(SWITCHY), per_function=30, total=200)
+    switched, ids = mutate.switch(SWITCHY, mutants)
+    assert len(mutants) > 20 and set(ids) == {m.id for m in mutants}
+    for name, text in [("switched", switched), ("original", SWITCHY)] + [(f"mutant_{m.id}", m.source) for m in mutants]:
+        (tmp_path / f"{name}.py").write_text(text, encoding="utf-8")
+    (tmp_path / "driver.py").write_text(DRIVER, encoding="utf-8")
+    done = subprocess.run([sys.executable, "driver.py", *ids], cwd=tmp_path, capture_output=True, text=True,
+                          timeout=60)
+    out = json.loads(done.stdout)
+    assert len(out) == len(ids) + 1
+    assert all(mine == alone for mine, alone in out.values())  # the flag runs exactly that planted bug, or none
+    assert len({json.dumps(alone) for _, alone in out.values()}) > 10  # and they really differ
+
+
+def test_a_planted_bug_outside_a_body_is_not_switched(tmp_path):
+    source = ("COUNT = 0\n\n\ndef bump(step: int) -> int:\n    global COUNT\n    COUNT += step\n    return COUNT\n\n\n"
+              "def flag(on=True):\n    return on\n")
+    (tmp_path / "shop.py").write_text(source, encoding="utf-8")
+    mutants = mutate.generate(tmp_path, _targets(source, header=True), per_function=30, total=200)
+    _, ids = mutate.switch(source, mutants)
+    assert {m.after for m in mutants if m.qualname == "flag"} == {"def flag(on=False):", "return None"}
+    # A default value is set once, when the function is made, and copies of `global COUNT` can't share one body.
+    assert ids == [m.id for m in mutants if m.after == "return None" and m.qualname == "flag"]

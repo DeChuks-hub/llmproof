@@ -11,8 +11,10 @@ from __future__ import annotations
 import ast
 import bisect
 import dataclasses
+import io
 import itertools
 import re
+import tokenize
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -308,3 +310,188 @@ def from_line_edit(root: Path, target: Target, line: int, old: str, new: str, wh
         return None
     return Mutant("", target.rel, target.module, target.qualname, line, "llm", src.line(line),
                   Source(mutated).line(line), mutated, origin=origin, why=why)
+
+
+# ---------------------------------------------------------------- switching
+#
+# Starting a process for each planted bug is most of what a mutation run costs. A switched module
+# holds all of a file's planted bugs at once: each mutated function's body becomes
+#
+#     if _llmproof_active == 'm3':
+#         <the body with bug m3>
+#     elif _llmproof_active == 'm5':
+#         <the body with bug m5>
+#     else:
+#         <your body>
+#
+# with its signature, decorators and docstring untouched, so one process can load the module once
+# and try each planted bug by setting the flag.
+
+ACTIVE = "_llmproof_active"  # the module global a switched module reads to pick its planted bug
+
+
+def _docstring(fn) -> str | None:
+    return ast.get_docstring(fn, clean=False)
+
+
+def _body(fn, src: Source) -> list | None:
+    """The statements after ``fn``'s docstring, when the first starts a line of its own and none
+    declares a name global or nonlocal (copies of such a declaration can't share one function)."""
+    body = fn.body[1:] if _docstring(fn) is not None else fn.body
+    if not body or any(isinstance(n, (ast.Global, ast.Nonlocal)) for n in ast.walk(fn)):
+        return None
+    if src.text[src._line_span(body[0].lineno)[0]:src.start(body[0])].strip():
+        return None  # `def f(x): return x`
+    return body
+
+
+def _stored(fn) -> list:
+    """Every name assigned anywhere in ``fn``. One function holding every version shares one set of
+    local names, so a planted bug that changes the set can't be switched."""
+    names = set()
+    for node in ast.walk(fn):
+        if isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
+            names.add(node.id)
+        elif isinstance(node, ast.alias):
+            names.add(node.asname or node.name)
+        elif node is not fn:
+            names.update(v for v in (getattr(node, "name", None), getattr(node, "rest", None)) if isinstance(v, str))
+    return sorted(names)
+
+
+def _frame(fn) -> tuple:
+    """Everything about a function that a switched body must leave as it is."""
+    return (type(fn).__name__, fn.name, [ast.dump(d) for d in fn.decorator_list], ast.dump(fn.args),
+            ast.dump(fn.returns) if fn.returns is not None else "",
+            [ast.dump(p) for p in getattr(fn, "type_params", [])], _docstring(fn), _is_generator(fn), _stored(fn))
+
+
+def _string_rows(text: str) -> set[int]:
+    """Lines that continue a string begun on an earlier line: indenting them would change the string."""
+    rows: set[int] = set()
+    try:
+        for token in tokenize.generate_tokens(io.StringIO(text, newline="").readline):
+            if token.end[0] > token.start[0]:
+                rows.update(range(token.start[0] + 1, token.end[0] + 1))
+    except (tokenize.TokenError, SyntaxError):
+        pass  # the check against each planted bug's syntax tree still catches a changed string
+    return rows
+
+
+def _deeper(src: Source, first: int, last: int, indent: str, unit: str, eol: str) -> list[str]:
+    """Lines ``first`` to ``last`` one level deeper, leaving the inside of strings alone."""
+    keep = _string_rows(src.text)
+    out = []
+    for row in range(first, last + 1):
+        a, b = src._line_span(row)
+        line = src.text[a:b]
+        if not line.endswith(("\n", "\r")):
+            line += eol
+        if row in keep or not line.strip():
+            out.append(line)
+        else:
+            out.append(indent + unit + line[len(indent):] if line.startswith(indent) else unit + line)
+    return out
+
+
+def _pick(node) -> str | None:
+    """The planted bug an ``if _llmproof_active == 'm3':`` picks, or None for any other statement."""
+    if isinstance(node, ast.If) and isinstance(node.test, ast.Compare) and len(node.test.ops) == 1:
+        left, op, right = node.test.left, node.test.ops[0], node.test.comparators[0]
+        if isinstance(left, ast.Name) and left.id == ACTIVE and isinstance(op, ast.Eq) and \
+                isinstance(right, ast.Constant) and isinstance(right.value, str):
+            return right.value
+    return None
+
+
+def _branch(node, pick: str | None) -> list:
+    """The statements a switch runs when the flag is ``pick``."""
+    while True:
+        if _pick(node) == pick:
+            return node.body
+        if len(node.orelse) == 1 and _pick(node.orelse[0]) is not None:
+            node = node.orelse[0]
+        else:
+            return node.orelse
+
+
+def _runs_as(switched: str):
+    """A function giving, for a flag value, ast.dump of the module the switched one then runs."""
+    tree = ast.parse(switched)
+    tree.body = [n for n in tree.body if not (isinstance(n, ast.Assign) and len(n.targets) == 1 and
+                                             isinstance(n.targets[0], ast.Name) and n.targets[0].id == ACTIVE)]
+    switches = []
+    for _, fn in functions_in(tree):
+        for i, node in enumerate(fn.body):
+            if _pick(node) is not None:
+                switches.append((fn, i, node))
+                break
+
+    def dump(pick: str | None) -> str:
+        for fn, i, node in switches:
+            fn.body[i:] = _branch(node, pick)
+        return ast.dump(tree)
+    return dump
+
+
+def switch(text: str, mutants: list[Mutant]) -> tuple[str, list[str]]:
+    """One module holding the planted bugs in ``mutants`` (all from the file ``text`` came from), and
+    the ids of those it holds. A planted bug that changes more than a body (a decorator, a default
+    value, which names are local) is left out, and so is any whose switched module, with the flag
+    set to it, isn't exactly its own module in syntax: the flag can then never pick something else."""
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return text, []
+    src = Source(text)
+    newline = _NEWLINE.search(text)
+    eol = newline.group() if newline else "\n"
+    defs = functions_in(tree)
+    functions = dict(defs)
+    trees, swaps = {}, []
+    for qualname in dict.fromkeys(m.qualname for m in mutants):
+        fn = functions.get(qualname)
+        body = _body(fn, src) if fn is not None and [q for q, _ in defs].count(qualname) == 1 else None
+        if body is None:
+            continue
+        indent = re.match(r"[ \t]*", text[src._line_span(body[0].lineno)[0]:]).group()
+        unit = "\t" if "\t" in indent else "    "
+        new = []
+        for m in mutants:
+            if m.qualname != qualname:
+                continue
+            try:
+                mtree = ast.parse(m.source)
+            except SyntaxError:
+                continue
+            mfn = dict(functions_in(mtree)).get(qualname)
+            msrc = Source(m.source)
+            mbody = _body(mfn, msrc) if mfn is not None and _frame(mfn) == _frame(fn) else None
+            if mbody is None:
+                continue
+            trees[m.id] = mtree
+            new.append(f"{indent}{'elif' if new else 'if'} {ACTIVE} == {m.id!r}:{eol}")
+            new += _deeper(msrc, mbody[0].lineno, mfn.end_lineno, indent, unit, eol)
+        if new:
+            new.append(f"{indent}else:{eol}")
+            new += _deeper(src, body[0].lineno, fn.end_lineno, indent, unit, eol)
+            swaps.append((body[0].lineno, fn.end_lineno, new))
+    if not swaps:
+        return text, []
+    first = next(n for i, n in enumerate(tree.body)
+                 if not (i == 0 and isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant)) and
+                 not (isinstance(n, ast.ImportFrom) and n.module == "__future__"))
+    at = src._line_span(min([first.lineno] + [d.lineno for d in getattr(first, "decorator_list", [])]))[0]
+    pieces, pos = [text[:at], f"{ACTIVE} = None{eol}"], at
+    for start, end, new in sorted(swaps):
+        a, b = src._line_span(start)[0], src._line_span(end)[1]
+        pieces += [text[pos:a], *new]
+        pos = b
+    switched = "".join(pieces + [text[pos:]])
+    try:
+        runs_as = _runs_as(switched)
+    except SyntaxError:
+        return text, []
+    if runs_as(None) != ast.dump(tree):
+        return text, []
+    return switched, [mid for mid, mtree in trees.items() if runs_as(mid) == ast.dump(mtree)]

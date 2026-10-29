@@ -158,3 +158,75 @@ def test_network_is_blocked_but_this_machine_is_not(monkeypatch):
         socket.create_connection(server.getsockname(), timeout=2).close()
     finally:
         server.close()
+
+
+SWITCHED_TOTAL = '''_llmproof_active = None
+
+
+def total(n: int) -> int:
+    if _llmproof_active == "off":
+        i = 0
+        while i <= n:
+            i += 1
+        return i
+    elif _llmproof_active == "slow":
+        i = 0
+        while i < n:
+            i -= 1
+        return i
+    else:
+        i = 0
+        while i < n:
+            i += 1
+        return i
+'''
+
+TOTAL_TESTS = '''import pytest
+
+from calc import total
+
+
+@pytest.fixture(scope="module")
+def snapshot():
+    return total(3)
+
+
+def test_total(snapshot):
+    assert snapshot == 3 and total(3) == 3
+
+
+def test_more(snapshot):
+    assert snapshot == 3
+'''
+
+
+def test_a_shared_session_gives_each_planted_bug_its_own_verdict_and_fresh_fixtures(tmp_path):
+    from llmproof import mutate, sandbox
+
+    assert h.SWITCH == mutate.ACTIVE  # the harness can't import llmproof, so it names the flag itself
+
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "calc.py").write_text("def total(n: int) -> int:\n    return n\n", encoding="utf-8")
+    (project / "test_calc.py").write_text(TOTAL_TESTS, encoding="utf-8")
+    (tmp_path / "switched.py").write_text(SWITCHED_TOTAL, encoding="utf-8")
+    ws = sandbox.Workspace()
+    try:
+        tests = ["test_calc.py::test_total", "test_calc.py::test_more"]
+        swap = ws.file("mutant", [{"module": "calc", "file": str(project / "calc.py"),
+                                   "replacement": str(tmp_path / "switched.py")}])
+        progress = tmp_path / "progress.json"
+        # "off" fails test_total, and the module fixture it built with the bug in place must not
+        # outlive it: "same" (no such bug, so your code) has to see a fresh one. "slow" never ends.
+        runs = [{"id": i, "module": "calc", "tests": tests, "limit": 3} for i in ("off", "same", "slow", "after")]
+        job = ws.file("switch", {"progress": str(progress), "runs": runs})
+        env = dict(os.environ, PYTHONPATH=os.pathsep.join([str(ws.bin), str(project)]), LLMPROOF_MUTANT=str(swap),
+                   LLMPROOF_SWITCH=str(job), PYTHONDONTWRITEBYTECODE="1")
+        import subprocess
+
+        subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "llmproof_plugin", "-p", "no:cacheprovider",
+                        "test_calc.py"], cwd=project, env=env, capture_output=True, timeout=60)
+        assert json.loads(progress.read_text(encoding="utf-8")) == {"off": "killed", "same": "survived",
+                                                                      "hung": "slow"}
+    finally:
+        ws.cleanup()

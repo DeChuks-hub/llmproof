@@ -146,6 +146,29 @@ def test_idle_workers_share_one_planted_bugs_tests_and_agree_with_one_worker(mak
     assert verdicts[0] == verdicts[1] == (1, 1, 0)  # x + 2: only test_bump_exact catches it
 
 
+def test_planted_bugs_share_a_switched_module_and_agree_with_a_process_each(make_repo, monkeypatch):
+    test = "from calc import price\n\n\ndef test_price():\n    assert price(2, 1) == 2\n"
+    old = "def price(cost: int, n: int) -> int:\n    return cost * n\n"
+    new = ("def price(cost: int, n: int) -> int:\n    if n >= 10 and cost > 0:\n        return cost * n - n\n"
+           "    return cost * n\n")
+    alone, shared, runs = [], [], []
+    replay_bug, switch_sessions = engine._Run._replay_bug, engine._Run._switch_sessions
+    monkeypatch.setattr(engine._Run, "_replay_bug", lambda self, m: alone.append(m.id) or replay_bug(self, m))
+    monkeypatch.setattr(engine._Run, "_switch_sessions",  # a copy: the verdicts of the runs that follow join it
+                        lambda self, *args: shared.append(dict(switch_sessions(self, *args))) or dict(shared[-1]))
+    for switched in (True, False):
+        if not switched:
+            monkeypatch.setattr(engine.mutate, "switch", lambda text, mutants: (text, []))
+        repo = make_repo({"calc.py": old, "test_calc.py": test}, {"calc.py": new}, name=f"switched{switched}")
+        result = check(Options(path=str(repo), python=sys.executable, examples=20, jobs=2))
+        s = result.stats
+        runs.append(((s.mutants, s.killed, s.survived, s.skipped), [(f.kind, f.call) for f in result.findings]))
+        if switched:
+            assert s.mutants >= 6 and alone == []  # no planted bug needed a process of its own to replay
+            assert len(shared[0]) == s.killed >= 2  # and every one caught was caught in a shared session
+    assert runs[0] == runs[1] and len(alone) == runs[1][0][0] and shared[1] == {}
+
+
 def test_tests_are_split_into_groups_of_about_the_same_time():
     groups = engine._split_tests(["a", "b", "c", "d"], {"a": 3.0, "b": 1.0, "c": 1.0, "d": 1.0}, 2)
     assert groups == [["a"], ["b", "c", "d"]]
