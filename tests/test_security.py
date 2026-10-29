@@ -162,6 +162,17 @@ def test_releases_wait_for_the_security_scan():
     assert re.search(r"publish:\s*\n\s*needs: \[[^\]]*\bsecurity\b", release)
 
 
+def test_release_files_are_attested_and_carry_a_bill_of_materials():
+    workflows = ROOT / ".github" / "workflows"
+    if not workflows.is_dir():
+        pytest.skip("the source archive has no workflows")
+    release = (workflows / "release.yml").read_text(encoding="utf-8")
+    assert re.search(r"publish:\s*\n\s*needs: \[[^\]]*\battest\b", release)  # nothing reaches PyPI unattested
+    assert "uses: actions/attest-build-provenance@" in release and "uses: actions/attest-sbom@" in release
+    assert "attestations: true" in release  # PEP 740, on PyPI
+    assert re.search(r'"cyclonedx-bom==\d+\.\d+\.\d+"', release)  # the SBOM tool, at one exact version
+
+
 def _workflow_files():
     return sorted((ROOT / ".github" / "workflows").glob("*.yml")) + sorted((ROOT / "examples").rglob("*.yml"))
 

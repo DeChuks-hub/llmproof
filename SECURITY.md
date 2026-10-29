@@ -19,6 +19,7 @@ Only the latest release gets security fixes.
   - lets the harness or the pytest plugin depend on anything outside the standard library.
 - **Scans on every push and pull request, and every Monday.** The `security` workflow runs [Bandit](https://bandit.readthedocs.io/) (any medium or high finding fails the run), `pip-audit`, and the tests above. GitHub's CodeQL scans the Python code and the workflows.
 - **Releases wait for the scans.** `release.yml` runs the same scans and publishes to PyPI only if they pass. Releases use PyPI trusted publishing, so no upload token exists to leak.
+- **Every release file can be traced to its build.** Each wheel and source archive carries signed attestations of the commit and workflow that built it: PEP 740 attestations on PyPI, and GitHub build provenance plus a CycloneDX bill of materials (`llmproof.cdx.json`, from a clean install of the wheel). Check a file you downloaded with `gh attestation verify <file> --repo DeChuks-hub/llmproof`.
 - **Dependency updates.** Dependabot opens a pull request each week for updated actions. llmproof has no runtime dependencies.
 
 ## Code that llmproof runs on purpose

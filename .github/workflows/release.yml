@@ -58,16 +58,53 @@ jobs:
           python -m venv sdist-venv
           sdist-venv/bin/python -m pip install --quiet dist/*.tar.gz "pytest>=7"
           cd sdist-check/llmproof-* && ../../sdist-venv/bin/python -m pytest -q -p no:cacheprovider
+      - name: A bill of materials for the release (CycloneDX), from a clean install of the wheel
+        run: |
+          python -m venv --without-pip sbom-venv
+          python -m pip --python sbom-venv/bin/python install --quiet dist/*.whl
+          python -m pip install --quiet "cyclonedx-bom==7.5.0"
+          cyclonedx-py environment --pyproject pyproject.toml --mc-type library --output-reproducible \
+            --of JSON -o llmproof.cdx.json sbom-venv/bin/python
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f  # v6.0.0
         with:
           name: dist
           path: dist/
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f  # v6.0.0
+        with:
+          name: sbom
+          path: llmproof.cdx.json
+
+  attest:
+    # Signed statements of what was built, from which commit, by which workflow, and what it holds.
+    # Anyone can check a file: gh attestation verify <file> --repo DeChuks-hub/llmproof
+    # (GitHub keeps attestations for public repositories.)
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131  # v7.0.0
+        with:
+          name: dist
+          path: dist/
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131  # v7.0.0
+        with:
+          name: sbom
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
+        with:
+          subject-path: dist/*
+      - uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e  # v4.1.0
+        with:
+          subject-path: dist/*
+          sbom-path: llmproof.cdx.json
 
   security:  # the same scans as every push; a finding stops the release before PyPI sees it
     uses: ./.github/workflows/security.yml
 
   publish:
-    needs: [test, build, security]
+    needs: [test, build, security, attest]
     runs-on: ubuntu-latest
     environment:
       name: pypi
@@ -80,6 +117,8 @@ jobs:
           name: dist
           path: dist/
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086  # v1.14.3
+        with:
+          attestations: true  # PEP 740: PyPI shows, for each file, the workflow and commit that built it
 
   major-tag:
     # `uses: DeChuks-hub/llmproof@v0` follows the newest 0.x release: v0 moves here only after PyPI
