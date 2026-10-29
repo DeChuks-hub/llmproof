@@ -21,8 +21,10 @@ def realrepos(monkeypatch):
 
 def test_the_list_is_four_batches_of_five_repositories_at_pinned_commits(realrepos):
     repos = realrepos.load()
-    assert len({r["repo"] for r in repos}) == len(repos) == 20
+    first = [r for r in repos if r.get("set") != "gallery"]  # batches 5 and up: the proof gallery's repositories
+    assert len({r["repo"] for r in repos}) == len(repos) and len(first) == 20
     assert [len(realrepos.matrix(batch)) for batch in (1, 2, 3, 4)] == [5, 5, 5, 5]
+    assert all(r["batch"] >= 5 for r in repos if r.get("set") == "gallery")
     assert all(set(row) == {"id", "repo", "python"} for row in realrepos.matrix(1))
 
 

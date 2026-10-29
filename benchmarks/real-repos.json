@@ -324,6 +324,193 @@
     "bin/auto_continue_watchd.py::_run_watch_command",
     "bin/auto_continue_watchd.py::main"
    ]
+  },
+  {
+   "id": "abhichandra21--promptheus",
+   "batch": 5,
+   "set": "gallery",
+   "repo": "abhichandra21/Promptheus",
+   "commit": "1384b0dfadd0f8e087e994645a0c9c587b97dcb1",
+   "python": "3.12",
+   "tool": "claude",
+   "stars": 17,
+   "date": "2025-12-03",
+   "title": "Add privacy-safe device detection to user action logging (#30)",
+   "changed": [
+    "src/promptheus/logging_config.py::JsonFormatter.format",
+    "src/promptheus/logging_config.py::setup_logging",
+    "src/promptheus/web/api/history_router.py::delete_history_entry",
+    "src/promptheus/web/api/history_router.py::clear_history",
+    "src/promptheus/web/api/prompt_router.py::submit_prompt",
+    "src/promptheus/web/api/prompt_router.py::tweak_prompt",
+    "src/promptheus/web/api/providers_router.py::select_provider",
+    "src/promptheus/web/api/providers_router.py::select_model"
+   ]
+  },
+  {
+   "id": "smallbunnies--solverz",
+   "batch": 5,
+   "set": "gallery",
+   "repo": "smallbunnies/Solverz",
+   "commit": "056e87a821c118547f4d5de96f12a4e5baf4f0c8",
+   "python": "3.12",
+   "tool": "claude",
+   "stars": 17,
+   "date": "2026-09-13",
+   "title": "feat(num_api): evaluate the residual in place through an out keyword",
+   "changed": [
+    "Solverz/code_printer/python/inline/inline_printer.py::print_F",
+    "Solverz/code_printer/python/module/module_printer.py::print_F",
+    "Solverz/code_printer/python/utilities.py::print_F_J_prototype",
+    "Solverz/code_printer/python/utilities.py::print_eqn_assignment",
+    "Solverz/num_api/num_eqn.py::nAE.__init__",
+    "Solverz/num_api/num_eqn.py::nFDAE.__init__",
+    "Solverz/num_api/num_eqn.py::nDAE.__init__"
+   ]
+  },
+  {
+   "id": "jordancoin--openfoia",
+   "batch": 5,
+   "set": "gallery",
+   "repo": "JordanCoin/openfoia",
+   "commit": "6917af32caec5dc99aedf03c9e918ee92fc2eabc",
+   "python": "3.12",
+   "tool": "claude",
+   "stars": 14,
+   "date": "2026-10-23",
+   "title": "feat(crossref): strip company legal forms and honorifics in entity dedup (#116) (#122)",
+   "changed": [
+    "openfoia/crossref.py::_deduplicate_entities"
+   ]
+  },
+  {
+   "id": "opensuse--mcp-bugzilla",
+   "batch": 5,
+   "set": "gallery",
+   "repo": "openSUSE/mcp-bugzilla",
+   "commit": "954d726a2f83c5616f4a03f0b566c56976a472c1",
+   "python": "3.13",
+   "tool": "copilot",
+   "stars": 14,
+   "date": "2026-08-21",
+   "title": "Tool consistency (#136)",
+   "changed": [
+    "src/mcp_bugzilla/server.py::bug_info",
+    "src/mcp_bugzilla/server.py::bug_history",
+    "src/mcp_bugzilla/server.py::bug_comments",
+    "src/mcp_bugzilla/server.py::summarize_bug_prompt",
+    "src/mcp_bugzilla/server.py::list_attachments"
+   ]
+  },
+  {
+   "id": "f18m--viessmann-optolink2mqtt",
+   "batch": 5,
+   "set": "gallery",
+   "repo": "f18m/viessmann-optolink2mqtt",
+   "commit": "2263171e39a9e463239f7b5fed13b8592428c746",
+   "python": "3.12",
+   "tool": "copilot agent",
+   "stars": 12,
+   "date": "2026-10-28",
+   "title": "Add HA binary_sensor for Optolink connection status (#40)",
+   "changed": [
+    "src/optolink2mqtt/optolink2mqtt_app.py::Optolink2MqttApp._publish_ha_discovery_messages",
+    "src/optolink2mqtt/optolink2mqtt_app.py::Optolink2MqttApp._core_loop",
+    "src/optolink2mqtt/optolink2mqtt_app.py::Optolink2MqttApp.run"
+   ],
+   "pr": 40
+  },
+  {
+   "id": "bernierllc--agents-environment-config",
+   "batch": 6,
+   "set": "gallery",
+   "repo": "bernierllc/agents-environment-config",
+   "commit": "853b795e11e8918689e4253ae22f74c03f2a145a",
+   "python": "3.12",
+   "tool": "claude",
+   "stars": 11,
+   "date": "2026-10-26",
+   "title": "fix(sources): read folded and literal yaml descriptions in frontmatter (#122)",
+   "changed": [
+    "aec/lib/skills_manifest.py::parse_yaml_frontmatter"
+   ]
+  },
+  {
+   "id": "fuzhiyu--superra",
+   "batch": 6,
+   "set": "gallery",
+   "repo": "FuZhiyu/superRA",
+   "commit": "62331b7a48dd3530c2c36631802b7382ea0a4103",
+   "python": "3.12",
+   "tool": "claude",
+   "stars": 11,
+   "date": "2026-10-05",
+   "title": "fix(hooks): seed new worktrees, freeze writes mid-merge, cap feedback",
+   "changed": [
+    "skills/task-tree/scripts/_edit_detect.py::plan_roots",
+    "skills/task-tree/scripts/_edit_detect.py::detect",
+    "skills/task-tree/scripts/task_hook.py::_markdown_integrity_feedback",
+    "skills/task-tree/scripts/task_hook.py::_reconcile",
+    "skills/task-tree/scripts/task_hook.py::_bash_structural_feedback",
+    "skills/task-tree/scripts/task_hook.py::_detected_paths",
+    "skills/task-tree/scripts/task_hook.py::_process_paths",
+    "skills/task-tree/scripts/task_hook.py::main"
+   ]
+  },
+  {
+   "id": "tabato--viral-ops",
+   "batch": 6,
+   "set": "gallery",
+   "repo": "tabato/viral-ops",
+   "commit": "373c900d80cfb2b57bd17fa5be6d4ce4fb07455c",
+   "python": "3.12",
+   "tool": "claude",
+   "stars": 7,
+   "date": "2026-05-25",
+   "title": "fix: handle Anthropic 529 overloaded error with a clear retry message",
+   "changed": [
+    "viral_ops/analyzer.py::_friendly_error"
+   ]
+  },
+  {
+   "id": "dancing-bear-show--dancing-bear",
+   "batch": 6,
+   "set": "gallery",
+   "repo": "dancing-bear-show/dancing-bear",
+   "commit": "d2013de59a485591eb2d2a314f3eb84897638e4d",
+   "python": "3.12",
+   "tool": "claude",
+   "stars": 6,
+   "date": "2026-10-08",
+   "title": "feat(workflow): sweep review-fix diffs for common fix regressions before pushing (#463)",
+   "changed": [
+    "src/workflow/agentic.py::build_agentic_capsule",
+    "src/workflow/cli.py::_no_command_usage",
+    "src/workflow/review_ids.py::FixResults.to_json"
+   ]
+  },
+  {
+   "id": "lesleslie--jinja2-async-environment",
+   "batch": 6,
+   "set": "gallery",
+   "repo": "lesleslie/jinja2-async-environment",
+   "commit": "90f4bf298adc4b8645ca05b721fe8b06e520fb69",
+   "python": "3.13",
+   "tool": "claude",
+   "stars": 6,
+   "date": "2026-06-04",
+   "title": "fix(loader): 3-phase AsyncPackageLoader refactor",
+   "changed": [
+    "jinja2_async_environment/loaders/filesystem.py::AsyncFileSystemLoader.__init__",
+    "jinja2_async_environment/loaders/package.py::AsyncPackageLoader.__init__",
+    "jinja2_async_environment/loaders/package.py::AsyncPackageLoader._perform_initialization",
+    "jinja2_async_environment/loaders/package.py::AsyncPackageLoader._initialize_loader",
+    "jinja2_async_environment/loaders/package.py::AsyncPackageLoader._find_template_root",
+    "jinja2_async_environment/loaders/package.py::AsyncPackageLoader._get_regular_template_root",
+    "jinja2_async_environment/loaders/package.py::AsyncPackageLoader.get_source_async",
+    "jinja2_async_environment/loaders/package.py::AsyncPackageLoader._get_source_with_archive"
+   ]
   }
- ]
+ ],
+ "gallery": "Batches 5 and up are the proof gallery's repositories, picked on 2026-10-29 by the same rules with at least 5 stars (the first 20 took every repository with 10 or more)."
 }
