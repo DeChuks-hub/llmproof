@@ -40,6 +40,10 @@ llmproof finds bugs by running code. Everything it runs, runs with your permissi
   - it builds every value from a JSON recipe, so no text is ever turned into code.
 
   For the old version, llmproof links your project's `node_modules` into its temporary copy of the base commit, so the old code imports the same packages. It removes those links before it deletes the copy, so the cleanup never reaches your `node_modules`.
+- **Your Go.** llmproof builds its own small reader (`_goparse.go`, which uses only Go's own packages and only parses files) in a temporary folder. It then runs `go test` on the changed package with a test file of its own. That file reaches the package only through `go test -overlay`, so it is never written into your folder, and the same goes for the tests it writes for findings.
+  - The test file makes each call with literal arguments and records what came back. No text is ever turned into code.
+  - Go is told not to download anything: `GOPROXY=off` for modules and `GOTOOLCHAIN=local` for toolchains. A package whose modules aren't on this machine yet is reported as not built, not fetched.
+  - Like `go test` itself, this compiles and runs your package's code, including its `init` functions.
 
 llmproof never hands a string of code to the interpreter and never starts a process through a shell. Every process gets an argument list and a time limit.
 

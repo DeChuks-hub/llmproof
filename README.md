@@ -8,7 +8,7 @@
 
 AI coding agents write code, and tests, that look right but aren't. Review bots answer with opinions you still have to check.
 
-llmproof answers with tests, for Python, JavaScript and TypeScript. Every finding is a small test file (pytest, or `node:test`), and llmproof has run it twice before you see it. It comes with the input that breaks the code, the line the input runs, and the command that runs the test. If llmproof cannot write such a test, it reports nothing. The verdict is one word:
+llmproof answers with tests, for Python, JavaScript, TypeScript and Go. Every finding is a small test file (pytest, `node:test` or `go test`), and llmproof has run it twice before you see it. It comes with the input that breaks the code, the line the input runs, and the command that runs the test. If llmproof cannot write such a test, it reports nothing. The verdict is one word:
 
 - **PROVEN:** at least one finding, with the tests that show it.
 - **HELD:** no proof was found. llmproof says exactly how much it tried. This is a measured absence, never a guarantee.
@@ -261,23 +261,25 @@ llmproof looks only at what you changed. Its expected values come from running c
 
 ## Languages
 
-| | Python | JavaScript and TypeScript |
-|---|---|---|
-| Runs in | your project's Python | your project's Node, 22.18 or later (it runs TypeScript as-is) |
-| Behaviour changed (old against new) | yes | yes: exported functions, classes, methods and static methods; ES modules and CommonJS |
-| Crashes on a valid input | yes, by type hints | yes, for functions whose parameters have TypeScript types or JSDoc `@param` types |
-| Returns a type it does not declare | yes | not yet |
-| Your new test can't fail | yes | not yet |
-| Your tests miss a bug (planted bugs) | yes | not yet: next |
-| The test it writes | a pytest file | a `node:test` file, which needs no test framework |
+| | Python | JavaScript and TypeScript | Go |
+|---|---|---|---|
+| Runs in | your project's Python | your project's Node, 22.18 or later (it runs TypeScript as-is) | your Go toolchain, offline |
+| Behaviour changed (old against new) | yes | yes: exported functions, classes, methods and static methods; ES modules and CommonJS | yes: functions whose parameters are built-in types, and slices and string-keyed maps of them |
+| Crashes on a valid input | yes, by type hints | yes, for functions whose parameters have TypeScript types or JSDoc `@param` types | yes: a runtime panic in a new function (index out of range, nil map, division by zero) |
+| Returns a type it does not declare | yes | not yet | not needed: the compiler checks it |
+| Your new test can't fail | yes | not yet | not yet |
+| Your tests miss a bug (planted bugs) | yes | not yet: next | not yet |
+| The test it writes | a pytest file | a `node:test` file, which needs no test framework | a `_test.go` file |
 
 For JavaScript and TypeScript, inputs come from your types, the numbers the code compares against, literal calls in your `*.test.*` and `*.spec.*` files, and values the intent names. A finding's test runs with `node --import ./.llmproof/findings/llmproof-resolve.mjs --test <file>`. The small hook file lets TypeScript's extensionless imports (`./price` for `price.ts`) resolve.
 
-Go, Java, C#, Rust and the rest are not supported yet; each needs its own harness and toolchain.
+For Go, inputs come from the parameter types and from the numbers and strings the function uses. Methods, generic functions and functions with named parameter types are skipped, with a note. A finding's test lives in `.llmproof/findings` and joins its package only for the run: `go test -overlay .llmproof/findings/go-overlay.json -run '^TestBulkPriceChanged$' ./pricing`.
+
+Java, C#, Rust and the rest are not supported yet; each needs its own harness and toolchain.
 
 ## Limits
 
-- **Python, JavaScript and TypeScript for now.** See the table above for what each language gets.
+- **Python, JavaScript, TypeScript and Go for now.** See the table above for what each language gets.
 - **Some functions are skipped,** with a note saying why. These are properties, methods of nested classes, functions that need a callback or an open file, and methods of classes llmproof can't build.
 - **Intent is matched by name.** A behaviour change counts as asked for only when a sentence of the intent names its function, for example `apply_discount` or "apply discount", and doesn't say the behaviour stays the same. Words like "refactor", "tidy up", "rename" or "speed up" say it should. `--strict` turns intent off.
 - **Sequences of calls are compared between versions, but planted bugs are judged one call at a time.** A planted bug that shows only after other calls on the same object is not found yet.

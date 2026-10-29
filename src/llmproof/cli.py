@@ -53,6 +53,7 @@ def _check_options(p: argparse.ArgumentParser) -> None:
                    help="check every changed function again, instead of picking up where the last run on the "
                         "same code stopped")
     p.add_argument("--no-shrink", action="store_true", help="keep breaking inputs as found, without shrinking them")
+    p.add_argument("--go", help="the Go that builds and runs your Go packages (default: go on PATH)")
     p.add_argument("--node", help="the Node (22.18 or later) that runs your JavaScript and TypeScript "
                                   "(default: node on PATH)")
     p.add_argument("--deep", action="store_true",
@@ -195,7 +196,7 @@ def _options(args) -> Options:
                    max_mutants=args.max_mutants, tests=args.tests, suite_timeout=args.suite_timeout,
                    python=args.python, jobs=args.jobs, out=args.out, max_functions=args.max_functions,
                    keep_workspace=args.keep, keep_env=args.keep_env, shrink=not args.no_shrink,
-                   memory_mb=args.memory, node=args.node, budget=args.budget, fresh=args.fresh,
+                   memory_mb=args.memory, node=args.node, go=args.go, budget=args.budget, fresh=args.fresh,
                    deep=args.deep)
 
 

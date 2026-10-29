@@ -34,7 +34,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Callable
 
-from . import __version__, gitdiff, history, jsengine, mutate, redact, render, sandbox
+from . import __version__, gitdiff, goengine, history, jsengine, mutate, redact, render, sandbox
 from . import deep as deep_mod
 from . import intent as intent_mod
 from . import outcomes as oc
@@ -74,6 +74,7 @@ class Options:
     memory_mb: int = 0  # most memory one harness process may use; 0: half this machine's, at least 2 GB
     budget: float = 0.0  # seconds to search before reporting what it has; 0: no limit
     node: str | None = None  # the Node that runs JavaScript and TypeScript (default: node on PATH)
+    go: str | None = None  # the Go that builds and runs Go packages (default: go on PATH)
     session: bool = True  # pick up where the last run on this same code stopped (.llmproof/session.sqlite)
     fresh: bool = False  # start a new session: check every changed function again
     deep: bool = False  # CrossHair proposes inputs for each path of the changed functions (see deep.py)
@@ -193,6 +194,7 @@ def check(options: Options, say: Callable[[str], None] = lambda _msg: None) -> R
     result.base = base.label
     python = [c for c in changes if c.path.endswith(".py")]
     scripts = [c for c in changes if jsengine.is_source(c.path) and c.lines]
+    gofiles = [c for c in changes if goengine.is_source(c.path) and c.lines]
     targets, notes = find_targets(root, python, base.sha)
     result.notes += notes
     store = _store(root, options, result) if targets else None  # sessions and remembered findings
@@ -207,8 +209,8 @@ def check(options: Options, say: Callable[[str], None] = lambda _msg: None) -> R
         todo = todo[: options.max_functions]
     result.changed = [t.name for t in earlier + todo]
     completed: list[str] = []
-    if not targets and not scripts:
-        result.notes.append("No changed Python, JavaScript or TypeScript functions to check.")
+    if not targets and not scripts and not gofiles:
+        result.notes.append("No changed Python, JavaScript, TypeScript or Go functions to check.")
     else:
         intent = intent_mod.gather(root, base.sha, options.intent)
         result.intent_sources = intent.sources
@@ -229,6 +231,10 @@ def check(options: Options, say: Callable[[str], None] = lambda _msg: None) -> R
                 with _Clock(result.stats.phases)("javascript"):
                     jsengine.check(root, base, scripts, intent, options, workspace, say, result,
                                    limit=max(0, options.max_functions - len(todo)))
+            if gofiles and not result.stopped:
+                with _Clock(result.stats.phases)("go"):
+                    goengine.check(root, base, gofiles, intent, options, workspace, say, result,
+                                   limit=max(0, options.max_functions - len(todo) - len(scripts)))
         finally:
             with _Clock(result.stats.phases)("cleanup"):
                 workspace.cleanup()
@@ -577,7 +583,7 @@ class _Clock:
 
 
 PHASES = ("setup", "inputs", "sequences", "making bugs", "baseline", "new tests", "replay", "planted bugs", "shrinking", "checks",
-          "javascript", "cleanup")
+          "javascript", "go", "cleanup")
 OLD_IN_PLACE = "<the old version, in place>"  # a replay against the old code, run where your package is installed
 # Decorators that make a method run without its name being written where it is used.
 _IMPLICIT = {"property", "cached_property", "setter", "getter", "deleter"}

@@ -41,15 +41,15 @@ def _commit(root: Path, ref: str) -> str:
 _TOP_LEVEL_EXCLUDES = (".venv", "venv", "env", ".tox", ".nox", "node_modules", "__pypackages__")
 
 
-SOURCE_SUFFIXES = (".py", ".js", ".mjs", ".cjs", ".ts", ".mts", ".cts")
+SOURCE_SUFFIXES = (".py", ".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".go")
 
 
 def _python_files(exclude=()) -> list[str]:
-    """Pathspecs for the project's source files (Python, JavaScript, TypeScript), leaving out
-    virtualenvs, installed packages, build output and ``exclude`` folders."""
+    """Pathspecs for the project's source files (Python, JavaScript, TypeScript, Go), leaving out
+    virtualenvs, installed packages, vendored code, build output and ``exclude`` folders."""
     folders = [f.strip("/\\") for f in (*_TOP_LEVEL_EXCLUDES, *exclude) if f.strip("/\\")]
     return [*[f"*{suffix}" for suffix in SOURCE_SUFFIXES], *[f":(exclude,glob){f}/**" for f in folders],
-            ":(exclude,glob)**/site-packages/**", ":(exclude,glob)**/node_modules/**", ":(exclude,glob)**/*.min.js",
+            ":(exclude,glob)**/site-packages/**", ":(exclude,glob)**/node_modules/**", ":(exclude,glob)**/vendor/**", ":(exclude,glob)**/*.min.js",
             ":(exclude,glob)**/*.d.ts"]
 
 

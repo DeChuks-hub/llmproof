@@ -20,7 +20,8 @@ PACKAGE = ROOT / "src" / "llmproof"
 OWN_CODE = sorted(PACKAGE.rglob("*.py"))
 # Everything the source archive ships, which is what scanners of PyPI releases read, plus the
 # benchmark tools that live next to it.
-SHIPPED = (OWN_CODE + sorted(PACKAGE.rglob("*.mjs")) + sorted((ROOT / "tests").rglob("*.py"))
+SHIPPED = (OWN_CODE + sorted(PACKAGE.rglob("*.mjs")) + sorted(PACKAGE.rglob("*.go"))
+           + sorted((ROOT / "tests").rglob("*.py"))
            + sorted((ROOT / "benchmarks").rglob("*.py")))
 
 BANNED_BUILTINS = {"exec", "eval", "compile", "__import__", "execfile"}
@@ -107,6 +108,15 @@ def test_harness_and_plugin_use_only_the_standard_library():
             elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
                 imported.add(node.module.split(".")[0])
         assert imported <= allowed, (name, imported - allowed)
+
+
+def test_the_go_reader_uses_only_gos_own_packages_and_starts_nothing():
+    # It reads the Go files a change touched; it must not run them, start programs, or reach the network.
+    source = (PACKAGE / "_goparse.go").read_text(encoding="utf-8")
+    block = source.split("import (", 1)[1].split(")", 1)[0]
+    imported = set(re.findall(r'^\s*"([^"]+)"\s*$', block, re.M))
+    assert imported and all("." not in name.split("/")[0] for name in imported)  # the standard library only
+    assert not imported & {"os/exec", "syscall", "unsafe", "plugin", "net", "net/http", "reflect"}, imported
 
 
 def test_the_javascript_harness_uses_only_nodes_own_modules_and_never_runs_text_as_code():
