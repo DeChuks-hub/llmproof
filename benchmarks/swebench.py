@@ -145,10 +145,11 @@ IMAGE = "swebench/sweb.eval.x86_64.{}:latest"  # SWE-bench's own image for the t
 TESTBED = "/opt/miniconda3/envs/testbed/bin/python"
 
 
-def check(slot: int, pilot: Path, bundle: Path, out: Path) -> None:
-    """Run llmproof on the accepted fix and on the wrong patch, inside the task's SWE-bench container,
-    with no network. Writes out/result.json."""
+def check(slot: int, pilot: Path, bundle: Path, out: Path, tools: str = "llmproof") -> None:
+    """Run the tools (llmproof, and mutmut and CrossHair to compare) on the accepted fix and on the wrong
+    patch, inside the task's SWE-bench container, with no network. Writes out/result.json."""
     task = json.loads(pilot.read_text(encoding="utf-8"))[slot]
+    task["tools"] = [t for t in tools.split(",") if t in ("llmproof", "mutmut", "crosshair")]
     out.mkdir(parents=True, exist_ok=True)
     (out / "task.json").write_text(json.dumps(task), encoding="utf-8")
     image = IMAGE.format(task["instance"].replace("__", "_1776_").lower())
@@ -196,6 +197,10 @@ def inside(task_path: Path, out: Path) -> None:
                               "--find-links", "/bundle/wheels", "pytest"], capture_output=True, text=True, timeout=600)
         ok = subprocess.run([TESTBED, "-c", "import pytest"], capture_output=True).returncode == 0
         result["installed"] = "pytest" if ok else f"pytest failed: {(pip.stderr or pip.stdout).strip()[-400:]}"
+    tools = task.get("tools") or ["llmproof"]
+    for tool in tools:
+        if tool in ("mutmut", "crosshair"):
+            result.setdefault("installed_tools", {})[tool] = _install(tool)
     base = _git("rev-parse", "HEAD").stdout.strip()
     tests = [t for t in task["tests"] if (Path("/testbed") / t).exists()]
     for case in ("fix", "wrong"):
@@ -207,24 +212,134 @@ def inside(task_path: Path, out: Path) -> None:
             continue
         _git("add", "-A")
         _git("commit", "-q", "-m", case)
-        report = out / f"{case}.json"
-        argv = [sys.executable, "-m", "llmproof", "check", "/testbed", "--base", base, "--intent", task["issue"], "--python", TESTBED,
-                "--json-out", str(report), "--max-functions", "10", "--examples", "100", "--budget", "240",
-                "--suite-timeout", "240", "--quiet"]
-        for t in tests:
-            argv += ["--tests", t]
-        started = time.monotonic()
-        run = subprocess.run(argv, capture_output=True, text=True, timeout=900)
-        case_result = {"seconds": round(time.monotonic() - started, 1), "exit": run.returncode}
-        if report.exists():
-            data = json.loads(report.read_text(encoding="utf-8"))
-            case_result.update(verdict=data.get("verdict"), stats=data.get("stats"), notes=data.get("notes", [])[:8],
-                               findings=[{k: f.get(k) for k in ("kind", "function", "input", "expected", "actual")}
-                                         for f in data.get("findings", [])])
-        else:
-            case_result["stopped"] = (run.stderr or run.stdout).strip()[-500:]
-        result["cases"][case] = case_result
+        result["cases"][case] = runs = {}
+        runs["llmproof"] = _llmproof(task, case, base, tests, out)
+        if "mutmut" in tools:
+            runs["mutmut"] = _timed(_mutmut, base, tests, out, case)
+        if "crosshair" in tools:
+            runs["crosshair"] = _timed(_crosshair, base, runs["llmproof"].get("changed") or [])
     (out / "inside.json").write_text(json.dumps(result), encoding="utf-8")
+
+
+LIMIT = 240  # seconds each tool gets for each case: llmproof's --budget, mutmut's run, CrossHair's searches
+
+
+def _timed(function, *args) -> dict:
+    import time
+
+    started = time.monotonic()
+    try:
+        found = function(*args)
+    except subprocess.TimeoutExpired:
+        found = {"stopped": "out of time"}
+    found["seconds"] = round(time.monotonic() - started, 1)
+    return found
+
+
+def _install(tool: str) -> str:
+    """mutmut or CrossHair, from the bundle's wheels, into the task's environment (no network)."""
+    package = {"mutmut": "mutmut", "crosshair": "crosshair-tool"}[tool]
+    pip = subprocess.run([sys.executable, "-m", "pip", "--python", TESTBED, "install", "--no-index", "--find-links",
+                          "/bundle/wheels", package], capture_output=True, text=True, timeout=900)
+    module = {"mutmut": "mutmut", "crosshair": "crosshair"}[tool]
+    ok = subprocess.run([TESTBED, "-c", f"import {module}"], capture_output=True).returncode == 0
+    return "ok" if ok else f"failed: {(pip.stderr or pip.stdout).strip()[-300:]}"
+
+
+def _llmproof(task: dict, case: str, base: str, tests: list, out: Path) -> dict:
+    import time
+
+    report = out / f"{case}.json"
+    argv = [sys.executable, "-m", "llmproof", "check", "/testbed", "--base", base, "--intent", task["issue"],
+            "--python", TESTBED, "--json-out", str(report), "--max-functions", "10", "--examples", "100",
+            "--budget", str(LIMIT), "--suite-timeout", str(LIMIT), "--quiet"]
+    for t in tests:
+        argv += ["--tests", t]
+    started = time.monotonic()
+    run = subprocess.run(argv, capture_output=True, text=True, timeout=900)
+    found = {"seconds": round(time.monotonic() - started, 1), "exit": run.returncode}
+    if report.exists():
+        data = json.loads(report.read_text(encoding="utf-8"))
+        found.update(verdict=data.get("verdict"), stats=data.get("stats"), notes=data.get("notes", [])[:8],
+                     changed=data.get("changed", []), flagged=bool(data.get("findings")),
+                     findings=[{k: f.get(k) for k in ("kind", "function", "input", "expected", "actual")}
+                               for f in data.get("findings", [])])
+    else:
+        found["stopped"] = (run.stderr or run.stdout).strip()[-500:]
+    return found
+
+
+def _changed_sources(base: str) -> list[str]:
+    files = _git("diff", "--name-only", base, "HEAD", "--", "*.py").stdout.split()
+    return [f for f in files if "test" not in Path(f).name and (Path("/testbed") / f).exists()]
+
+
+def _mutmut(base: str, tests: list, out: Path, case: str) -> dict:
+    """mutmut 2.4 on the changed lines only (--use-patch-file), with the task's test files as the runner. It
+    flags a patch when a mutant of the changed lines survives those tests."""
+    import re
+
+    sources = _changed_sources(base)
+    if not sources or not tests:
+        return {"stopped": "no changed source file, or no test file to run"}
+    patch = out / f"{case}.diff"
+    patch.write_text(_git("diff", base, "HEAD").stdout, encoding="utf-8")
+    (Path("/testbed") / ".mutmut-cache").unlink(missing_ok=True)  # a project may ignore it: never reuse a result
+    runner = f"{TESTBED} -m pytest -x -q -p no:cacheprovider " + " ".join(tests)
+    try:
+        run = subprocess.run([TESTBED, "-m", "mutmut", "run", "--paths-to-mutate", ",".join(sources), "--runner", runner,
+                              "--use-patch-file", str(patch), "--no-progress"], cwd="/testbed", capture_output=True,
+                             text=True, timeout=LIMIT)
+        text, finished = run.stdout + run.stderr, True
+    except subprocess.TimeoutExpired as exc:
+        text, finished = (exc.stdout or b"").decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or ""), False
+    results = subprocess.run([TESTBED, "-m", "mutmut", "results"], cwd="/testbed", capture_output=True, text=True,
+                             timeout=120).stdout
+    survived = re.search(r"Survived \S* \((\d+)\)", results)
+    timeouts = re.search(r"Timed out \S* \((\d+)\)", results)
+    counts = re.findall(r"🎉 (\d+)", text)
+    found = {"survived": int(survived.group(1)) if survived else 0, "killed": int(counts[-1]) if counts else None,
+             "timed_out": int(timeouts.group(1)) if timeouts else 0, "finished": finished}
+    if "Failed to run" in text or "tests failed" in text.lower():
+        found["note"] = text.strip()[-300:]
+    found["flagged"] = found["survived"] > 0
+    return found
+
+
+def _crosshair(base: str, functions: list) -> dict:
+    """CrossHair's diffbehavior on each changed function (up to 6): it searches for an input where the new
+    version and the old one differ. The old version sits next to the new as _crosshair_old_<name>.py."""
+    import time
+
+    from llmproof.targets import module_name
+
+    modules = {}
+    for rel in _changed_sources(base):
+        old = _git("show", f"{base}:{rel}")
+        if old.returncode != 0:
+            continue  # a new file has no old version to compare with
+        path = Path("/testbed") / rel
+        copy = path.with_name(f"_crosshair_old_{path.stem}.py")
+        copy.write_text(old.stdout, encoding="utf-8")
+        name, _ = module_name(Path("/testbed"), rel)
+        modules[name] = name.rsplit(".", 1)[0] + "._crosshair_old_" + path.stem if "." in name else "_crosshair_old_" + path.stem
+    differ, compared, started = [], 0, time.monotonic()
+    for function in functions[:6]:
+        module = max((m for m in modules if function.startswith(m + ".")), key=len, default=None)
+        if module is None or time.monotonic() - started > LIMIT:
+            continue
+        old_function = modules[module] + function[len(module):]
+        try:
+            run = subprocess.run([TESTBED, "-m", "crosshair", "diffbehavior", function, old_function,
+                                  "--per_condition_timeout", "4", "--max_uninteresting_iterations", "40"],
+                                 cwd="/testbed", capture_output=True, text=True, timeout=60)
+            text = run.stdout + run.stderr
+        except subprocess.TimeoutExpired:
+            continue
+        compared += 1
+        if "Given:" in text:
+            differ.append({"function": function, "example": " ".join(text.split())[:300]})
+    return {"compared": compared, "differ": differ, "flagged": bool(differ)}
 
 
 # ---------------------------------------------------------------- the table
@@ -234,28 +349,47 @@ def _plain(text: str, limit: int = 80) -> str:
     return " ".join(str(text).split()).replace("`", "'").replace("|", "/")[:limit]
 
 
+LABELS = {"llmproof": "llmproof", "mutmut": "mutmut", "crosshair": "CrossHair"}
+
+
+def _mark(tool: str, c: dict) -> str:
+    """One tool on one case, in a table cell."""
+    if not c or c.get("stopped"):
+        return "stopped"
+    if tool == "llmproof":
+        kinds = ", ".join(sorted({f["kind"] for f in c.get("findings", [])}))
+        return f"proof ({kinds})" if c.get("flagged") else "-"
+    if tool == "mutmut":
+        return f"{c.get('survived', 0)} survived" if c.get("flagged") else "-"
+    return f"{len(c.get('differ', []))} differ" if c.get("flagged") else f"- ({c.get('compared', 0)} compared)"
+
+
 def summary(folder: Path) -> str:
+    """For each tool: the wrong patches it flags, the accepted fixes it flags (each one a false alarm,
+    unless a person reads it as a true statement about the fix), and its time per case."""
     results = [json.loads(p.read_text(encoding="utf-8")) for p in sorted(folder.rglob("result.json"))]
-    ran = [r for r in results if not r.get("stopped") and all(r["cases"].get(c, {}).get("verdict") for c in ("fix", "wrong"))]
-    caught = [r for r in ran if r["cases"]["wrong"]["verdict"] == "proven"]
-    alarms = [r for r in ran if r["cases"]["fix"]["verdict"] == "proven"]
-    seconds = sorted(c["seconds"] for r in ran for c in r["cases"].values())
-    lines = ["| | |", "|---|---|",
-             f"| Patches | {len(results)} wrong patches, each with its accepted fix; {len(ran)} ran both |",
-             f"| Wrong patches with proof | {len(caught)} of {len(ran)} |",
-             f"| Accepted fixes with proof | {len(alarms)} of {len(ran)} (each one read by hand: an asked-for change, "
-             "or a false alarm) |",
-             f"| Time per check | median {seconds[len(seconds) // 2] if seconds else 0:.0f} s, slowest "
-             f"{seconds[-1] if seconds else 0:.0f} s |", "",
-             "| Task | Why it is wrong | Wrong patch | Accepted fix |", "|---|---|---|---|"]
+    ran = [r for r in results if not r.get("stopped")
+           and all(isinstance(r.get("cases", {}).get(c), dict) and "llmproof" in r["cases"][c] for c in ("fix", "wrong"))]
+    tools = [t for t in LABELS if any(t in r["cases"]["wrong"] for r in ran)]
+    lines = [f"{len(results)} wrong patches, each with its accepted fix; {len(ran)} ran both.", "",
+             "| Tool | Wrong patches flagged | Accepted fixes flagged | Median time per case | Stopped or out of time |",
+             "|---|---|---|---|---|"]
+    for tool in tools:
+        pairs = [(r["cases"]["wrong"].get(tool) or {}, r["cases"]["fix"].get(tool) or {}) for r in ran]
+        times = sorted(c.get("seconds", 0) for pair in pairs for c in pair if c)
+        stopped = sum(1 for pair in pairs for c in pair if not c or c.get("stopped") or c.get("finished") is False)
+        lines.append(f"| {LABELS[tool]} | {sum(1 for w, _ in pairs if w.get('flagged'))} of {len(ran)} | "
+                     f"{sum(1 for _, f in pairs if f.get('flagged'))} of {len(ran)} | "
+                     f"{times[len(times) // 2] if times else 0:.0f} s | {stopped} |")
+    lines += ["", "| Task | Why it is wrong | " + " | ".join(f"{LABELS[t]}: wrong / fix" for t in tools) + " |",
+              "|---|---|" + "---|" * len(tools)]
     for r in results:
-        cells = []
-        for case in ("wrong", "fix"):
-            c = r.get("cases", {}).get(case, {})
-            kinds = ", ".join(sorted({f["kind"] for f in c.get("findings", [])}))
-            cells.append(f"{(c.get('verdict') or 'stopped').upper()}{f' ({kinds})' if kinds else ''}")
-        lines.append(f"| {r['task']} | {r['why']} | {cells[0]} | {cells[1]} |" if not r.get("stopped")
-                     else f"| {r['task']} | {r['why']} | not run: `{_plain(r['stopped'])}` | |")
+        if r not in ran:
+            why = r.get("stopped") or "a patch did not apply"
+            lines.append(f"| {r['task']} | {r['why']} | not run: `{_plain(why)}` |" + " |" * (len(tools) - 1))
+            continue
+        cells = [" / ".join(_mark(tool, r["cases"][case].get(tool) or {}) for case in ("wrong", "fix")) for tool in tools]
+        lines.append(f"| {r['task']} | {r['why']} | " + " | ".join(cells) + " |")
     return "\n".join(lines) + "\n"
 
 
@@ -270,7 +404,7 @@ if __name__ == "__main__":
     elif command == "matrix":
         print(matrix(Path(rest[0])))
     elif command == "check":
-        check(int(rest[0]), Path(rest[1]), Path(rest[2]), Path(rest[3]))
+        check(int(rest[0]), Path(rest[1]), Path(rest[2]), Path(rest[3]), *rest[4:5])
     elif command == "inside":
         inside(Path(rest[0]), Path(rest[1]))
     elif command == "summary":

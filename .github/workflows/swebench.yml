@@ -20,6 +20,10 @@ on:
         description: "How many wrong patches to check (each with its accepted fix)"
         required: false
         default: "30"
+      tools:
+        description: "Which tools to run on each: llmproof, and mutmut and CrossHair to compare"
+        required: false
+        default: "llmproof,mutmut,crosshair"
 
 permissions: {}
 
@@ -60,6 +64,14 @@ jobs:
           # pytest, for tasks whose environment lacks it: installed offline, inside the container
           python -m pip download --quiet --disable-pip-version-check --only-binary=:all: --python-version 3.9 \
             --dest bundle/wheels "pytest>=7,<9" exceptiongroup tomli  # its 3.9 needs, named: pip skips them here
+          # mutmut and CrossHair, to compare: wheels for every Python the tasks use (glob2 is built here)
+          python -m pip wheel --quiet --disable-pip-version-check --wheel-dir bundle/wheels "mutmut==2.4.5"
+          for version in 3.9 3.10 3.11; do
+            python -m pip download --quiet --disable-pip-version-check --only-binary=:all: --python-version "$version" \
+              --platform manylinux2014_x86_64 --implementation cp --dest bundle/wheels "crosshair-tool==0.0.111" \
+              "z3-solver==5.3.0.0" typing-inspect typing_extensions mypy_extensions packaging pygls lsprotocol cattrs \
+              attrs exceptiongroup importlib_metadata zipp
+          done
           cp benchmarks/swebench.py bundle/
           echo "sums=$(cd bundle && find . -type f -print0 | sort -z | xargs -0 sha256sum | base64 -w0)" >> "$GITHUB_OUTPUT"
       - name: Plan one check per patch
@@ -79,7 +91,7 @@ jobs:
     name: ${{ matrix.task }}
     runs-on: ubuntu-latest
     permissions: {}  # strangers' code runs here: the token can do nothing
-    timeout-minutes: 45
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -93,10 +105,11 @@ jobs:
         env:
           SUMS: ${{ needs.package.outputs.sums }}
         run: cd bundle && echo "$SUMS" | base64 -d | sha256sum --check --strict
-      - name: llmproof on the accepted fix and on the wrong patch, in the task's container
+      - name: The tools on the accepted fix and on the wrong patch, in the task's container
         env:
           SLOT: ${{ matrix.slot }}
-        run: python3 -I bundle/swebench.py check "$SLOT" bundle/pilot.json bundle "out/$SLOT"
+          TOOLS: ${{ inputs.tools }}
+        run: python3 -I bundle/swebench.py check "$SLOT" bundle/pilot.json bundle "out/$SLOT" "$TOOLS"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f  # v6.0.0
         if: always()
         with:
