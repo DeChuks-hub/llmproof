@@ -70,6 +70,11 @@ def value(recipe: dict, imp: Imports) -> str:
         return f"{imp.name(val[0], val[1])}({args})"
     if key == "nt":
         return f"{imp.name(val[0], val[1])}(" + ", ".join(value(x, imp) for x in val[2]) + ")"
+    if key == "newp":  # a call to the class, as your tests make one
+        args = [value(a, imp) for a in val[2]] + [f"{k}={value(v, imp)}" for k, v in val[3].items()]
+        return f"{imp.name(val[0], val[1])}({', '.join(args)})"
+    if key == "call":  # a factory of yours that takes nothing
+        return f"{imp.name(val[0], val[1])}()"
     if key == "dec":
         return f"{imp.name('decimal', 'Decimal')}({val!r})"
     if key == "frac":

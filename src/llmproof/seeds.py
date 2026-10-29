@@ -14,7 +14,7 @@ import json
 from pathlib import Path
 
 from . import gitdiff
-from .targets import Target
+from .targets import Target, functions_in, module_name
 
 _PER_FUNCTION = 20
 _MAX_FILES = 400
@@ -117,3 +117,109 @@ def from_tests(root: Path, targets: list[Target]) -> dict[str, list]:
                             len(found[name]) < _PER_FUNCTION:
                         found[name].append(seed)
     return found
+
+
+# Names in annotations that are never a class of yours.
+_TYPING = {"Optional", "Union", "List", "Dict", "Set", "Tuple", "Any", "Callable", "Iterable", "Iterator", "Sequence",
+           "Mapping", "Literal", "Type", "Annotated", "None", "Self", "FrozenSet", "Generator", "Awaitable"}
+
+
+def _class_names(annotation) -> set[str]:
+    """The capitalised names an annotation mentions, as written: ``Optional["Registry"]`` -> {"Registry"}."""
+    names = set()
+    for node in ast.walk(annotation):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            try:
+                names |= _class_names(ast.parse(node.value, mode="eval"))
+            except SyntaxError:
+                continue
+        elif isinstance(node, (ast.Name, ast.Attribute)):
+            name = node.id if isinstance(node, ast.Name) else node.attr
+            if name[:1].isupper() and name not in _TYPING:
+                names.add(name)
+    return names
+
+
+def _wanted(root: Path, targets: list[Target]) -> set[str]:
+    """The classes the changed functions take: their parameters' annotations, and for a method its class."""
+    names: set[str] = set()
+    for rel in {t.rel for t in targets}:
+        try:
+            tree = ast.parse((root / rel).read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, SyntaxError, ValueError):
+            continue
+        functions = dict(functions_in(tree))
+        for t in targets:
+            fn = functions.get(t.qualname) if t.rel == rel else None
+            if fn is None:
+                continue
+            args = fn.args
+            for arg in [*args.posonlyargs, *args.args, *args.kwonlyargs]:
+                if arg.annotation is not None:
+                    names |= _class_names(arg.annotation)
+            if "." in t.qualname:
+                names.add(t.qualname.split(".")[0])
+    return names
+
+
+def makers(root: Path, targets: list[Target]) -> dict[str, list]:
+    """{class name: [maker, ...]}: how the project itself makes the objects the changed functions take,
+    for the harness to use where it can't build one from type hints alone (see _harness.MAKERS).
+    Read from the syntax tree, never run: calls to the class with literal arguments in your tests and
+    conftest.py files, and functions in your modules that take nothing and say they return one."""
+    wanted = _wanted(root, targets)
+    found: dict[str, list] = {}
+
+    def add(name: str, maker: dict) -> None:
+        if maker not in found.setdefault(name, []) and len(found[name]) < _PER_FUNCTION:
+            found[name].append(maker)
+
+    if not wanted:
+        return found
+    roots = {t.import_root for t in targets}
+    for rel in test_files(root, "conftest.py"):
+        tree = _parse(root / rel, wanted)
+        for node in ast.walk(tree) if tree is not None else ():
+            if isinstance(node, ast.Call):
+                name = node.func.id if isinstance(node.func, ast.Name) else \
+                    node.func.attr if isinstance(node.func, ast.Attribute) else None
+                seed = _seed(node) if name in wanted else None
+                if seed is not None:
+                    add(name, seed)
+    try:
+        listed = gitdiff.git(root, "ls-files", "--cached", "--others", "--exclude-standard", "--", "*.py").splitlines()
+    except gitdiff.GitError:
+        listed = []
+    for rel in listed[:_MAX_FILES * 5]:
+        if rel.startswith(".llmproof/") or rel.rsplit("/", 1)[-1].startswith("test_"):
+            continue
+        tree = _parse(root / rel, wanted)
+        if tree is None:
+            continue
+        module, import_root = module_name(root, rel)
+        if import_root not in roots:
+            continue  # the harness and the tests llmproof writes couldn't import it
+        for fn in tree.body:
+            if not isinstance(fn, ast.FunctionDef) or fn.returns is None or fn.name.startswith("_"):
+                continue
+            args = fn.args
+            if len(args.args) + len(args.posonlyargs) > len(args.defaults) or \
+                    any(d is None for d in args.kw_defaults):
+                continue  # it needs arguments
+            for name in _class_names(fn.returns) & wanted:
+                add(name, {"call": [module, fn.name]})
+    return found
+
+
+def _parse(path: Path, words: set[str]):
+    """The syntax tree of a file that mentions one of ``words``, or None."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    if len(text) > _MAX_BYTES or not any(word in text for word in words):
+        return None
+    try:
+        return ast.parse(text)
+    except (SyntaxError, ValueError):
+        return None

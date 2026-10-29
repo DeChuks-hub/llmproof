@@ -755,6 +755,7 @@ class _Run:
         for t in targets:
             t.consts = _merge_consts(t.consts, self.intent_consts)
         self.seeds = seeds_mod.from_tests(root, targets)  # literal calls to the changed functions in your tests
+        self.makers = seeds_mod.makers(root, targets)  # how your code makes the objects they take
 
     def note(self, text: str) -> None:
         self.result.notes.append(text)
@@ -851,7 +852,8 @@ class _Run:
         return merged
 
     def _job(self, module: str, paths: list[str], specs: list[dict]) -> dict:
-        return {"module": module, "paths": paths, "seed": self.o.seed, "targets": specs, "memory_mb": self.o.memory_mb}
+        return {"module": module, "paths": paths, "seed": self.o.seed, "targets": specs, "memory_mb": self.o.memory_mb,
+                "makers": self.makers}
 
     def _spec(self, target: Target, inputs=None, repeat: int = 0, **extra) -> dict:
         spec = {"qualname": target.qualname, "call_timeout": self.o.call_timeout, "budget": self.o.function_budget,

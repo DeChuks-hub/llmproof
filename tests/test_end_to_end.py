@@ -496,3 +496,37 @@ def test_an_input_that_broke_the_code_once_is_tried_first_ever_after(make_repo, 
     assert cli.main(["replay", "f", "--path", str(repo)]) == 0
     assert "1 passes now: what it found is gone." in capsys.readouterr().out
     assert cli.main(["replay", "nothing_like_this", "--path", str(repo)]) == 2
+
+
+REGISTRY = '''class Registry:
+    def __init__(self, entries: dict, /):
+        self.entries = dict(entries)
+
+    @classmethod
+    def default(cls) -> "Registry":
+        return cls({"x": 0})
+
+    def count(self) -> int:
+        return len(self.entries)
+
+
+def empty_registry() -> Registry:
+    return Registry({})
+
+
+def total(registry: Registry, extra: int) -> int:
+    return registry.count() + extra
+'''
+
+
+def test_objects_llmproof_cannot_build_are_made_the_way_your_code_makes_them(make_repo):
+    # From unifi-mcp-server: "llmproof cannot make values for ControllerRegistry". Its own tests made one.
+    test = "from calc import Registry, total\n\n\ndef test_total():\n    assert total(Registry({'a': 1}), 1) == 2\n"
+    repo = make_repo({"calc.py": REGISTRY, "test_calc.py": test},
+                     {"calc.py": REGISTRY.replace("registry.count() + extra", "registry.count() + extra * 2")})
+    result = check(Options(path=str(repo), python=sys.executable, examples=30, jobs=1, mutants=False))
+    assert not any("cannot make values" in note for note in result.notes), result.notes
+    calls = {f.call for f in result.findings if f.kind == "changed"}
+    assert calls and all(c.startswith("total(") for c in calls)
+    made = " ".join(f.test_source for f in result.findings)
+    assert "Registry({'a': 1})" in made or "Registry.default()" in made or "empty_registry()" in made

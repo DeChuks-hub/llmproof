@@ -383,7 +383,12 @@ def _describe_class(tp, depth):
         return (("enum", tp), True) if len(tp) else (None, False)
     if tp.__module__ == "builtins" or inspect.isabstract(tp) or getattr(tp, "_is_protocol", False):
         return None, False
-    return _describe_init(tp, depth)
+    spec, declared = _describe_init(tp, depth)
+    if spec is None:
+        made = _made(tp)
+        if made is not None:
+            return made, True  # what your own code makes is a valid value
+    return spec, declared
 
 
 _NO_DEFAULT = object()
@@ -536,6 +541,10 @@ def build(recipe):
         return getattr(_resolve(val[0], val[1]), val[2])
     if key == "new":
         return _resolve(val[0], val[1])(**{k: build(v) for k, v in val[2].items()})
+    if key == "newp":
+        return _resolve(val[0], val[1])(*[build(a) for a in val[2]], **{k: build(v) for k, v in val[3].items()})
+    if key == "call":
+        return _resolve(val[0], val[1])()
     if key == "dec":
         return decimal.Decimal(val)
     if key == "frac":
@@ -551,7 +560,8 @@ def build(recipe):
     raise ValueError(f"unknown recipe {key!r}")
 
 
-_BUILDABLE = {"v", "f", "b", "l", "t", "s", "fs", "d", "it", "e", "new", "dec", "frac", "date", "dt", "td", "path"}
+_BUILDABLE = {"v", "f", "b", "l", "t", "s", "fs", "d", "it", "e", "new", "newp", "call", "dec", "frac", "date", "dt",
+              "td", "path"}
 
 
 def _buildable(recipe) -> bool:
@@ -560,6 +570,8 @@ def _buildable(recipe) -> bool:
         return False
     if key in ("l", "t", "s", "fs", "it"):
         return all(_buildable(x) for x in val)
+    if key == "newp":
+        return all(_buildable(a) for a in val[2]) and all(_buildable(v) for v in val[3].values())
     if key == "d":
         return all(_buildable(k) and _buildable(v) for k, v in val)
     return True
@@ -704,6 +716,60 @@ def _new(spec, kwargs) -> dict:
     return {"new": [cls.__module__, cls.__qualname__, kwargs]}
 
 
+# How your own code makes the objects llmproof can't build from type hints alone: class name ->
+# [{"args": [recipe, ...], "kwargs": {...}} (a call to the class in your tests), or
+#  {"call": [module, name]} (a function of yours that takes nothing and returns one)].
+MAKERS: dict = {}
+
+
+def _factories(tp) -> list[str]:
+    """``tp``'s classmethods and staticmethods that take nothing and say they return a ``tp``."""
+    names = []
+    for name, raw in vars(tp).items():
+        if name.startswith("_") or not isinstance(raw, (classmethod, staticmethod)):
+            continue
+        try:
+            params = list(inspect.signature(raw.__func__).parameters.values())
+            returns = _hints(raw.__func__).get("return")
+        except Exception:
+            continue
+        params = params[1:] if isinstance(raw, classmethod) else params
+        if any(p.default is p.empty and p.kind not in (p.VAR_POSITIONAL, p.VAR_KEYWORD) for p in params):
+            continue
+        if returns is tp or returns == tp.__name__ or repr(returns).endswith(".Self"):
+            names.append(name)
+    return names
+
+
+_MADE: dict = {}  # class -> its "made" spec (or None): each way of making one is tried once per process
+
+
+def _made(tp):
+    """A spec for a class llmproof can't build from its constructor's type hints, from how your own
+    code makes one: its own factory methods, calls to it in your tests, and your functions that
+    return one. Each is built once here, and kept only if it really gives a ``tp``."""
+    if tp not in _MADE:
+        _MADE[tp] = _make_ways(tp)
+    return _MADE[tp]
+
+
+def _make_ways(tp):
+    ways = [{"call": [tp.__module__, f"{tp.__qualname__}.{name}"]} for name in _factories(tp)]
+    for maker in MAKERS.get(tp.__name__, []):
+        ways.append(maker if "call" in maker else
+                    {"newp": [tp.__module__, tp.__qualname__, maker.get("args", []), maker.get("kwargs", {})]})
+    recipes = []
+    for recipe in ways:
+        try:
+            if recipe not in recipes and _buildable(recipe) and isinstance(build(recipe), tp):
+                recipes.append(recipe)
+        except Exception:
+            continue
+        if len(recipes) >= 8:
+            break
+    return ("made", tp, recipes) if recipes else None
+
+
 def _dedupe(recipes):
     seen, out = set(), []
     for r in recipes:
@@ -724,6 +790,8 @@ class Gen:
     # -- typical values: what a normal call looks like
     def typical(self, spec, depth=0):
         kind = spec[0]
+        if kind == "made":  # an object made the way your own code makes one
+            return spec[2][0]
         plain = {"int": {"v": 3}, "float": {"f": "2.5"}, "bool": {"v": True}, "str": {"v": "hello"},
                  "bytes": {"b": "64617461"}, "none": {"v": None}, "decimal": {"dec": "19.99"},
                  "fraction": {"frac": "1/2"}, "date": {"date": "2024-03-15"},
@@ -772,6 +840,8 @@ class Gen:
     def edges(self, spec, depth=0):
         kind = spec[0]
         consts = self.consts
+        if kind == "made":
+            return list(spec[2])
         if kind == "int":
             near = []
             for c in consts.get("int", []):
@@ -862,6 +932,8 @@ class Gen:
     # -- random values
     def rand(self, spec, depth=0):
         rng, kind = self.rng, spec[0]
+        if kind == "made":
+            return rng.choice(spec[2])
         if kind == "int":
             roll = rng.random()
             if roll < 0.45:
@@ -1120,7 +1192,7 @@ def resolve_target(module, qualname: str) -> Target:
     if not callable(raw):
         raise _Skip("not callable")
     spec, declared = _describe_class(cls, 0)
-    if spec is None or spec[0] != "class":
+    if spec is None or spec[0] not in ("class", "made"):
         raise _Skip(f"llmproof cannot build a {cls.__name__} to call this method on")
     params, returns = _params_of(raw, skip_first=True)
     params.insert(0, Param("self", "SELF", spec, declared, None, cls.__qualname__, cls))
@@ -1335,6 +1407,7 @@ def main(job_path: str) -> None:
         block_network()
     limit_memory(int(job.get("memory_mb") or 0))
     sys.dont_write_bytecode = True
+    MAKERS.update(job.get("makers") or {})
     os.chdir(job["sandbox"])
     for path in reversed(job["paths"]):
         sys.path.insert(0, path)

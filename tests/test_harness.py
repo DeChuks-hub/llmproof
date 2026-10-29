@@ -230,3 +230,29 @@ def test_a_shared_session_gives_each_planted_bug_its_own_verdict_and_fresh_fixtu
                                                                       "hung": "slow"}
     finally:
         ws.cleanup()
+
+
+class _Registry:
+    def __init__(self, entries: dict, /):
+        self.entries = dict(entries)
+
+    @classmethod
+    def default(cls) -> "_Registry":
+        return cls({"x": 0})
+
+    @staticmethod
+    def broken() -> "_Registry":
+        raise RuntimeError("needs a server")
+
+
+def test_a_class_llmproof_cannot_build_is_made_by_its_factories_and_your_tests(monkeypatch):
+    monkeypatch.setattr(h, "_MADE", {})
+    monkeypatch.setattr(h, "MAKERS", {"_Registry": [{"args": [{"d": [[{"v": "a"}, {"v": 1}]]}], "kwargs": {}},
+                                                    {"args": [{"v": "not a dict"}, {"v": 2}], "kwargs": {}}]})
+    spec, declared = h._describe_class(_Registry, 0)
+    assert spec[0] == "made" and declared
+    module, name = _Registry.__module__, _Registry.__qualname__
+    assert spec[2] == [{"call": [module, f"{name}.default"]},  # broken() raised, so it was left out
+                       {"newp": [module, name, [{"d": [[{"v": "a"}, {"v": 1}]]}], {}]}]  # and so was the bad call
+    made = h.build(h.Gen(0).typical(spec))
+    assert isinstance(made, _Registry) and made.entries == {"x": 0}
