@@ -125,7 +125,7 @@ def test_the_next_run_starts_with_only_the_tests_that_reached_the_change(make_re
              "test_calc.py": "from calc import double\n\n\ndef test_double():\n    assert double(2) == 4\n",
              "test_other.py": "from other import same\n\n\ndef test_same():\n    assert same(3) == 3\n"}
     repo = make_repo(files, {"calc.py": "def double(x: int) -> int:\n    return x + x\n"})
-    options = Options(path=str(repo), python=sys.executable, examples=5, jobs=1)
+    options = Options(path=str(repo), python=sys.executable, examples=5, jobs=1, fresh=True)  # a real second run
     first, again = check(options), check(options)
     assert not any("last time" in note for note in first.notes)  # no map yet: the whole suite ran
     assert any(note.startswith("ran 1 test file of 2") for note in again.notes)
@@ -430,3 +430,44 @@ def test_review_is_advisory_and_writes_markdown(make_repo, tmp_path, capsys):
 def test_outside_a_git_repository_the_check_stops_with_exit_code_2(tmp_path, capsys):
     assert cli.main(["check", str(tmp_path)]) == 2
     assert "not inside a git repository" in capsys.readouterr().out
+
+
+def test_a_big_branch_is_checked_over_several_runs_and_each_reports_all_found_so_far(make_repo):
+    # "113 functions changed; only the first 40 were checked": now the next run checks the next ones.
+    old = "".join(f"def f{i}(x: int) -> int:\n    return x\n\n\n" for i in range(3))
+    new = "".join(f"def f{i}(x: int) -> int:\n    return x + {i + 1}\n\n\n" for i in range(3))
+    repo = make_repo({"calc.py": old}, {"calc.py": new})
+
+    def run(**options):
+        result = check(Options(path=str(repo), python=sys.executable, examples=10, jobs=1, mutants=False,
+                               max_functions=1, **options))
+        assert not [n for n in result.notes if "could not" in n and "session" in n]  # e.g. a file Windows kept locked
+        return result
+
+    seen = []
+    for _ in range(3):
+        result = run()
+        seen.append(sorted(f.function for f in result.findings))
+    assert seen == [["calc.f0"], ["calc.f0", "calc.f1"], ["calc.f0", "calc.f1", "calc.f2"]]
+    assert "this run checked 1 (see --max-functions); run llmproof again" in " ".join(run(fresh=True).notes)
+    assert "checked 1 of the 2 left" in " ".join(run().notes)  # --fresh started over: f1 is next
+    run()
+    again = run()  # everything was checked: nothing runs, and everything found is listed
+    assert sorted(f.function for f in again.findings) == ["calc.f0", "calc.f1", "calc.f2"]
+    assert again.stats.functions == 3 and any("picked up this check" in n for n in again.notes)
+    for f in again.findings:
+        assert (repo / f.test_file).read_text(encoding="utf-8") == f.test_source  # written back to run
+    (repo / "calc.py").write_text(new.replace("x + 1", "x + 7"), encoding="utf-8")
+    assert [f.function for f in run().findings] == ["calc.f0"]  # new code, new session
+
+
+def test_your_teams_operators_plant_the_bugs_it_knows_and_say_why(make_repo):
+    pyproject = '[tool.llmproof]\noperators = [{find = "timezone.utc", replace = "None", why = "a naive datetime"}]\n'
+    clock = ("from datetime import datetime, timezone\n\n\ndef stamp(year: int) -> str:\n"
+             "    return datetime(max(year, 1), 1, 1, tzinfo=timezone.utc).isoformat()\n")
+    test = "from clock import stamp\n\n\ndef test_stamp():\n    assert stamp(2024).startswith('2024')\n"
+    repo = make_repo({"clock.py": clock, "test_clock.py": test, "pyproject.toml": pyproject},
+                     {"clock.py": clock.replace("max(year, 1)", "min(max(year, 1), 9999)")})
+    result = check(Options(path=str(repo), python=sys.executable, examples=20, jobs=1))
+    bugs = [dict(f.facts)["bug"] for f in result.findings if f.kind == "weak-tests"]
+    assert any("tzinfo=None" in bug and bug.endswith("(a naive datetime)") for bug in bugs), bugs

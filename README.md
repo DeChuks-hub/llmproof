@@ -128,6 +128,16 @@ llmproof review --markdown              # the same check, advisory, as a pull-re
 - **Which Python runs your tests:** the active virtualenv, else `./.venv`, else the one running llmproof. `--python` picks another.
 - **Exit codes for `check`:** `0` HELD, `1` PROVEN, `2` STOPPED. `review` exits `0` unless it was stopped, so it comments on a pull request without failing it.
 - **The fix packet:** each finding in `--json` carries the input, the expected and actual results, the suspect line, and the test's file, name, source and command.
+- **`--budget SECONDS`:** stop searching after that long, or once there are `--max-findings` proofs, and report what was found and what was left unchecked.
+- **Big branches:** one run checks up to `--max-functions` changed functions (default 40). The next run on the same code picks up where it stopped, and lists everything found so far, so does a run that `--budget` cut short. The progress lives in `.llmproof/session.sqlite`. Change the code and a new session starts; `--fresh` starts one anyway.
+- **Your team's bugs:** list the bugs you know to look for in `pyproject.toml`, and llmproof plants each one wherever `find` appears on a changed line, ahead of its own (Python 3.11 or later reads them):
+
+  ```toml
+  [[tool.llmproof.operators]]
+  find = "timezone.utc"
+  replace = "None"
+  why = "a naive datetime"
+  ```
 
 More commands:
 
@@ -137,7 +147,7 @@ llmproof keep               # move the proofs that pass on your code into tests/
 llmproof stats              # "llmproof caught 11 bugs in the last 7 days; 9 of them are fixed."
 ```
 
-Add `.llmproof/` to your `.gitignore`. It holds the findings, a cache of planted-bug results, and the history behind `stats`. Mark a line `# pragma: no mutate` to keep planted bugs off it.
+Add `.llmproof/` to your `.gitignore`. It holds the findings, a cache of planted-bug results, the session a big branch is checked in, and the history behind `stats`. llmproof never reads a cache or session that git tracks, since a commit could plant results in it. Mark a line `# pragma: no mutate` to keep planted bugs off it.
 
 ### In Claude Code
 

@@ -48,7 +48,7 @@ llmproof never hands a string of code to the interpreter and never starts a proc
 
 **A cap on memory.** The process that calls your functions may use at most half this machine's memory (at least 2 GB; `--memory MB` changes it). A generated input such as `[0] * (2**31 - 1)` then raises `MemoryError` instead of filling the machine. On Windows the cap is a job object; on Linux it is `RLIMIT_AS`. macOS doesn't enforce one.
 
-**llmproof's own folder.** `.llmproof/` holds a `.gitignore` that keeps it out of commits. llmproof refuses to use it when it, or a folder inside it, is a symbolic link. It never reads a planted-bug cache that git tracks. Cached results are keyed by files a commit controls, so a committed cache could mark every planted bug "caught" and switch the check off. `llmproof install` never writes through a symbolic link either.
+**llmproof's own folder.** `.llmproof/` holds a `.gitignore` that keeps it out of commits. llmproof refuses to use it when it, or a folder inside it, is a symbolic link. It never reads a planted-bug cache or a session (`session.sqlite`, what earlier runs on the same code found) that git tracks. Both are keyed by files a commit controls, so a committed cache could mark every planted bug "caught" and switch the check off, and a committed session could list findings no run made. The session keeps the real values the test files hold, so it stays on your machine too. `llmproof install` never writes through a symbolic link either.
 
 **The old version is copied exactly.** The base commit's files are read from git's object store, so `export-ignore` and `export-subst` rules can't change them. A name that Windows reads as a path out of the folder (`a\..\..\x.py`, `C:`, `file.py:stream`) is never written.
 

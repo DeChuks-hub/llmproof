@@ -24,6 +24,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import sys
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
@@ -35,6 +36,7 @@ from . import __version__, gitdiff, history, jsengine, mutate, redact, render, s
 from . import intent as intent_mod
 from . import outcomes as oc
 from . import seeds as seeds_mod
+from . import session as session_mod
 from .targets import Target, changed_tests, find_targets, is_test_file, module_name, top_level_names
 
 
@@ -69,6 +71,8 @@ class Options:
     memory_mb: int = 0  # most memory one harness process may use; 0: half this machine's, at least 2 GB
     budget: float = 0.0  # seconds to search before reporting what it has; 0: no limit
     node: str | None = None  # the Node that runs JavaScript and TypeScript (default: node on PATH)
+    session: bool = True  # pick up where the last run on this same code stopped (.llmproof/session.sqlite)
+    fresh: bool = False  # start a new session: check every changed function again
 
 
 KIND_ORDER = ("changed", "crash", "contract", "cant-fail", "weak-tests", "untested")
@@ -186,11 +190,17 @@ def check(options: Options, say: Callable[[str], None] = lambda _msg: None) -> R
     scripts = [c for c in changes if jsengine.is_source(c.path) and c.lines]
     targets, notes = find_targets(root, python, base.sha)
     result.notes += notes
-    if len(targets) > options.max_functions:
-        result.notes.append(f"{len(targets)} functions changed; only the first {options.max_functions} were checked "
-                            "(see --max-functions)")
-        targets = targets[: options.max_functions]
-    result.changed = [t.name for t in targets]
+    session = _open_session(root, base, python, options, result) if targets and options.session else None
+    earlier = [t for t in targets if session is not None and t.name in session.done]
+    todo = [t for t in targets if t not in earlier]
+    if len(todo) > options.max_functions:
+        left = f" of the {len(todo)} left" if earlier else ""
+        again = "; run llmproof again to check the next ones" if session is not None else ""
+        result.notes.append(f"{len(targets)} functions changed; this run checked {options.max_functions}{left} "
+                            f"(see --max-functions){again}")
+        todo = todo[: options.max_functions]
+    result.changed = [t.name for t in earlier + todo]
+    completed: list[str] = []
     if not targets and not scripts:
         result.notes.append("No changed Python, JavaScript or TypeScript functions to check.")
     else:
@@ -202,20 +212,23 @@ def check(options: Options, say: Callable[[str], None] = lambda _msg: None) -> R
             result.notes.append(f"hid {plural(len(workspace.hidden), 'secret-looking environment variable')} from "
                                 f"your code ({names}); --keep-env NAME lets one through")
         try:
-            if targets:
-                run = _Run(root, base, targets, python, intent, options, workspace, say, result)
+            if todo:
+                run = _Run(root, base, todo, python, intent, options, workspace, say, result)
                 run.deadline = started + options.budget if options.budget > 0 else None
                 run.go()
+                completed = [t.name for t in todo if t.key not in run.incomplete]
             if scripts and not result.stopped:
                 with _Clock(result.stats.phases)("javascript"):
                     jsengine.check(root, base, scripts, intent, options, workspace, say, result,
-                                   limit=max(0, options.max_functions - len(targets)))
+                                   limit=max(0, options.max_functions - len(todo)))
         finally:
             workspace.cleanup()
         if options.keep_workspace:
             result.notes.append(f"working files kept in {workspace.dir}")
     result.stats.seconds = round(time.monotonic() - started, 1)
     _settle(result.stats)
+    if session is not None and not result.stopped:
+        _resume(session, earlier, completed, root, options, targets, result)
     hidden = redact.result(result)  # what the code returned can hold a secret it read from a local file
     if hidden:
         result.notes.append(f"replaced {plural(hidden, 'secret-looking value')} with {redact.PLACEHOLDER} in this "
@@ -550,6 +563,98 @@ def _settle(stats: Stats) -> None:
         stats.phases["other"] = round(other, 1)
 
 
+def state_hash(root: Path, changes) -> str:
+    """Everything a result depends on in your files, besides the base: every changed file, every test
+    module, conftest.py files and the test configuration. Change any of them and it changes."""
+    digest = hashlib.sha256(__version__.encode())
+    files = {c.path for c in changes} | set(seeds_mod.test_files(root, "conftest.py"))
+    files |= {"pytest.ini", "pyproject.toml", "setup.cfg", "tox.ini"}
+    for rel in sorted(files):
+        digest.update(rel.encode())
+        try:
+            digest.update(hashlib.sha256((root / rel).read_bytes()).digest())
+        except OSError:
+            digest.update(b"-")
+    return digest.hexdigest()
+
+
+def _open_session(root: Path, base, changes, options: Options, result: Result):
+    """The session for this exact state of your code, or None (with a note) when it can't be used."""
+    if gitdiff.tracked(root, options.out):
+        # Like the planted-bug cache: a session a commit controls could list findings no run made.
+        result.notes.append(f"git tracks files in {options.out}/, so llmproof did not pick up a session from there "
+                            "(remove them with git rm -r --cached)")
+        return None
+    path = root / options.out / "session.sqlite"
+    key = session_mod.key(__version__, base.sha, state_hash(root, changes), options)
+    for _ in range(2):
+        try:
+            if options.fresh:
+                path.unlink(missing_ok=True)
+            session = session_mod.Session(path, key)
+            for entry in session.done.values():
+                for f in entry["findings"]:
+                    Finding(**f)  # written by another build of llmproof if this fails
+            return session
+        except (sqlite3.Error, TypeError, ValueError, KeyError):
+            path.unlink(missing_ok=True)  # unreadable: start a new one
+        except OSError as exc:
+            result.notes.append(f"could not open the session in {options.out}/, so this run starts over: {exc}")
+            return None
+    return None
+
+
+def _add_stats(stats: Stats, earlier: dict) -> None:
+    for name, value in earlier.items():
+        if name == "phases" and isinstance(value, dict):
+            for phase, seconds in value.items():
+                stats.phases[phase] = round(stats.phases.get(phase, 0.0) + seconds, 1)
+        elif isinstance(value, (int, float)) and hasattr(stats, name):
+            setattr(stats, name, round(getattr(stats, name) + value, 1) if name == "seconds" else getattr(stats, name) + value)
+
+
+def _resume(session, earlier: list, completed: list, root: Path, options: Options, targets: list,
+            result: Result) -> None:
+    """Remember what this run checked, then add what earlier runs of the session found."""
+    try:
+        session.record(completed, result.findings, result.intended, result.stats)
+    except sqlite3.Error as exc:
+        result.notes.append(f"could not save this run in the session: {exc}")
+    if not earlier:
+        return
+    found = [Finding(**f) for t in earlier for f in session.done[t.name]["findings"]]
+    for f in found:
+        f.facts = [tuple(fact) for fact in f.facts]
+    _restore_tests(root, options, targets, found)
+    result.findings = found + result.findings
+    result.intended = [i for t in earlier for i in session.done[t.name]["intended"]] + result.intended
+    for stats in session.runs:
+        _add_stats(result.stats, stats)
+    result.notes.append(f"picked up this check where {plural(len(session.runs), 'earlier run')} stopped "
+                        f"({options.out}/session.sqlite): {plural(len(earlier), 'function')} checked there, "
+                        f"{plural(len(found), 'finding')} from them listed again; --fresh starts over")
+
+
+def _restore_tests(root: Path, options: Options, targets: list, findings: list) -> None:
+    """Write earlier runs' test files back, since each run clears the folder before writing its own."""
+    folder = root / options.out / "findings"
+    folder.mkdir(parents=True, exist_ok=True)
+    if not (folder / "conftest.py").exists():
+        (folder / "conftest.py").write_text(
+            render.conftest(os.path.relpath(root, folder), sorted({t.import_root for t in targets})), encoding="utf-8")
+    for f in findings:
+        path = root / f.test_file
+        if path.resolve().parent != folder.resolve() or path.suffix != ".py" or not f.test_source:
+            continue  # only test files, and only into the findings folder
+        n = 2
+        while path.exists() and path.read_text(encoding="utf-8", errors="replace") != f.test_source:
+            path = folder / f"{Path(f.test_file).stem}_{n}.py"  # this run wrote one of the same name
+            n += 1
+        path.write_text(f.test_source, encoding="utf-8")
+        f.test_file = path.relative_to(root).as_posix()
+        f.command = f"python -m pytest {f.test_file}"
+
+
 def _split_tests(tests: list, seconds: dict, parts: int) -> list[list]:
     """``tests`` (in the order to try them) in up to ``parts`` groups of about the same running time."""
     parts = max(1, min(parts, len(tests)))
@@ -614,6 +719,7 @@ class _Run:
         self.stopped_by: str | None = None  # "time" or "proofs", when --budget stopped the search early
         self.clock = _Clock(result.stats.phases)
         self.switchable: dict[str, tuple] = {}  # file -> (its switched module, the planted bugs it holds)
+        self.incomplete: set[str] = set()  # functions left part-checked: the next run of the session redoes them
         self.findings_dir = root / options.out / "findings"
         self.intent_consts = intent.constants()
         for t in targets:
@@ -1272,7 +1378,12 @@ class _Run:
 
     def _mutants(self) -> list:
         targets = [t for t in self.targets if t.key in self.current and t.changed]
-        mutants = mutate.generate(self.root, targets, self.o.mutants_per_function, self.o.max_mutants)
+        ops, problems = mutate.operators(self.root)  # yours first: the bugs your team knows to look for
+        self.result.notes += problems
+        mutants = mutate.from_operators(self.root, targets, ops, self.o.max_mutants)
+        seen = {m.source for m in mutants}
+        mutants += [m for m in mutate.generate(self.root, targets, self.o.mutants_per_function,
+                                               self.o.max_mutants - len(mutants)) if m.source not in seen]
         if self.o.extra_mutants is not None:
             try:
                 extra = list(self.o.extra_mutants(self.root, targets) or [])
@@ -1293,6 +1404,10 @@ class _Run:
         self.result.stats.unchecked = sum(1 for m in mutants if replays[m.id] == "unchecked")
         self.result.stats.skipped = len(mutants) - len(observable) - self.result.stats.unchecked
         statuses = self._run_mutants(observable, suite)
+        owner = {(t.rel, t.qualname): t.key for t in self.targets}
+        for m in mutants:
+            if replays[m.id] == "unchecked" or statuses.get(m.id, ("",))[0] == "unchecked":
+                self.incomplete.add(owner.get((m.rel, m.qualname)))
         survivors = []
         for m in observable:
             status, covering = statuses.get(m.id, ("error", 0))
@@ -1468,18 +1583,8 @@ class _Run:
         return self.o.jobs if self.o.jobs > 0 else max(1, min(4, (os.cpu_count() or 2) // 2))
 
     def _state_hash(self) -> str:
-        """Everything a cached result depends on, besides the mutant: every changed file, every test
-        module, conftest.py files and the test configuration. Change any of them and the cache misses."""
-        digest = hashlib.sha256(__version__.encode())
-        files = {c.path for c in self.changes} | set(seeds_mod.test_files(self.root, "conftest.py"))
-        files |= {"pytest.ini", "pyproject.toml", "setup.cfg", "tox.ini"}
-        for rel in sorted(files):
-            digest.update(rel.encode())
-            try:
-                digest.update(hashlib.sha256((self.root / rel).read_bytes()).digest())
-            except OSError:
-                digest.update(b"-")
-        return digest.hexdigest()
+        """Everything a cached planted-bug result depends on, besides the bug itself (see state_hash)."""
+        return state_hash(self.root, self.changes)
 
     def _replay_bug(self, m: mutate.Mutant) -> dict | None:
         """Your inputs replayed with the planted bug in place: {target key: (target, {input: (yours, with
@@ -1954,6 +2059,7 @@ class _Run:
                                          "now": now, "matched": phrase})
         _clear(self.findings_dir)
         ordered = sorted(self.candidates, key=lambda c: (KIND_ORDER.index(c.kind), c.target.rel, c.line))
+        self.incomplete.update(c.target.key for c in ordered[self.o.max_findings:])  # their proofs weren't written
         if not ordered:
             return
         self.findings_dir.mkdir(parents=True, exist_ok=True)

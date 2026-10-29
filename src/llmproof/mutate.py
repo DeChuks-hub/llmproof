@@ -292,8 +292,67 @@ def generate(root: Path, targets: list[Target], per_function: int = 12, total: i
     return [dataclasses.replace(m, id=f"m{i}") for i, m in enumerate(mixed, 1)]
 
 
-def from_line_edit(root: Path, target: Target, line: int, old: str, new: str, why: str, origin: str = "llm"):
-    """A mutant that replaces ``old`` with ``new`` on one line (how LLM-proposed bugs are applied)."""
+OPERATOR_LIMIT = 50  # operators read from pyproject.toml, at most
+
+
+def operators(root: Path) -> tuple[list[dict], list[str]]:
+    """The bugs your team knows to look for, from your pyproject.toml, and notes on entries left out:
+
+        [[tool.llmproof.operators]]
+        find = "timezone.utc"
+        replace = "None"
+        why = "a naive datetime"
+
+    llmproof plants each one wherever ``find`` appears exactly once on a changed line. The entries are
+    plain text, never code, so a pull request that adds some can only plant more bugs."""
+    path = root / "pyproject.toml"
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return [], []
+    if "tool.llmproof" not in text:
+        return [], []
+    try:
+        import tomllib
+    except ImportError:  # Python 3.10 and older
+        return [], ["the operators in pyproject.toml need Python 3.11 or later to read; they were left out"]
+    try:
+        entries = tomllib.loads(text).get("tool", {}).get("llmproof", {}).get("operators", [])
+    except ValueError as exc:
+        return [], [f"could not read pyproject.toml, so its operators were left out: {exc}"]
+    found, notes = [], []
+    for n, entry in enumerate(entries if isinstance(entries, list) else [], 1):
+        find, replace, why = (entry.get(k) if isinstance(entry, dict) else None for k in ("find", "replace", "why"))
+        if not (isinstance(find, str) and isinstance(replace, str) and 0 < len(find) <= 200 and len(replace) <= 200
+                and find != replace and isinstance(why, (str, type(None))) and "\n" not in find + replace):
+            notes.append(f"left out operator {n} in pyproject.toml: it needs a one-line find and replace, "
+                         "different and at most 200 characters each, and an optional why")
+            continue
+        found.append({"find": find, "replace": replace, "why": (why or "")[:200]})
+    if len(found) > OPERATOR_LIMIT:
+        notes.append(f"pyproject.toml has {len(found)} operators; only the first {OPERATOR_LIMIT} were used")
+    return found[:OPERATOR_LIMIT], notes
+
+
+def from_operators(root: Path, targets: list[Target], ops: list[dict], total: int = 40) -> list[Mutant]:
+    """The bugs ``ops`` plant in the changed lines of ``targets``, at most ``total``."""
+    out = []
+    for target in targets:
+        src = Source((root / target.rel).read_text(encoding="utf-8"))
+        for line in sorted(target.changed):
+            text = src.line(line) if 1 <= line <= len(src.starts) else ""
+            for op in ops:
+                if op["find"] in text:
+                    m = from_line_edit(root, target, line, op["find"], op["replace"], op["why"], "yours", "yours")
+                    if m is not None and len(out) < total:
+                        out.append(m)
+    return out
+
+
+def from_line_edit(root: Path, target: Target, line: int, old: str, new: str, why: str, origin: str = "llm",
+                   op: str = "llm"):
+    """A mutant that replaces ``old`` with ``new`` on one line (how LLM-proposed bugs and your operators
+    are applied)."""
     if line not in target.changed or not old or old == new:
         return None
     text = (root / target.rel).read_text(encoding="utf-8")
@@ -308,7 +367,7 @@ def from_line_edit(root: Path, target: Target, line: int, old: str, new: str, wh
             return None
     except SyntaxError:
         return None
-    return Mutant("", target.rel, target.module, target.qualname, line, "llm", src.line(line),
+    return Mutant("", target.rel, target.module, target.qualname, line, op, src.line(line),
                   Source(mutated).line(line), mutated, origin=origin, why=why)
 
 

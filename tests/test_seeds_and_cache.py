@@ -51,7 +51,7 @@ def test_cached_results_are_reused_only_while_nothing_they_depend_on_changes(tmp
 def test_a_second_run_reuses_planted_bug_results(make_repo):
     repo = make_repo({"prices.py": PRICES, "test_prices.py": TESTS.replace("    assert total(make_list()) > 0\n", "")},
                      {"prices.py": PRICES.replace("1 + tax", "1.0 + tax")})
-    options = Options(path=str(repo), python=sys.executable, examples=40, jobs=1)
+    options = Options(path=str(repo), python=sys.executable, examples=40, jobs=1, fresh=True)  # a real second run
     first = check(options)
     second = check(options)
     assert first.stats.mutants > 0 and first.stats.cached == 0

@@ -150,3 +150,16 @@ def test_the_harness_caps_its_memory(tmp_path):
                       "    print('MemoryError')\nelse:\n    print('allocated', len(block))\n", encoding="utf-8")
     run = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, timeout=120)
     assert run.stdout.strip() == "MemoryError", run.stdout + run.stderr
+
+
+def test_a_session_that_git_tracks_is_never_trusted(make_repo):
+    # Like the cache: a committed session could list findings no run made.
+    old = "".join(f"def f{i}(x: int) -> int:\n    return x\n\n\n" for i in range(2))
+    repo = make_repo({"calc.py": old}, {"calc.py": old.replace("return x", "return x + 1")})
+    options = Options(path=str(repo), python=sys.executable, examples=5, jobs=1, mutants=False, max_functions=1)
+    assert check(options).changed == ["calc.f0"]
+    assert check(options).changed == ["calc.f0", "calc.f1"]  # picked up where the first run stopped
+    git(repo, "add", "-f", ".llmproof/session.sqlite")
+    git(repo, "commit", "-q", "-m", "a session that should not be here")
+    again = check(options)
+    assert again.changed == ["calc.f0"] and any("did not pick up a session" in note for note in again.notes)

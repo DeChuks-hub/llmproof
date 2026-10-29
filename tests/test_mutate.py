@@ -181,3 +181,22 @@ def test_a_planted_bug_outside_a_body_is_not_switched(tmp_path):
     assert {m.after for m in mutants if m.qualname == "flag"} == {"def flag(on=False):", "return None"}
     # A default value is set once, when the function is made, and copies of `global COUNT` can't share one body.
     assert ids == [m.id for m in mutants if m.after == "return None" and m.qualname == "flag"]
+
+
+def test_your_operators_come_from_pyproject_and_only_as_plain_text(tmp_path):
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.llmproof]\noperators = [\n'
+        '  {find = "timezone.utc", replace = "None", why = "a naive datetime"},\n'
+        '  {find = "", replace = "x"},\n'
+        '  {find = "a", replace = "a"},\n'
+        '  {find = "b", replace = 3},\n'
+        ']\n', encoding="utf-8")
+    ops, notes = mutate.operators(tmp_path)
+    assert ops == [{"find": "timezone.utc", "replace": "None", "why": "a naive datetime"}]
+    assert len(notes) == 3 and all(n.startswith("left out operator") for n in notes)
+    source = "def stamp(year):\n    return datetime(year, 1, 1, tzinfo=timezone.utc)\n"
+    (tmp_path / "shop.py").write_text(source, encoding="utf-8")
+    target = Target("shop.py", "shop", "", "stamp", 1, 2, changed={2})
+    [m] = mutate.from_operators(tmp_path, [target], ops)
+    assert (m.after, m.origin, m.why) == ("return datetime(year, 1, 1, tzinfo=None)", "yours", "a naive datetime")
+    assert mutate.operators(tmp_path / "missing") == ([], [])
