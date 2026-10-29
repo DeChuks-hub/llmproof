@@ -1,0 +1,47 @@
+name: swebench
+# The public benchmark (benchmarks/swebench.py): llmproof on SWE-bench patches that pass the official
+# tests but are wrong, each next to the accepted fix. Started by hand only: Actions -> swebench.
+#
+# It runs strangers' code (the patched projects and their tests), so it follows real-repos.yml:
+#   - only the package job can read this repository, and it runs nothing but llmproof's own code;
+#   - every patch runs inside SWE-bench's own container for its task, with no network, on a
+#     throwaway machine whose token has no permissions and no secrets;
+#   - llmproof's files are checked against the hashes the package job recorded before anything
+#     installs them, and what the checks hand back is read as data.
+on:
+  workflow_dispatch:
+    inputs:
+      stage:
+        description: "explore: show what the published results hold; run: check the chosen patches"
+        required: true
+        type: choice
+        options: ["explore", "run"]
+      count:
+        description: "How many wrong patches to check (each with its accepted fix)"
+        required: false
+        default: "30"
+
+permissions: {}
+
+concurrency:
+  group: swebench  # one run at a time, so the minutes stay predictable
+  cancel-in-progress: false
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
+        with:
+          persist-credentials: false  # nothing here pushes: the token is not left in .git/config
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v6.3.0
+        with:
+          python-version: "3.12"
+      - name: Fetch the published results and SWE-bench Verified
+        run: python -I benchmarks/swebench.py fetch "$RUNNER_TEMP/data"
+      - name: Show what the results hold
+        if: inputs.stage == 'explore'
+        run: python -I benchmarks/swebench.py explore "$RUNNER_TEMP/data"

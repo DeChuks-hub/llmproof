@@ -1,6 +1,10 @@
 name: ci
 on:
   push:
+    paths-ignore:  # a change to the benchmarks alone runs no test matrix (macOS minutes cost ten times more)
+      - "benchmarks/**"
+      - ".github/workflows/swebench.yml"
+      - ".github/workflows/real-repos.yml"
   pull_request:
 
 permissions:
