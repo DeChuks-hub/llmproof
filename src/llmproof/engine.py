@@ -2514,6 +2514,13 @@ class _Run:
         if in_place:  # your package as installed, with the changed files swapped back to their old versions
             old.update(self._run_tests(in_place, {"LLMPROOF_MUTANT": str(self.ws.file("old-swaps", self.old_swaps or []))}))
         short = self.base.sha[:7]
+        # Whether each test-gap test fails with its planted bug, and then with each other bug it may catch: each
+        # in a fresh process of its own, as before, but side by side.
+        steady = {rel for _, _, rel, _ in written
+                  if runs[0].get(rel, ("missing",))[0] == runs[1].get(rel, ("missing",))[0] == "passed"}
+        gaps = [(c, rel) for c, _, rel, _ in written if c.kind in ("weak-tests", "untested") and rel in steady]
+        fails = self._fail_checks([(rel, c.mutant) for c, rel in gaps])
+        fails.update(self._fail_checks([(rel, m) for c, rel in gaps if fails[rel, c.mutant] for m in c.also]))
         checked = {}
         for c, _, rel, _ in written:
             states = [r.get(rel, ("missing", "")) for r in runs]
@@ -2537,11 +2544,20 @@ class _Run:
             elif c.kind == "contract":
                 if state == "failed":
                     checked[rel] = "fails on your code (2 fresh runs)"
-            elif state == "passed" and self._fails_with(rel, c.mutant):
-                c.also = [other for other in c.also if self._fails_with(rel, other)]
+            elif state == "passed" and fails.get((rel, c.mutant)):
+                c.also = [other for other in c.also if fails.get((rel, other))]
                 checked[rel] = "passes on your code (2 fresh runs), fails with the bug" + \
                     (f" and with {plural(len(c.also), 'more')}" if c.also else "")
         return checked
+
+    def _fail_checks(self, pairs: list) -> dict:
+        """{(test file, planted bug): whether the test fails with the bug}, each run in a process of its own."""
+        if not pairs:
+            return {}
+        for _, m in pairs:
+            self._mutant_file(m)  # written once, in turn, before the runs that read them start side by side
+        with ThreadPoolExecutor(max_workers=self._workers()) as pool:
+            return dict(zip(pairs, pool.map(lambda pair: self._fails_with(*pair), pairs)))
 
     def _fails_with(self, rel: str, m: mutate.Mutant) -> bool:
         """Whether the test file fails when the module is swapped for mutant ``m``."""
