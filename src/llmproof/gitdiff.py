@@ -174,14 +174,20 @@ def show(root: Path, sha: str, path: str) -> str:
     return git(root, "show", f"{sha}:{path}")
 
 
+WINDOWS_DEVICES = ({"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"}
+                   | {f"{port}{n}" for port in ("COM", "LPT") for n in list("123456789") + ["¹", "²", "³"]})
+
+
 def safe_parts(parts: tuple, windows: bool = os.name == "nt") -> bool:
     """Whether a path from a git tree stays inside the folder it is written to. Git allows names
-    Windows reads differently: on Windows, a\\..\\..\\x.py climbs out, and C: or file.py:stream names
-    a drive or a hidden stream, so a name holding \\ or : is never written there."""
+    Windows reads differently: on Windows, a\\..\\..\\x.py climbs out, C: or file.py:stream names
+    a drive or a hidden stream, and nul.py or CON is a device, not a file, so none of those is ever
+    written there."""
     for part in parts:
-        if part in ("", ".", "..") or part.lower() == ".git" or "\0" in part:
+        if part in ("", ".", "..") or part.lower() == ".git" or "\0" in part or "/" in part:
             return False
-        if windows and ("\\" in part or ":" in part or part.rstrip(" .") != part):
+        if windows and ("\\" in part or ":" in part or part.rstrip(" .") != part
+                        or part.split(".")[0].rstrip(" ").upper() in WINDOWS_DEVICES):
             return False
     return True
 

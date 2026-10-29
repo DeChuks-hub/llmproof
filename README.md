@@ -128,6 +128,7 @@ llmproof review --markdown              # the same check, advisory, as a pull-re
 - **Which Python runs your tests:** the active virtualenv, else `./.venv`, else the one running llmproof. `--python` picks another.
 - **Exit codes for `check`:** `0` HELD, `1` PROVEN, `2` STOPPED. `review` exits `0` unless it was stopped, so it comments on a pull request without failing it.
 - **The fix packet:** each finding in `--json` carries the input, the expected and actual results, the suspect line, and the test's file, name, source and command.
+- **`--min-score PERCENT`:** fail when your tests catch fewer than that share of the planted bugs that change a result: a mutation-score gate on the changed lines. It fails even `review`.
 - **`--budget SECONDS`:** stop searching after that long, or once there are `--max-findings` proofs, and report what was found and what was left unchecked.
 - **Big branches:** one run checks up to `--max-functions` changed functions (default 40). The next run on the same code picks up where it stopped, and lists everything found so far, so does a run that `--budget` cut short. The progress lives in `.llmproof/session.sqlite`. Change the code and a new session starts; `--fresh` starts one anyway.
 - **Past findings first:** llmproof keeps each finding with the input that broke the code. Every later run tries those inputs first, so a bug found once is found again however the other inputs change, and `llmproof replay` runs their tests again.

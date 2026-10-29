@@ -55,6 +55,9 @@ def _check_options(p: argparse.ArgumentParser) -> None:
     p.add_argument("--no-shrink", action="store_true", help="keep breaking inputs as found, without shrinking them")
     p.add_argument("--node", help="the Node (22.18 or later) that runs your JavaScript and TypeScript "
                                   "(default: node on PATH)")
+    p.add_argument("--min-score", type=float, metavar="PERCENT",
+                   help="fail when your tests catch fewer than PERCENT of the planted bugs that change a result "
+                        "(the mutation score of the changed lines); review fails on this too")
     p.add_argument("--budget", type=float, default=0, metavar="SECONDS",
                    help="keep searching until SECONDS have passed or --max-findings proofs are found, then report (default: no limit)")
     p.add_argument("--memory", type=int, default=0, metavar="MB",
@@ -283,12 +286,28 @@ def main(argv=None) -> int:
                                                   examples=args.examples, max_mutants=args.max_mutants,
                                                   budget=args.budget))
     result = check(_options(args), say=_progress(args.quiet or args.json or args.markdown))
+    gate = score_gate(result, args.min_score)
+    if gate:
+        result.notes.append(gate)
     _emit(result, args)
     if result.stopped:
         return EXIT_STOPPED
+    if gate:
+        return EXIT_PROOF  # you asked for a gate: it fails even an advisory review
     if args.command == "review":
         return EXIT_OK  # advisory: a reviewer's job is commented on, never failed, by what it finds
     return EXIT_PROOF if result.findings else EXIT_OK
+
+
+def score_gate(result: Result, minimum: float | None) -> str | None:
+    """Why the mutation score of the changed lines fails ``--min-score`` (None: it passes, or there's
+    no score: no planted bug changed a result)."""
+    s = result.stats
+    tried = s.killed + s.survived
+    if minimum is None or result.stopped or not tried or 100 * s.killed / tried >= minimum:
+        return None
+    return (f"mutation score {100 * s.killed / tried:.0f}% is below --min-score {minimum:g}%: your tests caught "
+            f"{s.killed} of the {tried} planted bugs that changed a result")
 
 
 def entry() -> None:
