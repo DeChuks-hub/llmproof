@@ -92,13 +92,14 @@ jobs:
           python -m pip download --quiet --disable-pip-version-check --only-binary=:all: --python-version 3.9 \
             --dest bundle/wheels "pytest>=7,<9" exceptiongroup tomli  # its 3.9 needs, named: pip skips them here
           # mutmut (built by the tools job) and CrossHair, to compare, with what each needs on every Python the
-          # tasks use: most use 3.9, which today's click and pony no longer support. z3 is the version CrossHair
-          # tests against: z3 5 has no manylinux2014 wheel.
+          # tasks use: most use 3.9, which today's click and pony no longer support. whatthepatch is mutmut's
+          # optional reader for --use-patch-file. z3 is the version CrossHair tests against: z3 5 has no
+          # manylinux2014 wheel.
           for version in 3.9 3.10 3.11; do
             python -m pip download --quiet --disable-pip-version-check --only-binary=:all: --python-version "$version" \
               --platform manylinux2014_x86_64 --implementation cp --find-links bundle/wheels --dest bundle/wheels \
-              "mutmut==2.4.5" "crosshair-tool==0.0.111" "z3-solver==4.15.4.0" typing-inspect typing_extensions \
-              mypy_extensions packaging pygls lsprotocol cattrs attrs exceptiongroup importlib_metadata zipp
+              "mutmut==2.4.5" whatthepatch "crosshair-tool==0.0.111" "z3-solver==4.15.4.0" typing-inspect \
+              typing_extensions mypy_extensions packaging pygls lsprotocol cattrs attrs exceptiongroup importlib_metadata zipp
           done
           cp benchmarks/swebench.py bundle/
           echo "sums=$(cd bundle && find . -type f -print0 | sort -z | xargs -0 sha256sum | base64 -w0)" >> "$GITHUB_OUTPUT"

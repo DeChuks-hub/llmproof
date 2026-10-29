@@ -253,10 +253,11 @@ def _timed(function, *args) -> dict:
 
 def _install(tool: str) -> str:
     """mutmut or CrossHair, from the bundle's wheels, into the task's environment (no network)."""
-    package = {"mutmut": "mutmut", "crosshair": "crosshair-tool"}[tool]
+    # whatthepatch reads the patch for mutmut's --use-patch-file; without it mutmut stops after its first test run
+    packages = {"mutmut": ["mutmut", "whatthepatch"], "crosshair": ["crosshair-tool"]}[tool]
     pip = subprocess.run([sys.executable, "-m", "pip", "--python", TESTBED, "install", "--no-index", "--find-links",
-                          "/bundle/wheels", package], capture_output=True, text=True, timeout=900)
-    module = {"mutmut": "mutmut", "crosshair": "crosshair"}[tool]
+                          "/bundle/wheels", *packages], capture_output=True, text=True, timeout=900)
+    module = {"mutmut": "mutmut, whatthepatch", "crosshair": "crosshair"}[tool]
     ok = subprocess.run([TESTBED, "-c", f"import {module}"], capture_output=True).returncode == 0
     return "ok" if ok else f"failed: {(pip.stderr or pip.stdout).strip()[-300:]}"
 
@@ -290,7 +291,8 @@ def _in_group(argv: list, limit: int) -> tuple[str, bool]:
     import signal
 
     proc = subprocess.Popen(argv, cwd="/testbed", stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                            encoding="utf-8", errors="replace", start_new_session=True)
+                            encoding="utf-8", errors="replace", start_new_session=True,
+                            env=dict(os.environ, PYTHONUTF8="1"))  # mutmut prints emoji, whatever the locale
     try:
         return proc.communicate(timeout=limit)[0], True
     except subprocess.TimeoutExpired:
@@ -315,19 +317,22 @@ def _mutmut(base: str, tests: list, out: Path, case: str) -> dict:
     patch.write_text(_git("diff", base, "HEAD").stdout, encoding="utf-8")
     (Path("/testbed") / ".mutmut-cache").unlink(missing_ok=True)  # a project may ignore it: never reuse a result
     runner = f"{TESTBED} -m pytest -x -q -p no:cacheprovider " + " ".join(tests)
+    # mutmut stops unless it finds the tests, and looks only in ./tests and ./test by default: most of these
+    # projects keep theirs inside the package (sympy/core/tests).
+    folders = ",".join(sorted({str(Path(t).parent) for t in tests}))
     text, finished = _in_group([TESTBED, "-m", "mutmut", "run", "--paths-to-mutate", ",".join(sources), "--runner",
-                                runner, "--use-patch-file", str(patch), "--no-progress"], LIMIT)
+                                runner, "--use-patch-file", str(patch), "--tests-dir", folders], LIMIT)
     _git("reset", "-q", "--hard")  # mutmut plants each bug in the file itself: one cut short is still there
-    results = subprocess.run([TESTBED, "-m", "mutmut", "results"], cwd="/testbed", capture_output=True, text=True,
-                             encoding="utf-8", errors="replace", timeout=120).stdout
-    survived = re.search(r"Survived \S* \((\d+)\)", results)
-    timeouts = re.search(r"Timed out \S* \((\d+)\)", results)
-    counts = re.findall(r"🎉 (\d+)", text)
-    found = {"survived": int(survived.group(1)) if survived else 0, "killed": int(counts[-1]) if counts else None,
-             "timed_out": int(timeouts.group(1)) if timeouts else 0, "finished": finished}
-    if "Failed to run" in text or "tests failed" in text.lower():
-        found["note"] = text.strip()[-300:]
-    found["flagged"] = found["survived"] > 0
+    found = {"finished": finished, "tail": _plain(text.replace("\r", "\n").strip()[-300:], 300)}
+    progress = re.findall(r"(\d+)/(\d+)\s+🎉 (\d+)\s+⏰ (\d+)\s+🤔 (\d+)\s+🙁 (\d+)", text)  # its counters, as they last stood
+    if progress:
+        tried, planted, killed, timed_out, _suspicious, survived = (int(n) for n in progress[-1])
+        found.update(planted=planted, tried=tried, killed=killed, timed_out=timed_out, survived=survived)
+    elif "2. Checking mutants" in text:
+        found.update(planted=0, tried=0, killed=0, timed_out=0, survived=0)  # nothing in the changed lines to mutate
+    else:
+        found["stopped"] = "mutmut stopped before its planted bugs (see tail)"
+    found["flagged"] = found.get("survived", 0) > 0
     return found
 
 
@@ -385,7 +390,8 @@ def _mark(tool: str, c: dict) -> str:
         kinds = ", ".join(sorted({f["kind"] for f in c.get("findings", [])}))
         return f"proof ({kinds})" if c.get("flagged") else "-"
     if tool == "mutmut":
-        return f"{c.get('survived', 0)} survived" if c.get("flagged") else "-"
+        return f"{c.get('survived', 0)} of {c.get('planted', '?')} survived" if c.get("flagged") else \
+            f"- ({c.get('planted', 0)} planted)"
     return f"{len(c.get('differ', []))} differ" if c.get("flagged") else f"- ({c.get('compared', 0)} compared)"
 
 
