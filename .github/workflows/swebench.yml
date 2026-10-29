@@ -3,7 +3,8 @@ name: swebench
 # tests but are wrong, each next to the accepted fix. Started by hand only: Actions -> swebench.
 #
 # It runs strangers' code (the patched projects and their tests), so it follows real-repos.yml:
-#   - only the package job can read this repository, and it runs nothing but llmproof's own code;
+#   - only the package job can read this repository, and it runs nothing but llmproof's own code
+#     (mutmut, which ships only as source, is built in a job that can read nothing);
 #   - every patch runs inside SWE-bench's own container for its task, with no network, on a
 #     throwaway machine whose token has no permissions and no secrets;
 #   - llmproof's files are checked against the hashes the package job recorded before anything
@@ -32,7 +33,28 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  tools:
+    # mutmut 2.4.5 and glob2 ship only as source, and building a source package runs its own code. They are
+    # built here, where the token can do nothing, so the job that can read this repository runs only llmproof's.
+    if: inputs.stage == 'run'
+    runs-on: ubuntu-latest
+    permissions: {}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v6.3.0
+        with:
+          python-version: "3.12"
+      - name: Build the comparison tools that ship only as source (both pure Python)
+        run: python -m pip wheel --quiet --disable-pip-version-check --no-deps --wheel-dir built "mutmut==2.4.5" "glob2==0.7"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f  # v6.0.0
+        with:
+          name: built
+          path: built/
+          retention-days: 1
+
   package:
+    needs: tools
+    if: ${{ !cancelled() && needs.tools.result != 'failure' }}  # explore skips the tools job
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -52,25 +74,31 @@ jobs:
       - name: Show what the results hold
         if: inputs.stage == 'explore'
         run: python -I benchmarks/swebench.py explore "$RUNNER_TEMP/data"
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131  # v7.0.0
+        if: inputs.stage == 'run'
+        with:
+          name: built
+          path: bundle/wheels  # only copied into the bundle here: nothing in this job runs them
       - name: Choose the patches, build llmproof, and record the hash of everything handed on
         id: build
         if: inputs.stage == 'run'
         env:
           COUNT: ${{ inputs.count }}
         run: |
-          mkdir bundle
+          mkdir -p bundle
           python -I benchmarks/swebench.py select "$RUNNER_TEMP/data" --count "$COUNT" > bundle/pilot.json
           python -m pip wheel --quiet --disable-pip-version-check --no-deps --wheel-dir bundle .
           # pytest, for tasks whose environment lacks it: installed offline, inside the container
           python -m pip download --quiet --disable-pip-version-check --only-binary=:all: --python-version 3.9 \
             --dest bundle/wheels "pytest>=7,<9" exceptiongroup tomli  # its 3.9 needs, named: pip skips them here
-          # mutmut and CrossHair, to compare: wheels for every Python the tasks use (glob2 is built here)
-          python -m pip wheel --quiet --disable-pip-version-check --wheel-dir bundle/wheels "mutmut==2.4.5"
+          # mutmut (built by the tools job) and CrossHair, to compare, with what each needs on every Python the
+          # tasks use: most use 3.9, which today's click and pony no longer support. z3 is the version CrossHair
+          # tests against: z3 5 has no manylinux2014 wheel.
           for version in 3.9 3.10 3.11; do
             python -m pip download --quiet --disable-pip-version-check --only-binary=:all: --python-version "$version" \
-              --platform manylinux2014_x86_64 --implementation cp --dest bundle/wheels "crosshair-tool==0.0.111" \
-              "z3-solver==5.3.0.0" typing-inspect typing_extensions mypy_extensions packaging pygls lsprotocol cattrs \
-              attrs exceptiongroup importlib_metadata zipp
+              --platform manylinux2014_x86_64 --implementation cp --find-links bundle/wheels --dest bundle/wheels \
+              "mutmut==2.4.5" "crosshair-tool==0.0.111" "z3-solver==4.15.4.0" typing-inspect typing_extensions \
+              mypy_extensions packaging pygls lsprotocol cattrs attrs exceptiongroup importlib_metadata zipp
           done
           cp benchmarks/swebench.py bundle/
           echo "sums=$(cd bundle && find . -type f -print0 | sort -z | xargs -0 sha256sum | base64 -w0)" >> "$GITHUB_OUTPUT"

@@ -157,11 +157,19 @@ def check(slot: int, pilot: Path, bundle: Path, out: Path, tools: str = "llmproo
     if pulled.returncode != 0:
         result = {"task": task["id"], "stopped": f"no image: {pulled.stderr.strip()[-300:]}"}
     else:
-        subprocess.run(["docker", "run", "--rm", "--network", "none", "-v", f"{bundle.resolve()}:/bundle:ro",
-                        "-v", f"{out.resolve()}:/work", image, "/opt/miniconda3/bin/python", "/bundle/swebench.py",
-                        "inside", "/work/task.json", "/work"], timeout=2400, check=False)
+        name, late = f"llmproof-check-{slot}", None
+        try:
+            subprocess.run(["docker", "run", "--rm", "--name", name, "--network", "none", "-v",
+                            f"{bundle.resolve()}:/bundle:ro", "-v", f"{out.resolve()}:/work", image,
+                            "/opt/miniconda3/bin/python", "/bundle/swebench.py", "inside", "/work/task.json", "/work"],
+                           timeout=2400, check=False)
+        except subprocess.TimeoutExpired:
+            subprocess.run(["docker", "kill", name], capture_output=True, timeout=120)
+            late = "out of time after 40 minutes"
         found = out / "inside.json"
         result = json.loads(found.read_text(encoding="utf-8")) if found.exists() else {"stopped": "the container stopped"}
+        if late and not all(case in result.get("cases", {}) for case in ("fix", "wrong")):
+            result["stopped"] = late
         result["task"] = task["id"]
     for key in ("tool", "instance", "repo", "why"):
         result[key] = task[key]
@@ -203,6 +211,11 @@ def inside(task_path: Path, out: Path) -> None:
             result.setdefault("installed_tools", {})[tool] = _install(tool)
     base = _git("rev-parse", "HEAD").stdout.strip()
     tests = [t for t in task["tests"] if (Path("/testbed") / t).exists()]
+
+    def save() -> None:  # after every run: a container stopped for time still hands back what it found
+        (out / "inside.part").write_text(json.dumps(result), encoding="utf-8")
+        (out / "inside.part").replace(out / "inside.json")
+
     for case in ("fix", "wrong"):
         _git("reset", "-q", "--hard", base)
         _git("clean", "-q", "-f", "-d")
@@ -214,11 +227,13 @@ def inside(task_path: Path, out: Path) -> None:
         _git("commit", "-q", "-m", case)
         result["cases"][case] = runs = {}
         runs["llmproof"] = _llmproof(task, case, base, tests, out)
+        save()
         if "mutmut" in tools:
             runs["mutmut"] = _timed(_mutmut, base, tests, out, case)
+            save()
         if "crosshair" in tools:
             runs["crosshair"] = _timed(_crosshair, base, runs["llmproof"].get("changed") or [])
-    (out / "inside.json").write_text(json.dumps(result), encoding="utf-8")
+    save()
 
 
 LIMIT = 240  # seconds each tool gets for each case: llmproof's --budget, mutmut's run, CrossHair's searches
@@ -269,6 +284,20 @@ def _llmproof(task: dict, case: str, base: str, tests: list, out: Path) -> dict:
     return found
 
 
+def _in_group(argv: list, limit: int) -> tuple[str, bool]:
+    """argv's output, and whether it finished within ``limit`` seconds. It runs in a process group of its
+    own, so a run that is cut short takes the test runs it started with it."""
+    import signal
+
+    proc = subprocess.Popen(argv, cwd="/testbed", stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                            encoding="utf-8", errors="replace", start_new_session=True)
+    try:
+        return proc.communicate(timeout=limit)[0], True
+    except subprocess.TimeoutExpired:
+        os.killpg(proc.pid, signal.SIGKILL)
+        return proc.communicate()[0], False
+
+
 def _changed_sources(base: str) -> list[str]:
     files = _git("diff", "--name-only", base, "HEAD", "--", "*.py").stdout.split()
     return [f for f in files if "test" not in Path(f).name and (Path("/testbed") / f).exists()]
@@ -286,15 +315,11 @@ def _mutmut(base: str, tests: list, out: Path, case: str) -> dict:
     patch.write_text(_git("diff", base, "HEAD").stdout, encoding="utf-8")
     (Path("/testbed") / ".mutmut-cache").unlink(missing_ok=True)  # a project may ignore it: never reuse a result
     runner = f"{TESTBED} -m pytest -x -q -p no:cacheprovider " + " ".join(tests)
-    try:
-        run = subprocess.run([TESTBED, "-m", "mutmut", "run", "--paths-to-mutate", ",".join(sources), "--runner", runner,
-                              "--use-patch-file", str(patch), "--no-progress"], cwd="/testbed", capture_output=True,
-                             text=True, timeout=LIMIT)
-        text, finished = run.stdout + run.stderr, True
-    except subprocess.TimeoutExpired as exc:
-        text, finished = (exc.stdout or b"").decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or ""), False
+    text, finished = _in_group([TESTBED, "-m", "mutmut", "run", "--paths-to-mutate", ",".join(sources), "--runner",
+                                runner, "--use-patch-file", str(patch), "--no-progress"], LIMIT)
+    _git("reset", "-q", "--hard")  # mutmut plants each bug in the file itself: one cut short is still there
     results = subprocess.run([TESTBED, "-m", "mutmut", "results"], cwd="/testbed", capture_output=True, text=True,
-                             timeout=120).stdout
+                             encoding="utf-8", errors="replace", timeout=120).stdout
     survived = re.search(r"Survived \S* \((\d+)\)", results)
     timeouts = re.search(r"Timed out \S* \((\d+)\)", results)
     counts = re.findall(r"🎉 (\d+)", text)

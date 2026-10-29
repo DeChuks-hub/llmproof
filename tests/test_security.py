@@ -249,10 +249,13 @@ def test_the_runs_of_strangers_code_get_no_token_and_no_secrets(workflow, strang
             assert "    permissions: {}" in job, name
         if "actions/checkout" in job:
             assert "persist-credentials: false" in job and not runs_strangers_code, name
-        if "name: bundle" in job and "download-artifact" in job:  # checked before anything from it is used
+        if re.search(r"download-artifact@.*\n\s+with:\n\s+name: bundle\n", job):  # checked before anything from it is used
             assert job.index("sha256sum --check --strict") < job.index("bundle/"), name
             used = job[job.index("sha256sum --check --strict"):]
             assert "if: always()" not in used.split("upload-artifact")[0], name  # nor used when the check failed
+        # Building a project from source runs that project's code: only llmproof's, or where the token can do nothing.
+        if any(not command.rstrip().endswith(" .") for command in re.findall(r"pip wheel[^\n]*", job)):
+            assert "    permissions: {}" in job and "actions/checkout" not in job, name
     assert "contents: read" in jobs["package"] and not any(command in jobs["package"] for command in strangers)
 
 
