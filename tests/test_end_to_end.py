@@ -612,3 +612,11 @@ def test_an_outer_runs_controls_never_reach_the_runs_llmproof_starts(make_repo, 
                      {"calc.py": "def double(x: int) -> int:\n    return x + x\n"})
     result = check(Options(path=str(repo), python=sys.executable, examples=5, jobs=1))
     assert result.stats.killed >= 1 and not any("already fail" in note for note in result.notes)
+
+
+def test_a_command_handler_never_crashes_on_a_namespace_llmproof_made_up(make_repo):
+    # From the proof gallery: command handlers "crashed" on Namespace(), which argparse never passes them.
+    handler = "import argparse\n\n\ndef count(args: argparse.Namespace) -> int:\n    return len(args.findings)\n"
+    repo = make_repo({"handlers.py": "def other() -> int:\n    return 1\n"}, {"handlers.py": handler})
+    result = check(Options(path=str(repo), python=sys.executable, examples=10, jobs=1, mutants=False))
+    assert not [f for f in result.findings if f.kind == "crash"], [f.actual for f in result.findings]

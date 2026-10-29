@@ -726,6 +726,39 @@ def _invented_key(outcome: dict, row: list) -> bool:
             and (outcome.get("msg") or "") not in {repr(v) for v in _scalars(row)})
 
 
+_NO_ATTRIBUTE = re.compile(r"'(\w+)' object has no attribute '\w+'")
+
+
+def _empty_objects(recipe) -> set:
+    """The class names of the objects an input builds with no arguments at all."""
+    found = set()
+    if isinstance(recipe, list):
+        for item in recipe:
+            found |= _empty_objects(item)
+    elif isinstance(recipe, dict):
+        if len(recipe) == 1 and "new" in recipe and isinstance(recipe["new"], list) and not recipe["new"][2]:
+            found.add(str(recipe["new"][1]).rsplit(".", 1)[-1])
+        for value in recipe.values():
+            found |= _empty_objects(value)
+    return found
+
+
+def _invented_attribute(outcome: dict, row: list) -> bool:
+    """An AttributeError on an object llmproof built empty, such as argparse.Namespace(): its constructor
+    takes anything, so nothing says which attributes the function reads. Found on a real repository,
+    where command handlers "crashed" on Namespace(), which argparse never passes them."""
+    if tuple(outcome.get("x") or ()) != ("builtins", "AttributeError"):
+        return False
+    match = _NO_ATTRIBUTE.search(outcome.get("msg") or "")
+    return bool(match) and match.group(1) in _empty_objects(row)
+
+
+def _invented(outcome: dict, row: list) -> bool:
+    """A crash on something llmproof made up, not on a valid input: a dict's missing key, or an empty
+    object's missing attribute."""
+    return _invented_key(outcome, row) or _invented_attribute(outcome, row)
+
+
 _MISSING_FILE = re.compile(r"No such file or directory: '([^']+)'")
 
 
@@ -822,8 +855,8 @@ class _Run:
         if self.o.shrink and not self._out_of_time():
             with self.clock("shrinking"):
                 self._shrink()
-        # A crash whose shrunk input no longer holds the missing key anywhere was about a dict llmproof made up.
-        self.candidates = [c for c in self.candidates if not (c.kind == "crash" and _invented_key(c.expect, c.row))]
+        # A crash whose shrunk input no longer holds the missing key anywhere was about a dict or an object llmproof made up.
+        self.candidates = [c for c in self.candidates if not (c.kind == "crash" and _invented(c.expect, c.row))]
         with self.clock("checks"):
             self._locate()
             self._finish()
@@ -1176,7 +1209,7 @@ class _Run:
         # A function that passes on *args or **kwargs needs callers to supply them: llmproof leaves them
         # empty, so the callee complaining about its arguments proves nothing.
         forwards = cur.get("forwards", False)
-        crashes = [i for i, o in enumerate(outcomes) if oc.is_crash(o, self.root) and not _invented_key(o, rows[i])
+        crashes = [i for i, o in enumerate(outcomes) if oc.is_crash(o, self.root) and not _invented(o, rows[i])
                    and not (forwards and o["x"][1] == "TypeError" and _ARGUMENT_ERROR.search(o.get("msg") or ""))]
         pick = self._pick(rows, crashes, lambda i, imp: render.crash_lines(meta, rows[i], outcomes[i], imp))
         if pick is not None:
