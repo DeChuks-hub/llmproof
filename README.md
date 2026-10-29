@@ -78,6 +78,21 @@ def test_bulk_price_changed():
 | **Your tests miss a bug** | llmproof planted a small bug in a changed line, and your tests still passed. Examples: a moved boundary, a flipped condition, a swapped operator, a deleted table entry. | Passes on your code and fails with the bug. Add it to your tests. |
 | **No test covers this change** | No test runs the changed line at all. | A test that catches a bug in that line. |
 
+## A real catch
+
+[llmshift](https://github.com/DeChuks-hub/llmshift), an earlier tool by the same author, reads a config file that can name programs to run. So on Windows it searches a folder outside your home directory only up to that folder's git root. One line switches the rule on:
+
+```python
+def _windows_rules() -> bool:
+    return os.name == "nt"
+```
+
+llmproof planted bugs in that line. On Windows, all 173 tests that run it still passed:
+- The one test of the Windows rule replaced the switch with `lambda: True`.
+- Every other test runs inside the home folder, where the rule never applies.
+
+Linux and macOS CI would catch a flipped switch. A switch that is always off, such as `return None` or a typo like `sys.platform == "nt"`, would pass every job, and quietly drop the protection on Windows. llmproof's report came with a test that catches the bug, and llmshift fixed it in [5d2cd5b](https://github.com/DeChuks-hub/llmshift/commit/5d2cd5b) with a test that keeps the real switch.
+
 ## How it works
 
 1. **Read the diff, and the intent.** llmproof finds the functions your change touched, including any that use a module-level constant you changed. It skips edits that only touch docstrings or comments. The intent comes from `--intent`, the commit messages, the pull request text, or, in Claude Code, the task the agent was given.
