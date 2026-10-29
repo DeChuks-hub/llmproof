@@ -120,3 +120,18 @@ def test_the_summary_reads_what_the_checks_hand_back_as_data(realrepos):
     assert rows[0]["stats"] == {"functions": 2, "inputs": 300, "mutants": 10, "killed": 8}
     assert rows[1]["detail"] == "fatal: not found" and rows[1]["installs_failed"] == ["git clone"]
     assert rows[2]["seconds"] is None and rows[2]["findings"] == []
+
+
+def test_the_gallery_shows_each_test_and_nothing_can_break_out_of_its_code(realrepos):
+    source = 'def test_f():\n    assert f("```") == 1\n'
+    found = {"repo": "o/r", "commit": "1" * 40, "tool": "claude", "title": "Fix `f`", "seconds": 9.5,
+             "result": {"findings": [{"title": "Your tests miss a bug", "function": "m.f`x", "input": "f('a')",
+                                      "expected": "1", "actual": "2", "checked": "fails twice",
+                                      "test": {"command": "python -m pytest t.py", "source": source}}]}}
+    forged = {"repo": "o/r](https://evil.example)", "commit": "1" * 40, "result": found["result"]}
+    text = realrepos.gallery([found, forged, {"result": "not a table"}])
+    assert [line for line in text.splitlines() if line.startswith("## ")] == ["## o/r"] and "evil" not in text
+    assert "[111111111](https://github.com/o/r/commit/" + "1" * 40 + ")" in text
+    assert "````python\n" + source + "````" in text  # a fence longer than the backticks inside
+    assert "`m.f'x`" in text and "- Expected `1`; got `2`" in text and "- Run: `python -m pytest t.py`" in text
+    assert realrepos.gallery([]) == "No findings.\n"

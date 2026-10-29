@@ -4,6 +4,7 @@
     python benchmarks/realrepos.py setup ID --dir DIR --venv VENV --out RECORD.json
     python benchmarks/realrepos.py check ID --dir DIR --python PYTHON --out RECORD.json
     python benchmarks/realrepos.py summary RESULTS_DIR [--json SUMMARY.json]
+    python benchmarks/realrepos.py gallery RESULTS_DIR
 
 The repositories, and the rules they were picked by, are in real-repos.json. Each commit is
 checked against the commit before it, the way `llmproof check` sees a change, with the intent
@@ -11,8 +12,8 @@ taken from the commit message.
 
 ``setup`` and ``check`` run a stranger's code. .github/workflows/real-repos.yml runs them on
 GitHub's machines, in jobs whose token has no permissions and that see no secrets; don't run
-them on your own machine. ``matrix`` and ``summary`` only read files, and ``summary`` reads what
-the checks hand back as data.
+them on your own machine. ``matrix``, ``summary`` and ``gallery`` only read files, and the last two
+read what the checks hand back as data.
 """
 
 from __future__ import annotations
@@ -375,6 +376,43 @@ def summary(rows: list[dict]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _span(value, limit: int = 300) -> str:
+    """A value in an inline code span it can't close."""
+    return "`" + _text(value, limit).replace("`", "'") + "`"
+
+
+def _fence(code: str) -> str:
+    """Code in a fence longer than any run of backticks inside it, so it can't close the fence."""
+    ticks = "`" * max(3, 1 + max((len(run) for run in re.findall(r"`+", code)), default=0))
+    return f"{ticks}python\n{code.rstrip()}\n{ticks}"
+
+
+def gallery(records: list[dict]) -> str:
+    """Every finding in the records, each under the repository and commit it was found in, with its input
+    and the test that proves it. The records are read as data, since strangers' code ran where they
+    were written: each field is type-checked and cut to length, and code goes in fences."""
+    lines = []
+    for record in records:
+        result = _table(record.get("result"))
+        findings = [f for f in result.get("findings", []) if isinstance(f, dict)][:20] \
+            if isinstance(result.get("findings"), list) else []
+        repo, commit = _text(record.get("repo"), 120), _text(record.get("commit"), 40)
+        if not findings or not _REPO.fullmatch(repo) or not _SHA.fullmatch(commit):
+            continue
+        lines += [f"## {repo}", "", f"Commit [{commit[:9]}](https://github.com/{repo}/commit/{commit}) "
+                  f"({_text(record.get('tool'), 40)}): {_span(record.get('title'), 160)}. "
+                  f"{len(findings)} finding{'s' if len(findings) != 1 else ''}, in {record.get('seconds', '?')}s.", ""]
+        for number, f in enumerate(findings, 1):
+            test = _table(f.get("test"))
+            lines += [f"### {number}. {_text(f.get('title'), 80)}: {_span(f.get('function'), 160)}", "",
+                      f"- Input: {_span(f.get('input'))}"]
+            if f.get("expected") or f.get("actual"):
+                lines.append(f"- Expected {_span(f.get('expected'))}; got {_span(f.get('actual'))}")
+            lines += [f"- Checked: {_text(f.get('checked'), 200)}", f"- Run: {_span(test.get('command'), 400)}", "",
+                      _fence(test.get("source") if isinstance(test.get("source"), str) else ""), ""]
+    return "\n".join(lines) + "\n" if lines else "No findings.\n"
+
+
 def _read_records(folder: Path) -> list[dict]:
     records = []
     for path in sorted(folder.glob("*.json")):
@@ -414,6 +452,8 @@ def main(argv=None) -> int:
     t = sub.add_parser("summary", help="a Markdown table of every record in a folder")
     t.add_argument("folder", type=Path)
     t.add_argument("--json", type=Path, help="also write the rows as JSON")
+    g = sub.add_parser("gallery", help="every finding in a folder of records, with its test, as Markdown")
+    g.add_argument("folder", type=Path)
     args = parser.parse_args(argv)
     if args.command == "matrix":
         print(json.dumps(matrix(args.batch, args.only)))
@@ -433,6 +473,8 @@ def main(argv=None) -> int:
         print(f"{record['id']}: {record['outcome']}" + (f" in {record['seconds']}s" if "seconds" in record else ""))
         if record.get("error"):
             print(record["error"])
+    elif args.command == "gallery":
+        sys.stdout.write(gallery(_read_records(args.folder)))
     else:
         rows = [row(r) for r in _read_records(args.folder)]
         sys.stdout.write(summary(rows))
