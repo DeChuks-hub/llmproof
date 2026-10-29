@@ -77,3 +77,16 @@ def test_findings_become_sarif_for_code_scanning(tmp_path, capsys):
     saved.write_text(json.dumps(report.to_json(_result())), encoding="utf-8")
     assert cli.main(["render", str(saved), "--sarif"]) == 0  # the trusted job turns a saved result into SARIF
     assert json.loads(capsys.readouterr().out) == data
+
+
+def test_the_score_gate_fails_only_below_the_minimum_and_says_by_how_much():
+    # llmproof's check of its own --min-score change found this path untested.
+    from llmproof.engine import Result
+
+    result = Result(base="main", changed=["shop.price"])
+    result.stats.killed, result.stats.survived = 3, 1
+    assert cli.score_gate(result, 80) == ("mutation score 75% is below --min-score 80%: your tests caught 3 of the "
+                                          "4 planted bugs that changed a result")
+    assert cli.score_gate(result, 75) is None and cli.score_gate(result, None) is None
+    result.stats.killed = result.stats.survived = 0
+    assert cli.score_gate(result, 99) is None  # no planted bug changed a result: nothing to score
