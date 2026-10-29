@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import ast
 import collections
+import contextlib
 import dataclasses
 import hashlib
 import json
@@ -121,6 +122,7 @@ class Stats:
     cached: int = 0  # planted-bug results reused from the cache
     skipped: int = 0  # planted bugs that changed no result on any input, so no test run could make them a finding
     unchecked: int = 0  # planted bugs left unchecked when --budget ran out, or llmproof already had enough proofs
+    phases: dict = field(default_factory=dict)  # where the time went: phase -> seconds
     seconds: float = 0.0
 
 
@@ -205,13 +207,15 @@ def check(options: Options, say: Callable[[str], None] = lambda _msg: None) -> R
                 run.deadline = started + options.budget if options.budget > 0 else None
                 run.go()
             if scripts and not result.stopped:
-                jsengine.check(root, base, scripts, intent, options, workspace, say, result,
-                               limit=max(0, options.max_functions - len(targets)))
+                with _Clock(result.stats.phases)("javascript"):
+                    jsengine.check(root, base, scripts, intent, options, workspace, say, result,
+                                   limit=max(0, options.max_functions - len(targets)))
         finally:
             workspace.cleanup()
         if options.keep_workspace:
             result.notes.append(f"working files kept in {workspace.dir}")
     result.stats.seconds = round(time.monotonic() - started, 1)
+    _settle(result.stats)
     hidden = redact.result(result)  # what the code returned can hold a secret it read from a local file
     if hidden:
         result.notes.append(f"replaced {plural(hidden, 'secret-looking value')} with {redact.PLACEHOLDER} in this "
@@ -507,6 +511,45 @@ def _has_dict(recipe) -> bool:
     return False
 
 
+class _Clock:
+    """Where the time went: seconds per phase, for the report. A phase inside another counts only
+    towards itself, so the phases never add up to more than the run."""
+
+    def __init__(self, phases: dict):
+        self.phases = phases
+        self.open: list = []  # [name, since] for each phase entered and not yet left, innermost last
+
+    def _spend(self, name: str, since: float, now: float) -> None:
+        self.phases[name] = self.phases.get(name, 0.0) + now - since
+
+    @contextlib.contextmanager
+    def __call__(self, name: str):
+        now = time.monotonic()
+        if self.open:
+            self._spend(*self.open[-1], now)
+        self.open.append([name, now])
+        try:
+            yield
+        finally:
+            now = time.monotonic()
+            self._spend(*self.open.pop(), now)
+            if self.open:
+                self.open[-1][1] = now
+
+
+PHASES = ("inputs", "baseline", "new tests", "replay", "planted bugs", "shrinking", "checks", "javascript")
+
+
+def _settle(stats: Stats) -> None:
+    """Round the phases into the order they run, and name what they leave out of the total (git, the
+    workspace, cleaning up)."""
+    other = stats.seconds - sum(stats.phases.values())
+    order = sorted(stats.phases, key=lambda name: PHASES.index(name) if name in PHASES else len(PHASES))
+    stats.phases = {name: round(stats.phases[name], 1) for name in order if round(stats.phases[name], 1) > 0}
+    if round(other, 1) > 0:
+        stats.phases["other"] = round(other, 1)
+
+
 def _split_tests(tests: list, seconds: dict, parts: int) -> list[list]:
     """``tests`` (in the order to try them) in up to ``parts`` groups of about the same running time."""
     parts = max(1, min(parts, len(tests)))
@@ -569,6 +612,7 @@ class _Run:
         self.lifts: dict[tuple, tuple] = {}  # (module, import root) -> the higher root the project imports from
         self.deadline: float | None = None  # when --budget runs out (time.monotonic)
         self.stopped_by: str | None = None  # "time" or "proofs", when --budget stopped the search early
+        self.clock = _Clock(result.stats.phases)
         self.findings_dir = root / options.out / "findings"
         self.intent_consts = intent.constants()
         for t in targets:
@@ -591,8 +635,9 @@ class _Run:
 
     def go(self) -> None:
         self.say(f"Checking {plural(len(self.targets), 'changed function')} against {self.base.label}")
-        self._run_current()
-        self._import_regressions()
+        with self.clock("inputs"):
+            self._run_current()
+            self._import_regressions()
         if not self.current and not self.candidates and self.import_errors:
             module, import_root, _, detail = next((e for e in self.import_errors if e[0] in self.old_import_errors),
                                                   self.import_errors[0])
@@ -607,17 +652,20 @@ class _Run:
                 then = " The error comes from your code, not from a missing package."
             self.result.stopped = f"could not import the changed code: {module}: {error}{_raised_at(detail, self.root)}.{then}"
             return
-        self._run_base()
-        self._compare()
-        self._apply_intent()
+        with self.clock("inputs"):
+            self._run_base()
+            self._compare()
+            self._apply_intent()
         if self.current:
             self._tests_phase()
         if self.o.shrink and not self._out_of_time():
-            self._shrink()
+            with self.clock("shrinking"):
+                self._shrink()
         # A crash whose shrunk input no longer holds the missing key anywhere was about a dict llmproof made up.
         self.candidates = [c for c in self.candidates if not (c.kind == "crash" and _invented_key(c.expect, c.row))]
-        self._locate()
-        self._finish()
+        with self.clock("checks"):
+            self._locate()
+            self._finish()
 
     # ---------------------------------------------------------------- running the harness
 
@@ -1003,13 +1051,16 @@ class _Run:
                      "and running your tests against each")
         lines = {str(self.root / c.path): sorted(c.lines) for c in self.changes
                  if c.lines and not is_test_file(c.path)}
-        suite = self._baseline(lines, None if mutants else self.new_tests)
+        with self.clock("baseline"):
+            suite = self._baseline(lines, None if mutants else self.new_tests)
         if suite is None:
             return
         if self.new_tests:
-            self._discriminate(suite)
+            with self.clock("new tests"):
+                self._discriminate(suite)
         if mutants:
-            self._mutation(mutants, suite)
+            with self.clock("planted bugs"):
+                self._mutation(mutants, suite)
 
     def _reach_path(self) -> Path:
         return self.root / self.o.out / "cache" / "reach.json"
@@ -1238,7 +1289,7 @@ class _Run:
         def replay(m):
             return "unchecked" if self._out_of_time() else self._replay_bug(m)
 
-        with ThreadPoolExecutor(max_workers=self._workers()) as pool:
+        with self.clock("replay"), ThreadPoolExecutor(max_workers=self._workers()) as pool:
             replays = dict(zip((m.id for m in mutants), pool.map(replay, mutants)))
         observable = [m for m in mutants if replays[m.id] and replays[m.id] != "unchecked"]
         self.result.stats.unchecked = sum(1 for m in mutants if replays[m.id] == "unchecked")

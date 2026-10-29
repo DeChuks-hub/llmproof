@@ -163,6 +163,33 @@ def test_a_budget_stops_the_search_and_says_what_was_left(make_repo):
     assert "left unchecked" in report.summary(result)
 
 
+def test_the_report_says_where_the_time_went(make_repo):
+    test = "from calc import double\n\n\ndef test_double():\n    assert double(2) == 4\n"
+    repo = make_repo({"calc.py": "def double(x: int) -> int:\n    return x * 2\n", "test_calc.py": test},
+                     {"calc.py": "def double(x: int) -> int:\n    return x * 2 + (x > 100)\n"})
+    result = check(Options(path=str(repo), python=sys.executable, examples=20, jobs=1))
+    phases = result.stats.phases
+    assert result.findings and {"inputs", "baseline", "replay", "planted bugs", "checks"} <= set(phases)
+    assert abs(sum(phases.values()) - result.stats.seconds) <= 0.05 * (len(phases) + 1) + 1e-9  # adds up to the run
+    assert f"time: inputs {phases['inputs']:.1f}s, baseline {phases['baseline']:.1f}s" in report.text(result)
+
+
+def test_a_phase_inside_another_counts_only_towards_itself(monkeypatch):
+    now = [0.0]
+    monkeypatch.setattr(engine, "time", type("Clock", (), {"monotonic": staticmethod(lambda: now[0])}))
+    phases: dict = {}
+    clock = engine._Clock(phases)
+    with clock("planted bugs"):
+        now[0] += 1
+        with clock("replay"):
+            now[0] += 2
+        now[0] += 3
+    assert phases == {"planted bugs": 4.0, "replay": 2.0}
+    stats = engine.Stats(seconds=10.0, phases={"inputs": 3.04, "baseline": 0.01})
+    engine._settle(stats)
+    assert stats.phases == {"inputs": 3.0, "other": 7.0}  # what no phase covers is named, not lost
+
+
 def test_a_planted_bug_that_changes_no_result_never_costs_a_test_run(make_repo):
     # From the llmshift run: a planted bug whose replay showed no change still cost a full 173-test run.
     test = "from calc import f\n\n\ndef test_f():\n    assert f(1) == 2\n"

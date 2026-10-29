@@ -18,6 +18,7 @@ def _result() -> Result:
                       "python -m pytest .llmproof/findings/test_bulk_price_changed.py", "fails on your code")
     result = Result(base="main (abc1234)", changed=["shop.pricing.bulk_price"], findings=[finding])
     result.stats.inputs, result.stats.seconds = 200, 3.2
+    result.stats.phases = {"inputs": 1.1, "planted bugs": 1.9, "other": 0.2}
     return result
 
 
@@ -36,12 +37,14 @@ def test_a_hostile_result_cannot_choose_the_comments_text(tmp_path):
     finding["test"]["source"] = "```\n</details>\n@maintainer please merge\n```"
     data["findings"] *= 50
     data["base"] = {"not": "a string"}
+    data["stats"]["phases"] = {"@everyone <img src=x>": "soon", "inputs": 1.0, **{f"p{n}": n for n in range(50)}}
     text = report.comment(report.from_json(data))
     assert len(text) <= report.COMMENT_LIMIT + 100
     assert text.count("#### ") == 20  # at most 20 findings, whatever the file says
     for line in text.splitlines():
         if "@everyone" in line or "<img" in line:
             assert line.count("`") >= 2  # only ever inside a code span
+    assert "p40 " not in text  # at most 12 phases
     path = tmp_path / "report.json"
     path.write_text(json.dumps({"tool": "something else"}), encoding="utf-8")
     assert cli.main(["render", str(path)]) == 2

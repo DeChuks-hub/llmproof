@@ -37,6 +37,11 @@ def summary(result: Result) -> str:
             "That is a measured absence, not a guarantee.")
 
 
+def spent(result: Result) -> str:
+    """Where the time went, phase by phase in the order they ran: "inputs 3.1s, baseline 12.0s, ..."."""
+    return ", ".join(f"{name} {seconds:.1f}s" for name, seconds in result.stats.phases.items())
+
+
 def _suspect(f) -> str:
     return f"{f.suspect['file']}:{f.suspect['line']}  {f.suspect['code']}" if f.suspect else ""
 
@@ -61,6 +66,8 @@ def text(result: Result) -> str:
     if any(f.kind == "changed" for f in result.findings):
         lines.append("If a behaviour change is what you wanted, delete its test or say so with --intent. "
                      "Every other proof is a bug or a gap in your tests.")
+    if result.stats.phases:
+        lines.append(f"time: {spent(result)}")
     lines += [f"note: {note}" for note in result.notes]
     return "\n".join(lines) + "\n"
 
@@ -121,8 +128,9 @@ def markdown(result: Result, with_tests: bool = True) -> str:
         out += ["", "Asked for, so not counted: the intent names these functions.", ""]
         out += [f"- {_code(i['function'])}: {_code(i['call'])} {_code(i['before'])} before, now "
                 f"{_code(present(i['now']))}" for i in result.intended]
-    if result.notes:
-        out += ["", "<details><summary>Notes</summary>", ""] + [f"- {_code(note)}" for note in result.notes]
+    notes = result.notes + ([f"time: {spent(result)}"] if result.stats.phases else [])
+    if notes:
+        out += ["", "<details><summary>Notes</summary>", ""] + [f"- {_code(note)}" for note in notes]
         out += ["", "</details>"]
     return "\n".join(out) + "\n"
 
@@ -152,7 +160,10 @@ def from_json(data) -> Result:
             result.intended.append({k: _text(item.get(k), 500) for k in ("function", "call", "before", "now", "matched")})
     stats = data.get("stats") if isinstance(data.get("stats"), dict) else {}
     for name in asdict(result.stats):
-        setattr(result.stats, name, _number(stats.get(name)))
+        if name != "phases":
+            setattr(result.stats, name, _number(stats.get(name)))
+    phases = stats.get("phases") if isinstance(stats.get("phases"), dict) else {}
+    result.stats.phases = {_text(name, 20): _number(seconds) for name, seconds in list(phases.items())[:12]}
     for f in list(data.get("findings") or [])[:20]:
         if not isinstance(f, dict):
             continue
