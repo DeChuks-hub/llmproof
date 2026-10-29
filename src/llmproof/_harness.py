@@ -1306,10 +1306,17 @@ class Watchdog(threading.Thread):
 
 
 class LineTrace:
-    """Records which lines of one file run during a call (for the 'suspect line' in a finding)."""
+    """Records which lines of one file run during a call: the 'suspect line' in a finding, and, with
+    ``only`` (the changed lines), which planted bugs an input can show at all. On Python 3.12+ every other
+    line is switched off after it first runs, so recording the changed lines costs next to nothing."""
 
-    def __init__(self, path: str):
+    _tool = None  # the sys.monitoring tool id, claimed once per process
+    _active = None  # the LineTrace recording now, if any
+    _kind = None  # the last one started: what to keep listening for between recorded calls
+
+    def __init__(self, path: str, only=None):
         self.path = os.path.normcase(os.path.abspath(path))
+        self.only = frozenset(only) if only is not None else None
         self.seen: set = set()
         self._codes: dict = {}
 
@@ -1320,27 +1327,61 @@ class LineTrace:
         return hit
 
     def _local(self, frame, event, arg):
-        if event == "line":
+        if event == "line" and (self.only is None or frame.f_lineno in self.only):
             self.seen.add(frame.f_lineno)
         return self._local
 
     def _global(self, frame, event, arg):
         return self._local if self._mine(frame.f_code) else None
 
+    @staticmethod
+    def _on_line(code, line):
+        tracer = LineTrace._active or LineTrace._kind
+        if tracer is None or not tracer._mine(code) or (tracer.only is not None and line not in tracer.only):
+            return sys.monitoring.DISABLE  # never needed by this kind of recording
+        if tracer is LineTrace._active:
+            tracer.seen.add(line)
+        return None
+
+    def _monitor(self) -> bool:
+        monitoring = getattr(sys, "monitoring", None)
+        if monitoring is None:
+            return False
+        if LineTrace._tool is None:
+            tool = next((t for t in (4, 3, 5, 1, 0, 2) if monitoring.get_tool(t) is None), None)
+            if tool is None:
+                return False
+            monitoring.use_tool_id(tool, "llmproof-lines")
+            monitoring.register_callback(tool, monitoring.events.LINE, LineTrace._on_line)
+            monitoring.set_events(tool, monitoring.events.LINE)
+            LineTrace._tool = tool
+        kind = LineTrace._kind
+        if kind is None or (kind.path, kind.only) != (self.path, self.only):
+            if kind is not None:
+                monitoring.restart_events()  # what the last kind switched off, this one may need
+            LineTrace._kind = self
+        return True
+
     def start(self) -> None:
-        sys.settrace(self._global)
+        if self._monitor():
+            LineTrace._active = self
+        else:
+            sys.settrace(self._global)
 
     def stop(self) -> None:
-        sys.settrace(None)
+        if LineTrace._active is self:
+            LineTrace._active = None
+        else:
+            sys.settrace(None)
 
 
-def call_once(target: Target, row, watchdog: Watchdog, timeout: float, trace: str | None = None) -> dict:
+def call_once(target: Target, row, watchdog: Watchdog, timeout: float, trace: str | None = None, only=None) -> dict:
     try:
         values = [build(r) for r in row]
     except BaseException as exc:  # a constructor in the project rejected the input
         return {"k": "skip", "why": f"could not build the input: {type(exc).__name__}: {_safe_str(exc)}"}
     call, args, kwargs = target.bind(values)
-    tracer = LineTrace(trace) if trace else None
+    tracer = LineTrace(trace, only) if trace else None
     watchdog.deadline = time.monotonic() + timeout
     if tracer is not None:
         tracer.start()
@@ -1457,14 +1498,17 @@ def main(job_path: str) -> None:
         entry["outcomes"] = [None] * len(inputs)
         repeat = spec.get("repeat", 0)
         timeout = spec.get("call_timeout", 2.0)
-        trace = getattr(module, "__file__", None) if spec.get("trace") else None
+        # trace: every line of the module's file each call runs (for a finding's suspect line); trace_lines:
+        # which of those lines (the changed ones), so each planted bug is replayed only where it can show
+        trace = getattr(module, "__file__", None) if spec.get("trace") or spec.get("trace_lines") else None
+        only = spec.get("trace_lines")
         stop_at = time.monotonic() + spec.get("budget", 20.0)
         for i in range(spec.get("start", 0), len(inputs)):
             if time.monotonic() > stop_at:
                 entry["stopped_at"], entry["budget_hit"] = i, True
                 break
             state["target"], state["index"] = name, i
-            outcome = call_once(target, inputs[i], watchdog, timeout, trace)
+            outcome = call_once(target, inputs[i], watchdog, timeout, trace, only)
             if i < repeat and not entry.get("nondeterministic"):
                 again = call_once(target, inputs[i], watchdog, timeout)
                 if not same(outcome, again):

@@ -221,6 +221,7 @@ def check(options: Options, say: Callable[[str], None] = lambda _msg: None) -> R
                 run = _Run(root, base, todo, python, intent, options, workspace, say, result)
                 run.deadline = started + options.budget if options.budget > 0 else None
                 run.replays = _replays(store, todo)
+                result.stats.phases["setup"] = time.monotonic() - started  # git, the targets, the session, the workspace
                 run.go()
                 completed = [t.name for t in todo if t.key not in run.incomplete]
             if scripts and not result.stopped:
@@ -228,7 +229,8 @@ def check(options: Options, say: Callable[[str], None] = lambda _msg: None) -> R
                     jsengine.check(root, base, scripts, intent, options, workspace, say, result,
                                    limit=max(0, options.max_functions - len(todo)))
         finally:
-            workspace.cleanup()
+            with _Clock(result.stats.phases)("cleanup"):
+                workspace.cleanup()
         if options.keep_workspace:
             result.notes.append(f"working files kept in {workspace.dir}")
     result.stats.seconds = round(time.monotonic() - started, 1)
@@ -573,15 +575,16 @@ class _Clock:
                 self.open[-1][1] = now
 
 
-PHASES = ("inputs", "baseline", "new tests", "replay", "planted bugs", "shrinking", "checks", "javascript")
+PHASES = ("setup", "inputs", "making bugs", "baseline", "new tests", "replay", "planted bugs", "shrinking", "checks",
+          "javascript", "cleanup")
 OLD_IN_PLACE = "<the old version, in place>"  # a replay against the old code, run where your package is installed
 # Decorators that make a method run without its name being written where it is used.
 _IMPLICIT = {"property", "cached_property", "setter", "getter", "deleter"}
 
 
 def _settle(stats: Stats) -> None:
-    """Round the phases into the order they run, and name what they leave out of the total (git, the
-    workspace, cleaning up)."""
+    """Round the phases into the order they run, and name what they leave out of the total (the steps
+    between them)."""
     other = stats.seconds - sum(stats.phases.values())
     order = sorted(stats.phases, key=lambda name: PHASES.index(name) if name in PHASES else len(PHASES))
     stats.phases = {name: round(stats.phases[name], 1) for name in order if round(stats.phases[name], 1) > 0}
@@ -756,6 +759,7 @@ def _invented_attribute(outcome: dict, row: list) -> bool:
 
 _ON_NONE = re.compile(r"'NoneType' object has no attribute '(\w+)'")
 _TEST_DEF = re.compile(r"^\s*(?:async\s+)?def test", re.M)  # roughly how many tests a file holds
+_UNREACHED = {"status": "unreached"}  # a function none of whose inputs runs a planted bug's line: nothing to replay
 
 
 def _set_up_later(t: Target, outcome: dict, root: Path) -> bool:
@@ -843,10 +847,14 @@ class _Run:
         self.switchable: dict[str, tuple] = {}  # file -> (its switched module, the planted bugs it holds)
         self.incomplete: set[str] = set()  # functions left part-checked: the next run of the session redoes them
         self.mention_cache: dict[str, dict] = {}  # file -> {function: the names it mentions}, for _observers
+        self.reach: dict[str, dict] = {}  # function -> the changed lines recorded, and {line: the inputs that ran it}
+        self.body_starts: dict[str, dict] = {}  # file -> {function: the first line of its body}
         self.old_swaps: list | None = None  # the changed files' old versions, for running the old code in place
         self.base_in_place = False  # whether some old code had to run that way (said once in a note)
         self.in_place: set[str] = set()  # functions whose old version ran in place, not from the base copy
         self.replays: dict[str, list] = {}  # function -> inputs that broke it on earlier runs, tried first
+        # The tests behind "no test runs this line", when they are not all of yours.
+        self.tests_run = "the tests you named (--tests)" if options.tests else None
         self.findings_dir = root / options.out / "findings"
         self.intent_consts = intent.constants()
         for t in targets:
@@ -1013,9 +1021,11 @@ class _Run:
         return ".".join(parts[k:] + [module]), "/".join(parts[:k])
 
     def _run_current(self) -> None:
+        changed = {os.path.normcase(c.path): sorted(c.lines) for c in self.changes}
         for (module, import_root), group in self._groups(self.targets):
-            specs = [self._spec(t, repeat=25, seeds=self.seeds.get(t.key, []), replay=self.replays.get(t.name, []))
-                     for t in group]
+            lines = changed.get(os.path.normcase(group[0].rel)) or None  # each call records which of them it runs
+            specs = [self._spec(t, repeat=25, seeds=self.seeds.get(t.key, []), replay=self.replays.get(t.name, []),
+                                trace_lines=lines) for t in group]
             out = self._harness(self._job(module, self._paths(self.root, import_root), specs))
             lifted = self._lift(module, import_root, _last_line(out["error"]["detail"])) if out.get("error") else None
             if lifted:
@@ -1041,6 +1051,7 @@ class _Run:
                               "(randomness, the clock, or shared state)")
                 else:
                     self.current[t.key] = entry
+                    self._index_reach(t, entry, lines)
                     self.result.stats.inputs += sum(1 for o in entry["outcomes"] if o and o["k"] != "skip")
         self.result.stats.functions = len(self.current)
 
@@ -1330,7 +1341,8 @@ class _Run:
         return env
 
     def _tests_phase(self) -> None:
-        mutants = self._mutants() if self.o.mutants else []
+        with self.clock("making bugs"):
+            mutants = self._mutants() if self.o.mutants else []
         if self.o.mutants and not mutants:
             self.note("no bugs were planted: llmproof knows no small edit to make in the changed lines")
         if not mutants and not self.new_tests:
@@ -1445,6 +1457,7 @@ class _Run:
             if related:
                 self.note(f"your tests took longer than {self.o.suite_timeout:.0f}s, so llmproof ran only the "
                           f"{plural(len(related), 'test file')} that import the changed modules")
+                self.tests_run = f"the {plural(len(related), 'test file')} that import the changed modules"
                 return self._baseline(lines, select, related)
             self.note(f"your tests took longer than {self.o.suite_timeout:.0f}s, so no bugs were planted "
                       "(use --tests to run fewer, or --suite-timeout)")
@@ -1866,12 +1879,15 @@ class _Run:
         group = self._observers(m)
         if not group:
             return None
-        specs = [self._spec(t, inputs=self.current[t.key]["inputs"]) for t in group]
+        picks = {t.qualname: self._reaching(t, m) for t in group}
+        specs = [self._spec(t, inputs=self._picked(t, picks[t.qualname])) for t in group if picks[t.qualname] != []]
+        if not specs:
+            return None  # no input of yours runs its line, so it can change none of their results
         out = self._harness(self._job(m.module, self._paths(self.root, group[0].import_root), specs),
                             replacement=self._mutant_file(m), file=self.root / m.rel)
         if out.get("error"):
             return None
-        return self._replayed(m, group, out["targets"])
+        return self._replayed(m, group, out["targets"], picks)
 
     def _replay_all(self, mutants: list) -> dict:
         """Each planted bug replayed on your inputs: {id: what _replay_bug gives, or "unchecked"}.
@@ -1925,8 +1941,10 @@ class _Run:
         everyone = [t for t in self.targets if t.rel == m.rel and t.key in self.current]
         if not everyone:
             return {m.id: None for m in group}
-        specs = [self._spec(t, inputs=self.current[t.key]["inputs"], key=f"{bug.id}/{t.qualname}", pick=bug.id)
-                 for bug in group for t in watch[bug.id]]
+        picks = {(bug.id, t.qualname): self._reaching(t, bug) for bug in group for t in watch[bug.id]}
+        specs = [self._spec(t, inputs=self._picked(t, picks[bug.id, t.qualname]), key=f"{bug.id}/{t.qualname}",
+                            pick=bug.id)
+                 for bug in group for t in watch[bug.id] if picks[bug.id, t.qualname] != []]
         if not specs:
             return {bug.id: None for bug in group}
         out = self._harness(self._job(m.module, self._paths(self.root, everyone[0].import_root), specs),
@@ -1935,9 +1953,11 @@ class _Run:
             return {}
         found = {}
         for bug in group:
-            entries = {t.qualname: out["targets"].get(f"{bug.id}/{t.qualname}") for t in watch[bug.id]}
+            entries = {t.qualname: _UNREACHED if picks[bug.id, t.qualname] == [] else
+                       out["targets"].get(f"{bug.id}/{t.qualname}") for t in watch[bug.id]}
             if all(entry is not None for entry in entries.values()):
-                found[bug.id] = self._replayed(bug, watch[bug.id], entries)
+                found[bug.id] = self._replayed(bug, watch[bug.id], entries,
+                                               {t.qualname: picks[bug.id, t.qualname] for t in watch[bug.id]})
         return found
 
     def _observers(self, m: mutate.Mutant) -> list:
@@ -1979,18 +1999,55 @@ class _Run:
             self.mention_cache[rel] = found
         return self.mention_cache[rel]
 
-    def _replayed(self, m: mutate.Mutant, group: list, entries: dict) -> dict | None:
-        """What _replay_bug gives, from the planted bug's outcomes ({qualname: harness entry})."""
+    def _replayed(self, m: mutate.Mutant, group: list, entries: dict, picks: dict | None = None) -> dict | None:
+        """What _replay_bug gives, from the planted bug's outcomes ({qualname: harness entry}). ``picks`` says
+        which of your inputs each entry replayed ({qualname: their numbers}, or None for all of them)."""
         found = {}
         for t in sorted(group, key=lambda t: t.qualname != m.qualname):  # the mutated function first
             cur, mut = self.current[t.key], entries.get(t.qualname)
             if not mut or mut["status"] != "ran":
                 continue
-            pairs = list(zip(cur["outcomes"], mut["outcomes"]))
-            differ = [i for i, (a, b) in enumerate(pairs) if oc.same_outcome(a, b, cur.get("declared", False)) is False]
+            numbers = (picks or {}).get(t.qualname)
+            if numbers is None:
+                numbers = range(min(len(cur["outcomes"]), len(mut["outcomes"])))
+            pairs = {i: (cur["outcomes"][i], b) for i, b in zip(numbers, mut["outcomes"])}
+            differ = [i for i, (a, b) in pairs.items() if oc.same_outcome(a, b, cur.get("declared", False)) is False]
             if differ:
                 found[t.key] = (t, {i: pairs[i] for i in differ})
         return found or None
+
+    def _index_reach(self, t: Target, entry: dict, lines: list | None) -> None:
+        """Which changed lines each input ran, taken out of its outcome into {line: the inputs that ran it}."""
+        by_line: dict[int, list] = {}
+        for i, outcome in enumerate(entry["outcomes"]):
+            for line in (outcome or {}).pop("lines", None) or ():
+                by_line.setdefault(line, []).append(i)
+        if lines:
+            self.reach[t.key] = {"traced": set(lines), "by_line": by_line}
+
+    def _reaching(self, t: Target, m: mutate.Mutant) -> list[int] | None:
+        """The inputs of ``t`` whose call ran the planted bug's line in your code: the only ones it can
+        change. None, so that all are replayed, when that isn't known: the line wasn't recorded, or it runs
+        when the function is defined (a default value, a decorator), not when it is called."""
+        reach = self.reach.get(t.key)
+        if reach is None or m.line not in reach["traced"] or m.line < self._body_start(m):
+            return None
+        return reach["by_line"].get(m.line, [])
+
+    def _picked(self, t: Target, numbers: list[int] | None) -> list:
+        rows = self.current[t.key]["inputs"]
+        return rows if numbers is None else [rows[i] for i in numbers]
+
+    def _body_start(self, m: mutate.Mutant) -> int:
+        """The first line of the body of the function a planted bug is in: the lines above it run when the
+        function is defined. Past every line when the function isn't found, so nothing is assumed."""
+        if m.rel not in self.body_starts:
+            try:
+                tree = ast.parse((self.root / m.rel).read_text(encoding="utf-8"))
+            except (OSError, SyntaxError, UnicodeDecodeError, ValueError):
+                tree = ast.Module(body=[], type_ignores=[])
+            self.body_starts[m.rel] = {name: fn.body[0].lineno for name, fn in mutate.functions_in(tree)}
+        return self.body_starts[m.rel].get(m.qualname, sys.maxsize)
 
     def _survivor(self, m: mutate.Mutant, status: str, covering: int, replay: dict) -> _Survivor | None:
         """The inputs where the surviving bug changes behaviour, from its replay."""
@@ -2278,8 +2335,8 @@ class _Run:
                 returned += f" (an item of type {got['got']})"
             return [("input", call), ("declared", f"-> {c.extra.get('declared', '')}"), ("returned", returned)]
         m, covering = c.mutant, c.extra.get("covering", 0)
-        if c.kind == "untested":
-            tests = "no test runs this line"
+        if c.kind == "untested":  # a test outside the ones that ran may run it: then say which ran
+            tests = "no test runs this line" if self.tests_run is None else f"none of {self.tests_run} runs this line"
         else:
             tests = (f"{plural(covering, 'test')} {'runs' if covering == 1 else 'run'} this line and "
                      f"{'passes' if covering == 1 else 'pass'} with the bug")

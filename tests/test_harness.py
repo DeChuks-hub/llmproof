@@ -232,6 +232,27 @@ def test_a_shared_session_gives_each_planted_bug_its_own_verdict_and_fresh_fixtu
         ws.cleanup()
 
 
+def test_a_call_records_the_changed_lines_it_runs_and_only_those(tmp_path, monkeypatch):
+    path = tmp_path / "branchy.py"
+    path.write_text("def f(x):\n    if x > 0:\n        return 1\n    return 0\n", encoding="utf-8")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    branchy = importlib.import_module("branchy")
+
+    def lines(x, only):
+        trace = h.LineTrace(str(path), only)
+        trace.start()
+        try:
+            branchy.f(x)
+        finally:
+            trace.stop()
+        return trace.seen
+
+    # Recording only line 3 (a changed line): the input that takes the branch runs it, the other doesn't,
+    # whichever order they come in. A suspect-line recording (every line) still sees them all afterwards.
+    assert (lines(5, {3}), lines(-1, {3}), lines(7, {3})) == ({3}, set(), {3})
+    assert lines(5, None) == {2, 3} and lines(-1, None) == {2, 4}
+
+
 def test_the_shares_of_a_split_run_run_every_test_once_balanced_by_last_time(tmp_path):
     import subprocess
 

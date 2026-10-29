@@ -199,9 +199,10 @@ def test_the_report_says_where_the_time_went(make_repo):
                      {"calc.py": "def double(x: int) -> int:\n    return x * 2 + (x > 100)\n"})
     result = check(Options(path=str(repo), python=sys.executable, examples=20, jobs=1))
     phases = result.stats.phases
-    assert result.findings and {"inputs", "baseline", "replay", "planted bugs", "checks"} <= set(phases)
+    assert result.findings and {"setup", "inputs", "baseline", "replay", "planted bugs", "checks"} <= set(phases)
     assert abs(sum(phases.values()) - result.stats.seconds) <= 0.05 * (len(phases) + 1) + 1e-9  # adds up to the run
-    assert f"time: inputs {phases['inputs']:.1f}s, baseline {phases['baseline']:.1f}s" in report.text(result)
+    assert f"time: setup {phases['setup']:.1f}s, inputs {phases['inputs']:.1f}s" in report.text(result)
+    assert list(phases) == sorted(phases, key=lambda name: (engine.PHASES + ("other",)).index(name))  # in run order
 
 
 def test_a_phase_inside_another_counts_only_towards_itself(monkeypatch):
@@ -669,3 +670,41 @@ def test_a_long_suite_split_across_workers_finds_what_one_run_finds(make_repo, m
         seen.append(((s.mutants, s.killed, s.survived), sorted((f.kind, f.function, f.call) for f in result.findings)))
         assert sum(1 for share in shares if share) == (2 if jobs == 2 else 0)  # 24 tests: split in two
     assert seen[0] == seen[1] and seen[0][0][2] > 0, seen  # the same planted bugs survive, the same proofs
+
+
+def test_untested_names_the_tests_it_means_when_not_all_of_them_ran(make_repo):
+    # From the proof gallery: with only part of a suite run, "no test runs this line" was once false.
+    base = "def double(x: int) -> int:\n    return x * 2\n"
+    caller = "from calc import double\n\n\ndef test_double():\n    assert double(2) == 4\n"
+    repo = make_repo({"calc.py": base, "tests/test_a.py": "def test_nothing():\n    assert True\n",
+                      "tests/test_b.py": caller}, {"calc.py": base.replace("x * 2", "x + x")})
+    result = check(Options(path=str(repo), python=sys.executable, examples=10, jobs=1, tests=["tests/test_a.py"]))
+    untested = [f for f in result.findings if f.kind == "untested"]
+    assert untested, [(f.kind, f.call) for f in result.findings]
+    assert {dict(f.facts)["your tests"] for f in untested} == {"none of the tests you named (--tests) runs this line"}
+
+
+def test_a_planted_bug_is_replayed_only_on_the_inputs_that_run_its_line(make_repo, monkeypatch):
+    base = "def fee(amount: int, express: bool) -> int:\n    if express:\n        return amount + 10\n    return amount\n"
+    tests = "from shop import fee\n\n\ndef test_fee():\n    assert fee(5, False) == 5\n"
+    repo = make_repo({"shop.py": base, "test_shop.py": tests}, {"shop.py": base.replace("+ 10", "+ 15")})
+    replayed, real = [], engine._Run._harness
+
+    def counting(self, job, replacement=None, file=None):
+        if replacement is not None:  # a run with a planted bug in place
+            replayed.append(sum(len(spec.get("inputs") or []) for spec in job["targets"]))
+        return real(self, job, replacement, file)
+
+    monkeypatch.setattr(engine._Run, "_harness", counting)
+    seen = []
+    for reach in (True, False):  # the changed line runs only for express orders: about half the inputs
+        if not reach:
+            monkeypatch.setattr(engine._Run, "_reaching", lambda self, t, m: None)  # replay every input
+        shutil.rmtree(repo / ".llmproof", ignore_errors=True)
+        replayed.clear()
+        result = check(Options(path=str(repo), python=sys.executable, examples=40, jobs=1))
+        s = result.stats
+        seen.append(((s.mutants, s.killed, s.survived, s.skipped), sorted((f.kind, f.call) for f in result.findings),
+                     sum(replayed)))
+    assert seen[0][:2] == seen[1][:2] and seen[0][0][2] > 0, seen  # the same verdicts and the same proofs
+    assert 0 < seen[0][2] < seen[1][2], seen  # from fewer replayed inputs
