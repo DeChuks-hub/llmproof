@@ -190,9 +190,12 @@ def inside(task_path: Path, out: Path) -> None:
         return
     if subprocess.run([TESTBED, "-c", "import pytest"], capture_output=True).returncode != 0:
         # SWE-bench's sympy environments run tests with sympy's own runner; llmproof runs them with pytest.
-        subprocess.run([TESTBED, "-m", "pip", "install", "--quiet", "--no-index", "--find-links", "/bundle/wheels",
-                        "pytest"], capture_output=True, timeout=600)
-        result["installed"] = "pytest"
+        # The base Python's pip installs into the task's environment: that environment's own pip can be too
+        # old to read the wheels' metadata.
+        pip = subprocess.run([sys.executable, "-m", "pip", "--python", TESTBED, "install", "--no-index",
+                              "--find-links", "/bundle/wheels", "pytest"], capture_output=True, text=True, timeout=600)
+        ok = subprocess.run([TESTBED, "-c", "import pytest"], capture_output=True).returncode == 0
+        result["installed"] = "pytest" if ok else f"pytest failed: {(pip.stderr or pip.stdout).strip()[-400:]}"
     base = _git("rev-parse", "HEAD").stdout.strip()
     tests = [t for t in task["tests"] if (Path("/testbed") / t).exists()]
     for case in ("fix", "wrong"):
