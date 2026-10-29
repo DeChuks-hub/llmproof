@@ -502,6 +502,13 @@ def _has_dict(recipe) -> bool:
     return False
 
 
+def _file_hash(path: Path) -> str:
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return "-"
+
+
 def _invented_key(outcome: dict, row: list) -> bool:
     """A KeyError for a key the input's dicts lack. llmproof made those dicts up, and a hint like
     ``list[dict]`` doesn't say which keys the function needs, so the input may be the wrong one."""
@@ -974,10 +981,71 @@ class _Run:
         if mutants:
             self._mutation(mutants, suite)
 
+    def _reach_path(self) -> Path:
+        return self.root / self.o.out / "cache" / "reach.json"
+
+    def _config_hash(self) -> str:
+        """llmproof's version and the test configuration: change either and the map of reached files is stale."""
+        digest = hashlib.sha256(__version__.encode())
+        files = [r for r in seeds_mod.test_files(self.root, "conftest.py") if r.endswith("conftest.py")]
+        for rel in sorted(files) + ["pytest.ini", "pyproject.toml", "setup.cfg", "tox.ini"]:
+            digest.update(rel.encode() + _file_hash(self.root / rel).encode())
+        return digest.hexdigest()
+
+    def _reached_before(self) -> list[str] | None:
+        """The test files that reached a changed file the last time they ran (and any test file that is
+        new or edited since), from the map the previous run kept. None: run them all."""
+        if self.o.tests or gitdiff.tracked(self.root, self.o.out):
+            return None
+        try:
+            data = json.loads(self._reach_path().read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(data, dict) or data.get("config") != self._config_hash() or not isinstance(data.get("tests"), dict):
+            return None
+        changed = {os.path.normcase(c.path) for c in self.changes}
+        every = seeds_mod.test_files(self.root)
+        chosen = []
+        for rel in every:
+            entry = data["tests"].get(rel)
+            if (not isinstance(entry, dict) or entry.get("hash") != _file_hash(self.root / rel)
+                    or os.path.normcase(rel) in changed or changed & set(entry.get("files") or [])):
+                chosen.append(rel)
+        if not chosen or len(chosen) >= len(every):
+            return None
+        self.note(f"ran {plural(len(chosen), 'test file')} of {len(every)}: the ones that reached the changed files "
+                  f"last time ({self.o.out}/cache/reach.json)")
+        return chosen
+
+    def _remember_reach(self, data: dict) -> None:
+        """Keep which of your files each test file reached, for the next run to start from."""
+        if self.o.tests or gitdiff.tracked(self.root, self.o.out):
+            return  # like the planted-bug cache, a map git tracks is never trusted
+        config, path = self._config_hash(), self._reach_path()
+        try:
+            old = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            old = {}
+        tests = old["tests"] if isinstance(old, dict) and old.get("config") == config and isinstance(old.get("tests"), dict) else {}
+        root = os.path.normcase(os.path.abspath(self.root)) + os.sep
+        reached: dict[str, set] = {}
+        for nodeid, files in (data.get("reached") or {}).items():
+            into = reached.setdefault(nodeid.split("::")[0], set())
+            into.update(f[len(root):] for f in files if f.startswith(root))
+        for test_file, files in reached.items():
+            tests[test_file] = {"hash": _file_hash(self.root / test_file), "files": sorted(files)}
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps({"config": config, "tests": tests}), encoding="utf-8")
+        except OSError:
+            pass  # a map that can't be kept only costs time next run
+
     def _baseline(self, lines: dict, select: list | None, files: list | None = None) -> dict | None:
         """Run your tests once, recording which test runs which changed line."""
-        trace = self.ws.file("trace", {"files": lines})
+        trace = self.ws.file("trace", {"files": lines, "root": os.path.abspath(self.root)})
         env = {"LLMPROOF_TRACE": str(trace)}
+        if select is None and files is None:
+            files = self._reached_before()
         args = list(files or self.o.tests)
         if select is not None:
             env["LLMPROOF_SELECT"] = str(self.ws.file("select", select))
@@ -1009,6 +1077,8 @@ class _Run:
                       f"{_raised_at(run.output, self.root)}")
             return None
         data = json.loads(traced.read_text(encoding="utf-8"))
+        if select is None:
+            self._remember_reach(data)
         passed = {nodeid for nodeid, t in data["tests"].items() if t["outcome"] == "passed"}
         failing = sum(1 for t in data["tests"].values() if t["outcome"] == "failed")
         if failing and select is None:

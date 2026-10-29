@@ -44,14 +44,32 @@ def _norm(path: str) -> str:
 
 
 class _LineRecorder:
-    """Remembers which test was running each time a changed line ran."""
+    """Remembers which test was running each time a changed line ran, and which of the project's
+    files each test reached at all (so the next run can start with only the tests that matter)."""
 
-    def __init__(self, files: dict):
+    def __init__(self, files: dict, root: str | None = None):
         self.files = {_norm(f): set(lines) for f, lines in files.items()}
+        self.root = _norm(root) + os.sep if root else None
         self.current = None
         self.hits: dict = {}
+        self.reached: dict = {}  # test -> the project files whose code it ran
+        self._seen: set = set()  # code objects the current test started
         self._codes: dict = {}
         self._tool = None
+
+    def begin(self, nodeid) -> None:
+        self.current, self._seen = nodeid, set()
+        monitoring = getattr(sys, "monitoring", None)
+        if self._tool is not None and monitoring is not None:
+            monitoring.restart_events()  # each test sees each function start (and line) at least once
+
+    def end(self) -> None:
+        # Stop recording first: reading the file names calls functions of its own, which would land in the set.
+        nodeid, seen = self.current, self._seen
+        self.current, self._seen = None, set()
+        if nodeid is not None and self.root:
+            files = {_norm(code.co_filename) for code in seen}
+            self.reached[nodeid] = sorted(f for f in files if f.startswith(self.root))
 
     def _info(self, code):
         try:
@@ -82,8 +100,14 @@ class _LineRecorder:
                     self._hit(info[0], line)
                     return None
 
+                def on_start(code, offset):
+                    if self.current is not None:
+                        self._seen.add(code)
+                    return monitoring.DISABLE  # once per function per test: begin() turns it back on
+
                 monitoring.register_callback(tool, monitoring.events.LINE, on_line)
-                monitoring.set_events(tool, monitoring.events.LINE)
+                monitoring.register_callback(tool, monitoring.events.PY_START, on_start)
+                monitoring.set_events(tool, monitoring.events.LINE | monitoring.events.PY_START)
                 return
 
         def local(frame, event, arg):
@@ -94,6 +118,8 @@ class _LineRecorder:
             return local
 
         def global_trace(frame, event, arg):
+            if self.current is not None:
+                self._seen.add(frame.f_code)
             return local if self._info(frame.f_code) is not None else None
 
         threading.settrace(global_trace)
@@ -125,7 +151,7 @@ def pytest_configure(config):
     if _TRACE:
         with open(_TRACE, encoding="utf-8") as fh:
             spec = json.load(fh)
-        _recorder = _LineRecorder(spec["files"])
+        _recorder = _LineRecorder(spec["files"], spec.get("root"))
         _recorder.start()
 
 
@@ -146,12 +172,12 @@ def pytest_collection_modifyitems(session, config, items):
 @pytest.hookimpl(hookwrapper=True)
 def pytest_runtest_protocol(item, nextitem):
     if _recorder is not None:
-        _recorder.current = item.nodeid
+        _recorder.begin(item.nodeid)
     try:
         yield
     finally:
         if _recorder is not None:
-            _recorder.current = None
+            _recorder.end()
 
 
 def pytest_runtest_logreport(report):
@@ -184,4 +210,4 @@ def pytest_sessionfinish(session, exitstatus):
     if _TRACE and _recorder is not None:
         hits = [[name, line, sorted(ids)] for (name, line), ids in _recorder.hits.items()]
         with open(_TRACE + ".out", "w", encoding="utf-8") as fh:
-            json.dump({"tests": tests, "hits": hits, "broken": _broken}, fh)
+            json.dump({"tests": tests, "hits": hits, "broken": _broken, "reached": _recorder.reached}, fh)

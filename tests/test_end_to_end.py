@@ -118,6 +118,20 @@ def test_a_finding_that_depends_on_the_machine_says_so(make_repo):
         assert "@pytest.mark.skipif(sys.platform != " in result.findings[0].test_source
 
 
+def test_the_next_run_starts_with_only_the_tests_that_reached_the_change(make_repo):
+    # From the llmshift run: 174 of 758 tests reached the changed files, and the rest ran for nothing.
+    files = {"calc.py": "def double(x: int) -> int:\n    return x * 2\n",
+             "other.py": "def same(x: int) -> int:\n    return x\n",
+             "test_calc.py": "from calc import double\n\n\ndef test_double():\n    assert double(2) == 4\n",
+             "test_other.py": "from other import same\n\n\ndef test_same():\n    assert same(3) == 3\n"}
+    repo = make_repo(files, {"calc.py": "def double(x: int) -> int:\n    return x + x\n"})
+    options = Options(path=str(repo), python=sys.executable, examples=5, jobs=1)
+    first, again = check(options), check(options)
+    assert not any("last time" in note for note in first.notes)  # no map yet: the whole suite ran
+    assert any(note.startswith("ran 1 test file of 2") for note in again.notes)
+    assert (again.stats.mutants, again.stats.killed) == (first.stats.mutants, first.stats.killed)
+
+
 def test_a_planted_bug_that_changes_no_result_never_costs_a_test_run(make_repo):
     # From the llmshift run: a planted bug whose replay showed no change still cost a full 173-test run.
     test = "from calc import f\n\n\ndef test_f():\n    assert f(1) == 2\n"
