@@ -78,3 +78,20 @@ def test_the_stop_hook_keeps_the_agent_working_but_never_traps_it(make_repo, cap
     assert stop(True) == 0  # the same proof after a retry: let the agent stop and tell the human
     (repo / "fees.py").write_text(FEES, encoding="utf-8")  # the agent fixes the code
     assert stop(False) == 0
+
+
+def test_when_the_agent_finishes_it_hears_what_llmproof_caught_in_its_session(make_repo, capsys):
+    repo = make_repo({"fees.py": FEES}, {"fees.py": FEES_CHANGED})
+
+    def stop() -> int:
+        event = {"hook_event_name": "Stop", "cwd": str(repo), "stop_hook_active": False, "session_id": "s1"}
+        return hook.run(json.dumps(event), Options(mutants=False, examples=40, python=sys.executable))
+
+    assert stop() == hook.BLOCK
+    capsys.readouterr()
+    (repo / "fees.py").write_text(FEES, encoding="utf-8")  # the agent fixes the code
+    assert stop() == 0
+    shown = json.loads(capsys.readouterr().out)["systemMessage"]
+    assert shown == "llmproof caught 1 bug in this session; the agent fixed it."
+    assert hook.score(3, 0) == "llmproof caught 3 bugs in this session; the agent fixed all 3."
+    assert hook.score(3, 1) == "llmproof caught 3 bugs in this session; the agent fixed 2, and 1 still fails."

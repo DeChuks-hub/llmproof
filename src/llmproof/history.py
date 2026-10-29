@@ -12,6 +12,7 @@ import hashlib
 import json
 import time
 from pathlib import Path
+from urllib.parse import quote
 
 FILE = "history.jsonl"
 
@@ -43,8 +44,8 @@ def record(root: Path, out: str, result, now: float | None = None) -> None:
         pass
 
 
-def summary(root: Path, out: str = ".llmproof", days: float = 7, now: float | None = None) -> str:
-    """'llmproof caught 11 bugs in the last 7 days; 9 of them are fixed.' and the runs behind it."""
+def tally(root: Path, out: str = ".llmproof", days: float = 7, now: float | None = None) -> dict | None:
+    """{"bugs", "fixed", "runs", "held"} over the last ``days``, or None when no check was recorded."""
     path = Path(root) / out / FILE
     try:
         entries = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
@@ -53,7 +54,7 @@ def summary(root: Path, out: str = ".llmproof", days: float = 7, now: float | No
     since = (now if now is not None else time.time()) - days * 86400
     entries = [e for e in entries if isinstance(e, dict) and e.get("time", 0) >= since]
     if not entries:
-        return f"llmproof has no checks recorded in the last {days:g} days."
+        return None
     first_seen: dict[str, dict] = {}
     fixed: set[str] = set()
     for entry in entries:
@@ -64,10 +65,31 @@ def summary(root: Path, out: str = ".llmproof", days: float = 7, now: float | No
         for fid, f in first_seen.items():
             if fid not in present and f["function"] in entry.get("checked", []):
                 fixed.add(fid)
-    bugs = len(first_seen)
-    runs = len(entries)
-    held = sum(1 for e in entries if e.get("verdict") == "held")
+    return {"bugs": len(first_seen), "fixed": len(fixed), "runs": len(entries),
+            "held": sum(1 for e in entries if e.get("verdict") == "held")}
+
+
+def summary(root: Path, out: str = ".llmproof", days: float = 7, now: float | None = None) -> str:
+    """'llmproof caught 11 bugs in the last 7 days; 9 of them are fixed.' and the runs behind it."""
+    counts = tally(root, out, days, now)
+    if counts is None:
+        return f"llmproof has no checks recorded in the last {days:g} days."
+    bugs, fixed = counts["bugs"], counts["fixed"]
     head = (f"llmproof caught {plural(bugs, 'bug')} in the last {days:g} days; "
-            f"{len(fixed)} of them {'is' if len(fixed) == 1 else 'are'} fixed.") if bugs else \
+            f"{fixed} of them {'is' if fixed == 1 else 'are'} fixed.") if bugs else \
         f"llmproof caught no bugs in the last {days:g} days."
-    return f"{head}\n{plural(runs, 'check')}, {held} of them HELD (no proof of a bug)."
+    return f"{head}\n{plural(counts['runs'], 'check')}, {counts['held']} of them HELD (no proof of a bug)."
+
+
+BADGE_LINK = "https://github.com/DeChuks-hub/llmproof"
+
+
+def badge(root: Path | None = None, out: str = ".llmproof", days: float = 7) -> str:
+    """README Markdown for a "proof-checked" badge. With ``root``, the badge also says what llmproof
+    caught there in the last ``days``: a snapshot, so run it again to bring it up to date."""
+    message = "llmproof"
+    counts = tally(root, out, days) if root is not None else None
+    if counts and counts["bugs"]:
+        message = f"{counts['bugs']} caught, {counts['fixed']} fixed"
+    shown = quote(message.replace("-", "--").replace("_", "__"), safe="")
+    return f"[![proof-checked: {message}](https://img.shields.io/badge/proof--checked-{shown}-2ea44f)]({BADGE_LINK})"

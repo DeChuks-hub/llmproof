@@ -111,6 +111,11 @@ def _parser() -> argparse.ArgumentParser:
     b.add_argument("path", nargs="?", default=".", help="the repository (default: the current folder)")
     b.add_argument("--python", help="the Python that runs your tests (default: as for check)")
 
+    g = sub.add_parser("badge", help="Markdown for a \"proof-checked\" badge in your README")
+    g.add_argument("path", nargs="?", default=".", help="the repository (default: the current folder)")
+    g.add_argument("--stats", action="store_true",
+                   help="say what llmproof caught here in the last 7 days (a snapshot: run it again to update)")
+
     s = sub.add_parser("stats", help="what llmproof caught lately, and how much of it is fixed")
     s.add_argument("path", nargs="?", default=".", help="the repository (default: the current folder)")
     s.add_argument("--days", type=float, default=7, help="how far back to look (default: 7)")
@@ -203,7 +208,11 @@ def main(argv=None) -> int:
     if args.command == "mcp":
         from . import mcp
         return mcp.run_stdio(args.root)
-    if args.command in ("watch", "keep", "stats", "replay", "browse"):
+    if args.command == "badge" and not args.stats:
+        from .history import badge
+        print(badge())
+        return EXIT_OK
+    if args.command in ("watch", "keep", "stats", "replay", "browse", "badge"):
         from . import gitdiff
         try:
             root = gitdiff.repo_root(Path(args.path).resolve())
@@ -213,6 +222,10 @@ def main(argv=None) -> int:
         if args.command == "browse":
             from .browse import browse
             return browse(root, python=args.python)
+        if args.command == "badge":
+            from .history import badge
+            print(badge(root))
+            return EXIT_OK
         if args.command == "replay":
             from . import replay
             results, problem = replay.replay(root, args.which, python=args.python)

@@ -57,3 +57,11 @@ def test_watch_checks_once_and_reports_one_line(make_repo):
     assert "PROVEN: 1 proof" in text and "Behaviour changed: fees.fee" in text
     lines = (repo / ".llmproof" / "history.jsonl").read_text(encoding="utf-8").splitlines()
     assert json.loads(lines[-1])["verdict"] == "proven"
+
+
+def test_the_badge_says_proof_checked_and_can_carry_the_score(tmp_path):
+    plain = history.badge()
+    assert plain.startswith("[![proof-checked: llmproof](https://img.shields.io/badge/proof--checked-llmproof-2ea44f)")
+    history.record(tmp_path, ".llmproof", _result("price(1)", "price(2)"), now=history.time.time() - 60)
+    history.record(tmp_path, ".llmproof", _result("price(2)"), now=history.time.time())
+    assert "proof--checked-2%20caught%2C%201%20fixed-2ea44f" in history.badge(tmp_path)

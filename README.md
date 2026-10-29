@@ -147,6 +147,7 @@ llmproof watch              # check again every time you save (planted bugs off,
 llmproof keep               # move the proofs that pass on your code into tests/llmproof
 llmproof replay             # run earlier findings' tests again: which bugs are still there
 llmproof browse             # page through the last check's findings: read a test, run it
+llmproof badge              # Markdown for a "proof-checked" badge (--stats adds what it caught)
 llmproof stats              # "llmproof caught 11 bugs in the last 7 days; 9 of them are fixed."
 ```
 
@@ -167,7 +168,7 @@ It adds llmproof's MCP server to `.mcp.json` and the Stop hook to `.claude/setti
 /plugin install llmproof@llmproof
 ```
 
-When the agent tries to finish, the hook checks the change, reading the task from the session as the intent, and hands any findings back to the agent to fix. If the same findings remain after a retry, the hook lets the agent stop. That way a bug the agent can't fix never traps it in a loop.
+When the agent tries to finish, the hook checks the change, reading the task from the session as the intent, and hands any findings back to the agent to fix. If the same findings remain after a retry, the hook lets the agent stop. That way a bug the agent can't fix never traps it in a loop. When the agent finishes, you see the session's score: "llmproof caught 3 bugs in this session; the agent fixed all 3."
 
 ### With other agents
 

@@ -21,6 +21,7 @@ from pathlib import Path
 from . import intent as intent_mod
 from . import report
 from .engine import Options, Result, check
+from .history import fingerprint
 
 BLOCK = 2  # Claude Code's exit code for "do not stop yet; here is why"
 
@@ -41,30 +42,57 @@ def _message(result: Result) -> str:
     return "\n".join(lines)
 
 
+def score(caught: int, still: int) -> str:
+    """The session's score, for the person: "llmproof caught 3 bugs in this session; the agent fixed all 3."."""
+    proofs = f"{caught} {'bug' if caught == 1 else 'bugs'}"
+    if not still:
+        return f"llmproof caught {proofs} in this session; the agent fixed {'it' if caught == 1 else f'all {caught}'}."
+    return (f"llmproof caught {proofs} in this session; the agent fixed {caught - still}, and {still} still "
+            f"fail{'s' if still == 1 else ''}.")
+
+
+def _finish(caught: int, still: int) -> int:
+    """Let the agent stop, telling the person what llmproof caught along the way (if anything)."""
+    if caught:
+        sys.stdout.write(json.dumps({"systemMessage": score(caught, still)}) + "\n")
+    return 0
+
+
 def run(stdin_text: str, options: Options) -> int:
     try:
         event = json.loads(stdin_text) if stdin_text.strip() else {}
     except ValueError:
         event = {}
-    if isinstance(event, dict):
-        if event.get("cwd"):
-            options.path = event["cwd"]
-        if not options.intent:  # what the person asked the agent to do: changes it names were asked for
-            options.intent = intent_mod.last_prompt(event.get("transcript_path")) or None
+    if not isinstance(event, dict):
+        event = {}
+    if event.get("cwd"):
+        options.path = event["cwd"]
+    if not options.intent:  # what the person asked the agent to do: changes it names were asked for
+        options.intent = intent_mod.last_prompt(event.get("transcript_path")) or None
     result = check(options)
-    if result.stopped or not result.findings:
-        return 0
-    state = Path(options.path).resolve() / options.out / "hook-state.json"
-    fingerprint = _fingerprint(result)
+    state_file = Path(options.path).resolve() / options.out / "hook-state.json"
     try:
-        previous = json.loads(state.read_text(encoding="utf-8")).get("fingerprint")
-    except (OSError, ValueError, AttributeError):
-        previous = None
-    if isinstance(event, dict) and event.get("stop_hook_active") and previous == fingerprint:
+        state = json.loads(state_file.read_text(encoding="utf-8"))
+        state = state if isinstance(state, dict) else {}
+    except (OSError, ValueError):
+        state = {}
+    session = event.get("session_id") if isinstance(event.get("session_id"), str) else None
+    caught = set(state.get("caught") or []) if session and state.get("session") == session else set()
+    now = {fingerprint(f) for f in result.findings} if not result.stopped else set()
+    caught |= now
+    fingerprints = _fingerprint(result)
+    previous = state.get("fingerprint")
+    try:
+        state_file.parent.mkdir(parents=True, exist_ok=True)
+        state_file.write_text(json.dumps({"fingerprint": fingerprints, "session": session,
+                                          "caught": sorted(caught)}), encoding="utf-8")
+    except OSError:
+        pass  # the score is a courtesy; the hook's answer stands
+    if result.stopped or not result.findings:
+        return _finish(len(caught), 0)
+    if event.get("stop_hook_active") and previous == fingerprints:
         sys.stderr.write("llmproof: the same proofs remain after a retry; letting the agent stop.\n"
                          + report.text(result))
-        return 0
-    state.parent.mkdir(parents=True, exist_ok=True)
-    state.write_text(json.dumps({"fingerprint": fingerprint}), encoding="utf-8")
+        return _finish(len(caught), len(now))
     sys.stderr.write(_message(result) + "\n")
     return BLOCK
