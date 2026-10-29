@@ -204,6 +204,8 @@ python benchmarks/bench.py benchmarks/sample/build/cases.jsonl
 
 On that sample (three patches that all pass their tests) llmproof proves both buggy patches wrong and raises no false alarm on the correct refactor. Three patches show the harness works. They say nothing about catch rates on real projects. See [benchmarks/README.md](benchmarks/README.md) for running it on published sets of plausible-but-wrong patches.
 
+llmproof has also been run on 20 real repositories, each at a commit an AI tool wrote: Claude, Copilot's coding agent, Cursor's agent and Devin. The runs were on GitHub's throwaway machines, with no token and no secrets. In the AI-changed lines, the projects' own tests caught 34 of the 158 bugs llmproof planted. llmproof proved 4 behaviour changes (all intended by their commits) and 24 changes no test covers. The run also turned up four false alarms in llmproof, now fixed. The full table, and what each repository taught, is in [benchmarks/README.md](benchmarks/README.md#results-29-october-2026).
+
 ## How it differs from other tools
 
 - **AI review bots** read the diff and leave opinions. You still have to work out which ones are true.

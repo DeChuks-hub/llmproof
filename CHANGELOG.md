@@ -50,6 +50,8 @@ First version, for Python projects.
   - Code that imports a folder above its package by name (`from app.api import x` inside `claude-tooling/app/api/`) is imported the way the project runs it, with that folder's parent on the path.
   - A check that stops because the changed code won't import suggests installing dependencies only when a package is missing; otherwise it names the error in your code, and says when the old version doesn't import either. In semantic-link-labs, the old helpers file already had a syntax error.
   - HELD after running nothing now says so: "llmproof could not run the changed function, so nothing was checked".
+  - `realrepos.py` setup has a 12-minute budget. A dependency build that hung once used a job's whole 30 minutes and left no result.
+- The results of the 20 are in `benchmarks/README.md`.
 - `llmproof demo` runs the whole loop on a bundled project, with no API key and no network.
 - `llmproof mcp` is a Model Context Protocol server for coding agents.
 - `llmproof hook` is a Claude Code Stop hook: the agent can't finish while llmproof has proof.

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import pathlib
 import sys
+import time
 
 import pytest
 
@@ -30,6 +31,15 @@ def test_a_few_repositories_can_be_picked_from_any_batch(realrepos):
     assert [row["id"] for row in realrepos.matrix(1, f"{ids[-1]}, {ids[0]}")] == [ids[0], ids[-1]]
     with pytest.raises(ValueError):
         realrepos.matrix(1, "no-such-repository")
+
+
+def test_setup_stops_installing_when_its_time_is_up(realrepos, tmp_path, monkeypatch):
+    # Found on a real repository: a dependency build that hung once used the job's whole 30 minutes.
+    calls = []
+    monkeypatch.setattr(realrepos, "_step", lambda record, label, cmd, timeout, cwd=None: calls.append(label) or True)
+    record = {"setup": []}
+    realrepos._install(record, tmp_path, tmp_path / "venv", "python", [], deadline=time.monotonic() + 10)
+    assert calls == [] and [s["run"] for s in record["setup"]] == ["out of time"]
 
 
 def test_installs_from_an_attempt_that_was_not_kept_are_not_counted(realrepos):

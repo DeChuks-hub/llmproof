@@ -45,4 +45,59 @@ How they were picked on 2026-10-28, by rules applied in order, so the set isn't 
 
 **Running them.** The repositories run in GitHub Actions, never on your machine, because their setup scripts and tests are strangers' code. In the repository's **Actions** tab, choose **real-repos**, then **Run workflow**, and pick a batch. `.github/workflows/real-repos.yml` gives each repository its own throwaway machine, with a token that has no permissions and no secrets. The batch's table appears on the run's summary page, and `summary.json` is attached to the run.
 
-Each check uses the settings of llmproof's Claude Code hook: 150 inputs per function, at most 20 planted bugs, and five minutes for the test suite. It runs on Python 3.13, or on the newest version the project's `requires-python` allows. `realrepos.py` installs what the project declares for its tests: test and dev extras, dependency groups, requirement files, and the same from a sub-folder project that holds a changed file.
+Each check uses the settings of llmproof's Claude Code hook: 150 inputs per function, at most 20 planted bugs, and five minutes for the test suite.
+
+### Results, 29 October 2026
+
+All 20 ran on llmproof at commit `59c8596`. The five repositories that later fixes changed were re-checked at `e0ba707` and `6607c41`, and the table shows those later results.
+
+| | |
+|---|---|
+| Verdicts | 6 PROVEN, 9 HELD, 5 STOPPED |
+| Findings | 28: 4 behaviour changes, and 24 changes no test covers |
+| Planted bugs | 158 in the AI-changed lines; the projects' own tests caught 34 of them (22%) |
+| Time per check | median 24 s, slowest 580 s |
+| False alarms | none left that we know of; the four this run turned up are fixed (below) |
+
+| Repository | AI tool | Verdict | What llmproof reported |
+|---|---|---|---|
+| usestrix/strix | Devin | HELD | 8 functions, 848 inputs; its tests caught 10 of 12 planted bugs. The whole suite was too slow, so llmproof ran the 19 test files that import the change. |
+| microsoft/semantic-link-labs | Copilot coding agent | STOPPED | The package doesn't import: its `__init__.py` imports `update_item_logical_id`, which the change deleted. The old version doesn't import either: the commit before left a syntax error in the same file. |
+| SonySemiconductorSolutions/mct-model-optimization | Copilot coding agent | HELD | The change on `'3.19'` is the one the commit message names, so it is listed, not counted. Its tests caught the one bug planted: the new table entry, deleted. |
+| enuno/unifi-mcp-server | Copilot | HELD | Nothing was checked: the changed function takes a `ControllerRegistry`, which llmproof can't build yet. |
+| shangyankeji/super-dev | Claude | PROVEN | 9 changes no test covers, in new modules; its tests caught 2 of 20 planted bugs. |
+| resilient-tech/india-compliance | Claude | STOPPED | It needs `frappe`, which a pip install doesn't provide. |
+| ericmjl/llamabot | Cursor agent | PROVEN | 1 behaviour change, in `image_generation_kwargs_for_bot`: what the review feedback asked for, though the commit message doesn't name the function. Its tests caught 3 of 3. |
+| o19s/hello-ltr | Claude | HELD | 15 functions, 1,356 inputs; its tests caught 2 of 2. It ran on Python 3.12, because an old pin doesn't build on 3.13. |
+| stefanbschneider/mobile-env | Claude | HELD | 7 functions, 654 inputs; its tests caught 0 of 20, and llmproof could write no test that shows any of them. |
+| mjcumming/wiim | Claude | STOPPED | Its Home Assistant dependencies don't import together here (`pycares`). |
+| LeMyst/WikibaseIntegrator | Copilot coding agent | HELD | 2 functions, 240 inputs; its tests caught 5 of 6. |
+| idoforgod/Sermon-Assistant-AgenticWorkflow | Claude | PROVEN | 1 behaviour change, in `get_current_wave`, inside a large feature commit, and 8 changes no test covers. |
+| littlebearapps/untether | Claude | PROVEN | 6 changes no test covers, mostly in a release script; its tests caught 4 of 20. |
+| KalarisLabs/research-agent-skills | Claude | HELD | 3 functions, 400 inputs; its tests caught 0 of 20, and none of them changed a result llmproof could see. |
+| aixplain/aiXplain | Claude | PROVEN | 1 behaviour change, in `build_llms_index`: the text now points to `llms-full.txt`, which is what the commit was for. |
+| Shilo/pixellab-pip | Claude | HELD | 1 function, 150 inputs; its tests caught 0 of 7. |
+| grapeot/web_agentic_ai | Claude | HELD | 11 functions, 1,477 inputs; its tests caught 5 of 20. |
+| URML-MARS/URML | Claude | STOPPED | Its sub-projects need each other's unreleased versions. |
+| johanzander/bess-manager | Claude | STOPPED | Its dependencies aren't declared anywhere pip reads. |
+| thomasnormal/codex-auto-continue | Claude | PROVEN | 1 behaviour change (`build_help_text` lists the new command), and 1 change no test covers. |
+
+**What the numbers say:**
+- **The behaviour changes were all intended.** All four were changes the commits made on purpose, and none of their messages named the function. llmproof lists such a change for a person to confirm. That is the design: it can't tell a wanted change from a regression unless the intent says so.
+- **The other 24 findings are changes no test covers.** Each comes with a test that catches a bug planted in that change. In 5 of the repositories, the projects' own tests caught none of the bugs planted in the AI-changed lines.
+- **No finding was a regression that the AI introduced and nobody noticed.** The nearest is semantic-link-labs, where the agent's pull request left the package unimportable. The package was already broken before that pull request, and llmproof says so instead of blaming the change.
+
+**What the run fixed in llmproof** (each with a test; see CHANGELOG.md):
+- **Four false alarms:**
+  - a function that passes on `**kwargs` was blamed for arguments it was never given;
+  - the old version lacked a `.js` file it reads, because the export kept only some file types;
+  - a test pinned a timestamp from a session file that another run had left behind;
+  - a `KeyError` was reported for a key of a dict that llmproof had made up.
+- **Checks that never got started on real projects.** Causes included:
+  - a test module that couldn't be imported;
+  - pytest settings that named a missing plugin;
+  - suites slower than the time limit;
+  - namespace packages;
+  - code that imports a folder above its package.
+
+**Cost.** The runs used about 190 billed minutes of GitHub Actions: two passes over all 20 repositories, plus re-checks. One re-check lost 31 minutes to a dependency build that hung, which is why setup now has a 12-minute budget. On a public repository the runs are free. It runs on Python 3.13, or on the newest version the project's `requires-python` allows. `realrepos.py` installs what the project declares for its tests: test and dev extras, dependency groups, requirement files, and the same from a sub-folder project that holds a changed file.
