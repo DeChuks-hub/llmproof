@@ -249,8 +249,11 @@ def test_a_call_records_the_changed_lines_it_runs_and_only_those(tmp_path, monke
 
     # Recording only line 3 (a changed line): the input that takes the branch runs it, the other doesn't,
     # whichever order they come in. A suspect-line recording (every line) still sees them all afterwards.
-    assert (lines(5, {3}), lines(-1, {3}), lines(7, {3})) == ({3}, set(), {3})
-    assert lines(5, None) == {2, 3} and lines(-1, None) == {2, 4}
+    try:
+        assert (lines(5, {3}), lines(-1, {3}), lines(7, {3})) == ({3}, set(), {3})
+        assert lines(5, None) == {2, 3} and lines(-1, None) == {2, 4}
+    finally:
+        h.LineTrace.release()  # this pytest process lives on: nothing may listen to its lines afterwards
 
 
 def test_the_shares_of_a_split_run_run_every_test_once_balanced_by_last_time(tmp_path):

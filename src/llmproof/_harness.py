@@ -1362,6 +1362,17 @@ class LineTrace:
             LineTrace._kind = self
         return True
 
+    @staticmethod
+    def release() -> None:
+        """Give the sys.monitoring tool back. Left on, its callback still runs while Python shuts down, after
+        this module's globals are gone. The harness ends with os._exit, so only a longer-lived process needs it."""
+        monitoring = getattr(sys, "monitoring", None)
+        if monitoring is not None and LineTrace._tool is not None:
+            monitoring.set_events(LineTrace._tool, 0)
+            monitoring.register_callback(LineTrace._tool, monitoring.events.LINE, None)
+            monitoring.free_tool_id(LineTrace._tool)
+        LineTrace._tool = LineTrace._kind = LineTrace._active = None
+
     def start(self) -> None:
         if self._monitor():
             LineTrace._active = self

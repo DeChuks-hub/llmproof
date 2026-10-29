@@ -381,8 +381,8 @@ class _GoRun:
                 out.write_text("", encoding="utf-8")
                 source = self.ws.dir / f"harness-{out.stem}_test.go"
                 source.write_text(self._harness_source(package, pending), encoding="utf-8")
-                virtual = (tree / package_dir / "llmproof_harness_test.go").resolve()
-                overlay = self.ws.file("go-overlay", {"Replace": {str(virtual): str(source.resolve())}})
+                virtual = self._joined(group[0][0], "llmproof_harness_test.go")
+                overlay = self.ws.file("go-overlay", {"Replace": {virtual: str(source.resolve())}})
                 limit = 60 + self.o.function_budget * len(group) * 2
                 run = self._go(["test", "-overlay", str(overlay), "-run", f"^{_RUN}$", "-count=1", "-vet=off",
                                 f"-timeout={int(limit)}s", self._package_arg(group[0][0])],
@@ -398,7 +398,13 @@ class _GoRun:
                     elif key in results:
                         results[key]["outcomes"][record["i"]] = outcome
                 left = [p for p in pending if (p[0], p[1]) not in done]
-                if not left or run.code == 0:
+                if not left:
+                    break
+                if not done and run.code == 0:  # go test ran, but not the harness: it never joined the package
+                    for t, _ in group:
+                        results[t.key] = {"status": "error", "reason": "llmproof's test file did not join the package"}
+                    break
+                if run.code == 0:
                     break
                 if not done and not run.timed_out:
                     reason = _last_line(run.output)
@@ -487,27 +493,33 @@ class _GoRun:
                           "import (", *(f'\t"{name}"' for name in imports), ")", "",
                           f"func {test}(t *testing.T) {{", *(f"\t{line}" for line in body), "}", ""])
 
-    def _overlay(self, tree: Path, entries: list[tuple[Target, Path]]) -> Path:
-        """An overlay that adds each finding's test file to its package in ``tree``, for one go test run."""
-        replace = {str((tree / t.package_dir / f"llmproof_{path.stem}.go").resolve()): str(path.resolve())
-                   for t, path in entries}
-        return self.ws.file("go-overlay", {"Replace": replace})
+    @staticmethod
+    def _joined(t: Target, name: str) -> str:
+        """A file in t's package as go test, run in the module's folder, names it. Overlay keys are read from
+        that folder, so they match however the folders above are spelled (C:\\Users\\RUNNER~1 or runneradmin)."""
+        rel = os.path.relpath(t.package_dir, t.module_dir or ".")
+        return name if rel == "." else os.path.join(rel, name)
 
     def _run_test(self, tree: Path, t: Target, path: Path, test: str) -> tuple[str, str]:
-        overlay = self._overlay(tree, [(t, path)])
-        run = self._go(["test", "-overlay", str(overlay), "-run", f"^{test}$", "-count=1", "-vet=off", self._package_arg(t)],
-                       tree / t.module_dir, 300)
+        """passed or failed only when the test ran: go test also exits 0 when it found no test to run."""
+        overlay = self.ws.file("go-overlay", {"Replace": {self._joined(t, f"llmproof_{path.stem}.go"): str(path.resolve())}})
+        run = self._go(["test", "-v", "-overlay", str(overlay), "-run", f"^{test}$", "-count=1", "-vet=off",
+                        self._package_arg(t)], tree / t.module_dir, 300)
         if run.timed_out:
             return "timeout", ""
-        return ("passed" if run.code == 0 else "failed"), run.output
+        if f"--- PASS: {test}" in run.output and run.code == 0:
+            return "passed", run.output
+        if f"--- FAIL: {test}" in run.output or (f"=== RUN   {test}" in run.output and "panic:" in run.output):
+            return "failed", run.output
+        return "missing", run.output
 
     def finish(self, candidates: list[_Candidate]) -> None:
         self.findings_dir.mkdir(parents=True, exist_ok=True)
         for old in self.findings_dir.glob("*_test.go"):
             if "llmproof" in old.read_text(encoding="utf-8", errors="replace")[:200]:
                 old.unlink()
-        overlay = self.findings_dir / "go-overlay.json"
-        overlay.unlink(missing_ok=True)
+        for overlay in self.findings_dir.glob("go-overlay*.json"):
+            overlay.unlink()
         kept, written = [], []
         for c in candidates[: self.o.max_findings]:
             stem = re.sub(r"[^0-9a-zA-Z]+", "_", f"{c.target.package_dir}_{c.target.name}").strip("_").lower()
@@ -516,7 +528,7 @@ class _GoRun:
             test = f"Test{name[:1].upper()}{name[1:]}{'Changed' if c.kind == 'changed' else 'Crash'}"  # BulkPrice keeps its capitals
             path = self.findings_dir / f"{stem}.go"
             # -C moves into the module's folder first, and the overlay's path is read from there
-            listed = os.path.relpath(self.findings_dir / "go-overlay.json", self.root / c.target.module_dir)
+            listed = os.path.relpath(self._overlay_file(c.target), self.root / c.target.module_dir)
             where = f"-C {c.target.module_dir} " if c.target.module_dir else ""
             command = (f"go test {where}-overlay {listed.replace(os.sep, '/')} -run '^{test}$' "
                        f"{self._package_arg(c.target)}")
@@ -552,10 +564,17 @@ class _GoRun:
             self.result.findings.append(self.Finding(
                 c.kind, f"{t.package}.{t.name}", t.rel, t.start, self.TITLES[c.kind], call, facts, expected, actual,
                 None, rel, path.stem, path.read_text(encoding="utf-8"), command, checked))
-        if kept:  # the overlay the commands name: every kept test, added to its package
-            replace = {str((self.root / t.package_dir / f"llmproof_{p.stem}.go").resolve()): str(p.resolve())
-                       for t, p in kept}
-            overlay.write_text(json.dumps({"Replace": replace}, indent=1), encoding="utf-8")
+        by_file: dict[Path, dict] = {}  # the overlays the commands name: each kept test, added to its package
+        for t, p in kept:  # paths read from the module's folder, so the file works wherever the project sits
+            backing = os.path.relpath(p, self.root / t.module_dir).replace(os.sep, "/")
+            by_file.setdefault(self._overlay_file(t), {})[self._joined(t, f"llmproof_{p.stem}.go").replace(os.sep, "/")] = backing
+        for file, replace in by_file.items():
+            file.write_text(json.dumps({"Replace": replace}, indent=1), encoding="utf-8")
+
+    def _overlay_file(self, t: Target) -> Path:
+        """The overlay a finding's command names: one per Go module, since its paths are read from there."""
+        slug = re.sub(r"[^0-9a-zA-Z]+", "_", t.module_dir).strip("_").lower()
+        return self.findings_dir / (f"go-overlay-{slug}.json" if slug else "go-overlay.json")
 
     # -------------------------------------------------------------- the whole check
 

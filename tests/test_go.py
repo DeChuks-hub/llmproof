@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import sys
 
@@ -73,4 +74,5 @@ def test_a_go_regression_and_a_new_crash_are_each_proven_with_a_go_test(make_rep
     assert any("skipped pricing/pricing.go:*Cart.Add: methods are not supported yet" in n for n in result.notes)
     assert sorted(p.name for p in (repo / "pricing").iterdir()) == ["pricing.go"]  # the package itself is untouched
     overlay = json.loads((repo / ".llmproof" / "findings" / "go-overlay.json").read_text(encoding="utf-8"))
-    assert len(overlay["Replace"]) == 2
+    assert len(overlay["Replace"]) == 2  # paths read from the module's folder: the file works wherever the project is
+    assert not any(os.path.isabs(path) for pair in overlay["Replace"].items() for path in pair), overlay
