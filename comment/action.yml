@@ -19,6 +19,10 @@ inputs:
     description: "llmproof version to install from PyPI. Leave empty to install from this action's own source."
     required: false
     default: ""
+  sarif:
+    description: "Also upload the findings to GitHub code scanning: \"true\" needs security-events: write in the workflow, and code scanning on for the repository."
+    required: false
+    default: "false"
 
 runs:
   using: "composite"
@@ -36,6 +40,7 @@ runs:
         fi
 
     - name: Post or update the comment
+      id: post
       shell: bash
       env:
         GH_TOKEN: ${{ github.token }}
@@ -44,6 +49,7 @@ runs:
         REPORT: ${{ inputs.report }}
       run: |
         pr=$(gh api "repos/$REPO/commits/$HEAD_SHA/pulls" --jq '.[0].number // empty')
+        echo "pr=$pr" >> "$GITHUB_OUTPUT"
         if [ -z "$pr" ]; then
           echo "No pull request has commit $HEAD_SHA; nothing to comment on."
           exit 0
@@ -59,3 +65,19 @@ runs:
           gh api -X POST "repos/$REPO/issues/$pr/comments" -F body=@comment.md > /dev/null
         fi
         echo "llmproof commented on pull request #$pr"
+
+    - name: Write the findings as SARIF
+      if: inputs.sarif == 'true' && steps.post.outputs.pr != ''
+      shell: bash
+      env:
+        REPORT: ${{ inputs.report }}
+      run: llmproof render "$REPORT" --sarif > llmproof.sarif
+
+    - name: Upload them to code scanning
+      if: inputs.sarif == 'true' && steps.post.outputs.pr != ''
+      uses: github/codeql-action/upload-sarif@9b3254085494b55a0f7c4c2b3d2d52cc712ce370  # v4.39.1
+      with:
+        sarif_file: llmproof.sarif
+        category: llmproof
+        ref: refs/pull/${{ steps.post.outputs.pr }}/head
+        sha: ${{ github.event.workflow_run.head_sha }}

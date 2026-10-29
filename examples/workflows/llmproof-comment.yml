@@ -11,6 +11,7 @@ permissions:
   actions: read
   contents: read
   pull-requests: write
+  # security-events: write   # for sarif: "true" below
 
 jobs:
   comment:
@@ -27,3 +28,5 @@ jobs:
           run-id: ${{ github.event.workflow_run.id }}
           github-token: ${{ github.token }}
       - uses: DeChuks-hub/llmproof/comment@v0
+        # with:
+        #   sarif: "true"          # also list the findings in code scanning (the Security tab)

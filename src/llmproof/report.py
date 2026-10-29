@@ -6,7 +6,8 @@ import re
 from dataclasses import asdict
 
 from . import __version__
-from .engine import Finding, Result, plural
+from .engine import TITLES, Finding, Result, plural
+from .history import fingerprint
 from .outcomes import present
 
 
@@ -181,6 +182,52 @@ def from_json(data) -> Result:
             _text(test.get("file"), 300), _text(test.get("name"), 200), _text(test.get("source"), 20000),
             _text(test.get("command"), 400), _text(f.get("checked"), 300)))
     return result
+
+
+SARIF_RULES = {  # kind -> (level in code scanning, what it means)
+    "changed": ("warning", "The changed code gives a different result than the base version on this input. If "
+                           "that is what you wanted, say so with --intent; otherwise it is a regression."),
+    "crash": ("error", "The changed code raises an exception on an input its type hints allow."),
+    "contract": ("error", "The changed code returns a value of a type its annotation does not allow."),
+    "cant-fail": ("warning", "A new test passes on the old code too, so it cannot catch the change it was "
+                             "written for."),
+    "weak-tests": ("warning", "llmproof planted a small bug in the changed lines, and your tests still passed. "
+                              "The test llmproof wrote catches it: keep it with llmproof keep."),
+    "untested": ("note", "No test runs the changed line. The test llmproof wrote covers it."),
+}
+
+
+def sarif(result: Result) -> dict:
+    """SARIF 2.1.0 for GitHub code scanning: one result per finding, at its suspect line, with the
+    input that breaks the code and the command that runs its test."""
+    kinds = list(SARIF_RULES)
+    rules = [{"id": kind, "name": TITLES[kind].replace(" ", "").replace("'", ""),
+              "shortDescription": {"text": TITLES[kind]}, "fullDescription": {"text": SARIF_RULES[kind][1]},
+              "defaultConfiguration": {"level": SARIF_RULES[kind][0]},
+              "helpUri": "https://github.com/DeChuks-hub/llmproof#what-it-finds",
+              "properties": {"tags": ["correctness", "llmproof"]}} for kind in kinds]
+    results = []
+    for f in result.findings:
+        where = f.suspect or {"file": f.file, "line": f.line}
+        message = f"{f.title}: {f.function}, on {f.call}."
+        if f.expected or f.actual:
+            message += f" Expected {f.expected}; got {f.actual}."
+        message += f" Proof: {f.command} ({f.checked})."
+        results.append({
+            "ruleId": f.kind, "ruleIndex": kinds.index(f.kind) if f.kind in kinds else 0,
+            "level": SARIF_RULES.get(f.kind, ("warning",))[0], "message": {"text": message},
+            "locations": [{"physicalLocation": {"artifactLocation": {"uri": str(where["file"]), "uriBaseId": "%SRCROOT%"},
+                                                "region": {"startLine": max(1, int(where["line"] or 1))}}}],
+            "partialFingerprints": {"llmproofFinding/v1": fingerprint(f)},
+            "properties": {"input": f.call, "expected": f.expected, "actual": f.actual, "checked": f.checked,
+                           "test": {"file": f.test_file, "name": f.test_name, "command": f.command}}})
+    return {"$schema": "https://json.schemastore.org/sarif-2.1.0.json", "version": "2.1.0",
+            "runs": [{"tool": {"driver": {"name": "llmproof", "version": __version__, "rules": rules,
+                                          "informationUri": "https://github.com/DeChuks-hub/llmproof"}},
+                      "invocations": [{"executionSuccessful": not result.stopped,
+                                       **({"toolExecutionNotifications": [{"message": {"text": result.stopped}}]}
+                                          if result.stopped else {})}],
+                      "results": results}]}
 
 
 def to_json(result: Result) -> dict:

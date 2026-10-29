@@ -200,6 +200,8 @@ The GitHub Action comments on each pull request with llmproof's findings. Each f
 
 The commit messages and the pull-request text are read as the intent. Without the Action, `llmproof check --base origin/main` fails the job when it has proof.
 
+**Code scanning.** `--sarif-out FILE` writes the findings as SARIF, each at its suspect line with its input and the command that runs its proof. In the comment workflow, `sarif: "true"` uploads them to code scanning (it needs `security-events: write`); `llmproof render report.json --sarif` does the same from a saved result.
+
 ## Benchmarks
 
 `benchmarks/` measures llmproof on patches whose correctness is known:

@@ -61,3 +61,19 @@ def test_the_review_writes_github_outputs(make_repo, tmp_path):
     assert code == 0
     assert outputs.read_text(encoding="utf-8") == "verdict=proven\nfindings=1\n"
     assert cli.main(["render", str(tmp_path / "report.json")]) == 0
+
+
+def test_findings_become_sarif_for_code_scanning(tmp_path, capsys):
+    data = report.sarif(_result())
+    run = data["runs"][0]
+    assert data["version"] == "2.1.0" and run["tool"]["driver"]["name"] == "llmproof"
+    assert [r["id"] for r in run["tool"]["driver"]["rules"]] == list(report.SARIF_RULES)
+    [found] = run["results"]
+    assert (found["ruleId"], found["level"]) == ("changed", "warning")
+    where = found["locations"][0]["physicalLocation"]
+    assert (where["artifactLocation"]["uri"], where["region"]["startLine"]) == ("shop/pricing.py", 16)  # the suspect line
+    assert "bulk_price(2.5, 10)" in found["message"]["text"] and "python -m pytest" in found["message"]["text"]
+    saved = tmp_path / "report.json"
+    saved.write_text(json.dumps(report.to_json(_result())), encoding="utf-8")
+    assert cli.main(["render", str(saved), "--sarif"]) == 0  # the trusted job turns a saved result into SARIF
+    assert json.loads(capsys.readouterr().out) == data
