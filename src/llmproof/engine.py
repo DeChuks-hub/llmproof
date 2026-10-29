@@ -723,7 +723,7 @@ def _file_hash(path: Path) -> str:
 def _invented_key(outcome: dict, row: list) -> bool:
     """A KeyError for a key the input's dicts lack. llmproof made those dicts up, and a hint like
     ``list[dict]`` doesn't say which keys the function needs, so the input may be the wrong one."""
-    return (tuple(outcome["x"]) == ("builtins", "KeyError") and _has_dict(row)
+    return (tuple(outcome.get("x") or ()) == ("builtins", "KeyError") and _has_dict(row)
             and (outcome.get("msg") or "") not in {repr(v) for v in _scalars(row)})
 
 
@@ -755,6 +755,7 @@ def _invented_attribute(outcome: dict, row: list) -> bool:
 
 
 _ON_NONE = re.compile(r"'NoneType' object has no attribute '(\w+)'")
+_TEST_DEF = re.compile(r"^\s*(?:async\s+)?def test", re.M)  # roughly how many tests a file holds
 
 
 def _set_up_later(t: Target, outcome: dict, root: Path) -> bool:
@@ -1417,6 +1418,9 @@ class _Run:
                 entry = tests[test_file] = {"hash": _file_hash(self.root / test_file), "tests": {}}
                 renewed.add(test_file)
             entry["tests"][nodeid] = sorted(f[len(root):] for f in files if f.startswith(root))
+            seconds = ((data.get("tests") or {}).get(nodeid) or {}).get("seconds")
+            if isinstance(seconds, (int, float)):  # for splitting the next run across workers
+                entry.setdefault("seconds", {})[nodeid] = round(seconds, 3)
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(json.dumps({"config": config, "tests": tests}), encoding="utf-8")
@@ -1425,8 +1429,7 @@ class _Run:
 
     def _baseline(self, lines: dict, select: list | None, files: list | None = None) -> dict | None:
         """Run your tests once, recording which test runs which changed line."""
-        trace = self.ws.file("trace", {"files": lines, "root": os.path.abspath(self.root)})
-        env = {"LLMPROOF_TRACE": str(trace)}
+        env: dict = {}
         reach = self._reached_before() if select is None and files is None else None
         args = list(files or self.o.tests)
         if reach is not None:  # the tests (and new test files) that reached the changed files last time
@@ -1435,8 +1438,8 @@ class _Run:
         if select is not None:
             env["LLMPROOF_SELECT"] = str(self.ws.file("select", select))
             args = sorted({s.split("::")[0] for s in select})
-        run = sandbox.run(self._pytest(args), self.root, self._suite_env(env), self.o.suite_timeout)
-        traced = Path(str(trace) + ".out")
+        run, data = self._traced(args, env, {"files": lines, "root": os.path.abspath(self.root)},
+                                 select if select is not None else reach)
         if run.timed_out:
             related = self._related_tests() if select is None and files is None and not self.o.tests else []
             if related:
@@ -1457,11 +1460,10 @@ class _Run:
                 self.note("no tests were found, so every planted bug goes unnoticed; llmproof wrote tests that "
                           "catch some")
             return {"passed": set(), "hits": {}, "seconds": {}, "by_test": {}}
-        if run.code not in (0, 1) or not traced.exists():
+        if run.code not in (0, 1) or data is None:
             self.note(f"could not run your tests (pytest exit code {run.code}): {_why_pytest_stopped(run.output)}"
                       f"{_raised_at(run.output, self.root)}")
             return None
-        data = json.loads(traced.read_text(encoding="utf-8"))
         if select is None:
             self._remember_reach(data, reach if files is None else files)
         passed = {nodeid for nodeid, t in data["tests"].items() if t["outcome"] == "passed"}
@@ -1483,6 +1485,80 @@ class _Run:
                     by_test.setdefault(nodeid, set()).add((name, line))
         seconds = {nodeid: t["seconds"] for nodeid, t in data["tests"].items()}
         return {"passed": passed, "hits": hits, "seconds": seconds, "by_test": by_test}
+
+    def _traced(self, args: list, env: dict, spec: dict, chosen: list | None) -> tuple[sandbox.Run, dict | None]:
+        """A run of your tests with the line recorder on: the run, and what it recorded (None if nothing).
+        A long run is split into shares that run side by side, one per worker. Then the run stands for
+        all of them (the first that went wrong, if one did) and their records are merged."""
+        weights = self._past_seconds()
+        count = self._share_count(args, weights, chosen)
+
+        def share(index: int) -> tuple:
+            trace = self.ws.file("trace", spec)
+            extra = dict(env, LLMPROOF_TRACE=str(trace))
+            if count > 1:
+                extra["LLMPROOF_SHARD"] = str(self.ws.file("shard", {"index": index, "count": count, "weights": weights}))
+            run = sandbox.run(self._pytest(args), self.root, self._suite_env(extra), self.o.suite_timeout)
+            try:
+                return run, json.loads(Path(str(trace) + ".out").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return run, None
+
+        if count == 1:
+            return share(0)
+        with ThreadPoolExecutor(max_workers=count) as pool:
+            parts = list(pool.map(share, range(count)))
+        wrong = [run for run, data in parts if run.timed_out or run.code not in (0, 1, 5)
+                 or (run.code in (0, 1) and data is None)]
+        if wrong or all(run.code == 5 for run, _ in parts):  # a share with no tests of its own exits with 5
+            return (wrong or [parts[0][0]])[0], None
+        merged: dict = {"tests": {}, "broken": {}, "reached": {}}
+        hits: dict[tuple, set] = {}
+        for _, data in parts:
+            for key in merged:
+                merged[key].update(data.get(key) or {})
+            for name, line, ids in data.get("hits") or []:
+                hits.setdefault((name, line), set()).update(ids)
+        merged["hits"] = [[name, line, sorted(ids)] for (name, line), ids in hits.items()]
+        code = 1 if any(run.code == 1 for run, _ in parts) else 0
+        return sandbox.Run(code, "".join(run.output for run, _ in parts)[-20000:], max(run.seconds for run, _ in parts)), merged
+
+    def _share_count(self, args: list, weights: dict, chosen: list | None) -> int:
+        """How many processes split a run of your tests: up to one per worker, when the run is long enough
+        to pay for their start-ups. That is 10 seconds of tests last time, or with no record, 20 tests."""
+        workers = self._workers()
+        if workers < 2:
+            return 1
+        if weights:
+            picked = set(chosen or ())
+            total = sum(s for nodeid, s in weights.items() if chosen is None or nodeid in picked
+                        or nodeid.split("[", 1)[0] in picked or nodeid.split("::", 1)[0] in picked)
+            return min(workers, int(total // 5)) if total >= 10 else 1
+        files = [a for a in args if a.endswith(".py")] or seeds_mod.test_files(self.root)
+        tests = 0
+        for rel in files:
+            try:
+                tests += len(_TEST_DEF.findall((self.root / rel).read_text(encoding="utf-8", errors="replace")))
+            except OSError:
+                continue
+        return min(workers, max(1, tests // 10))
+
+    def _past_seconds(self) -> dict:
+        """{test id: seconds} from the map earlier runs kept (see _remember_reach), for splitting a run."""
+        if self.o.tests or gitdiff.tracked(self.root, self.o.out):
+            return {}
+        try:
+            data = json.loads(self._reach_path().read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        if not isinstance(data, dict) or data.get("config") != self._config_hash() or not isinstance(data.get("tests"), dict):
+            return {}
+        found = {}
+        for entry in data["tests"].values():
+            seconds = entry.get("seconds") if isinstance(entry, dict) else None
+            if isinstance(seconds, dict):
+                found.update({k: float(v) for k, v in seconds.items() if isinstance(v, (int, float)) and v >= 0})
+        return found
 
     def _old_source_swaps(self) -> list[dict]:
         """The old version of every changed source module, as replacement files (plus stubs for new names)."""
@@ -1921,12 +1997,15 @@ class _Run:
         in_change = None
         for t, pairs in replay.values():
             changed = self.changed_inputs.get(t.key, set())
+            rows = self.current[t.key]["inputs"]
             # Inputs whose behaviour the change itself altered are left out: a test there would
             # pin the new behaviour, which is the human's call (see the behaviour-change finding).
-            stable = {i: pair for i, pair in pairs.items() if i not in changed}
+            # So are inputs where your code crashes on an object or dict llmproof made up, such as an
+            # empty argparse.Namespace: a test pinning that crash is no test anyone would keep.
+            stable = {i: pair for i, pair in pairs.items() if i not in changed and not _invented(pair[0], rows[i])}
             if stable:
                 return _Survivor(m, "untested" if status == "untested" else "weak-tests", covering, t, stable)
-            if in_change is None:
+            if in_change is None and any(i in changed for i in pairs):
                 in_change = t
         if in_change is not None:
             self.uncovered.setdefault(in_change.key, []).append(m)

@@ -232,6 +232,39 @@ def test_a_shared_session_gives_each_planted_bug_its_own_verdict_and_fresh_fixtu
         ws.cleanup()
 
 
+def test_the_shares_of_a_split_run_run_every_test_once_balanced_by_last_time(tmp_path):
+    import subprocess
+
+    from llmproof import sandbox
+
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "test_long.py").write_text("".join(f"def test_l{i}():\n    pass\n\n\n" for i in range(6)), encoding="utf-8")
+    for n in range(3):
+        (project / f"test_short{n}.py").write_text("def test_a():\n    pass\n\n\ndef test_b():\n    pass\n",
+                                                   encoding="utf-8")
+    weights = {f"test_long.py::test_l{i}": 2.0 for i in range(6)}  # last time the long file took 12 of 12.6 seconds
+    weights.update({f"test_short{n}.py::test_{x}": 0.1 for n in range(3) for x in "ab"})
+    ws = sandbox.Workspace()
+    shares = []
+    try:
+        for index in range(3):
+            out = tmp_path / f"outcomes{index}.json"
+            job = ws.file("shard", {"index": index, "count": 3, "weights": weights})
+            env = dict(os.environ, PYTHONPATH=str(ws.bin), LLMPROOF_SHARD=str(job), LLMPROOF_OUTCOMES=str(out),
+                       PYTHONDONTWRITEBYTECODE="1")
+            subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "llmproof_plugin", "-p", "no:cacheprovider"],
+                           cwd=project, env=env, capture_output=True, timeout=60)
+            shares.append(sorted(json.loads(out.read_text(encoding="utf-8"))["tests"]))
+    finally:
+        ws.cleanup()
+    every = [test for share in shares for test in share]
+    assert len(every) == len(set(every)) == 12  # each test in exactly one share
+    for share in shares:  # the long file split evenly; a short file kept whole, its fixtures shared as before
+        assert sum(test.startswith("test_long.py") for test in share) == 2
+        assert len({test.split("::")[0] for test in share if test.startswith("test_short")}) == 1
+
+
 class _Registry:
     def __init__(self, entries: dict, /):
         self.entries = dict(entries)

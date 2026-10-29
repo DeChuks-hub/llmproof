@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 
@@ -622,6 +623,17 @@ def test_a_command_handler_never_crashes_on_a_namespace_llmproof_made_up(make_re
     assert not [f for f in result.findings if f.kind == "crash"], [f.actual for f in result.findings]
 
 
+def test_a_planted_bug_is_never_proven_by_a_crash_on_a_namespace_llmproof_made_up(make_repo):
+    # From the proof gallery: "no test covers this change" came with a test that pinned
+    # pytest.raises(AttributeError) on handler(Namespace()). It caught the planted bug, but no one
+    # would keep it. With no other input to show the bug, there is nothing to report.
+    handler = "import argparse\n\n\ndef count(args: argparse.Namespace) -> int:\n    return len(args.findings)\n"
+    repo = make_repo({"handlers.py": "def other() -> int:\n    return 1\n"}, {"handlers.py": handler})
+    result = check(Options(path=str(repo), python=sys.executable, examples=10, jobs=1))
+    assert result.stats.survived >= 1 and result.stats.unproven >= 1  # the bug went unnoticed: no test runs it
+    assert not result.findings, [(f.kind, f.call, f.expected) for f in result.findings]
+
+
 def test_a_method_waiting_for_its_setup_step_never_crashes_on_a_fresh_object(make_repo):
     # From the proof gallery: _publish_connection_status() "crashed" on self.mqtt_client, which __init__
     # leaves as None and the app's setup fills in before the method is ever called.
@@ -632,3 +644,28 @@ def test_a_method_waiting_for_its_setup_step_never_crashes_on_a_fresh_object(mak
     repo = make_repo({"app.py": base}, {"app.py": new})
     result = check(Options(path=str(repo), python=sys.executable, examples=10, jobs=1, mutants=False))
     assert not [f for f in result.findings if f.kind == "crash"], [f.actual for f in result.findings]
+
+
+def test_a_long_suite_split_across_workers_finds_what_one_run_finds(make_repo, monkeypatch):
+    from llmproof import sandbox
+
+    base = "def grade(score: int) -> str:\n    if score >= 90:\n        return 'A'\n    return 'B'\n"
+    tests = "from grade import grade\n" + "".join(f"\n\ndef test_g{i}():\n    assert grade({50 + i}) == 'B'\n"
+                                                  for i in range(24))
+    repo = make_repo({"grade.py": base, "tests/test_grade.py": tests}, {"grade.py": base.replace(">= 90", ">= 80")})
+    shares, real = [], sandbox.run
+
+    def counting(cmd, cwd, env, timeout):
+        shares.append(env.get("LLMPROOF_SHARD"))
+        return real(cmd, cwd, env, timeout)
+
+    monkeypatch.setattr(sandbox, "run", counting)
+    seen = []
+    for jobs in (1, 2):
+        shutil.rmtree(repo / ".llmproof", ignore_errors=True)  # each run cold, with no record of the other
+        shares.clear()
+        result = check(Options(path=str(repo), python=sys.executable, examples=60, jobs=jobs))
+        s = result.stats
+        seen.append(((s.mutants, s.killed, s.survived), sorted((f.kind, f.function, f.call) for f in result.findings)))
+        assert sum(1 for share in shares if share) == (2 if jobs == 2 else 0)  # 24 tests: split in two
+    assert seen[0] == seen[1] and seen[0][0][2] > 0, seen  # the same planted bugs survive, the same proofs

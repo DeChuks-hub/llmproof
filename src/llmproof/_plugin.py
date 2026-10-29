@@ -11,6 +11,9 @@ LLMPROOF_MUTANT       JSON file naming a module, its real file, and a replacemen
 LLMPROOF_SELECT       JSON list of test ids; every other test is deselected (an id also
                       selects its parametrised variants, id[...], and a file path every
                       test in the file)
+LLMPROOF_SHARD        JSON file: this run's share of the tests, {"index", "count", "weights"},
+                      for a long run split across processes that run side by side (each
+                      collects the same tests and keeps the same share of them)
 LLMPROOF_SWITCH       JSON file listing planted bugs held by switched modules (see
                       mutate.switch), each with its tests: the session picks each bug in
                       turn and runs its tests until one fails, writing each verdict to a
@@ -35,6 +38,7 @@ _OUTCOMES = os.environ.get("LLMPROOF_OUTCOMES")
 _MUTANT = os.environ.get("LLMPROOF_MUTANT")
 _SELECT = os.environ.get("LLMPROOF_SELECT")
 _SWITCH = os.environ.get("LLMPROOF_SWITCH")
+_SHARD = os.environ.get("LLMPROOF_SHARD")
 
 if os.environ.get("LLMPROOF_NO_NETWORK") == "1":
     block_network()
@@ -164,8 +168,43 @@ def pytest_configure(config):
 
 
 def pytest_collection_modifyitems(session, config, items):
-    if not _SELECT:
-        return
+    if _SELECT:
+        _keep_selected(config, items)
+    if _SHARD:
+        _keep_share(config, items)
+
+
+def _keep_share(config, items) -> None:
+    """Keep this process's share of the tests. Every share sees the same tests and splits them the same
+    way: whole files, the longest first, each to the share with the least work so far, except that a
+    file longer than half a fair share is split test by test. Work is last run's seconds where known."""
+    with open(_SHARD, encoding="utf-8") as fh:
+        job = json.load(fh)
+    count, weights = job["count"], job.get("weights") or {}
+    known = sorted(weights.values())
+    usual = known[len(known) // 2] if known else 1.0
+    cost = {item.nodeid: weights.get(item.nodeid, usual) for item in items}
+    files: dict = {}
+    for item in items:
+        files.setdefault(item.nodeid.split("::")[0], []).append(item.nodeid)
+    fair = sum(cost.values()) / count
+    chunks = []
+    for nodeids in files.values():
+        whole = sum(cost[n] for n in nodeids) <= fair / 2
+        chunks += [nodeids] if whole else [[n] for n in nodeids]
+    loads, mine = [0.0] * count, set()
+    for chunk in sorted(chunks, key=lambda c: (-sum(cost[n] for n in c), c[0])):
+        share = loads.index(min(loads))
+        loads[share] += sum(cost[n] for n in chunk)
+        if share == job["index"]:
+            mine.update(chunk)
+    drop = [item for item in items if item.nodeid not in mine]
+    if drop:
+        config.hook.pytest_deselected(items=drop)
+    items[:] = [item for item in items if item.nodeid in mine]  # in their order, so fixtures are shared as before
+
+
+def _keep_selected(config, items) -> None:
     with open(_SELECT, encoding="utf-8") as fh:
         order = {nodeid: i for i, nodeid in enumerate(json.load(fh))}  # the list is in priority order
     rank = [order.get(item.nodeid, order.get(item.nodeid.split("[", 1)[0], order.get(item.nodeid.split("::", 1)[0])))
