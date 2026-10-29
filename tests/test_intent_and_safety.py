@@ -131,6 +131,10 @@ def test_verdicts_read_proven_held_and_stopped():
     held.stats.inputs, held.stats.mutants, held.stats.killed = 612, 23, 23
     assert report.summary(held).startswith("HELD: no proof of a bug. Tried 612 inputs and 23 planted bugs")
     assert held.verdict == "held"
+    # Found on a real repository: HELD after running nothing read like a clean result.
+    nothing = Result(base="HEAD (abc1234)", changed=["m.f"])
+    assert report.summary(nothing) == ("HELD: llmproof could not run the changed function, so nothing was checked; "
+                                       "the notes say why.")
 
 
 def test_a_crash_on_a_key_the_input_never_held_is_set_aside():

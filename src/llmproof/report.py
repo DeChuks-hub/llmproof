@@ -25,6 +25,9 @@ def summary(result: Result) -> str:
     if not result.changed:
         return f"HELD: nothing to check; no Python functions changed since {result.base}."
     seconds = f"{result.stats.seconds:.1f}s"
+    if not result.findings and not result.stats.functions and not result.stats.mutants:
+        which = "the changed function" if len(result.changed) == 1 else f"any of the {len(result.changed)} changed functions"
+        return f"HELD: llmproof could not run {which}, so nothing was checked; the notes say why."
     if result.findings:
         return (f"PROVEN: {plural(len(result.findings), 'proof')}, each a test llmproof ran. "
                 f"Tried {_tried(result)} in {seconds}.")

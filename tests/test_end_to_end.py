@@ -148,6 +148,35 @@ def test_a_deleted_name_is_proof_even_where_the_old_version_cannot_be_imported(m
     assert "the old version can't be imported here to compare" in finding.checked
 
 
+def test_code_broken_in_both_versions_stops_with_both_reasons_and_no_install_advice(make_repo):
+    # Found on a real repository: the old helpers file had a syntax error, and the agent's fix deleted the
+    # function while the package's __init__ still imported it. Neither version imports.
+    repo = make_repo({"pkg/__init__.py": "from .util import helper\nfrom .app import run\n",
+                      "pkg/util.py": "def helper() -> int:\n    return 1 1\n",
+                      "pkg/app.py": "def run(x: int) -> int:\n    return x\n"},
+                     {"pkg/util.py": "def other() -> int:\n    return 2\n",
+                      "pkg/app.py": "def run(x: int) -> int:\n    return x + 1\n"})
+    result = check(Options(path=str(repo), python=sys.executable, examples=10, mutants=False))
+    assert result.verdict == "stopped"
+    assert "cannot import name 'helper'" in result.stopped and "(raised at pkg/__init__.py:1)" in result.stopped
+    assert "Its old version doesn't import either (SyntaxError" in result.stopped and "--python" not in result.stopped
+
+
+def test_code_that_imports_a_folder_above_its_package_by_name_is_found(make_repo):
+    # Found on a real repository: claude-tooling/app/api/... imported `from app.api...`, so the project
+    # runs with claude-tooling/ on the path, above the folders that have an __init__.py.
+    files = {"tool/app/api/routes/__init__.py": "",
+             "tool/app/api/routes/chat.py": "from ..services.helper import shout\n\n\n"
+                                            "def reply(text: str) -> str:\n    return shout(text) + '!'\n",
+             "tool/app/api/services/helper.py": "from app.api.services.base import BANG\n\n\n"
+                                                "def shout(text: str) -> str:\n    return text.upper() + BANG\n",
+             "tool/app/api/services/base.py": "BANG = ''\n"}
+    changed = {"tool/app/api/routes/chat.py": files["tool/app/api/routes/chat.py"].replace("+ '!'", "+ '?'")}
+    repo = make_repo(files, changed)
+    result = check(Options(path=str(repo), python=sys.executable, examples=10, mutants=False))
+    assert [(f.kind, f.function) for f in result.findings] == [("changed", "app.api.routes.chat.reply")], result.notes
+
+
 def test_when_the_changed_code_cannot_be_imported_at_all_the_check_stops_and_says_why(make_repo):
     # Found on a real repository: llmproof said HELD after checking nothing, because a dependency was missing.
     old = "import not_installed_anywhere\n\n\ndef f(x: int) -> int:\n    return x\n"

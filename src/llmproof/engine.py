@@ -515,6 +515,8 @@ class _Run:
         self.base_failed = False
         self.pytest_options: list[str] = []  # set when your pytest settings must be left out
         self.import_errors: list[tuple] = []  # (module, import root, its targets, traceback) for modules that did not import
+        self.old_import_errors: dict[str, str] = {}  # module -> why its old version doesn't import either
+        self.lifts: dict[tuple, tuple] = {}  # (module, import root) -> the higher root the project imports from
         self.findings_dir = root / options.out / "findings"
         self.intent_consts = intent.constants()
         for t in targets:
@@ -529,10 +531,18 @@ class _Run:
         self._run_current()
         self._import_regressions()
         if not self.current and not self.candidates and self.import_errors:
-            module, _, _, detail = self.import_errors[0]
-            self.result.stopped = (f"could not import the changed code: {module}: {_last_line(detail)}"
-                                   f"{_raised_at(detail, self.root)}. Install your project's dependencies in the "
-                                   f"Python llmproof runs it with ({self.python}), or choose one with --python.")
+            module, import_root, _, detail = next((e for e in self.import_errors if e[0] in self.old_import_errors),
+                                                  self.import_errors[0])
+            error = _last_line(detail)
+            missing = re.match(r"(?:ModuleNotFoundError: )?No module named '([\w.]+)'", error)
+            if missing and not self._project_module(missing.group(1), import_root):
+                then = (f" Install your project's dependencies in the Python llmproof runs it with ({self.python}), "
+                        "or choose one with --python.")
+            elif module in self.old_import_errors:  # your code is broken in both versions: nothing to compare
+                then = f" Its old version doesn't import either ({self.old_import_errors[module]})."
+            else:
+                then = " The error comes from your code, not from a missing package."
+            self.result.stopped = f"could not import the changed code: {module}: {error}{_raised_at(detail, self.root)}.{then}"
             return
         self._run_base()
         self._compare()
@@ -612,12 +622,34 @@ class _Run:
         return groups.items()
 
     def _base_module(self, t: Target) -> tuple[str, str]:
-        return module_name(self.ws.base, t.base_rel)
+        found = module_name(self.ws.base, t.base_rel)
+        return self.lifts.get(found, found)
+
+    @staticmethod
+    def _lift(module: str, import_root: str, error: str) -> tuple[str, str] | None:
+        """The import name and root to try when code imports a folder above its package by name:
+        ``from app.api import x`` inside claude-tooling/app/api/ runs with claude-tooling/ on the path."""
+        missing = re.match(r"(?:ModuleNotFoundError: )?No module named '(\w+)'", error)
+        parts = import_root.split("/") if import_root else []
+        if not missing or missing.group(1) not in parts:
+            return None
+        k = len(parts) - 1 - parts[::-1].index(missing.group(1))
+        if not all(part.isidentifier() for part in parts[k:]):
+            return None
+        return ".".join(parts[k:] + [module]), "/".join(parts[:k])
 
     def _run_current(self) -> None:
         for (module, import_root), group in self._groups(self.targets):
-            out = self._harness(self._job(module, self._paths(self.root, import_root),
-                                          [self._spec(t, repeat=25, seeds=self.seeds.get(t.key, [])) for t in group]))
+            specs = [self._spec(t, repeat=25, seeds=self.seeds.get(t.key, [])) for t in group]
+            out = self._harness(self._job(module, self._paths(self.root, import_root), specs))
+            lifted = self._lift(module, import_root, _last_line(out["error"]["detail"])) if out.get("error") else None
+            if lifted:
+                again = self._harness(self._job(lifted[0], self._paths(self.root, lifted[1]), specs))
+                if not again.get("error"):
+                    self.lifts[(module, import_root)] = lifted
+                    for t in group:
+                        t.module, t.import_root = lifted
+                    module, import_root, out = lifted[0], lifted[1], again
             if out.get("error"):
                 detail = out["error"]["detail"]
                 self.import_errors.append((module, import_root, group, detail))
@@ -670,9 +702,10 @@ class _Run:
             old = self._harness(self._job(base_module, self._paths(self.ws.base, base_root), [])).get("error")
             deleted = self._deleted_by_change(error, import_root)
             if old and not deleted:
+                why = f"{_last_line(old['detail'])}{_raised_at(old['detail'], self.ws.base)}"
+                self.old_import_errors[module] = why
                 self.note(f"{module} no longer imports, but its old version doesn't import here either, so llmproof "
-                          f"can't tell whether the change broke it ({_last_line(old['detail'])}"
-                          f"{_raised_at(old['detail'], self.ws.base)})")
+                          f"can't tell whether the change broke it ({why})")
                 continue
             where = _frame(detail, self.root)
             name, _, message = error.partition(": ")

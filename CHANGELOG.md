@@ -47,6 +47,9 @@ First version, for Python projects.
   - Relative imports reach into folders without an `__init__.py`: `routes/chat.py` that imports `..models` is `api.routes.chat`.
   - A crash on a key missing from a dict llmproof made up is set aside again after shrinking, which can take the key out of the input.
   - `realrepos.py` retries installs on Python 3.12 and 3.11 when an old pin has no build for 3.13, installs extras one at a time when one won't install, and can re-check a few repositories by id.
+  - Code that imports a folder above its package by name (`from app.api import x` inside `claude-tooling/app/api/`) is imported the way the project runs it, with that folder's parent on the path.
+  - A check that stops because the changed code won't import suggests installing dependencies only when a package is missing; otherwise it names the error in your code, and says when the old version doesn't import either. In semantic-link-labs, the old helpers file already had a syntax error.
+  - HELD after running nothing now says so: "llmproof could not run the changed function, so nothing was checked".
 - `llmproof demo` runs the whole loop on a bundled project, with no API key and no network.
 - `llmproof mcp` is a Model Context Protocol server for coding agents.
 - `llmproof hook` is a Claude Code Stop hook: the agent can't finish while llmproof has proof.
