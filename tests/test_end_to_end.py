@@ -199,9 +199,11 @@ def test_the_report_says_where_the_time_went(make_repo):
                      {"calc.py": "def double(x: int) -> int:\n    return x * 2 + (x > 100)\n"})
     result = check(Options(path=str(repo), python=sys.executable, examples=20, jobs=1))
     phases = result.stats.phases
-    assert result.findings and {"setup", "inputs", "baseline", "replay", "planted bugs", "checks"} <= set(phases)
+    # Each of these starts a process at least; a phase that rounds to 0.0s (replay, on a fast machine) is left out.
+    assert result.findings and {"inputs", "baseline", "planted bugs", "checks"} <= set(phases)
     assert abs(sum(phases.values()) - result.stats.seconds) <= 0.05 * (len(phases) + 1) + 1e-9  # adds up to the run
-    assert f"time: setup {phases['setup']:.1f}s, inputs {phases['inputs']:.1f}s" in report.text(result)
+    line = next(row for row in report.text(result).splitlines() if row.startswith("time: "))
+    assert f"inputs {phases['inputs']:.1f}s, " in line and f"baseline {phases['baseline']:.1f}s" in line
     assert list(phases) == sorted(phases, key=lambda name: (engine.PHASES + ("other",)).index(name))  # in run order
 
 
