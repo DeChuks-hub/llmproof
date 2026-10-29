@@ -9,7 +9,7 @@ import sys
 
 import pytest
 
-from llmproof import cli, demo, report
+from llmproof import cli, demo, engine, report
 from llmproof.engine import Options, check
 
 
@@ -130,6 +130,26 @@ def test_the_next_run_starts_with_only_the_tests_that_reached_the_change(make_re
     assert not any("last time" in note for note in first.notes)  # no map yet: the whole suite ran
     assert any(note.startswith("ran 1 test file of 2") for note in again.notes)
     assert (again.stats.mutants, again.stats.killed) == (first.stats.mutants, first.stats.killed)
+
+
+def test_idle_workers_share_one_planted_bugs_tests_and_agree_with_one_worker(make_repo):
+    # With one planted bug left and three workers, its six tests run as three chunks side by side.
+    tests = {f"test_bump_{i}.py": f"from calc import bump\n\n\ndef test_bump_{i}():\n    assert bump({i}) > {i}\n"
+             for i in range(5)}
+    tests["test_bump_exact.py"] = "from calc import bump\n\n\ndef test_bump_exact():\n    assert bump(1) == 2\n"
+    verdicts = []
+    for jobs in (3, 1):
+        repo = make_repo({"calc.py": "def bump(x: int) -> int:\n    return x\n", **tests},
+                         {"calc.py": "def bump(x: int) -> int:\n    return x + 1\n"}, name=f"jobs{jobs}")
+        result = check(Options(path=str(repo), python=sys.executable, examples=5, jobs=jobs, max_mutants=1))
+        verdicts.append((result.stats.mutants, result.stats.killed, result.stats.survived))
+    assert verdicts[0] == verdicts[1] == (1, 1, 0)  # x + 2: only test_bump_exact catches it
+
+
+def test_tests_are_split_into_groups_of_about_the_same_time():
+    groups = engine._split_tests(["a", "b", "c", "d"], {"a": 3.0, "b": 1.0, "c": 1.0, "d": 1.0}, 2)
+    assert groups == [["a"], ["b", "c", "d"]]
+    assert engine._split_tests(["a"], {}, 4) == [["a"]]
 
 
 def test_a_budget_stops_the_search_and_says_what_was_left(make_repo):

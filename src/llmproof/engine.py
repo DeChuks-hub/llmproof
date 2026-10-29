@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import ast
+import collections
 import dataclasses
 import hashlib
 import json
@@ -24,7 +25,7 @@ import re
 import shutil
 import sys
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Callable
@@ -504,6 +505,18 @@ def _has_dict(recipe) -> bool:
     if isinstance(recipe, dict):
         return (len(recipe) == 1 and "d" in recipe) or any(_has_dict(val) for val in recipe.values())
     return False
+
+
+def _split_tests(tests: list, seconds: dict, parts: int) -> list[list]:
+    """``tests`` (in the order to try them) in up to ``parts`` groups of about the same running time."""
+    parts = max(1, min(parts, len(tests)))
+    groups: list[list] = [[] for _ in range(parts)]
+    totals = [0.0] * parts
+    for nodeid in tests:
+        i = totals.index(min(totals))
+        groups[i].append(nodeid)
+        totals[i] += seconds.get(nodeid, 1.0)
+    return [g for g in groups if g]
 
 
 def _file_hash(path: Path) -> str:
@@ -1296,13 +1309,8 @@ class _Run:
             name = m.qualname.split(".")[-1].lower()
             return sorted(tests, key=lambda n: (name not in n.lower(), suite["seconds"].get(n, 1.0), n))
 
-        survived = [0]  # how many have got past your tests so far: with --budget, enough proofs stop the search
-
-        def run_one(item):
-            m, tests = item
-            if self._out_of_time() or self._enough_proofs(survived[0]):
-                self.stopped_by = self.stopped_by or ("time" if self._out_of_time() else "proofs")
-                return m, ("unchecked", len(tests))
+        def run_chunk(m, tests):
+            """One pytest run of ``tests`` with planted bug ``m`` in place: killed, survived or error."""
             selection = self.ws.file("select", likeliest_first(m, tests))
             files = sorted({nodeid.split("::")[0] for nodeid in tests})
             limit = 20 + 3 * sum(suite["seconds"].get(n, 1.0) for n in tests)
@@ -1310,17 +1318,50 @@ class _Run:
                               self._suite_env({"LLMPROOF_MUTANT": self._mutant_job(m), "LLMPROOF_SELECT": str(selection)}),
                               limit)
             if run.timed_out or run.code == 1:
-                return m, ("killed", len(tests))  # a hang counts: your tests did not let the bug through
-            if run.code == 0:
-                survived[0] += 1
-                return m, ("survived", len(tests))
-            return m, ("error", len(tests))
+                return "killed"  # a hang counts: your tests did not let the bug through
+            return "survived" if run.code == 0 else "error"
 
-        with ThreadPoolExecutor(max_workers=self._workers()) as pool:
-            for (m, tests), (_, status) in zip(work, pool.map(run_one, work)):
-                statuses[m.id] = status
-                if status[0] in ("killed", "survived"):
-                    cache.put(m, tests, status[0])
+        workers = self._workers()
+        pending, running = collections.deque(work), {}  # future -> mutant id
+        parts_left: dict[str, int] = {}
+        verdict: dict[str, str] = {}
+        survived = 0  # with --budget, enough proofs stop the search
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            while pending or running:
+                while pending and len(running) < workers:
+                    m, tests = pending.popleft()
+                    if self._out_of_time() or self._enough_proofs(survived):
+                        self.stopped_by = self.stopped_by or ("time" if self._out_of_time() else "proofs")
+                        verdict[m.id] = "unchecked"
+                        continue
+                    # When the queue runs dry, idle workers share this bug's tests: a bug that survives
+                    # has to run every one of them, and would otherwise run them alone.
+                    idle = workers - len(running) - len(pending)
+                    parts = _split_tests(likeliest_first(m, tests), suite["seconds"], idle) if idle > 1 else [tests]
+                    parts_left[m.id] = len(parts)
+                    for part in parts:
+                        running[pool.submit(run_chunk, m, part)] = m.id
+                done, _ = wait(running, return_when=FIRST_COMPLETED)
+                for future in done:
+                    owner = running.pop(future)
+                    if future.cancelled() or owner in verdict:
+                        continue  # another of its chunks already decided it
+                    status = future.result()
+                    if status == "survived":
+                        parts_left[owner] -= 1
+                        if parts_left[owner] == 0:
+                            verdict[owner] = "survived"
+                            survived += 1
+                    else:
+                        verdict[owner] = status
+                        for other, whose in list(running.items()):
+                            if whose == owner:
+                                other.cancel()  # its chunks that haven't started never will
+        for m, tests in work:
+            status = verdict.get(m.id, "error")
+            statuses[m.id] = (status, len(tests))
+            if status in ("killed", "survived"):
+                cache.put(m, tests, status)
         cache.save()
         return statuses
 
