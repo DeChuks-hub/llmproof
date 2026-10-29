@@ -132,6 +132,17 @@ def test_the_next_run_starts_with_only_the_tests_that_reached_the_change(make_re
     assert (again.stats.mutants, again.stats.killed) == (first.stats.mutants, first.stats.killed)
 
 
+def test_a_budget_stops_the_search_and_says_what_was_left(make_repo):
+    # "Keep searching until 30 s or 5 proofs": a budget already spent leaves every planted bug unchecked.
+    test = "from calc import double\n\n\ndef test_double():\n    assert double(2) == 4\n"
+    repo = make_repo({"calc.py": "def double(x: int) -> int:\n    return x * 2\n", "test_calc.py": test},
+                     {"calc.py": "def double(x: int) -> int:\n    return x + x\n"})
+    result = check(Options(path=str(repo), python=sys.executable, examples=5, jobs=1, budget=0.01))
+    assert result.stats.mutants and result.stats.unchecked == result.stats.mutants
+    assert any(note.endswith("left unchecked: the 0.01s budget ran out (--budget)") for note in result.notes)
+    assert "left unchecked" in report.summary(result)
+
+
 def test_a_planted_bug_that_changes_no_result_never_costs_a_test_run(make_repo):
     # From the llmshift run: a planted bug whose replay showed no change still cost a full 173-test run.
     test = "from calc import f\n\n\ndef test_f():\n    assert f(1) == 2\n"

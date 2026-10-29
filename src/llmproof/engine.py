@@ -65,6 +65,7 @@ class Options:
     shrink: bool = True
     extra_mutants: Callable | None = None  # (root, targets) -> list of Mutant, e.g. bugs an LLM proposed
     memory_mb: int = 0  # most memory one harness process may use; 0: half this machine's, at least 2 GB
+    budget: float = 0.0  # seconds to search before reporting what it has; 0: no limit
     node: str | None = None  # the Node that runs JavaScript and TypeScript (default: node on PATH)
 
 
@@ -118,6 +119,7 @@ class Stats:
     dropped: int = 0  # candidate findings whose test did not behave as claimed
     cached: int = 0  # planted-bug results reused from the cache
     skipped: int = 0  # planted bugs that changed no result on any input, so no test run could make them a finding
+    unchecked: int = 0  # planted bugs left unchecked when --budget ran out, or llmproof already had enough proofs
     seconds: float = 0.0
 
 
@@ -198,7 +200,9 @@ def check(options: Options, say: Callable[[str], None] = lambda _msg: None) -> R
                                 f"your code ({names}); --keep-env NAME lets one through")
         try:
             if targets:
-                _Run(root, base, targets, python, intent, options, workspace, say, result).go()
+                run = _Run(root, base, targets, python, intent, options, workspace, say, result)
+                run.deadline = started + options.budget if options.budget > 0 else None
+                run.go()
             if scripts and not result.stopped:
                 jsengine.check(root, base, scripts, intent, options, workspace, say, result,
                                limit=max(0, options.max_functions - len(targets)))
@@ -550,6 +554,8 @@ class _Run:
         self.import_errors: list[tuple] = []  # (module, import root, its targets, traceback) for modules that did not import
         self.old_import_errors: dict[str, str] = {}  # module -> why its old version doesn't import either
         self.lifts: dict[tuple, tuple] = {}  # (module, import root) -> the higher root the project imports from
+        self.deadline: float | None = None  # when --budget runs out (time.monotonic)
+        self.stopped_by: str | None = None  # "time" or "proofs", when --budget stopped the search early
         self.findings_dir = root / options.out / "findings"
         self.intent_consts = intent.constants()
         for t in targets:
@@ -558,6 +564,17 @@ class _Run:
 
     def note(self, text: str) -> None:
         self.result.notes.append(text)
+
+    def _out_of_time(self) -> bool:
+        """Whether --budget has run out, keeping a little of it to check and write what was found."""
+        if self.deadline is None:
+            return False
+        reserve = min(10.0, 0.2 * self.o.budget)
+        return time.monotonic() > self.deadline - reserve
+
+    def _enough_proofs(self, survived: int) -> bool:
+        """With --budget, stop once there are --max-findings proofs to show: a search, not an audit."""
+        return self.deadline is not None and len(self.candidates) + survived >= self.o.max_findings
 
     def go(self) -> None:
         self.say(f"Checking {plural(len(self.targets), 'changed function')} against {self.base.label}")
@@ -582,7 +599,7 @@ class _Run:
         self._apply_intent()
         if self.current:
             self._tests_phase()
-        if self.o.shrink:
+        if self.o.shrink and not self._out_of_time():
             self._shrink()
         # A crash whose shrunk input no longer holds the missing key anywhere was about a dict llmproof made up.
         self.candidates = [c for c in self.candidates if not (c.kind == "crash" and _invented_key(c.expect, c.row))]
@@ -1205,15 +1222,21 @@ class _Run:
         self.result.stats.mutants = len(mutants)
         # Replay first: a planted bug that changes no result on any input can never become a finding, so
         # running your tests against it would cost a whole run for nothing.
+        def replay(m):
+            return "unchecked" if self._out_of_time() else self._replay_bug(m)
+
         with ThreadPoolExecutor(max_workers=self._workers()) as pool:
-            replays = dict(zip((m.id for m in mutants), pool.map(self._replay_bug, mutants)))
-        observable = [m for m in mutants if replays[m.id]]
-        self.result.stats.skipped = len(mutants) - len(observable)
+            replays = dict(zip((m.id for m in mutants), pool.map(replay, mutants)))
+        observable = [m for m in mutants if replays[m.id] and replays[m.id] != "unchecked"]
+        self.result.stats.unchecked = sum(1 for m in mutants if replays[m.id] == "unchecked")
+        self.result.stats.skipped = len(mutants) - len(observable) - self.result.stats.unchecked
         statuses = self._run_mutants(observable, suite)
         survivors = []
         for m in observable:
             status, covering = statuses.get(m.id, ("error", 0))
-            if status == "killed":
+            if status == "unchecked":
+                self.result.stats.unchecked += 1
+            elif status == "killed":
                 self.result.stats.killed += 1
             elif status in ("survived", "untested"):
                 self.result.stats.survived += 1
@@ -1221,6 +1244,10 @@ class _Run:
                 if found is not None:
                     survivors.append(found)
         self._cover(survivors)
+        if self.result.stats.unchecked:
+            why = (f"llmproof already had {self.o.max_findings} proofs to show" if self.stopped_by == "proofs"
+                   else f"the {self.o.budget:g}s budget ran out")
+            self.note(f"{plural(self.result.stats.unchecked, 'planted bug')} left unchecked: {why} (--budget)")
         if self.result.stats.cached:
             self.note(f"reused {plural(self.result.stats.cached, 'planted-bug result')} from the cache "
                       f"({self.o.out}/cache): nothing they depend on has changed")
@@ -1269,8 +1296,13 @@ class _Run:
             name = m.qualname.split(".")[-1].lower()
             return sorted(tests, key=lambda n: (name not in n.lower(), suite["seconds"].get(n, 1.0), n))
 
+        survived = [0]  # how many have got past your tests so far: with --budget, enough proofs stop the search
+
         def run_one(item):
             m, tests = item
+            if self._out_of_time() or self._enough_proofs(survived[0]):
+                self.stopped_by = self.stopped_by or ("time" if self._out_of_time() else "proofs")
+                return m, ("unchecked", len(tests))
             selection = self.ws.file("select", likeliest_first(m, tests))
             files = sorted({nodeid.split("::")[0] for nodeid in tests})
             limit = 20 + 3 * sum(suite["seconds"].get(n, 1.0) for n in tests)
@@ -1280,6 +1312,7 @@ class _Run:
             if run.timed_out or run.code == 1:
                 return m, ("killed", len(tests))  # a hang counts: your tests did not let the bug through
             if run.code == 0:
+                survived[0] += 1
                 return m, ("survived", len(tests))
             return m, ("error", len(tests))
 

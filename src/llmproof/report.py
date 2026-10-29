@@ -15,7 +15,8 @@ def _tried(result: Result) -> str:
     parts = [plural(s.inputs, "input")]
     if s.mutants:
         skipped = f", {s.skipped} changed no result" if getattr(s, "skipped", 0) else ""
-        parts.append(f"{plural(s.mutants, 'planted bug')} ({s.killed} caught by your tests{skipped})")
+        unchecked = f", {s.unchecked} left unchecked" if getattr(s, "unchecked", 0) else ""
+        parts.append(f"{plural(s.mutants, 'planted bug')} ({s.killed} caught by your tests{skipped}{unchecked})")
     return " and ".join(parts)
 
 

@@ -47,6 +47,8 @@ def _check_options(p: argparse.ArgumentParser) -> None:
     p.add_argument("--no-shrink", action="store_true", help="keep breaking inputs as found, without shrinking them")
     p.add_argument("--node", help="the Node (22.18 or later) that runs your JavaScript and TypeScript "
                                   "(default: node on PATH)")
+    p.add_argument("--budget", type=float, default=0, metavar="SECONDS",
+                   help="keep searching until SECONDS have passed or --max-findings proofs are found, then report (default: no limit)")
     p.add_argument("--memory", type=int, default=0, metavar="MB",
                    help="most memory the process calling your functions may use (default: half this machine's, "
                         "at least 2048)")
@@ -77,6 +79,8 @@ def _parser() -> argparse.ArgumentParser:
     w.add_argument("--mutants", action="store_true", help="plant bugs too (slower)")
     w.add_argument("--intent", help="what you are changing, as for check")
     w.add_argument("--examples", type=int, default=120, help="inputs to try per function (default: 120)")
+    w.add_argument("--budget", type=float, default=0, metavar="SECONDS",
+                   help="keep searching until SECONDS have passed or --max-findings proofs are found, then report (default: no limit)")
 
     k = sub.add_parser("keep", help="move the proofs that pass on your code into your test suite",
                        description="Copy the tests worth keeping (they catch a bug your tests missed, or pin a "
@@ -120,6 +124,8 @@ def _parser() -> argparse.ArgumentParser:
     h.add_argument("--tests", nargs="+", default=[], metavar="PATH", help="test files or folders to run")
     h.add_argument("--examples", type=int, default=150, help="inputs to try per function (default: 150)")
     h.add_argument("--max-mutants", type=int, default=20, help="most bugs to plant (default: 20)")
+    h.add_argument("--budget", type=float, default=0, metavar="SECONDS",
+                   help="keep searching until SECONDS have passed or --max-findings proofs are found, then report (default: no limit)")
     return parser
 
 
@@ -153,7 +159,7 @@ def _options(args) -> Options:
                    max_mutants=args.max_mutants, tests=args.tests, suite_timeout=args.suite_timeout,
                    python=args.python, jobs=args.jobs, out=args.out, max_functions=args.max_functions,
                    keep_workspace=args.keep, keep_env=args.keep_env, shrink=not args.no_shrink,
-                   memory_mb=args.memory, node=args.node)
+                   memory_mb=args.memory, node=args.node, budget=args.budget)
 
 
 def main(argv=None) -> int:
@@ -183,7 +189,7 @@ def main(argv=None) -> int:
             from .watch import watch
             try:
                 return watch(Options(path=str(root), intent=args.intent, mutants=args.mutants,
-                                     examples=args.examples))
+                                     examples=args.examples, budget=args.budget))
             except KeyboardInterrupt:
                 return EXIT_OK
         if args.command == "keep":
@@ -219,7 +225,8 @@ def main(argv=None) -> int:
     if args.command == "hook":
         from . import hook
         return hook.run(sys.stdin.read(), Options(mutants=not args.no_mutants, tests=args.tests,
-                                                  examples=args.examples, max_mutants=args.max_mutants))
+                                                  examples=args.examples, max_mutants=args.max_mutants,
+                                                  budget=args.budget))
     result = check(_options(args), say=_progress(args.quiet or args.json or args.markdown))
     _emit(result, args)
     if result.stopped:
