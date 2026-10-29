@@ -22,6 +22,7 @@ import json
 import os
 import re
 import shutil
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -352,6 +353,10 @@ def _key(spec: dict) -> str:
 _ENVIRONMENT = re.compile(r"\bos\.name\b|\bsys\.platform\b|\bplatform\.\w+|\bos\.environ\b|\bos\.getenv\b|"
                           r"\bos\.cpu_count\b|\bsocket\.gethostname\b|\bgetpass\.getuser\b|\blocale\.\w+|"
                           r"\bos\.sep\b|\bos\.pathsep\b|\bos\.linesep\b")
+# Which operating system this is. Code that asks gives a different, correct answer on each system, so
+# a test that pins its answer here must run only here: on Linux, False can be right where Windows says True.
+_PLATFORM = re.compile(r"\bos\.name\b|\bsys\.platform\b|\bplatform\.system\s*\(")
+SYSTEM = {"win32": "Windows", "cygwin": "Windows", "darwin": "macOS", "linux": "Linux"}.get(sys.platform, sys.platform)
 
 
 class MutantCache:
@@ -1433,19 +1438,26 @@ class _Run:
 
     # ---------------------------------------------------------------- writing and checking the tests
 
-    def _environment(self, t: Target) -> str | None:
+    def _environment(self, t: Target, pattern: re.Pattern = _ENVIRONMENT) -> str | None:
         """What outside this machine-independent world the function reads, such as os.name, if anything."""
         try:
             lines = (self.root / t.rel).read_text(encoding="utf-8").splitlines()[t.lineno - 1:t.end_lineno]
         except (OSError, UnicodeDecodeError):
             return None
-        match = _ENVIRONMENT.search("\n".join(lines))
-        return match.group(0) if match else None
+        match = pattern.search("\n".join(lines))
+        return match.group(0).rstrip(" (") if match else None
+
+    def _system(self, t: Target) -> str | None:
+        """os.name, sys.platform or platform.system(), if the function asks which system it runs on."""
+        return self._environment(t, _PLATFORM)
 
     def _facts(self, c: _Candidate) -> list:
         facts = self._kind_facts(c)
-        reads = self._environment(c.target)
-        if reads:
+        system, reads = self._system(c.target), self._environment(c.target)
+        if system:
+            facts.append(("depends on", f"{system}: this test pins what the code does on {SYSTEM}, and runs only "
+                                        "there; other systems can rightly answer differently"))
+        elif reads:
             facts.append(("depends on", f"{reads}: the test pins what the code does on this machine"))
         missing = _working_folder(c.expect, c.other)
         if missing:
@@ -1579,19 +1591,28 @@ class _Run:
             heading = "your tests miss a bug in" if c.kind == "weak-tests" else "no test covers"
             change = ([f"If line {m.line} of {m.rel} changed from", f"    {m.before}", "to", f"    {m.after}"] if m.after
                       else [f"If line {m.line} of {m.rel} were deleted:", f"    {m.before}"])
+            where = f"on {SYSTEM}, " if self._system(t) else ""
             doc = [f"llmproof: {heading} {t.name}", "", *change,
-                   f"your tests would not notice: {dict(self._facts(c))['your tests']}.",
+                   f"{where}your tests would not notice: {dict(self._facts(c))['your tests']}.",
                    "This test catches that bug: it passes on your code and fails on the changed one.",
                    "Add it to your tests."]
             for other in c.also:
                 doc.append(f"It also catches line {other.line} changing to: {other.after}" if other.after
                            else f"It also catches line {other.line} being deleted")
-        reads = self._environment(t)
-        if reads:
+        system, reads = self._system(t), self._environment(t)
+        decorators = []
+        if system:
+            # Never a bare assert of one system's answer: on another system a different answer is right.
+            reason = f"pins what {t.qualname} does on {SYSTEM}; other systems can rightly differ"
+            decorators = [f"@{imp.module('pytest')}.mark.skipif({imp.module('sys')}.platform != {sys.platform!r}, "
+                          f"reason={reason!r})"]
+            doc += ["", f"Note: {t.name} reads {system}, so its answer depends on the operating system. This test",
+                    f"pins what it does on {SYSTEM}, and pytest skips it on other systems."]
+        elif reads:
             doc += ["", f"Note: {t.name} reads {reads}, so this test pins what it does on the machine that",
                     "wrote it. On another operating system or setup, the expected value may differ."]
         doc += ["", f"Run it:  {command}"]
-        return render.module_text(doc, name, lines, imp)
+        return render.module_text(doc, name, lines, imp, decorators)
 
     def _finish(self) -> None:
         for c, phrase in self.intended:

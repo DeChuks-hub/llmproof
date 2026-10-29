@@ -210,14 +210,14 @@ def body(meta: dict, row: list, expect: dict, imp: Imports, check_args: dict | N
     return lines, expr
 
 
-def module_text(doc: list[str], name: str, lines: list[str], imp: Imports) -> str:
+def module_text(doc: list[str], name: str, lines: list[str], imp: Imports, decorators: list[str] = ()) -> str:
     """A complete test file. Raises NotRenderable if the result would not be valid Python."""
     doc_text = "\n".join(doc).replace('"""', "'''").rstrip("\\")
     parts = ['r"""' + doc_text, '"""', ""]
     imports = imp.lines()
     if imports:
         parts += imports + ["", ""]
-    parts += [f"def {name}():"] + [("    " + line) if line else "" for line in lines]
+    parts += [*decorators, f"def {name}():"] + [("    " + line) if line else "" for line in lines]
     source = "\n".join(parts) + "\n"
     try:
         ast.parse(source)

@@ -114,8 +114,24 @@ def test_a_finding_that_depends_on_the_machine_says_so(make_repo):
     result = check(Options(path=str(repo), python=sys.executable, examples=10, mutants=False))
     if result.findings:  # on Windows the new code differs from the old; elsewhere it does not
         facts = dict(result.findings[0].facts)
-        assert facts["depends on"].startswith("os.name")
-        assert "pins what it does on the machine" in result.findings[0].test_source
+        assert facts["depends on"].startswith("os.name: this test pins what the code does on")
+        assert "@pytest.mark.skipif(sys.platform != " in result.findings[0].test_source
+
+
+def test_a_test_for_code_that_asks_which_system_it_runs_on_runs_only_there(make_repo):
+    # Found on llmshift: a bare `assert _windows_rules() is True` fails on Linux and macOS, where False is right.
+    test = "from rules import windows_rules\n\n\ndef test_it_runs():\n    windows_rules()\n"
+    repo = make_repo({"rules.py": "import os\n\n\ndef windows_rules() -> bool:\n    return os.name == 'nt'\n",
+                      "test_rules.py": test},
+                     {"rules.py": "import os\n\n\ndef windows_rules() -> bool:\n    return bool(os.name == 'nt')\n"})
+    result = check(Options(path=str(repo), python=sys.executable, examples=5, jobs=1))
+    finding = next(f for f in result.findings if f.kind == "weak-tests")
+    assert "@pytest.mark.skipif(sys.platform != " in finding.test_source
+    assert "your tests would not notice" in finding.test_source
+    assert dict(finding.facts)["depends on"].startswith("os.name: this test pins what the code does on")
+    run = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", finding.test_file],
+                         cwd=str(repo), capture_output=True, text=True)
+    assert run.returncode == 0, run.stdout[-600:]  # it passes here, and pytest skips it on the other systems
 
 
 def test_a_change_that_breaks_an_import_is_proven_with_a_test_that_imports_it(make_repo):
