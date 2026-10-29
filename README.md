@@ -224,6 +224,14 @@ On that sample (three patches that all pass their tests) llmproof proves both bu
 
 llmproof has also been run on 20 real repositories, each at a commit an AI tool wrote: Claude, Copilot's coding agent, Cursor's agent and Devin. The runs were on GitHub's throwaway machines, with no token and no secrets. In the AI-changed lines, the projects' own tests caught 34 of the 158 bugs llmproof planted. llmproof proved 4 behaviour changes (all intended by their commits) and 24 changes no test covers. The run also turned up four false alarms in llmproof, now fixed. The full table, and what each repository taught, is in [benchmarks/README.md](benchmarks/README.md#results-29-october-2026).
 
+**SWE-bench.** llmproof also ran on 30 SWE-bench Verified patches that pass the official tests but that PatchDiff (2025) found wrong, each next to its accepted fix, in SWE-bench's own containers. 27 ran:
+- **One clear regression, proven.** sphinx-8593: `extract_metadata(':meta ')` returned `{}` and now returns `{'': ''}`. That is the function whose developer test the patch fails.
+- **Two differences from the accepted fix**, which may be no bug.
+- **Three changes no test covers.**
+- **On the accepted fixes:** four test gaps, and one change the issue asked for in functions it doesn't name.
+
+Most of these patches are wrong in the way the issue defines, and llmproof can't know what the issue expects. It proves what changed and what is untested. Details are in [benchmarks/README.md](benchmarks/README.md#swe-bench-patches-that-pass-the-official-tests-but-are-wrong).
+
 ## How it differs from other tools
 
 - **AI review bots** read the diff and leave opinions. You still have to work out which ones are true.
