@@ -33,6 +33,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Callable
 
 from . import __version__, gitdiff, history, jsengine, mutate, redact, render, sandbox
+from . import deep as deep_mod
 from . import intent as intent_mod
 from . import outcomes as oc
 from . import seeds as seeds_mod
@@ -73,6 +74,7 @@ class Options:
     node: str | None = None  # the Node that runs JavaScript and TypeScript (default: node on PATH)
     session: bool = True  # pick up where the last run on this same code stopped (.llmproof/session.sqlite)
     fresh: bool = False  # start a new session: check every changed function again
+    deep: bool = False  # CrossHair proposes inputs for each path of the changed functions (see deep.py)
 
 
 KIND_ORDER = ("changed", "crash", "contract", "cant-fail", "weak-tests", "untested")
@@ -784,6 +786,9 @@ class _Run:
 
     def go(self) -> None:
         self.say(f"Checking {plural(len(self.targets), 'changed function')} against {self.base.label}")
+        if self.o.deep:
+            with self.clock("deep"):
+                self._deep()
         with self.clock("inputs"):
             self._run_current()
             self._import_regressions()
@@ -815,6 +820,30 @@ class _Run:
         with self.clock("checks"):
             self._locate()
             self._finish()
+
+    def _deep(self) -> None:
+        """--deep: CrossHair's inputs for each changed function, put first in its plan (see deep.py)."""
+        env = self._suite_env({})
+        env["PYTHONPATH"] = os.pathsep.join([str(self.root), env["PYTHONPATH"]])  # it runs in an empty folder
+        if not deep_mod.available(self.python, env, self.ws.scratch()):
+            self.note("--deep needs CrossHair in the Python that runs your tests (pip install crosshair-tool), "
+                      "so it was left out")
+            return
+        self.say(f"Searching the paths of {plural(len(self.targets), 'changed function')} with CrossHair")
+
+        def search(t: Target):
+            if self._out_of_time():
+                return t, []
+            return t, deep_mod.inputs(self.python, f"{t.module}.{t.qualname}", env, self.ws.scratch())
+
+        found = 0
+        with ThreadPoolExecutor(max_workers=self._workers()) as pool:
+            for t, seeds in pool.map(search, self.targets):
+                if seeds:
+                    self.seeds[t.key] = seeds + [s for s in self.seeds.get(t.key, []) if s not in seeds]
+                    found += len(seeds)
+        self.note(f"--deep: CrossHair proposed {plural(found, 'input')} for the paths of "
+                  f"{plural(len(self.targets), 'changed function')}; each was run like any other")
 
     # ---------------------------------------------------------------- running the harness
 

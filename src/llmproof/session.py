@@ -23,7 +23,8 @@ PAST_LIMIT = 200  # findings remembered for `llmproof replay` and for the next r
 # Options that change what a check finds. The rest (--budget, --jobs, --max-functions, where the
 # report goes) change only how much is checked at once, or how fast, so a session survives them.
 RESULT_OPTIONS = ("python", "examples", "seed", "mutants", "max_mutants", "mutants_per_function", "intent",
-                  "shrink", "call_timeout", "function_budget", "tests", "suite_timeout", "memory_mb")
+                  "shrink", "call_timeout", "function_budget", "tests", "suite_timeout", "memory_mb", "deep",
+                  "strict", "keep_env")
 
 
 def key(version: str, base_sha: str, state: str, options) -> str:

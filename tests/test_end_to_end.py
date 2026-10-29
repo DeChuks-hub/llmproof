@@ -545,3 +545,19 @@ def test_browse_pages_through_the_last_checks_findings(make_repo):
     assert "fails: what it found is still there" in text  # the test, run again on the code as it is
     shown.clear()
     assert browse.browse(repo, write=shown.append, interactive=False) == 0 and "PROVEN" in "".join(shown)
+
+
+def test_deep_finds_the_input_a_branch_waits_for(make_repo):
+    pytest.importorskip("crosshair")
+    old = "def scale(n: int) -> int:\n    return n * 2\n"
+    new = "def scale(n: int) -> int:\n    if n * 7 + 3 == 700003:\n        return 0\n    return n * 2\n"
+    repo = make_repo({"calc.py": old}, {"calc.py": new})
+
+    def run(deep: bool):
+        return check(Options(path=str(repo), python=sys.executable, examples=100, jobs=1, mutants=False, deep=deep,
+                             fresh=True))
+
+    assert not run(False).findings  # 100000 is no constant in the code, and no random draw reaches it
+    found = run(True)
+    assert [f.call for f in found.findings] == ["scale(100000)"]  # CrossHair solved for it; llmproof proved it
+    assert any(note.startswith("--deep: CrossHair proposed") for note in found.notes)
