@@ -244,7 +244,18 @@ def check(options: Options, say: Callable[[str], None] = lambda _msg: None) -> R
                             f"report; the test files in {options.out}/findings keep the real values, so keep them "
                             "out of commits")
     history.record(root, options.out, result)  # the score behind `llmproof stats`
+    _keep_last(root, options.out, result)
     return result
+
+
+def _keep_last(root: Path, out: str, result: Result) -> None:
+    """The result as JSON in .llmproof/last.json, for `llmproof browse`: written after secrets are hidden."""
+    from . import report  # report imports this module
+
+    try:
+        (root / out / "last.json").write_text(json.dumps(report.to_json(result)), encoding="utf-8")
+    except OSError:
+        pass  # browsing is a convenience; the check's result stands
 
 
 # ------------------------------------------------------------------ helpers

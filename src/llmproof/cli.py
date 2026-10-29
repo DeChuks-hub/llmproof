@@ -105,6 +105,12 @@ def _parser() -> argparse.ArgumentParser:
     rp.add_argument("--python", help="the Python that runs your tests (default: as for check)")
     rp.add_argument("--json", action="store_true", help="print the results as JSON")
 
+    b = sub.add_parser("browse", help="page through the last check's findings, one at a time",
+                       description="Show the last check's findings one at a time: read each one's test, run it, "
+                                   "or move on. Without a terminal, print them all.")
+    b.add_argument("path", nargs="?", default=".", help="the repository (default: the current folder)")
+    b.add_argument("--python", help="the Python that runs your tests (default: as for check)")
+
     s = sub.add_parser("stats", help="what llmproof caught lately, and how much of it is fixed")
     s.add_argument("path", nargs="?", default=".", help="the repository (default: the current folder)")
     s.add_argument("--days", type=float, default=7, help="how far back to look (default: 7)")
@@ -197,13 +203,16 @@ def main(argv=None) -> int:
     if args.command == "mcp":
         from . import mcp
         return mcp.run_stdio(args.root)
-    if args.command in ("watch", "keep", "stats", "replay"):
+    if args.command in ("watch", "keep", "stats", "replay", "browse"):
         from . import gitdiff
         try:
             root = gitdiff.repo_root(Path(args.path).resolve())
         except gitdiff.GitError as exc:
             sys.stderr.write(f"llmproof: {exc}\n")
             return EXIT_STOPPED
+        if args.command == "browse":
+            from .browse import browse
+            return browse(root, python=args.python)
         if args.command == "replay":
             from . import replay
             results, problem = replay.replay(root, args.which, python=args.python)

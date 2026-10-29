@@ -530,3 +530,18 @@ def test_objects_llmproof_cannot_build_are_made_the_way_your_code_makes_them(mak
     assert calls and all(c.startswith("total(") for c in calls)
     made = " ".join(f.test_source for f in result.findings)
     assert "Registry({'a': 1})" in made or "Registry.default()" in made or "empty_registry()" in made
+
+
+def test_browse_pages_through_the_last_checks_findings(make_repo):
+    from llmproof import browse
+
+    repo = make_repo({"calc.py": "def f(n: int) -> int:\n    return n\n\n\ndef g(n: int) -> int:\n    return n\n"},
+                     {"calc.py": "def f(n: int) -> int:\n    return n + 1\n\n\ndef g(n: int) -> int:\n    return n * 2\n"})
+    assert len(check(Options(path=str(repo), python=sys.executable, examples=10, jobs=1, mutants=False)).findings) == 2
+    shown, answers = [], iter(["n", "t", "r", "p", "q"])
+    assert browse.browse(repo, ask=lambda prompt: next(answers), write=shown.append, interactive=True) == 0
+    text = "".join(shown)
+    assert "[1/2]" in text and "[2/2]" in text and "def test_" in text  # both findings, and a test's source
+    assert "fails: what it found is still there" in text  # the test, run again on the code as it is
+    shown.clear()
+    assert browse.browse(repo, write=shown.append, interactive=False) == 0 and "PROVEN" in "".join(shown)

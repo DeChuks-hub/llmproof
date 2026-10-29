@@ -146,6 +146,7 @@ More commands:
 llmproof watch              # check again every time you save (planted bugs off, so it takes seconds)
 llmproof keep               # move the proofs that pass on your code into tests/llmproof
 llmproof replay             # run earlier findings' tests again: which bugs are still there
+llmproof browse             # page through the last check's findings: read a test, run it
 llmproof stats              # "llmproof caught 11 bugs in the last 7 days; 9 of them are fixed."
 ```
 
