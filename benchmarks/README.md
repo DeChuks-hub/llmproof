@@ -101,3 +101,51 @@ All 20 ran on llmproof at commit `59c8596`. The five repositories that later fix
   - code that imports a folder above its package.
 
 **Cost.** The runs used about 190 billed minutes of GitHub Actions: two passes over all 20 repositories, plus re-checks. One re-check lost 31 minutes to a dependency build that hung, which is why setup now has a 12-minute budget. On a public repository the runs are free. It runs on Python 3.13, or on the newest version the project's `requires-python` allows. `realrepos.py` installs what the project declares for its tests: test and dev extras, dependency groups, requirement files, and the same from a sub-folder project that holds a changed file.
+
+## SWE-bench: patches that pass the official tests but are wrong
+
+`swebench.py` and `.github/workflows/swebench.yml` run llmproof on SWE-bench Verified patches that agents submitted, that SWE-bench counts as solved, and that PatchDiff (Wang et al., 2025, "Are 'Solved Issues' in SWE-bench Really Solved Correctly?") found wrong:
+- 25 fail a developer test that the accepted fix passes;
+- 5 were judged by hand to be a regression or a partial fix.
+
+**How each one runs:**
+- It runs next to its accepted fix, inside the task's own SWE-bench container, with no network.
+- Both are checked against the task's base commit, with the issue text as the intent.
+- llmproof uses the task's existing test files, never its hidden ones.
+- Django is left out: its tests don't run under pytest.
+- Scripts an agent left at the repository's root (`reproduce.py`) are taken out of its patch.
+- The workflow follows `real-repos.yml`: the jobs that run the patched projects have a token with no permissions and no secrets.
+
+### Pilot, 29 October 2026
+
+30 wrong patches from three agents (OpenHands, CodeStory, LearnByInteract), taking turns between projects. llmproof was at commit `e469e70`. 27 of the 30 ran; the other 3 need a Python older than 3.9.
+
+| | |
+|---|---|
+| Wrong patches with proof | 6 of 27 |
+| – a behaviour change the accepted fix doesn't make | 3 |
+| – a change no test covers | 3 (one is flagged on its accepted fix too) |
+| Accepted fixes with proof | 5 of 27: 1 behaviour change the fix makes on purpose, in functions the issue doesn't name; 4 test gaps |
+| Time per check | median 11 s, slowest 109 s |
+| Cloud time | about 250 job-minutes, over four runs |
+
+**The three behaviour changes:**
+- **sphinx-8593 (CodeStory) is a regression, and llmproof proves it.** The patch changes `extract_metadata`: for `':meta '` it used to return `{}` and now returns `{'': ''}`. That is the function whose developer test the patch fails, `test_extract_metadata`. On the accepted fix, llmproof finds nothing.
+- **sympy-15017 (two agents) differs from the accepted fix; whether that is the bug is unclear.** The issue asks that rank-0 arrays have length 1. The accepted fix changes the immutable array. Both patches change the mutable array as well, which may be no bug.
+
+**What the pilot says:**
+- llmproof proves particular kinds of wrongness, and only on code it can run:
+  - a behaviour change against the base;
+  - a crash on an input the types allow;
+  - a change the tests don't run, or a planted bug they miss.
+- Most of these patches are wrong in the way the issue itself defines: a test that encodes the issue's expected answer catches them. llmproof doesn't know that answer, and it never sees the hidden tests.
+- Where a patch also changes behaviour the issue didn't ask about, as sphinx-8593 did, llmproof shows it, with a test.
+- The flags on accepted fixes are, with one exception, true statements about the projects' tests. The exception is a change the issue asked for in functions it doesn't name. llmproof lists such a change for a person to confirm.
+
+**What the runs fixed in llmproof:**
+- **Compiled packages.** The old version of a package with compiled parts (scikit-learn, matplotlib) couldn't be imported from a copy of the base commit, because git doesn't keep built files. It now runs where the package is installed, with each changed file swapped back to its old text.
+- **Test runners.** SWE-bench's sympy environments have no pytest. The benchmark installs it offline in those; before that, llmproof could plant no bugs in 14 of the tasks.
+
+**Still to do:**
+- The comparison with mutmut and CrossHair on the same patches.
+- Inputs for objects like sympy's expressions, which untyped scientific code takes.
