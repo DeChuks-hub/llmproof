@@ -132,6 +132,22 @@ def test_a_change_that_breaks_an_import_is_proven_with_a_test_that_imports_it(ma
     assert "fails on your code" in finding.checked and "passes on" in finding.checked
 
 
+def test_a_deleted_name_is_proof_even_where_the_old_version_cannot_be_imported(make_repo):
+    # Found on a real repository: an agent deleted update_item_logical_id, which the package's __init__
+    # still imported; the old version could not be imported off its home platform, for another reason.
+    util = "def helper() -> int:\n    return 1\n\n\ndef scale(x: int) -> int:\n    return x * 2\n"
+    repo = make_repo({"pkg/__init__.py": "from .util import helper, scale\nimport not_installed_anywhere\n",
+                      "pkg/util.py": util},
+                     {"pkg/util.py": "def scale(x: int) -> int:\n    return x * 3\n"})
+    result = check(Options(path=str(repo), python=sys.executable, examples=20, mutants=False))
+    assert result.verdict == "proven", result.notes
+    finding, = result.findings
+    facts = dict(finding.facts)
+    assert facts["deleted"] == "this change removed helper from pkg/util.py, but the import still needs it"
+    assert facts["before"].endswith("No module named 'not_installed_anywhere'")
+    assert "the old version can't be imported here to compare" in finding.checked
+
+
 def test_when_the_changed_code_cannot_be_imported_at_all_the_check_stops_and_says_why(make_repo):
     # Found on a real repository: llmproof said HELD after checking nothing, because a dependency was missing.
     old = "import not_installed_anywhere\n\n\ndef f(x: int) -> int:\n    return x\n"

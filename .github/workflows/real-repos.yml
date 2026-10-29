@@ -16,6 +16,10 @@ on:
         required: true
         type: choice
         options: ["1", "2", "3", "4"]
+      only:
+        description: "Or just these repository ids, comma-separated, from any batch (to re-check a few)"
+        required: false
+        default: ""
 
 permissions: {}
 
@@ -48,7 +52,8 @@ jobs:
         id: plan
         env:
           BATCH: ${{ inputs.batch }}
-        run: echo "matrix=$(python -I benchmarks/realrepos.py matrix "$BATCH")" >> "$GITHUB_OUTPUT"
+          ONLY: ${{ inputs.only }}
+        run: echo "matrix=$(python -I benchmarks/realrepos.py matrix "$BATCH" --only "$ONLY")" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v6
         with:
           name: bundle
@@ -75,8 +80,11 @@ jobs:
           SUMS: ${{ needs.package.outputs.sums }}
         run: cd bundle && echo "$SUMS" | base64 -d | sha256sum --check --strict
       - uses: actions/setup-python@v6
-        with:
-          python-version: ${{ matrix.python }}
+        with:  # the last is the default; the older ones are for installs an old pin can't do on it
+          python-version: |
+            3.11
+            3.12
+            ${{ matrix.python }}
       - name: Install llmproof in a virtualenv of its own
         run: |
           python -m venv "$RUNNER_TEMP/llmproof"

@@ -75,12 +75,25 @@ def _skip(qualname: str, node) -> bool:
     return any(_decorator_name(d) in _SKIP_DECORATORS for d in node.decorator_list)
 
 
+def _relative_depth(path: Path) -> int:
+    """How many package levels the file's relative imports climb: ``from ..models import x`` climbs 2."""
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+    except (OSError, SyntaxError, UnicodeDecodeError, ValueError):
+        return 0
+    return max((node.level for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)), default=0)
+
+
 def module_name(tree_root: Path, rel: str) -> tuple[str, str]:
-    """(import name, import root) for a repo-relative file, following __init__.py files upwards."""
+    """(import name, import root) for a repo-relative file, following __init__.py files upwards, and on
+    into folders without one (namespace packages) as far as the file's own relative imports climb."""
     parts = rel.split("/")
     dirs, stem = parts[:-1], parts[-1][:-3]
     i = len(dirs)
     while i > 0 and (tree_root.joinpath(*dirs[:i]) / "__init__.py").is_file():
+        i -= 1
+    need = _relative_depth(tree_root / rel)
+    while i > 0 and len(dirs) - i < need and dirs[i - 1].isidentifier():
         i -= 1
     name = ".".join(dirs[i:] + ([] if stem == "__init__" else [stem]))
     return name, "/".join(dirs[:i])

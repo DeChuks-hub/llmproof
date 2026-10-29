@@ -45,6 +45,17 @@ def test_module_names_follow_packages(tmp_path):
     assert module_name(tmp_path, "tools/run.py") == ("run", "tools")
 
 
+def test_relative_imports_reach_into_folders_without_an_init(tmp_path):
+    # Found on a real repository: routes/chat.py imported ..models, so api/ is a namespace package.
+    routes = tmp_path / "claude-tooling" / "app" / "api" / "routes"
+    routes.mkdir(parents=True)
+    (routes / "__init__.py").write_text("", encoding="utf-8")
+    (routes / "chat.py").write_text("from ..models.schemas import Message\n", encoding="utf-8")
+    assert module_name(tmp_path, "claude-tooling/app/api/routes/chat.py") == ("api.routes.chat", "claude-tooling/app")
+    (routes / "deep.py").write_text("from ....up import x\n", encoding="utf-8")  # never past a folder like claude-tooling
+    assert module_name(tmp_path, "claude-tooling/app/api/routes/deep.py") == ("app.api.routes.deep", "claude-tooling")
+
+
 CALC = '''RATE = 2
 
 

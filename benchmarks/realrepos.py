@@ -21,6 +21,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -63,8 +64,18 @@ def entry_for(repo_id: str, path: Path = CASES) -> dict:
     raise SystemExit(f"no repository with id {repo_id!r} in {path.name}")
 
 
-def matrix(batch: int, path: Path = CASES) -> list[dict]:
-    return [{"id": e["id"], "repo": e["repo"], "python": e["python"]} for e in load(path) if e["batch"] == batch]
+def matrix(batch: int, only: str = "", path: Path = CASES) -> list[dict]:
+    """One batch, or with ``only`` (comma-separated ids, from any batch) just those repositories."""
+    entries = load(path)
+    if only.strip():
+        wanted = [part.strip() for part in only.split(",") if part.strip()]
+        unknown = sorted(set(wanted) - {e["id"] for e in entries})
+        if unknown:
+            raise ValueError(f"no repositories with ids {', '.join(unknown)}")
+        chosen = [e for e in entries if e["id"] in wanted]
+    else:
+        chosen = [e for e in entries if e["batch"] == batch]
+    return [{"id": e["id"], "repo": e["repo"], "python": e["python"]} for e in chosen]
 
 
 def _pyproject(root: Path) -> dict:
@@ -180,8 +191,49 @@ def _step(record: dict, label: str, cmd: list[str], timeout: float, cwd: Path | 
     return ok
 
 
+# Install failures that another Python version may not have: an old pin with no wheel for a new Python.
+_VERSION_TROUBLE = re.compile(r"Failed building wheel|failed-wheel-build|No matching distribution found|"
+                              r"requires a different Python|Requires-Python")
+
+
+def _older_pythons(version: str) -> list[str]:
+    """Older interpreters the job installed, newest first, to retry on when an install needs one."""
+    found = []
+    for older in ("3.12", "3.11"):
+        path = shutil.which(f"python{older}")
+        if path and older < version:
+            found.append(path)
+    return found
+
+
+def _install(record: dict, directory: Path, venv: Path, python: str, changed: list[str]) -> None:
+    """Create ``venv`` with ``python`` and install what the checkout's tests need into it."""
+    if not _step(record, f"venv ({python})", [python, "-m", "venv", str(venv)], 300):
+        return
+    pip = [str(_venv_python(venv)), "-m", "pip", "install", "--quiet", "--disable-pip-version-check"]
+    _step(record, "pip install --upgrade pip", [*pip, "--upgrade", "pip"], 300)  # dependency groups need pip 25.1
+    for args in install_plan(directory, changed):
+        label = "pip install " + " ".join(args)
+        if _step(record, label[:200], [*pip, *args], 900, cwd=directory) or args[0] != "--editable":
+            continue
+        target, _, extras = args[1].partition("[")
+        if extras:
+            # One extra that won't install (a dev tool with no wheel here) must not keep out the rest.
+            if _step(record, f"pip install --editable {target}", [*pip, "--editable", target], 900, cwd=directory):
+                for extra in extras.rstrip("]").split(","):
+                    _step(record, f"pip install --editable {target}[{extra}]", [*pip, "--editable",
+                                                                               f"{target}[{extra}]"], 900, cwd=directory)
+                continue
+        # The project itself would not build: install what it depends on, and let the tests import it in place.
+        needs = _strings(_table(_pyproject(directory / target).get("project")).get("dependencies"))
+        if needs:
+            _step(record, "pip install the project's dependencies", [*pip, *needs], 900, cwd=directory)
+
+
 def setup(entry: dict, directory: Path, venv: Path) -> dict:
-    """Clone the repository at its commit and install what its tests need into a new virtualenv."""
+    """Clone the repository at its commit and install what its tests need into a new virtualenv. When
+    an install fails in a way an older Python may not, the older ones the job has are tried too, and
+    the attempt with the fewest failures is kept."""
     record = {key: entry.get(key) for key in ("id", "repo", "commit", "tool", "title", "batch")}
     record["setup"] = []
     url = f"https://github.com/{entry['repo']}.git"
@@ -190,19 +242,27 @@ def setup(entry: dict, directory: Path, venv: Path) -> dict:
                                                entry["commit"]], 120)):
         record["outcome"] = "setup failed"
         return record
-    if not _step(record, "venv", [sys.executable, "-m", "venv", str(venv)], 300):
-        return record
     diff = _run(["git", "-C", str(directory), "diff", "--name-only", f"{entry['commit']}~1", entry["commit"]], 120)
     changed = diff.stdout.split() if diff is not None and diff.returncode == 0 else []
-    pip = [str(_venv_python(venv)), "-m", "pip", "install", "--quiet", "--disable-pip-version-check"]
-    _step(record, "pip install --upgrade pip", [*pip, "--upgrade", "pip"], 300)  # dependency groups need pip 25.1
-    for args in install_plan(directory, changed):
-        label = "pip install " + " ".join(args)
-        if not _step(record, label[:200], [*pip, *args], 900, cwd=directory) and args[0] == "--editable":
-            # The project itself would not build: install what it depends on, and let the tests import it in place.
-            needs = _strings(_table(_pyproject(directory).get("project")).get("dependencies"))
-            if needs:
-                _step(record, "pip install the project's dependencies", [*pip, *needs], 900, cwd=directory)
+    attempts = []
+    for n, python in enumerate([sys.executable, *_older_pythons(entry["python"])]):
+        attempt = {"setup": [], "venv": venv.with_name(f"{venv.name}-{n}"), "python": python}
+        _install(attempt, directory, attempt["venv"], python, changed)
+        attempts.append(attempt)
+        failed = [s for s in attempt["setup"] if not s["ok"]]
+        if not failed or not any(_VERSION_TROUBLE.search(s.get("tail", "")) for s in failed):
+            break
+    best = min(attempts, key=lambda a: sum(not s["ok"] for s in a["setup"]))
+    for attempt in attempts:
+        if attempt is not best:
+            shutil.rmtree(attempt["venv"], ignore_errors=True)
+    if best["venv"].exists():
+        venv.symlink_to(best["venv"], target_is_directory=True)  # a virtualenv can't be moved, but it can be pointed at
+    for attempt in attempts:  # every attempt stays on the record, the kept one last
+        if attempt is not best:
+            record["setup"] += [dict(s, run=f"(not kept) {s['run']}") for s in attempt["setup"]]
+    record["setup"] += best["setup"]
+    record["python"] = best["python"]
     return record
 
 
@@ -255,8 +315,8 @@ def row(record: dict) -> dict:
     findings = [f for f in result.get("findings", []) if isinstance(f, dict)][:20] \
         if isinstance(result.get("findings"), list) else []
     notes = [n for n in _strings(result.get("notes")) if not n.startswith("hid ")]  # in CI: always the GITHUB_* names
-    failed = [s for s in record.get("setup", []) if isinstance(s, dict) and not s.get("ok")] \
-        if isinstance(record.get("setup"), list) else []
+    failed = [s for s in record.get("setup", []) if isinstance(s, dict) and not s.get("ok")
+              and not str(s.get("run", "")).startswith("(not kept)")] if isinstance(record.get("setup"), list) else []
     outcome = _text(record.get("outcome"), 20) or "no result"
     detail = notes[0] if notes else ""
     if outcome in ("error", "setup failed", "timeout", "no result"):
@@ -326,6 +386,7 @@ def main(argv=None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     m = sub.add_parser("matrix", help="print one batch as a GitHub Actions matrix")
     m.add_argument("batch", type=int)
+    m.add_argument("--only", default="", help="just these repository ids, comma-separated, from any batch")
     s = sub.add_parser("setup", help="clone one repository and install its dependencies (strangers' code)")
     s.add_argument("id")
     s.add_argument("--dir", required=True, type=Path)
@@ -342,7 +403,7 @@ def main(argv=None) -> int:
     t.add_argument("--json", type=Path, help="also write the rows as JSON")
     args = parser.parse_args(argv)
     if args.command == "matrix":
-        print(json.dumps(matrix(args.batch)))
+        print(json.dumps(matrix(args.batch, args.only)))
     elif args.command == "setup":
         record = setup(entry_for(args.id), args.dir.resolve(), args.venv.resolve())
         _write(args.out, record)

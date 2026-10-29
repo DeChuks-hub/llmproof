@@ -42,6 +42,11 @@ First version, for Python projects.
   - A difference caused by a relative path missing from llmproof's empty working folder says so.
   - The line recorder switches off when the test session ends. Left on, it raised `'NoneType' object is not callable` while Python shut down.
   - Notes about a test run that won't start quote pytest's own error line, and the note about leftover planted bugs says "fix these first" only when there is something to fix.
+- From the final pass over all 20:
+  - An import that fails on a name the change deleted is proof, even where the old version can't be imported here. semantic-link-labs's old version needs Microsoft Fabric. The test runs on the new code only, and the report says so.
+  - Relative imports reach into folders without an `__init__.py`: `routes/chat.py` that imports `..models` is `api.routes.chat`.
+  - A crash on a key missing from a dict llmproof made up is set aside again after shrinking, which can take the key out of the input.
+  - `realrepos.py` retries installs on Python 3.12 and 3.11 when an old pin has no build for 3.13, installs extras one at a time when one won't install, and can re-check a few repositories by id.
 - `llmproof demo` runs the whole loop on a bundled project, with no API key and no network.
 - `llmproof mcp` is a Model Context Protocol server for coding agents.
 - `llmproof hook` is a Claude Code Stop hook: the agent can't finish while llmproof has proof.

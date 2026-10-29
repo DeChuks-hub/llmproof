@@ -133,6 +133,15 @@ def test_verdicts_read_proven_held_and_stopped():
     assert held.verdict == "held"
 
 
+def test_a_crash_on_a_key_the_input_never_held_is_set_aside():
+    # Found on a real repository: shrinking took 'english' out of the input, and the KeyError stayed.
+    crash = {"k": "raise", "x": ["builtins", "KeyError"], "msg": "'english'"}
+    shrunk = [{"v": "hello"}, {"l": [{"d": []}, {"d": [[{"v": "hello"}, {"v": "hello"}]]}]}]
+    assert engine._invented_key(crash, shrunk)
+    assert not engine._invented_key(crash, [{"v": "english"}, {"l": [{"d": []}]}])  # the key may come from the input
+    assert not engine._invented_key(crash, [{"v": "english"}])  # no dict at all: a table lookup keyed by the input
+
+
 def test_a_test_run_that_will_not_start_is_explained_by_pytests_own_error_line():
     # Found on a real repository: the last line pytest printed was noise from the interpreter shutting down.
     output = ("ERROR tests/test_app.py - ModuleNotFoundError: No module named 'redis'\n"

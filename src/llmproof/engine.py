@@ -400,18 +400,38 @@ def _why_pytest_stopped(output: str) -> str:
 _FRAME = re.compile(r'File "(?P<file>[^"]+)", line (?P<line>\d+)|^(?P<file2>[^\s:"]+\.py):(?P<line2>\d+): in ', re.M)
 
 
-def _frame(text: str, root: Path) -> tuple[str, int] | None:
-    """Where a traceback (Python's or pytest's) was raised: its innermost frame in the project, if any."""
+def _frames(text: str, root: Path) -> list[tuple[Path, int]]:
+    """The frames of a traceback (Python's or pytest's), outermost first."""
     frames = []
     for match in _FRAME.finditer(text or ""):
         name = match.group("file") or match.group("file2")
         path = Path(name) if Path(name).is_absolute() else root / name
         frames.append((path, int(match.group("line") or match.group("line2"))))
-    ours = [(path, line) for path, line in frames if oc.in_project(str(path), root)]
+    return frames
+
+
+def _frame(text: str, root: Path) -> tuple[str, int] | None:
+    """Where a traceback was raised: its innermost frame in the project, if any."""
+    ours = [(path, line) for path, line in _frames(text, root) if oc.in_project(str(path), root)]
     if not ours:
         return None
     path, line = ours[-1]
     return path.resolve().relative_to(root.resolve()).as_posix(), line
+
+
+def _defined_names(source: str) -> set[str]:
+    """Names a module defines or imports at its top level: what `from it import name` can find."""
+    names = set()
+    for node in ast.parse(source).body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(node.name)
+        elif isinstance(node, ast.Assign):
+            names.update(t.id for t in node.targets if isinstance(t, ast.Name))
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            names.add(node.target.id)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            names.update((alias.asname or alias.name).split(".")[0] for alias in node.names)
+    return names
 
 
 def _raised_at(text: str, root: Path) -> str:
@@ -521,6 +541,8 @@ class _Run:
             self._tests_phase()
         if self.o.shrink:
             self._shrink()
+        # A crash whose shrunk input no longer holds the missing key anywhere was about a dict llmproof made up.
+        self.candidates = [c for c in self.candidates if not (c.kind == "crash" and _invented_key(c.expect, c.row))]
         self._locate()
         self._finish()
 
@@ -633,26 +655,61 @@ class _Run:
         return (folder / top).is_dir() or (folder / f"{top}.py").is_file()
 
     def _import_regressions(self) -> None:
-        """A changed module that no longer imports, where the old version did, is a behaviour change."""
+        """A changed module that no longer imports is a behaviour change: when its old version imports
+        here, or when what the import fails on is something the change deleted."""
         for module, import_root, group, detail in self.import_errors:
             olds = [t for t in group if t.in_base]
             error = _last_line(detail)
             missing = re.match(r"(?:ModuleNotFoundError: )?No module named '([\w.]+)'", error)
             if not olds or (missing and not self._project_module(missing.group(1), import_root)):
                 continue  # new code, or a package that isn't installed here: not something the change broke
-            where = _frame(detail, self.root)
-            if where is None or not self._export_base():
+            frames = _frames(detail, self.root)
+            if not frames or not oc.in_project(str(frames[-1][0]), self.root) or not self._export_base():
                 continue  # raised outside your project: more likely this machine than the change
             base_module, base_root = self._base_module(olds[0])
-            if self._harness(self._job(base_module, self._paths(self.ws.base, base_root), [])).get("error"):
-                continue  # the old version doesn't import here either
+            old = self._harness(self._job(base_module, self._paths(self.ws.base, base_root), [])).get("error")
+            deleted = self._deleted_by_change(error, import_root)
+            if old and not deleted:
+                self.note(f"{module} no longer imports, but its old version doesn't import here either, so llmproof "
+                          f"can't tell whether the change broke it ({_last_line(old['detail'])}"
+                          f"{_raised_at(old['detail'], self.ws.base)})")
+                continue
+            where = _frame(detail, self.root)
             name, _, message = error.partition(": ")
             exc_module, _, exc_name = name.rpartition(".")
             self.candidates.append(_Candidate(
                 "changed", olds[0], {"module": module, "qualname": "", "kind": "import", "params": []}, [],
                 {"k": "ok", "r": {"v": None}}, {"k": "raise", "x": [exc_module or "builtins", exc_name], "msg": message},
                 line=where[1], suspect=self._line(where[0], where[1]),
-                extra={"import": module, "error": error, "differs": 1, "compared": 1}))
+                extra={"import": module, "error": error, "differs": 1, "compared": 1, "deleted": deleted,
+                       "old_error": _last_line(old["detail"]) if old else None}))
+
+    def _module_files(self, module: str, import_root: str) -> list[str]:
+        """Where a dotted module would live in this project: pkg/mod.py or pkg/mod/__init__.py."""
+        stem = "/".join(part for part in (import_root, module.replace(".", "/")) if part)
+        return [f"{stem}.py", f"{stem}/__init__.py"]
+
+    def _deleted_by_change(self, error: str, import_root: str) -> tuple[str, str] | None:
+        """(name, file) when an import fails on something this change deleted: a function, class or
+        value other code still imports from a module, or a whole module that is gone."""
+        match = re.match(r"ImportError: cannot import name '(\w+)' from '([\w.]+)'", error)
+        if match:
+            name, module = match.groups()
+            for rel in self._module_files(module, import_root):
+                try:
+                    before = _defined_names(gitdiff.show(self.root, self.base.sha, rel))
+                    after = _defined_names((self.root / rel).read_text(encoding="utf-8"))
+                except (gitdiff.GitError, OSError, SyntaxError, UnicodeDecodeError, ValueError):
+                    continue
+                if name in before and name not in after:
+                    return name, rel
+            return None
+        match = re.match(r"(?:ModuleNotFoundError: )?No module named '([\w.]+)'", error)
+        if match:
+            for rel in self._module_files(match.group(1), import_root):
+                if (self.ws.base / rel).is_file() and not (self.root / rel).exists():
+                    return match.group(1), rel
+        return None
 
     def _run_base(self) -> None:
         olds = [t for t in self.targets if t.in_base and t.key in self.current]
@@ -1347,10 +1404,16 @@ class _Run:
 
     def _kind_facts(self, c: _Candidate) -> list:
         if c.extra.get("import"):
-            where = c.suspect or {}
-            return [("input", f"import {c.extra['import']}"), ("before", "imported"),
-                    ("now", f"raises {c.extra['error']}"),
-                    ("where", f"{where.get('file', c.target.rel)}, line {where.get('line', c.line)}")]
+            where, old_error = c.suspect or {}, c.extra.get("old_error")
+            facts = [("input", f"import {c.extra['import']}"),
+                     ("before", f"can't be imported here either, for another reason: {old_error}" if old_error
+                      else "imported"),
+                     ("now", f"raises {c.extra['error']}"),
+                     ("where", f"{where.get('file', c.target.rel)}, line {where.get('line', c.line)}")]
+            if c.extra.get("deleted"):
+                name, file = c.extra["deleted"]
+                facts.append(("deleted", f"this change removed {name} from {file}, but the import still needs it"))
+            return facts
         call = self._call_text(c)
 
         def say(outcome):
@@ -1416,11 +1479,19 @@ class _Run:
         if c.extra.get("import"):
             module, where = c.extra["import"], c.suspect or {}
             lines = [f"import {module}  # on your code this raises {c.extra['error'][:90]}"]
-            doc = [f"llmproof: {module} no longer imports", "",
-                   f"Before this change ({short}), `import {module}` worked. Now it raises",
-                   f"{c.extra['error']}",
-                   f"at {where.get('file', t.rel)}, line {where.get('line', c.line)}.", "",
-                   f"This test imports it, so it fails on your code and passes on {short}."]
+            doc = [f"llmproof: {module} no longer imports", ""]
+            if c.extra.get("deleted"):
+                gone, file = c.extra["deleted"]
+                doc += [f"This change removed {gone} from {file}, but", f"{where.get('file', t.rel)}, line "
+                        f"{where.get('line', c.line)} still imports it, so `import {module}` raises", c.extra["error"], ""]
+            else:
+                doc += [f"Before this change ({short}), `import {module}` worked. Now it raises", c.extra["error"],
+                        f"at {where.get('file', t.rel)}, line {where.get('line', c.line)}.", ""]
+            if c.extra.get("old_error"):
+                doc += ["The old version can't be imported on this machine either, for another reason",
+                        f"({c.extra['old_error']}), so this test was only run on your code, where it fails."]
+            else:
+                doc += [f"This test imports it, so it fails on your code and passes on {short}."]
         elif c.kind == "changed":
             lines, call_text = render.body(c.meta, c.row, c.expect, imp, c.check_args)
             before, now = _describe_pair(c.expect, c.other)
@@ -1555,6 +1626,10 @@ class _Run:
             if c.kind == "changed":
                 if state == "failed" and before == "passed":
                     checked[rel] = f"fails on your code (2 fresh runs), passes on {short}"
+                elif state == "failed" and c.extra.get("deleted") and c.extra.get("old_error") \
+                        and c.extra["error"].split(" (")[0] in failure:
+                    checked[rel] = ("fails on your code (2 fresh runs) on the name the change deleted; the old version "
+                                    "can't be imported here to compare")
             elif c.kind == "cant-fail":
                 if state == "passed" and before == "failed":
                     checked[rel] = f"passes on your code (2 fresh runs), fails on {short}"

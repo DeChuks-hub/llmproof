@@ -88,7 +88,7 @@ def test_bulk_price_changed():
    - Inputs are built from the type hints. That covers numbers, strings, containers, `Optional` and unions, enums, dataclasses, `Decimal`, dates and paths, plus any class llmproof can build from its constructor.
 3. **Replay the same inputs on the old version.** Every file of the base commit is copied into a temporary folder, byte for byte as git stores it, so the old code finds the same templates and data the new code does.
    - Any difference in behaviour is a behaviour change. If the intent names the function, the change was asked for: llmproof lists it, but doesn't count it. The same goes for a change that shows only on inputs using a value the intent names: "Add converter 3.19" asks for a change to `tpc('3.19')`.
-   - If a changed module no longer imports but its old version does, that is a behaviour change too. If neither version imports, the check stops and says why, instead of reporting a clean result it never measured.
+   - If a changed module no longer imports but its old version does, that is a behaviour change too. So is an import that fails on a name the change deleted, even where the old version can't be imported (the report says the test ran on your code only). Otherwise, if nothing imports, the check stops and says why, instead of reporting a clean result it never measured.
    - New functions are checked for crashes, and for return values that break their own annotations.
 4. **Check your new tests against the old code.** Every test function the change added or edited runs against the old version of the source, while the new tests themselves are kept.
    - A test that passes on both versions proves nothing about the change, so llmproof writes one that does.

@@ -25,6 +25,19 @@ def test_the_list_is_four_batches_of_five_repositories_at_pinned_commits(realrep
     assert all(set(row) == {"id", "repo", "python"} for row in realrepos.matrix(1))
 
 
+def test_a_few_repositories_can_be_picked_from_any_batch(realrepos):
+    ids = [r["id"] for r in realrepos.load()]
+    assert [row["id"] for row in realrepos.matrix(1, f"{ids[-1]}, {ids[0]}")] == [ids[0], ids[-1]]
+    with pytest.raises(ValueError):
+        realrepos.matrix(1, "no-such-repository")
+
+
+def test_installs_from_an_attempt_that_was_not_kept_are_not_counted(realrepos):
+    record = {"id": "a", "outcome": "held", "setup": [{"run": "(not kept) pip install --editable .", "ok": False},
+                                                      {"run": "pip install --editable .", "ok": True}]}
+    assert realrepos.row(record)["installs_failed"] == []
+
+
 @pytest.mark.parametrize("key, bad", [("repo", "a/b; curl x"), ("commit", "main"), ("id", "$(id)"),
                                       ("python", "3.12 && x"), ("batch", "1")])
 def test_an_entry_a_workflow_should_not_see_is_refused(realrepos, tmp_path, key, bad):
