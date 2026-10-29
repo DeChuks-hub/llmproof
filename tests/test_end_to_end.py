@@ -599,3 +599,16 @@ def test_old_code_whose_built_parts_git_doesnt_keep_runs_where_the_package_is_in
     assert [f.kind for f in result.findings] == ["changed"], result.notes
     assert "passes on" in result.findings[0].checked  # its test ran against the old code, in place
     assert any("ran it where your package is installed" in note for note in result.notes)
+
+
+def test_an_outer_runs_controls_never_reach_the_runs_llmproof_starts(make_repo, monkeypatch, tmp_path):
+    # Found by checking llmproof with itself: its tests run llmproof, and the outer run's LLMPROOF_SELECT,
+    # inherited, deselected every test of the inner runs, so 33 of its tests "already failed".
+    select = tmp_path / "select.json"
+    select.write_text('["nothing.py::here"]', encoding="utf-8")
+    monkeypatch.setenv("LLMPROOF_SELECT", str(select))
+    test = "from calc import double\n\n\ndef test_double():\n    assert double(2) == 4\n"
+    repo = make_repo({"calc.py": "def double(x: int) -> int:\n    return x * 2\n", "test_calc.py": test},
+                     {"calc.py": "def double(x: int) -> int:\n    return x + x\n"})
+    result = check(Options(path=str(repo), python=sys.executable, examples=5, jobs=1))
+    assert result.stats.killed >= 1 and not any("already fail" in note for note in result.notes)

@@ -183,7 +183,9 @@ class Workspace:
         return path
 
     def env(self, extra: dict | None = None) -> dict:
-        env = dict(self._environ)
+        # llmproof's own controls are set for each process it starts, never inherited: run inside a test
+        # suite llmproof is checking (its own), an outer run's LLMPROOF_SELECT would deselect every test.
+        env = {k: v for k, v in self._environ.items() if not k.upper().startswith("LLMPROOF_")}
         env["PYTHONPATH"] = os.pathsep.join(p for p in (str(self.bin), env.get("PYTHONPATH")) if p)
         env.update({"PYTHONDONTWRITEBYTECODE": "1", "PYTHONHASHSEED": "0", "PYTHONIOENCODING": "utf-8",
                     "PYTHONUTF8": "1", "LLMPROOF_NO_NETWORK": "1"})
