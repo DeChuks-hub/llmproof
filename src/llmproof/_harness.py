@@ -26,6 +26,7 @@ import importlib
 import importlib.abc
 import importlib.machinery
 import inspect
+import ipaddress
 import itertools
 import json
 import os
@@ -45,10 +46,19 @@ _LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1", ""}
 
 
 def _is_local(host: object) -> bool:
+    """This machine's own addresses only: 127.x.x.x and ::1, as numbers. A name that only starts
+    like one (127.attacker.example) is a name for DNS to look up, so it is not local."""
     if isinstance(host, bytes):
         host = host.decode("ascii", "replace")
-    host = str(host)
-    return host in _LOCAL_HOSTS or host.startswith("127.")
+    host = str(host).strip("[]").split("%")[0].lower()
+    if host in _LOCAL_HOSTS:
+        return True
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    mapped = getattr(address, "ipv4_mapped", None)  # ::ffff:127.0.0.1
+    return address.is_loopback or bool(mapped and mapped.is_loopback)
 
 
 def block_network() -> None:
@@ -83,6 +93,89 @@ def block_network() -> None:
     socket.socket.connect = connect
     socket.socket.connect_ex = connect_ex
     socket.getaddrinfo = getaddrinfo
+    real_sendto = socket.socket.sendto
+
+    def sendto(self, data, *args):  # UDP: sendto(data, address) or sendto(data, flags, address)
+        check(args[-1] if args else None)
+        return real_sendto(self, data, *args)
+
+    def lookup(real):
+        def blocked(host, *args, **kwargs):
+            if not _is_local(host):
+                raise socket.gaierror(f"llmproof blocked a network lookup of {host}")
+            return real(host, *args, **kwargs)
+        return blocked
+
+    socket.socket.sendto = sendto
+    socket.gethostbyname = lookup(socket.gethostbyname)
+    socket.gethostbyname_ex = lookup(socket.gethostbyname_ex)
+
+
+def _physical_memory() -> int:
+    """This machine's memory in bytes, or 0 when it can't be told."""
+    try:
+        if os.name == "nt":
+            import ctypes
+
+            class Status(ctypes.Structure):
+                _fields_ = [("length", ctypes.c_ulong), ("load", ctypes.c_ulong)] + [
+                    (name, ctypes.c_ulonglong) for name in ("total", "free", "page", "page_free", "virtual",
+                                                            "virtual_free", "extended")]
+
+            status = Status()
+            status.length = ctypes.sizeof(Status)
+            return status.total if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)) else 0
+        return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+    except (AttributeError, OSError, ValueError):
+        return 0
+
+
+def _windows_memory_limit(limit: int) -> None:
+    """Put this process (and anything it starts) in a Windows job object that caps its memory."""
+    import ctypes
+    from ctypes import wintypes
+
+    class Basic(ctypes.Structure):
+        _fields_ = [("user_time", ctypes.c_int64), ("job_time", ctypes.c_int64), ("flags", wintypes.DWORD),
+                    ("min_set", ctypes.c_size_t), ("max_set", ctypes.c_size_t), ("processes", wintypes.DWORD),
+                    ("affinity", ctypes.c_size_t), ("priority", wintypes.DWORD), ("scheduling", wintypes.DWORD)]
+
+    class Extended(ctypes.Structure):
+        _fields_ = [("basic", Basic), ("io", ctypes.c_ulonglong * 6), ("process_memory", ctypes.c_size_t),
+                    ("job_memory", ctypes.c_size_t), ("peak_process", ctypes.c_size_t), ("peak_job", ctypes.c_size_t)]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+    kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+    kernel32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    info = Extended()
+    info.basic.flags = 0x100  # JOB_OBJECT_LIMIT_PROCESS_MEMORY
+    info.process_memory = limit
+    job = kernel32.CreateJobObjectW(None, None)
+    if job and kernel32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)):  # extended limits
+        kernel32.AssignProcessToJobObject(job, kernel32.GetCurrentProcess())
+
+
+def limit_memory(megabytes: int = 0) -> None:
+    """Cap this process's memory at ``megabytes``, or by default at half the machine's (at least 2 GB),
+    so a call on a generated input such as [0] * (2**31 - 1) raises MemoryError instead of filling
+    the machine. Best effort: where the system offers no such limit, nothing changes."""
+    limit = megabytes * 2**20 if megabytes > 0 else max(2 * 2**30, _physical_memory() // 2)
+    try:
+        if os.name == "nt":
+            _windows_memory_limit(limit)
+            return
+        import resource
+
+        soft, hard = resource.getrlimit(resource.RLIMIT_AS)
+        if hard != resource.RLIM_INFINITY:
+            limit = min(limit, hard)
+        if soft == resource.RLIM_INFINITY or soft > limit:
+            resource.setrlimit(resource.RLIMIT_AS, (limit, hard))
+    except (ImportError, OSError, ValueError, AttributeError):
+        pass
 
 
 def _same_file(a: str, b: str) -> bool:
@@ -1218,6 +1311,7 @@ def main(job_path: str) -> None:
 
     if job.get("no_network", True):
         block_network()
+    limit_memory(int(job.get("memory_mb") or 0))
     sys.dont_write_bytecode = True
     os.chdir(job["sandbox"])
     for path in reversed(job["paths"]):

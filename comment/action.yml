@@ -50,8 +50,9 @@ runs:
         fi
         llmproof render "$REPORT" > comment.md
         marker='<!-- llmproof -->'
+        # Only a comment this workflow's own token posted: another bot's comment can't be edited, and is not ours.
         id=$(gh api "repos/$REPO/issues/$pr/comments" --paginate \
-          --jq ".[] | select(.user.type == \"Bot\" and (.body | startswith(\"$marker\"))) | .id" | tail -n 1)
+          --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"$marker\"))) | .id" | tail -n 1)
         if [ -n "$id" ]; then
           gh api -X PATCH "repos/$REPO/issues/comments/$id" -F body=@comment.md > /dev/null
         else

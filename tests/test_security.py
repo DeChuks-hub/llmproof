@@ -20,7 +20,8 @@ PACKAGE = ROOT / "src" / "llmproof"
 OWN_CODE = sorted(PACKAGE.rglob("*.py"))
 # Everything the source archive ships, which is what scanners of PyPI releases read, plus the
 # benchmark tools that live next to it.
-SHIPPED = OWN_CODE + sorted((ROOT / "tests").rglob("*.py")) + sorted((ROOT / "benchmarks").rglob("*.py"))
+SHIPPED = (OWN_CODE + sorted(PACKAGE.rglob("*.mjs")) + sorted((ROOT / "tests").rglob("*.py"))
+           + sorted((ROOT / "benchmarks").rglob("*.py")))
 
 BANNED_BUILTINS = {"exec", "eval", "compile", "__import__", "execfile"}
 BANNED_ATTRIBUTES = {
@@ -106,6 +107,15 @@ def test_harness_and_plugin_use_only_the_standard_library():
             elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
                 imported.add(node.module.split(".")[0])
         assert imported <= allowed, (name, imported - allowed)
+
+
+def test_the_javascript_harness_uses_only_nodes_own_modules_and_never_runs_text_as_code():
+    # It runs inside your project's Node, so it may depend on nothing else; it builds values from
+    # JSON recipes, so nothing in it turns a string into code.
+    text = (PACKAGE / "_jsharness.mjs").read_text(encoding="utf-8")
+    imports = re.findall(r"^import .+ from '([^']+)';$", text, re.M)
+    assert imports and all(name.startswith("node:") for name in imports), imports
+    assert not re.search(r"\beval\s*\(|new Function\b|\bvm\.|child_process|\bexecSync\b|\bspawn\b", text)
 
 
 def test_no_bind_all_interfaces_literal():
@@ -238,6 +248,17 @@ def test_no_workflow_uses_a_cache():
     for path in _workflow_files():
         text = path.read_text(encoding="utf-8")
         assert "actions/cache" not in text and not re.search(r"^\s+cache:", text, re.M), path.name
+
+
+def test_third_party_actions_are_pinned_to_a_commit():
+    # A tag can be moved to other code, as tj-actions/changed-files was in March 2025; a commit can't.
+    for path in _workflow_files() + [ROOT / "action.yml", ROOT / "comment" / "action.yml"]:
+        if not path.exists():
+            continue
+        for ref in re.findall(r"uses:\s*([^\s#`]+)", path.read_text(encoding="utf-8")):
+            if ref.startswith(("./", "DeChuks-hub/llmproof")):
+                continue  # this repository's own action and workflows
+            assert re.fullmatch(r"[\w.-]+/[\w./-]+@[0-9a-f]{40}", ref), (path.name, ref)
 
 
 def test_workflows_pass_values_through_the_environment_never_into_scripts():

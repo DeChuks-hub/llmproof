@@ -31,15 +31,32 @@ llmproof finds bugs by running code. Everything it runs, runs with your permissi
 - **Your test suite.** It runs once to see which tests reach the changed lines, then once per planted bug, with the network refused the same way.
   - A planted bug is written to a file in a temporary folder. Python's own source loader reads it in place of your module, for that run only. Your files are never edited, so an interrupted run cannot leave a bug behind.
   - The tests your change added also run against the old version of your source, loaded the same way. For names that are new in the change, llmproof appends stand-ins that raise `NotImplementedError`. They are written to the same temporary file, never to your project.
-- **The tests llmproof writes.** They are written as files in `.llmproof/findings/` and run by pytest in a separate process, in a temporary folder.
+- **The tests llmproof writes.** They are written as files in `.llmproof/findings/` and run by pytest (or `node --test`) in a separate process, in a temporary folder.
+- **Your JavaScript and TypeScript.** A separate Node process (`_jsharness.mjs`) imports the changed module and calls the changed functions, the same way. It works like the Python harness:
+  - it uses only Node's own modules;
+  - it refuses connections, lookups and UDP sends to anything but this machine;
+  - its heap is capped with `--max-old-space-size`, and it runs without your `NODE_OPTIONS`;
+  - it builds every value from a JSON recipe, so no text is ever turned into code.
+
+  For the old version, llmproof links your project's `node_modules` into its temporary copy of the base commit, so the old code imports the same packages. It removes those links before it deletes the copy, so the cleanup never reaches your `node_modules`.
 
 llmproof never hands a string of code to the interpreter and never starts a process through a shell. Every process gets an argument list and a time limit.
 
-**Secrets stay out of reach.** Every process llmproof starts gets an environment without the variables that look like credentials. That covers names containing `TOKEN`, `SECRET`, `PASSWORD`, `API_KEY` or `CREDENTIAL`, names ending in `_KEY` or `_DSN`, and `DATABASE_URL`. It also covers everything starting `AWS_`, `AZURE_`, `GCP_`, `GITHUB_`, `GH_`, `NPM_`, `PYPI_` or `TWINE_`. The report lists the names it hid, never their values. `--keep-env NAME` lets one through when your tests really need it.
+**Secrets stay out of reach.** Every process llmproof starts gets an environment without the variables that look like credentials. That covers names containing `TOKEN`, `SECRET`, `PASSWORD`, `API_KEY` or `CREDENTIAL`, names ending in `_KEY` or `_DSN`, and `DATABASE_URL`. It also covers everything starting `AWS_`, `AZURE_`, `GCP_`, `GITHUB_`, `GH_`, `NPM_`, `PYPI_` or `TWINE_`, and any variable whose value looks like a credential, such as a URL holding a password or a token in a known format. The report lists the names it hid, never their values. `--keep-env NAME` lets one through when your tests really need it.
+
+**Secrets stay out of reports.** A finding quotes what your code returned. If that holds a secret (a token a function read from a local `.env` file), every report llmproof writes shows `<redacted>` in its place. That covers the terminal, the JSON fix packet, the pull-request comment, the uploaded artifact, and the reply to a coding agent. The test file in `.llmproof/findings` keeps the real value, so it stays on your machine.
+
+**A cap on memory.** The process that calls your functions may use at most half this machine's memory (at least 2 GB; `--memory MB` changes it). A generated input such as `[0] * (2**31 - 1)` then raises `MemoryError` instead of filling the machine. On Windows the cap is a job object; on Linux it is `RLIMIT_AS`. macOS doesn't enforce one.
+
+**llmproof's own folder.** `.llmproof/` holds a `.gitignore` that keeps it out of commits. llmproof refuses to use it when it, or a folder inside it, is a symbolic link. It never reads a planted-bug cache that git tracks. Cached results are keyed by files a commit controls, so a committed cache could mark every planted bug "caught" and switch the check off. `llmproof install` never writes through a symbolic link either.
+
+**The old version is copied exactly.** The base commit's files are read from git's object store, so `export-ignore` and `export-subst` rules can't change them. A name that Windows reads as a path out of the folder (`a\..\..\x.py`, `C:`, `file.py:stream`) is never written.
 
 **Intent text is data.** Commit messages, pull-request text and the agent's task are searched for function names and numbers. They are never run.
 
-**This is not a sandbox.** Refusing network connections stops accidental calls. It does not stop code that is trying to get around it. Only run llmproof on code you would run your own tests on.
+**This is not a sandbox.** Refusing network connections stops accidental calls: TCP connections, UDP sends and name lookups to anything but this machine. It does not stop code that is trying to get around it. Only run llmproof on code you would run your own tests on.
+
+**A verdict is only as honest as the tests it runs.** A change that also edits its own tests, `conftest.py` or pytest settings can make planted bugs look caught. Review those edits as closely as the code. llmproof's checks of the change itself (old against new behaviour) don't depend on them.
 
 - For code you don't trust (a pull request from a stranger), run llmproof in a container, or in a CI job that has no secrets.
 - In GitHub Actions, run it on `pull_request`, not `pull_request_target`. On `pull_request`, a pull request from a fork gets no secrets and only a read-only token.
@@ -56,6 +73,9 @@ The Action splits the work in two, so a pull request's code never runs next to a
   - It asks GitHub which pull request the commit belongs to; the artifact is never asked.
   - llmproof re-renders the comment from the JSON. Every field is type-checked and cut to length, and every value goes inside a code span. So a malicious report can't mention people, inject HTML, or post text of its choosing.
 - **Inputs** reach the Action's scripts through environment variables, never by being pasted into the script. A test enforces it.
+- **The check step's outputs** (`verdict`, `findings`) come from a job that ran the pull request's code. Don't paste them into a script in a job that can write.
+- **Every third-party action** in this repository's workflows is pinned to a full commit, with its version in a comment for Dependabot. A test enforces it.
+- **The comment job** only edits a comment its own token posted (`github-actions[bot]`).
 - `llmproof mcp` only checks folders inside the project it was started in. It refuses test arguments that look like command-line options.
 
 ## The real-repository benchmark

@@ -8,7 +8,7 @@
 
 AI coding agents write code, and tests, that look right but aren't. Review bots answer with opinions you still have to check.
 
-llmproof answers with tests. Every finding is a small pytest file, and llmproof has run it twice before you see it. It comes with the input that breaks the code, the line the input runs, and the command that runs the test. If llmproof cannot write such a test, it reports nothing. The verdict is one word:
+llmproof answers with tests, for Python, JavaScript and TypeScript. Every finding is a small test file (pytest, or `node:test`), and llmproof has run it twice before you see it. It comes with the input that breaks the code, the line the input runs, and the command that runs the test. If llmproof cannot write such a test, it reports nothing. The verdict is one word:
 
 - **PROVEN:** at least one finding, with the tests that show it.
 - **HELD:** no proof was found. llmproof says exactly how much it tried. This is a measured absence, never a guarantee.
@@ -109,7 +109,7 @@ def test_bulk_price_changed():
 - **Your secrets stay out of reach.** The code under test runs without tokens, keys, passwords, cloud credentials or `GITHUB_*` variables in its environment.
 - **No flaky findings.** Every input is called twice, which catches randomness, the clock and shared state, and every test is run twice before it is reported.
 - **No leftovers between runs.** Every process, and every function inside it, runs in an empty folder of its own, so a file one run writes can't change what another run sees.
-- **It needs no dependencies, no API key and no network.** The harness runs in your project's own Python.
+- **It needs no dependencies, no API key and no network.** The harness runs in your project's own Python, or its own Node.
 
 ## Use it
 
@@ -215,9 +215,25 @@ llmproof has also been run on 20 real repositories, each at a commit an AI tool 
 
 llmproof looks only at what you changed. Its expected values come from running code. For every bug your tests miss, and for every new test that can't fail, it gives you the test that catches it.
 
+## Languages
+
+| | Python | JavaScript and TypeScript |
+|---|---|---|
+| Runs in | your project's Python | your project's Node, 22.18 or later (it runs TypeScript as-is) |
+| Behaviour changed (old against new) | yes | yes: exported functions, classes, methods and static methods; ES modules and CommonJS |
+| Crashes on a valid input | yes, by type hints | yes, for functions whose parameters have TypeScript types or JSDoc `@param` types |
+| Returns a type it does not declare | yes | not yet |
+| Your new test can't fail | yes | not yet |
+| Your tests miss a bug (planted bugs) | yes | not yet: next |
+| The test it writes | a pytest file | a `node:test` file, which needs no test framework |
+
+For JavaScript and TypeScript, inputs come from your types, the numbers the code compares against, literal calls in your `*.test.*` and `*.spec.*` files, and values the intent names. A finding's test runs with `node --import ./.llmproof/findings/llmproof-resolve.mjs --test <file>`. The small hook file lets TypeScript's extensionless imports (`./price` for `price.ts`) resolve.
+
+Go, Java, C#, Rust and the rest are not supported yet; each needs its own harness and toolchain.
+
 ## Limits
 
-- **Python only for now.** TypeScript is planned.
+- **Python, JavaScript and TypeScript for now.** See the table above for what each language gets.
 - **Some functions are skipped,** with a note saying why. These are properties, methods of nested classes, functions that need a callback or an open file, and methods of classes llmproof can't build.
 - **Intent is matched by name.** A behaviour change counts as asked for only when a sentence of the intent names its function, for example `apply_discount` or "apply discount", and doesn't say the behaviour stays the same. Words like "refactor", "tidy up", "rename" or "speed up" say it should. `--strict` turns intent off.
 - **Guessed types are handled carefully.** When a parameter has no type hint, llmproof guesses from its default value and its name. On those inputs, behaviour is compared only where the old code accepted the input.

@@ -36,10 +36,10 @@ jobs:
       matrix: ${{ steps.plan.outputs.matrix }}
       sums: ${{ steps.build.outputs.sums }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
         with:
           persist-credentials: false  # nothing here pushes: the token is not left in .git/config
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v6.3.0
         with:
           python-version: "3.12"
       - name: Build llmproof and record the hash of everything handed on
@@ -54,7 +54,7 @@ jobs:
           BATCH: ${{ inputs.batch }}
           ONLY: ${{ inputs.only }}
         run: echo "matrix=$(python -I benchmarks/realrepos.py matrix "$BATCH" --only "$ONLY")" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f  # v6.0.0
         with:
           name: bundle
           path: bundle/
@@ -71,7 +71,7 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.package.outputs.matrix) }}
     steps:
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131  # v7.0.0
         with:
           name: bundle
           path: bundle
@@ -79,7 +79,7 @@ jobs:
         env:
           SUMS: ${{ needs.package.outputs.sums }}
         run: cd bundle && echo "$SUMS" | base64 -d | sha256sum --check --strict
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v6.3.0
         with:  # the last is the default; the older ones are for installs an old pin can't do on it
           python-version: |
             3.11
@@ -99,7 +99,7 @@ jobs:
         run: |
           "$RUNNER_TEMP/llmproof/bin/python" -I bundle/realrepos.py check "$ID" --dir "$RUNNER_TEMP/repo" \
             --python "$RUNNER_TEMP/project/bin/python" --out "results/$ID.json"
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f  # v6.0.0
         if: always()
         with:
           name: result-${{ matrix.id }}
@@ -112,7 +112,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions: {}
     steps:
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131  # v7.0.0
         with:
           name: bundle
           path: bundle
@@ -120,17 +120,17 @@ jobs:
         env:
           SUMS: ${{ needs.package.outputs.sums }}
         run: cd bundle && echo "$SUMS" | base64 -d | sha256sum --check --strict
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131  # v7.0.0
         with:
           pattern: result-*
           path: results
           merge-multiple: true
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v6.3.0
         with:
           python-version: "3.12"
       - name: One table for the batch (the results are read as data)
         run: python -I bundle/realrepos.py summary results --json summary.json >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f  # v6.0.0
         with:
           name: summary
           path: summary.json

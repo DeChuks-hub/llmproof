@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 from dataclasses import dataclass, field
@@ -40,10 +41,16 @@ def _commit(root: Path, ref: str) -> str:
 _TOP_LEVEL_EXCLUDES = (".venv", "venv", "env", ".tox", ".nox", "node_modules", "__pypackages__")
 
 
+SOURCE_SUFFIXES = (".py", ".js", ".mjs", ".cjs", ".ts", ".mts", ".cts")
+
+
 def _python_files(exclude=()) -> list[str]:
-    """Pathspecs for the project's Python files, leaving out virtualenvs and ``exclude`` folders."""
+    """Pathspecs for the project's source files (Python, JavaScript, TypeScript), leaving out
+    virtualenvs, installed packages, build output and ``exclude`` folders."""
     folders = [f.strip("/\\") for f in (*_TOP_LEVEL_EXCLUDES, *exclude) if f.strip("/\\")]
-    return ["*.py", *[f":(exclude,glob){f}/**" for f in folders], ":(exclude,glob)**/site-packages/**"]
+    return [*[f"*{suffix}" for suffix in SOURCE_SUFFIXES], *[f":(exclude,glob){f}/**" for f in folders],
+            ":(exclude,glob)**/site-packages/**", ":(exclude,glob)**/node_modules/**", ":(exclude,glob)**/*.min.js",
+            ":(exclude,glob)**/*.d.ts"]
 
 
 @dataclass
@@ -154,9 +161,37 @@ def changed_files(root: Path, base_sha: str, exclude=()) -> list[ChangedFile]:
     return files
 
 
+def tracked(root: Path, path: str) -> bool:
+    """Whether git tracks any file at or below ``path``."""
+    try:
+        return bool(git(root, "ls-files", "-z", "--", path).strip("\0"))
+    except GitError:
+        return False
+
+
 def show(root: Path, sha: str, path: str) -> str:
     """The text of ``path`` at commit ``sha``."""
     return git(root, "show", f"{sha}:{path}")
+
+
+def safe_parts(parts: tuple, windows: bool = os.name == "nt") -> bool:
+    """Whether a path from a git tree stays inside the folder it is written to. Git allows names
+    Windows reads differently: on Windows, a\\..\\..\\x.py climbs out, and C: or file.py:stream names
+    a drive or a hidden stream, so a name holding \\ or : is never written there."""
+    for part in parts:
+        if part in ("", ".", "..") or part.lower() == ".git" or "\0" in part:
+            return False
+        if windows and ("\\" in part or ":" in part or part.rstrip(" .") != part):
+            return False
+    return True
+
+
+def _inside(target: Path, folder: Path) -> bool:
+    try:
+        target.resolve().relative_to(folder.resolve())
+    except (ValueError, OSError):
+        return False
+    return True
 
 
 def export_tree(root: Path, sha: str, dest: Path, max_bytes: int = 20_000_000) -> None:
@@ -176,7 +211,7 @@ def export_tree(root: Path, sha: str, dest: Path, max_bytes: int = 20_000_000) -
         if len(fields) != 4 or fields[1] != "blob" or fields[0] not in ("100644", "100755") or not fields[3].isdigit():
             continue
         parts = PurePosixPath(name).parts
-        if int(fields[3]) <= max_bytes and not name.startswith("/") and ".." not in parts and ".git" not in parts:
+        if int(fields[3]) <= max_bytes and not name.startswith("/") and safe_parts(parts):
             wanted.append((fields[2], parts, fields[0] == "100755"))
     if not wanted:
         return
@@ -195,6 +230,8 @@ def export_tree(root: Path, sha: str, dest: Path, max_bytes: int = 20_000_000) -
             data = proc.stdout.read(int(header[2]))
             proc.stdout.read(1)  # the newline after each object
             target = dest.joinpath(*parts)
+            if not _inside(target, dest):
+                continue
             try:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(data)

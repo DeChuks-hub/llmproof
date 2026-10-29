@@ -31,7 +31,17 @@ def _load(path: Path) -> dict:
     return data
 
 
+def _not_a_link(path: Path) -> None:
+    """A cloned repository could ship .claude/settings.json (or .claude/) as a link to a file
+    elsewhere on this machine; llmproof never writes through one."""
+    for part in (path, path.parent):
+        if part.is_symlink():
+            raise InstallError(f"{part} is a symbolic link, so llmproof left it alone; add llmproof to the file it "
+                               "points to by hand if you trust it")
+
+
 def _save(path: Path, data: dict, dry_run: bool) -> Path:
+    _not_a_link(path)
     if not dry_run:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
@@ -70,6 +80,7 @@ def _aider(root: Path, dry_run: bool) -> tuple[list[Path], str]:
                            "--quiet by hand if you want llmproof to be aider's test command")
     addition = ("\n# llmproof: after each change aider runs llmproof, and fixes what it proves\n"
                 "test-cmd: llmproof check --no-mutants --quiet\nauto-test: true\n")
+    _not_a_link(path)
     if not dry_run:
         path.write_text(text.rstrip("\n") + ("\n" if text else "") + addition.lstrip("\n"), encoding="utf-8")
     return [path], "aider now runs llmproof after every change it makes, and fixes what llmproof proves."

@@ -28,7 +28,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Callable
 
-from . import __version__, gitdiff, history, mutate, render, sandbox
+from . import __version__, gitdiff, history, jsengine, mutate, redact, render, sandbox
 from . import intent as intent_mod
 from . import outcomes as oc
 from . import seeds as seeds_mod
@@ -63,6 +63,8 @@ class Options:
     keep_env: list = field(default_factory=list)  # secret-looking variables your tests really need
     shrink: bool = True
     extra_mutants: Callable | None = None  # (root, targets) -> list of Mutant, e.g. bugs an LLM proposed
+    memory_mb: int = 0  # most memory one harness process may use; 0: half this machine's, at least 2 GB
+    node: str | None = None  # the Node that runs JavaScript and TypeScript (default: node on PATH)
 
 
 KIND_ORDER = ("changed", "crash", "contract", "cant-fail", "weak-tests", "untested")
@@ -168,19 +170,22 @@ def check(options: Options, say: Callable[[str], None] = lambda _msg: None) -> R
         root = gitdiff.repo_root(Path(options.path).resolve())
         base = gitdiff.resolve_base(root, options.base, exclude=[options.out])
         changes = gitdiff.changed_files(root, base.sha, exclude=[options.out])
-    except gitdiff.GitError as exc:
+        sandbox.own_folder(root, options.out)
+    except (gitdiff.GitError, OSError) as exc:
         result.stopped = str(exc)
         return result
     result.base = base.label
-    targets, notes = find_targets(root, changes, base.sha)
+    python = [c for c in changes if c.path.endswith(".py")]
+    scripts = [c for c in changes if jsengine.is_source(c.path) and c.lines]
+    targets, notes = find_targets(root, python, base.sha)
     result.notes += notes
     if len(targets) > options.max_functions:
         result.notes.append(f"{len(targets)} functions changed; only the first {options.max_functions} were checked "
                             "(see --max-functions)")
         targets = targets[: options.max_functions]
     result.changed = [t.name for t in targets]
-    if not targets:
-        result.notes.append("No changed Python functions to check.")
+    if not targets and not scripts:
+        result.notes.append("No changed Python, JavaScript or TypeScript functions to check.")
     else:
         intent = intent_mod.gather(root, base.sha, options.intent)
         result.intent_sources = intent.sources
@@ -190,12 +195,21 @@ def check(options: Options, say: Callable[[str], None] = lambda _msg: None) -> R
             result.notes.append(f"hid {plural(len(workspace.hidden), 'secret-looking environment variable')} from "
                                 f"your code ({names}); --keep-env NAME lets one through")
         try:
-            _Run(root, base, targets, changes, intent, options, workspace, say, result).go()
+            if targets:
+                _Run(root, base, targets, python, intent, options, workspace, say, result).go()
+            if scripts and not result.stopped:
+                jsengine.check(root, base, scripts, intent, options, workspace, say, result,
+                               limit=max(0, options.max_functions - len(targets)))
         finally:
             workspace.cleanup()
         if options.keep_workspace:
             result.notes.append(f"working files kept in {workspace.dir}")
     result.stats.seconds = round(time.monotonic() - started, 1)
+    hidden = redact.result(result)  # what the code returned can hold a secret it read from a local file
+    if hidden:
+        result.notes.append(f"replaced {plural(hidden, 'secret-looking value')} with {redact.PLACEHOLDER} in this "
+                            f"report; the test files in {options.out}/findings keep the real values, so keep them "
+                            "out of commits")
     history.record(root, options.out, result)  # the score behind `llmproof stats`
     return result
 
@@ -349,10 +363,10 @@ class MutantCache:
 
     LIMIT = 4000
 
-    def __init__(self, path: Path, state: str):
-        self.path, self.state = path, state
+    def __init__(self, path: Path | None, state: str):
+        self.path, self.state = path, state  # no path: a cache this run neither reads nor keeps
         try:
-            self.entries = json.loads(path.read_text(encoding="utf-8"))
+            self.entries = json.loads(path.read_text(encoding="utf-8")) if path else {}
         except (OSError, ValueError):
             self.entries = {}
         if not isinstance(self.entries, dict):
@@ -371,7 +385,7 @@ class MutantCache:
         self.dirty = True
 
     def save(self) -> None:
-        if not self.dirty:
+        if not self.dirty or self.path is None:
             return
         keep = dict(list(self.entries.items())[-self.LIMIT:])
         try:
@@ -603,7 +617,7 @@ class _Run:
         return merged
 
     def _job(self, module: str, paths: list[str], specs: list[dict]) -> dict:
-        return {"module": module, "paths": paths, "seed": self.o.seed, "targets": specs}
+        return {"module": module, "paths": paths, "seed": self.o.seed, "targets": specs, "memory_mb": self.o.memory_mb}
 
     def _spec(self, target: Target, inputs=None, repeat: int = 0, **extra) -> dict:
         spec = {"qualname": target.qualname, "call_timeout": self.o.call_timeout, "budget": self.o.function_budget,
@@ -1142,7 +1156,14 @@ class _Run:
 
     def _run_mutants(self, mutants, suite) -> dict:
         statuses: dict[str, tuple] = {}
-        cache = MutantCache(self.root / self.o.out / "cache" / "mutants.json", self._state_hash())
+        cache_path: Path | None = self.root / self.o.out / "cache" / "mutants.json"
+        if gitdiff.tracked(self.root, self.o.out):
+            # A cached result is keyed by files a commit controls, so a committed cache could mark every
+            # planted bug "caught" and switch the check off. Only a cache git doesn't track is trusted.
+            cache_path = None
+            self.note(f"git tracks files in {self.o.out}/, so llmproof did not use its planted-bug cache: a commit "
+                      "could plant results there (remove them with git rm -r --cached)")
+        cache = MutantCache(cache_path, self._state_hash())
         work = []
         for m in mutants:
             key = (os.path.normcase(os.path.abspath(self.root / m.rel)), m.line)

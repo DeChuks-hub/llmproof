@@ -1,0 +1,97 @@
+"""JavaScript and TypeScript: the same proof as for Python, run in the project's own Node."""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+
+import pytest
+
+from llmproof import jsengine
+from llmproof.engine import Options, check
+
+NODE, WHY = jsengine.find_node(None)
+needs_node = pytest.mark.skipif(NODE is None, reason=f"needs Node 22.18 or later: {WHY}")
+
+PRICE = ("export function bulkPrice(unit: number, quantity: number): number {\n"
+         "  if (quantity > 10) {\n    return unit * quantity * 0.9;\n  }\n  return unit * quantity;\n}\n")
+
+
+def _check(repo, **extra):
+    return check(Options(path=str(repo), python=sys.executable, examples=40, mutants=False, **extra))
+
+
+@needs_node
+def test_a_typescript_behaviour_change_is_proven_with_a_node_test(make_repo):
+    repo = make_repo({"src/price.ts": PRICE}, {"src/price.ts": PRICE.replace("quantity > 10", "quantity >= 10")})
+    result = _check(repo)
+    assert result.verdict == "proven", result.notes
+    finding, = result.findings
+    assert (finding.kind, finding.function) == ("changed", "src/price.ts:bulkPrice")
+    assert finding.call.startswith("bulkPrice(") and finding.call.endswith(", 10)")  # the boundary the code names
+    assert finding.test_file.endswith(".test.mjs") and "passes on" in finding.checked
+    run = subprocess.run([NODE, "--import", "./.llmproof/findings/llmproof-resolve.mjs", "--test", finding.test_file],
+                         cwd=str(repo), capture_output=True, text=True, timeout=120)
+    assert run.returncode == 1, run.stdout[-800:]  # it fails on the new code, as the report says
+
+
+@needs_node
+def test_a_change_the_intent_names_is_listed_not_counted(make_repo):
+    repo = make_repo({"src/price.ts": PRICE}, {"src/price.ts": PRICE.replace("quantity > 10", "quantity >= 10")})
+    result = _check(repo, intent="bulkPrice: give the bulk discount from 10 items, not 11")
+    assert [i["function"] for i in result.intended] == ["src/price.ts:bulkPrice"] and not result.findings
+
+
+@needs_node
+def test_a_refactor_that_keeps_behaviour_reports_nothing(make_repo):
+    same = PRICE.replace("  return unit * quantity;\n}", "  const total = unit * quantity;\n  return total;\n}")
+    result = _check(make_repo({"src/price.ts": PRICE}, {"src/price.ts": same}))
+    assert result.verdict == "held" and result.stats.functions == 1 and result.stats.inputs > 0
+
+
+@needs_node
+def test_a_new_typed_function_that_crashes_is_proven_but_an_untyped_one_is_not_blamed(make_repo):
+    typed = "export function initials(names: string[]): string {\n  return names.map((n) => n[0].toUpperCase()).join('');\n}\n"
+    untyped = "export function initials(names) {\n  return names.map((n) => n[0].toUpperCase()).join('');\n}\n"
+    repo = make_repo({"src/names.ts": "export const VERSION = 1;\n", "src/plain.js": "export const VERSION = 1;\n"},
+                     {"src/names.ts": "export const VERSION = 1;\n" + typed,
+                      "src/plain.js": "export const VERSION = 1;\n" + untyped})
+    result = _check(repo)
+    assert [(f.kind, f.function) for f in result.findings] == [("crash", "src/names.ts:initials")]
+    assert result.findings[0].suspect["file"] == "src/names.ts" and "TypeError" in result.findings[0].actual
+
+
+@needs_node
+def test_commonjs_classes_and_extensionless_imports_are_followed(make_repo):
+    cart = ("export class Cart {\n  rate: number;\n  constructor(rate: number) {\n    this.rate = rate;\n  }\n"
+            "  total(prices: number[]): number {\n    return prices.reduce((a, b) => a + b, 0) * this.rate;\n  }\n}\n")
+    calc = "import { RATE } from './util';\n\nexport function double(x: number): number {\n  return x * RATE;\n}\n"
+    math = "function add(a, b) {\n  return a + b;\n}\nmodule.exports = { add };\n"
+    repo = make_repo({"src/cart.ts": cart, "src/calc.ts": calc, "src/util.ts": "export const RATE = 2;\n",
+                      "lib/math.cjs": math},
+                     {"src/cart.ts": cart.replace("* this.rate;", "* this.rate + 1;"),
+                      "src/calc.ts": calc.replace("x * RATE", "x * RATE + 1"), "lib/math.cjs": math.replace("a + b", "a - b")})
+    result = _check(repo)
+    assert sorted(f.function for f in result.findings) == ["lib/math.cjs:add", "src/calc.ts:double", "src/cart.ts:Cart#total"]
+    cart_finding = next(f for f in result.findings if f.function.endswith("Cart#total"))
+    assert cart_finding.call.startswith("new Cart(") and ".total([" in cart_finding.call
+
+
+def test_literal_calls_in_tests_are_read_as_inputs():
+    text = "expect(bulkPrice(2.5, 10, { vip: true, tags: ['a', \"b\"] }, -1n, undefined)).toBe(1)"
+    at = text.index("bulkPrice(") + len("bulkPrice")
+    assert jsengine.call_args(text, at) == [
+        {"v": 2.5}, {"v": 10}, {"o": [["vip", {"v": True}], ["tags", {"a": [{"v": "a"}, {"v": "b"}]}]]},
+        {"bi": "-1"}, {"u": 1}]
+    assert jsengine.call_args("f(x, 1)", 1) is None  # a variable is not a literal
+
+
+def test_typescript_types_become_inputs():
+    params = jsengine.parse_params("unit: number, tags: readonly string[] = [], mode?: 'a' | 'b', ...rest: Date[]")
+    assert [(p.name, p.type, p.optional, p.rest) for p in params] == [
+        ("unit", "number", False, False), ("tags", "readonly string[]", True, False), ("mode", "'a' | 'b'", True, False),
+        ("rest", "Date[]", False, True)]
+    assert jsengine.candidates("'a' | 'b'", {}) == [{"v": "a"}, {"v": "b"}]
+    assert jsengine.candidates("Customer", {}) is None  # an interface defined elsewhere: llmproof can't build one
+    assert jsengine.candidates("{ id: number; name?: string }", {})[0] == {"o": [["id", {"v": 1}], ["name", {"v": "hello"}]]}
+    assert jsengine.js_value({"o": [["a", {"a": [{"n": "NaN"}, {"bi": "7"}, {"u": 1}]}]]}) == '{"a": [NaN, 7n, undefined]}'

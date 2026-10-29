@@ -20,6 +20,8 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import redact
+
 _HERE = Path(__file__).resolve().parent
 
 
@@ -93,15 +95,32 @@ _HARMLESS = {"GITHUB_ACTIONS"}  # just says "this is CI"; some tools change thei
 
 
 def scrub(environ: dict, keep=()) -> tuple[dict, list[str]]:
-    """A copy of ``environ`` without secret-looking variables, and the names that were removed."""
+    """A copy of ``environ`` without secret-looking variables, and the names that were removed. A
+    variable counts by its name (API_TOKEN) or by its value (a URL holding a password, a token in a
+    known format), whatever it is called."""
     kept = {name.upper() for name in keep} | _HARMLESS
     env, hidden = {}, []
     for name, value in environ.items():
-        if name.upper() not in kept and _SECRET_NAME.search(name):
+        if name.upper() not in kept and (_SECRET_NAME.search(name) or redact.looks_secret(value)):
             hidden.append(name)
         else:
             env[name] = value
     return env, sorted(hidden)
+
+
+def own_folder(root: Path, out: str) -> Path:
+    """llmproof's folder in a project (.llmproof), made on first use with a .gitignore that keeps all
+    of it out of commits. A folder that is a symbolic link is refused: a cloned repository could
+    point it anywhere, and llmproof would write its files there."""
+    folder = root / out
+    for path in (folder, folder / "findings", folder / "cache"):
+        if path.is_symlink():
+            raise OSError(f"{path} is a symbolic link; llmproof writes only to a real folder inside your project")
+    folder.mkdir(parents=True, exist_ok=True)
+    ignore = folder / ".gitignore"
+    if not ignore.exists():
+        ignore.write_text("# Written by llmproof: nothing in this folder belongs in a commit.\n*\n", encoding="utf-8")
+    return folder
 
 
 class Workspace:
@@ -116,12 +135,38 @@ class Workspace:
         self.bin.mkdir()
         shutil.copyfile(_HERE / "_harness.py", self.bin / "llmproof_harness.py")
         shutil.copyfile(_HERE / "_plugin.py", self.bin / "llmproof_plugin.py")
+        shutil.copyfile(_HERE / "_jsharness.mjs", self.bin / "llmproof_harness.mjs")
+        self.links: list[Path] = []  # links into your project, removed before the folder is
         (self.dir / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
         self._ids = itertools.count(1)
 
     @property
     def harness(self) -> Path:
         return self.bin / "llmproof_harness.py"
+
+    @property
+    def js_harness(self) -> Path:
+        return self.bin / "llmproof_harness.mjs"
+
+    def link_packages(self, root: Path, tree: Path) -> None:
+        """Point ``tree``'s node_modules folders at the project's, so the old version of the code
+        imports the same packages. Links, not copies: nothing is written into your project."""
+        for found in sorted(root.glob("node_modules")) + sorted(root.glob("*/node_modules")) + \
+                sorted(root.glob("*/*/node_modules")):
+            rel = found.relative_to(root)
+            link = tree / rel
+            if "node_modules" in rel.parts[:-1] or link.exists() or not found.is_dir():
+                continue
+            link.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                if os.name == "nt":
+                    import _winapi  # a directory junction: needs no special permission on Windows
+                    _winapi.CreateJunction(str(found), str(link))
+                else:
+                    os.symlink(found, link, target_is_directory=True)
+            except (OSError, ImportError, AttributeError):
+                continue
+            self.links.append(link)
 
     def scratch(self) -> Path:
         """A new, empty folder for one process to run in. Code that writes files where it runs
@@ -147,5 +192,20 @@ class Workspace:
         return env
 
     def cleanup(self) -> None:
+        for link in self.links:  # first, so removing the folder can never reach into your node_modules
+            try:
+                if os.path.islink(link):
+                    os.unlink(link)
+                else:
+                    os.rmdir(link)  # a junction is removed like an empty folder, its target untouched
+            except OSError:
+                pass
+        self.links = []
         if not self.keep:
             shutil.rmtree(self.dir, ignore_errors=True)
+
+
+def default_memory_mb() -> int:
+    """Half this machine's memory, at least 2 GB: the cap for a process that calls your code."""
+    from ._harness import _physical_memory
+    return max(2048, _physical_memory() // 2 // 2**20)

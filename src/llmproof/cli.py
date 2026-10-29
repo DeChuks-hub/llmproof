@@ -45,6 +45,11 @@ def _check_options(p: argparse.ArgumentParser) -> None:
                    help="seconds allowed for one run of your test suite (default: 600)")
     p.add_argument("--max-functions", type=int, default=40, help="most changed functions to check (default: 40)")
     p.add_argument("--no-shrink", action="store_true", help="keep breaking inputs as found, without shrinking them")
+    p.add_argument("--node", help="the Node (22.18 or later) that runs your JavaScript and TypeScript "
+                                  "(default: node on PATH)")
+    p.add_argument("--memory", type=int, default=0, metavar="MB",
+                   help="most memory the process calling your functions may use (default: half this machine's, "
+                        "at least 2048)")
     p.add_argument("--keep", action="store_true", help="keep the temporary working folder, for debugging")
     p.add_argument("--quiet", action="store_true", help="no progress messages")
 
@@ -147,7 +152,8 @@ def _options(args) -> Options:
                    seed=args.seed, call_timeout=args.timeout, mutants=not args.no_mutants,
                    max_mutants=args.max_mutants, tests=args.tests, suite_timeout=args.suite_timeout,
                    python=args.python, jobs=args.jobs, out=args.out, max_functions=args.max_functions,
-                   keep_workspace=args.keep, keep_env=args.keep_env, shrink=not args.no_shrink)
+                   keep_workspace=args.keep, keep_env=args.keep_env, shrink=not args.no_shrink,
+                   memory_mb=args.memory, node=args.node)
 
 
 def main(argv=None) -> int:

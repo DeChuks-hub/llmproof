@@ -112,7 +112,8 @@ def markdown(result: Result, with_tests: bool = True) -> str:
         out += [f"| checked | {_code(f.checked)} |", ""]
         if with_tests:
             out += [f"<details><summary>The test, {_code(f.test_file)}</summary>", "",
-                    _fence(f.test_source, "python"), "", "</details>", ""]
+                    _fence(f.test_source, "javascript" if f.test_file.endswith(".mjs") else "python"), "",
+                    "</details>", ""]
         out.append(f"Run it: {_code(f.command)}")
     if result.intended:
         out += ["", "Asked for, so not counted: the intent names these functions.", ""]

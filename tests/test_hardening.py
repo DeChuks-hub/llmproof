@@ -1,0 +1,152 @@
+"""Defences against a hostile or careless project: what a security review of llmproof found and fixed.
+
+Token-shaped values are built at run time here, so no secret-looking text sits in this file for a
+scanner to report.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import socket
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from conftest import git
+from llmproof import _harness as h
+from llmproof import gitdiff, install, redact, report, sandbox
+from llmproof.engine import Options, check
+
+ROOT = Path(__file__).resolve().parents[1]
+FAKE_TOKEN = "gh" + "p_" + "A1b2C3d4" * 5
+
+
+def test_secret_looking_values_are_redacted_and_ordinary_text_is_not():
+    for secret, shown in ((FAKE_TOKEN, None),
+                          ("postgres://bob:" + "s3cret" + "Pass9@db.example/app", "postgres://bob:<redacted>@db.example/app"),
+                          ("{'api_key': '" + "abc123" + "xyz789'}", "{'api_key': '<redacted>'}"),
+                          ("Authorization: Bearer " + "eyJ" + "x" * 30, None)):
+        cleaned, count = redact.text(secret)
+        assert count >= 1 and "<redacted>" in cleaned, secret
+        if shown:
+            assert cleaned == shown
+    for plain in ("hello world", "token count is 12", "returned {'retries': 4}", "git@github.com:o/r.git",
+                  "https://github.com/DeChuks-hub/llmproof"):
+        assert redact.text(plain) == (plain, 0), plain
+
+
+def test_a_secret_the_code_returns_is_redacted_in_reports_and_kept_in_the_local_test(make_repo):
+    # Found by the review: a function that returns its settings would put the token it read into the
+    # pull-request comment, the uploaded report, and the agent's context.
+    old = f"def settings() -> dict:\n    return {{'token': '{FAKE_TOKEN}', 'retries': 3}}\n"
+    repo = make_repo({"conf.py": old}, {"conf.py": old.replace("'retries': 3", "'retries': 4")})
+    result = check(Options(path=str(repo), python=sys.executable, examples=5, mutants=False))
+    finding, = result.findings
+    shown = json.dumps(report.to_json(result)) + report.markdown(result) + report.text(result) + report.comment(result)
+    assert FAKE_TOKEN not in shown and "<redacted>" in shown
+    assert FAKE_TOKEN in (repo / finding.test_file).read_text(encoding="utf-8")  # the test still pins the real value
+    assert any("secret-looking value" in note for note in result.notes)
+
+
+def test_a_variable_that_holds_a_credential_is_hidden_whatever_its_name():
+    env, hidden = sandbox.scrub({"REDIS_URL": "redis://:" + "p4ssw0rd99" + "@cache:6379/0", "HOME": "/home/x",
+                                 "LANG": "en_GB.UTF-8"})
+    assert hidden == ["REDIS_URL"] and set(env) == {"HOME", "LANG"}
+
+
+def test_llmproofs_folder_keeps_itself_out_of_commits(make_repo):
+    repo = make_repo({"m.py": "def f(x: int) -> int:\n    return x\n"}, {"m.py": "def f(x: int) -> int:\n    return x + 1\n"})
+    check(Options(path=str(repo), python=sys.executable, examples=5, mutants=False))
+    assert (repo / ".llmproof" / ".gitignore").read_text(encoding="utf-8").splitlines()[-1] == "*"
+    assert git(repo, "status", "--porcelain", "--untracked-files=all", "--", ".llmproof") == ""
+
+
+def test_a_planted_bug_cache_that_git_tracks_is_never_trusted(make_repo):
+    # Found by the review: results are keyed by files a commit controls, so a committed cache could mark
+    # every planted bug "caught" and switch the check off in CI.
+    calc = "def double(x: int) -> int:\n    return x * 2\n"
+    tests = "from calc import double\n\n\ndef test_double():\n    assert double(2) == 4\n"
+    repo = make_repo({"calc.py": calc, "test_calc.py": tests}, {"calc.py": calc.replace("x * 2", "x + x")})
+    options = Options(path=str(repo), python=sys.executable, examples=5, jobs=1)
+    check(options)
+    git(repo, "add", "-f", ".llmproof/cache/mutants.json")
+    git(repo, "commit", "-q", "-m", "a cache that should not be here")
+    again = check(options)
+    assert again.stats.cached == 0 and again.stats.mutants
+    assert any("did not use its planted-bug cache" in note for note in again.notes)
+
+
+def _link(tmp_path: Path, link: Path, target: Path) -> None:
+    target.mkdir(parents=True, exist_ok=True)
+    try:
+        os.symlink(target, link, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("this machine does not let tests make symbolic links")
+
+
+def test_an_llmproof_folder_that_is_a_link_is_refused(make_repo, tmp_path):
+    repo = make_repo({"m.py": "def f(x: int) -> int:\n    return x\n"}, {"m.py": "def f(x: int) -> int:\n    return 2 * x\n"})
+    _link(tmp_path, repo / ".llmproof", tmp_path / "elsewhere")
+    result = check(Options(path=str(repo), python=sys.executable, examples=5, mutants=False))
+    assert result.verdict == "stopped" and "symbolic link" in result.stopped
+    assert not any((tmp_path / "elsewhere").iterdir())
+
+
+def test_install_never_writes_through_a_link(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    _link(tmp_path, project / ".claude", tmp_path / "home-config")
+    with pytest.raises(install.InstallError, match="symbolic link"):
+        install.install("claude", project)
+    assert not any((tmp_path / "home-config").iterdir())
+
+
+@pytest.mark.parametrize("parts, on_windows, safe", [
+    (("src", "app.py"), True, True),
+    (("a\\..\\..\\evil.py",), True, False),  # backslashes climb out on Windows
+    (("C:", "evil.py"), True, False),  # a drive
+    (("notes.txt:hidden",), True, False),  # an alternate data stream
+    (("a\\b.py",), False, True),  # an ordinary file name everywhere else
+    (("..", "x.py"), False, False),
+    ((".GIT", "config"), False, False),
+])
+def test_paths_from_a_git_tree_never_leave_the_export_folder(parts, on_windows, safe):
+    assert gitdiff.safe_parts(parts, windows=on_windows) is safe
+
+
+def test_names_that_only_look_local_are_not_local():
+    assert h._is_local("127.0.0.1") and h._is_local("::1") and h._is_local("::ffff:127.0.0.1") and h._is_local("localhost")
+    assert not h._is_local("127.attacker.example") and not h._is_local("10.0.0.8")
+
+
+def test_udp_and_old_style_lookups_are_blocked_too(monkeypatch):
+    for owner, name in ((socket.socket, "connect"), (socket.socket, "connect_ex"), (socket.socket, "sendto"),
+                        (socket, "getaddrinfo"), (socket, "gethostbyname"), (socket, "gethostbyname_ex")):
+        monkeypatch.setattr(owner, name, getattr(owner, name))  # restored after the test
+    h.block_network()
+    with pytest.raises(socket.gaierror, match="llmproof blocked"):
+        socket.gethostbyname("example.com")
+    udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        with pytest.raises(OSError, match="llmproof blocked"):
+            udp.sendto(b"x", ("192.0.2.1", 53))  # a documentation-only address: nothing would answer anyway
+        listener = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        listener.bind(("127.0.0.1", 0))
+        udp.sendto(b"x", listener.getsockname())  # this machine is fine
+        listener.close()
+    finally:
+        udp.close()
+
+
+@pytest.mark.skipif(sys.platform == "darwin", reason="macOS does not enforce a cap on address space")
+def test_the_harness_caps_its_memory(tmp_path):
+    # Found by the review: a generated input such as [0] * (2**31 - 1) could fill a laptop's memory.
+    script = tmp_path / "grow.py"
+    script.write_text(f"import sys\nsys.path.insert(0, {str(ROOT / 'src')!r})\nfrom llmproof import _harness\n"
+                      "_harness.limit_memory(256)\ntry:\n    block = bytearray(1024 * 2**20)\nexcept MemoryError:\n"
+                      "    print('MemoryError')\nelse:\n    print('allocated', len(block))\n", encoding="utf-8")
+    run = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, timeout=120)
+    assert run.stdout.strip() == "MemoryError", run.stdout + run.stderr

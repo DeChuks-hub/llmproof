@@ -52,6 +52,20 @@ First version, for Python projects.
   - HELD after running nothing now says so: "llmproof could not run the changed function, so nothing was checked".
   - `realrepos.py` setup has a 12-minute budget. A dependency build that hung once used a job's whole 30 minutes and left no result.
 - The results of the 20 are in `benchmarks/README.md`.
+- **JavaScript and TypeScript.** llmproof checks changed `.js`, `.mjs`, `.cjs`, `.ts`, `.mts` and `.cts` files in your project's own Node (22.18 or later, which runs TypeScript as-is).
+  - **What it finds:** behaviour changes in exported functions, classes, methods and static methods, in ES modules and CommonJS; and crashes in new functions whose parameters have TypeScript or JSDoc types.
+  - **Its inputs:** your types, the numbers the code compares against, literal calls in your tests, and values the intent names.
+  - **Its tests:** `node:test` files, each run twice on your code and once on the old code.
+  - **The harness** (`_jsharness.mjs`) uses only Node's own modules, refuses network connections, caps its memory, and never turns text into code.
+- From a security review:
+  - **Secrets out of reports.** A secret-looking value your code returns is shown as `<redacted>` in every report: terminal, JSON, pull-request comment, artifact and agent reply. The local test file keeps the real value.
+  - **No trust in a committed cache.** A planted-bug cache that git tracks is never read, since a commit could plant "caught" results in it. `.llmproof/` gets a `.gitignore`, and llmproof refuses it when it is a symbolic link.
+  - **No writes outside the export folder on Windows.** A git file name holding `\` or `:` can't climb out of the folder the base version is copied to.
+  - **A memory cap** for the process that calls your functions: half the machine's memory by default, set with `--memory`. On Windows it is a job object; on Linux it is `RLIMIT_AS`.
+  - **A tighter network block.** UDP sends and `gethostbyname` are refused too, and only real loopback addresses count as local, so `127.attacker.example` does not.
+  - **A wider secret filter** for the environment: a variable is hidden when its value looks like a credential, whatever it is called.
+  - **No writes through symbolic links** by `llmproof install`.
+  - **Pinned actions.** Every third-party action is pinned to a commit, and a test enforces it. The comment job edits only its own comments.
 - `llmproof demo` runs the whole loop on a bundled project, with no API key and no network.
 - `llmproof mcp` is a Model Context Protocol server for coding agents.
 - `llmproof hook` is a Claude Code Stop hook: the agent can't finish while llmproof has proof.

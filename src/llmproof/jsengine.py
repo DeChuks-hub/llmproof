@@ -1,0 +1,1047 @@
+"""JavaScript and TypeScript: the same proof as for Python, for the functions a change touched in
+.js, .mjs, .cjs, .ts, .mts and .cts files.
+
+llmproof runs your project's own Node (22.18 or later, which runs TypeScript by removing its
+types). Its harness imports each changed module, says where every exported function, class and
+method sits in the file, and calls the changed ones on planned inputs. Those come from your
+TypeScript types or JSDoc tags, from literal calls in your tests, from numbers the code compares
+against, and from values the intent names. The base commit's copy runs the same inputs:
+
+- a difference is a behaviour change;
+- a new, fully typed function that trips over its own inputs (an error Node itself raised, such
+  as "Cannot read properties of undefined") has crashed on a valid input.
+
+Every finding is a node:test file, run twice on your code, and on the old code where that matters.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import random
+import re
+import shutil
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from . import gitdiff, sandbox
+
+JS_SUFFIXES = (".js", ".mjs", ".cjs", ".ts", ".mts", ".cts")
+_TESTS = re.compile(r"(^|/)(__tests__|tests?|spec|e2e)/|\.(test|spec)\.[cm]?[jt]s$")
+_GENERATED = re.compile(r"(^|/)(dist|build|out|coverage|vendor)/|\.min\.js$|\.d\.[cm]?ts$")
+MIN_NODE = (22, 18)
+HOOK_FILE = "llmproof-resolve.mjs"
+RESOLVE_HOOK = """\
+// Written by llmproof: lets the tests in this folder import './price' when the file is price.ts,
+// the way TypeScript projects write their imports. Run them with:
+//   node --import ./.llmproof/findings/llmproof-resolve.mjs --test .llmproof/findings/<file>
+import module from 'node:module';
+
+const endings = ['.ts', '.mts', '.js', '.mjs', '.cjs', '.cts', '/index.ts', '/index.js', '/index.mjs'];
+
+module.registerHooks?.({
+  resolve(specifier, context, nextResolve) {
+    try {
+      return nextResolve(specifier, context);
+    } catch (error) {
+      if (error?.code !== 'ERR_MODULE_NOT_FOUND' || !/^\\.\\.?\\//.test(specifier)) throw error;
+      for (const ending of endings) {
+        try {
+          return nextResolve(specifier + ending, context);
+        } catch {
+          // try the next ending
+        }
+      }
+      throw error;
+    }
+  },
+});
+"""
+
+
+def is_source(path: str) -> bool:
+    return path.endswith(JS_SUFFIXES) and not _TESTS.search(path) and not _GENERATED.search(path)
+
+
+def is_test(path: str) -> bool:
+    return path.endswith(JS_SUFFIXES) and bool(_TESTS.search(path)) and not _GENERATED.search(path)
+
+
+class NotRenderable(Exception):
+    """A value (a function, a class instance, a cycle) that can't be written as JavaScript."""
+
+
+# ------------------------------------------------------------------ parameters and their types
+
+@dataclass
+class Param:
+    name: str | None  # None for a destructuring pattern
+    type: str  # the TypeScript type as written, or "" when there is none
+    optional: bool
+    default: str | None
+    rest: bool
+
+
+def _top(text: str, targets: str):
+    """Yield (index, char) of each character in ``targets`` that sits outside brackets and quotes."""
+    depth, quote, i = 0, None, 0
+    while i < len(text):
+        c = text[i]
+        if quote:
+            if c == "\\":
+                i += 1
+            elif c == quote:
+                quote = None
+        elif c in "\"'`":
+            quote = c
+        elif c in "([{<":
+            depth += 1
+        elif c in ")]}" or (c == ">" and text[i - 1:i] != "="):  # the > of => closes nothing
+            depth -= 1
+        elif depth == 0 and c in targets:
+            yield i, c
+        i += 1
+
+
+def split_top(text: str, sep: str) -> list[str]:
+    parts, start = [], 0
+    for i, _ in _top(text, sep):
+        parts.append(text[start:i])
+        start = i + 1
+    parts.append(text[start:])
+    return [p.strip() for p in parts if p.strip()]
+
+
+def _assign_at(text: str) -> int:
+    for i, _ in _top(text, "="):
+        if text[i + 1:i + 2] not in ("=", ">") and text[i - 1:i] not in ("=", "!", "<", ">"):
+            return i
+    return -1
+
+
+def parse_params(text: str) -> list[Param]:
+    params = []
+    for piece in split_top(text, ","):
+        rest = piece.startswith("...")
+        piece = piece[3:].strip() if rest else piece
+        default = None
+        at = _assign_at(piece)
+        if at >= 0:
+            piece, default = piece[:at].strip(), piece[at + 1:].strip()
+        colon = next((i for i, _ in _top(piece, ":")), -1)
+        name, kind = (piece[:colon].strip(), piece[colon + 1:].strip()) if colon >= 0 else (piece.strip(), "")
+        optional = name.endswith("?") or default is not None
+        name = re.sub(r"^(?:(?:public|private|protected|readonly|override)\s+)+", "", name.rstrip("?").strip())
+        params.append(Param(name if re.fullmatch(r"[A-Za-z_$][\w$]*", name) else None, kind, optional, default, rest))
+    return params
+
+
+def jsdoc_types(source_lines: list[str], start: int) -> dict[str, str]:
+    """{name: type} from the /** @param {type} name */ block just above line ``start``, if any."""
+    above = "\n".join(source_lines[max(0, start - 40):start - 1]).rstrip()
+    if not above.endswith("*/") or "/**" not in above:
+        return {}
+    block = above[above.rindex("/**"):]
+    return {m.group(2): m.group(1) for m in re.finditer(r"@param\s+\{([^}]*)\}\s+\[?([A-Za-z_$][\w$]*)", block)}
+
+
+NUMBERS = [1, 0, -1, 2, 10, 100, 2.5, -0.5, 1000000, 2147483647]
+STRINGS = ["hello", "", "a", " ", "Hello World", "0", "ünïcödé", "x" * 40]
+DATES = ["2024-01-15T10:30:00.000Z", "1970-01-01T00:00:00.000Z", "2000-02-29T23:59:59.000Z"]
+GENERIC = [{"v": 1}, {"v": "hello"}, {"v": 0}, {"v": ""}, {"v": True}, {"v": False}, {"v": None}, {"u": 1},
+           {"v": -1}, {"v": 2.5}, {"a": []}, {"a": [{"v": 1}, {"v": 2}]}, {"o": []}, {"o": [["a", {"v": 1}]]}]
+
+
+def _unique(items: list) -> list:
+    seen, out = set(), []
+    for item in items:
+        key = json.dumps(item, sort_keys=True)
+        if key not in seen:
+            seen.add(key)
+            out.append(item)
+    return out
+
+
+def candidates(kind: str, consts: dict, depth: int = 0) -> list[dict] | None:
+    """Values for a parameter of TypeScript type ``kind``, typical first; None when llmproof can't
+    make one (an interface, a class, a type alias defined elsewhere)."""
+    t = kind.strip()
+    if not t or depth > 3:
+        return None
+    if t.startswith("(") and t.endswith(")") and next((i for i, _ in _top(t[1:-1], ")")), None) is None:
+        t = t[1:-1].strip()
+    union = split_top(t, "|")
+    if len(union) > 1:
+        out = []
+        for part in union:
+            more = candidates(part, consts, depth + 1)
+            if more is None:
+                return None
+            out += more
+        return _unique(out)
+    if t == "number":
+        return _unique([{"v": n} for n in [*consts.get("numbers", []), *NUMBERS]])
+    if t == "string":
+        return _unique([{"v": s} for s in [*consts.get("strings", []), *STRINGS]])
+    if t == "boolean":
+        return [{"v": True}, {"v": False}]
+    if t in ("true", "false"):
+        return [{"v": t == "true"}]
+    if t == "bigint":
+        return [{"bi": n} for n in ("1", "0", "-1", "9007199254740993")]
+    if t == "null":
+        return [{"v": None}]
+    if t in ("undefined", "void"):
+        return [{"u": 1}]
+    if re.fullmatch(r"-?\d+(?:\.\d+)?", t):
+        return [{"v": float(t) if "." in t else int(t)}]
+    if len(t) >= 2 and t[0] == t[-1] and t[0] in "'\"":
+        return [{"v": t[1:-1]}]
+    if t == "Date":
+        return [{"d": d} for d in DATES]
+    if t.startswith("readonly "):
+        return candidates(t[9:], consts, depth)
+    inner = t[:-2] if t.endswith("[]") else None
+    match = re.fullmatch(r"(?:Readonly)?Array<(.+)>", t)
+    if inner is not None or match:
+        items = candidates(inner if inner is not None else match.group(1), consts, depth + 1)
+        if items is None:
+            return None
+        first, rest = items[0], items[1:] or items
+        return [{"a": [first]}, {"a": []}, {"a": [first, rest[0]]}, {"a": [rest[-1], first, rest[0]]}]
+    match = re.fullmatch(r"(?:Set|ReadonlySet)<(.+)>", t)
+    if match:
+        items = candidates(match.group(1), consts, depth + 1)
+        return None if items is None else [{"s": items[:1]}, {"s": []}, {"s": _unique(items[:3])}]
+    match = re.fullmatch(r"Record<\s*string\s*,(.+)>", t) or re.fullmatch(r"\{\s*\[\s*\w+\s*:\s*string\s*\]\s*:(.+)\}", t)
+    if match:
+        items = candidates(match.group(1), consts, depth + 1)
+        return None if items is None else [{"o": [["a", items[0]]]}, {"o": []},
+                                           {"o": [["a", items[0]], ["b", items[-1]]]}]
+    if t.startswith("[") and t.endswith("]"):
+        slots = [candidates(part, consts, depth + 1) for part in split_top(t[1:-1], ",")]
+        if any(s is None for s in slots):
+            return None
+        return [{"a": [s[0] for s in slots]}, {"a": [s[-1] for s in slots]}]
+    if t.startswith("{") and t.endswith("}"):
+        return _object_type(t[1:-1], consts, depth)
+    return None
+
+
+def _object_type(body: str, consts: dict, depth: int) -> list[dict] | None:
+    members = []
+    for piece in split_top(body.replace("\n", ";"), ";,"):
+        colon = next((i for i, _ in _top(piece, ":")), -1)
+        if colon < 0:
+            return None
+        name = piece[:colon].strip().removeprefix("readonly ").strip()
+        optional = name.endswith("?")
+        name = name.rstrip("?").strip().strip("'\"")
+        values = candidates(piece[colon + 1:], consts, depth + 1)
+        if values is None or not re.fullmatch(r"[\w$]+", name):
+            return None
+        members.append((name, optional, values))
+    typical = [[n, v[0]] for n, _, v in members]
+    out = [{"o": typical}, {"o": [[n, v[0]] for n, optional, v in members if not optional]}]
+    for i, (name, _, values) in enumerate(members):
+        for value in values[1:3]:
+            out.append({"o": typical[:i] + [[name, value]] + typical[i + 1:]})
+    return _unique(out)
+
+
+def _default_candidates(default: str | None) -> list[dict] | None:
+    if default is None:
+        return None
+    value = parse_literal(default)
+    if value is None:
+        return None
+    key = next(iter(value))
+    if key == "v" and isinstance(value["v"], bool):
+        return [{"u": 1}, {"v": not value["v"]}, value]
+    if key == "v" and isinstance(value["v"], (int, float)):
+        return [{"u": 1}] + [{"v": n} for n in NUMBERS]
+    if key == "v" and isinstance(value["v"], str):
+        return [{"u": 1}] + [{"v": s} for s in STRINGS]
+    return [{"u": 1}, value]
+
+
+def param_values(param: Param, doc: dict, consts: dict) -> tuple[list[dict], bool]:
+    """(values to try, whether they come from a declared type) for one parameter."""
+    kind = param.type or doc.get(param.name or "", "")
+    if param.rest and kind:
+        kind = kind[:-2] if kind.endswith("[]") else re.sub(r"^(?:Readonly)?Array<(.+)>$", r"\1", kind)
+    values = candidates(kind, consts)
+    declared = values is not None
+    if values is None:
+        values = _default_candidates(param.default) or list(GENERIC)
+    if param.optional and {"u": 1} not in values:
+        values = values + [{"u": 1}]
+    return values, declared
+
+
+# ------------------------------------------------------------------ literals in tests and defaults
+
+_NUMBER = re.compile(r"-?(?:0[xX][0-9a-fA-F_]+|(?:\d[\d_]*)?\.?\d[\d_]*(?:[eE][+-]?\d+)?)n?")
+_ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "b": "\b", "f": "\f", "v": "\v", "0": "\0"}
+
+
+class _Literal:
+    """A small reader for literal values in JavaScript: numbers, strings, true/false/null/undefined,
+    arrays and plain objects. Anything else (a variable, a call) means "not a literal": None."""
+
+    def __init__(self, text: str):
+        self.text, self.i = text, 0
+
+    def space(self):
+        while self.i < len(self.text):
+            if self.text[self.i].isspace():
+                self.i += 1
+            elif self.text.startswith("//", self.i):
+                end = self.text.find("\n", self.i)
+                self.i = len(self.text) if end < 0 else end
+            elif self.text.startswith("/*", self.i):
+                end = self.text.find("*/", self.i + 2)
+                self.i = len(self.text) if end < 0 else end + 2
+            else:
+                break
+
+    def value(self):
+        self.space()
+        text, i = self.text, self.i
+        if i >= len(text):
+            raise ValueError
+        c = text[i]
+        if c in "\"'`":
+            return {"v": self.string(c)}
+        if c == "[":
+            return {"a": self.items("]", self.value)}
+        if c == "{":
+            return {"o": self.items("}", self.member)}
+        for word, made in (("true", {"v": True}), ("false", {"v": False}), ("null", {"v": None}),
+                           ("undefined", {"u": 1}), ("NaN", {"n": "NaN"}), ("Infinity", {"n": "Infinity"}),
+                           ("-Infinity", {"n": "-Infinity"})):
+            if text.startswith(word, i) and not re.match(r"[\w$]", text[i + len(word):i + len(word) + 1]):
+                self.i += len(word)
+                return made
+        match = _NUMBER.match(text, i)
+        if match and match.group():
+            self.i = match.end()
+            raw = match.group().replace("_", "")
+            if raw.endswith("n"):
+                return {"bi": str(int(raw[:-1], 0))}
+            number = float(raw) if any(ch in raw for ch in ".eE") and not raw.lower().startswith(("0x", "-0x")) \
+                else int(raw, 0)
+            return {"n": "-0"} if number == 0 and raw.startswith("-") else {"v": number}
+        raise ValueError
+
+    def string(self, quote: str) -> str:
+        out, i = [], self.i + 1
+        while i < len(self.text):
+            c = self.text[i]
+            if c == quote:
+                self.i = i + 1
+                return "".join(out)
+            if quote == "`" and self.text.startswith("${", i):
+                raise ValueError  # a template with a value in it is not a literal
+            if c == "\\":
+                nxt = self.text[i + 1:i + 2]
+                if nxt == "u" and re.fullmatch(r"[0-9a-fA-F]{4}", self.text[i + 2:i + 6]):
+                    out.append(chr(int(self.text[i + 2:i + 6], 16)))
+                    i += 6
+                    continue
+                out.append(_ESCAPES.get(nxt, nxt))
+                i += 2
+                continue
+            out.append(c)
+            i += 1
+        raise ValueError
+
+    def items(self, close: str, read):
+        self.i += 1
+        out = []
+        while True:
+            self.space()
+            if self.text[self.i:self.i + 1] == close:
+                self.i += 1
+                return out
+            out.append(read())
+            self.space()
+            if self.text[self.i:self.i + 1] == ",":
+                self.i += 1
+            elif self.text[self.i:self.i + 1] != close:
+                raise ValueError
+
+    def member(self):
+        self.space()
+        c = self.text[self.i:self.i + 1]
+        if c in ("'", '"'):
+            key = self.string(c)
+        else:
+            match = re.compile(r"[A-Za-z_$][\w$]*|\d+").match(self.text, self.i)
+            if not match:
+                raise ValueError
+            key = match.group()
+            self.i = match.end()
+        self.space()
+        if self.text[self.i:self.i + 1] != ":":
+            raise ValueError  # { a } shorthand names a variable
+        self.i += 1
+        return [key, self.value()]
+
+
+def parse_literal(text: str) -> dict | None:
+    reader = _Literal(text.strip())
+    try:
+        value = reader.value()
+        reader.space()
+        return value if reader.i == len(reader.text) else None
+    except (ValueError, IndexError, OverflowError):
+        return None
+
+
+def call_args(text: str, at: int) -> list[dict] | None:
+    """The literal arguments of the call whose '(' is at ``at``, or None if any isn't a literal."""
+    reader = _Literal(text)
+    reader.i = at
+    try:
+        return reader.items(")", reader.value)
+    except (ValueError, IndexError, OverflowError):
+        return None
+
+
+# ------------------------------------------------------------------ writing values as JavaScript
+
+def js_value(recipe: dict) -> str:
+    (key, val), = recipe.items()
+    if key == "v":
+        if val is None:
+            return "null"
+        if isinstance(val, bool):
+            return "true" if val else "false"
+        if isinstance(val, (int, float)):
+            return repr(val)
+        return json.dumps(val)
+    if key == "u":
+        return "undefined"
+    if key == "n":
+        return val
+    if key == "bi":
+        return f"{val}n"
+    if key == "a":
+        return "[" + ", ".join(js_value(v) for v in val) + "]"
+    if key == "o":
+        return "{" + ", ".join(f"{json.dumps(k)}: {js_value(v)}" for k, v in val) + "}"
+    if key == "d":
+        return "new Date(NaN)" if val == "Invalid Date" else f"new Date({json.dumps(val)})"
+    if key == "m":
+        return "new Map([" + ", ".join(f"[{js_value(k)}, {js_value(v)}]" for k, v in val) + "])"
+    if key == "s":
+        return "new Set([" + ", ".join(js_value(v) for v in val) + "])"
+    raise NotRenderable(key)
+
+
+def js_text(recipe: dict, limit: int = 80) -> str:
+    try:
+        out = js_value(recipe)
+    except NotRenderable:
+        (key, val), = recipe.items()
+        out = {"fn": lambda: f"<function {val}>", "inst": lambda: f"<{val[0]} object>",
+               "err": lambda: f"<{val[0]}: {val[1]}>"}.get(key, lambda: f"<{key}>")()
+    return out if len(out) <= limit else out[: limit - 3] + "..."
+
+
+def present(described: str) -> str:
+    """'returned 81' -> 'returns 81', for sentences about the code as it is now."""
+    for past, now in (("returned ", "returns "), ("threw ", "throws ")):
+        if described.startswith(past):
+            return now + described[len(past):]
+    return described
+
+
+def describe(outcome: dict | None) -> str:
+    if outcome is None:
+        return "was not run"
+    if outcome["k"] == "ok":
+        return f"returned {js_text(outcome['r'])}"
+    if outcome["k"] == "raise":
+        message = " ".join(str(outcome.get("msg") or "").split())
+        return f"threw {outcome['x'][0]}" + (f": {message[:90]}" if message else "")
+    return "did not finish within the time limit"
+
+
+def _canon(recipe):
+    """A recipe with the order JavaScript's deepStrictEqual ignores (object keys, Set and Map
+    entries) sorted away."""
+    if isinstance(recipe, dict) and len(recipe) == 1:
+        (key, val), = recipe.items()
+        if key == "o":
+            return {"o": sorted(([k, _canon(v)] for k, v in val), key=lambda kv: kv[0])}
+        if key == "inst":
+            return {"inst": [val[0], sorted(([k, _canon(v)] for k, v in val[1]), key=lambda kv: kv[0])]}
+        if key == "a":
+            return {"a": [_canon(v) for v in val]}
+        if key == "s":
+            return {"s": sorted((_canon(v) for v in val), key=lambda v: json.dumps(v, sort_keys=True))}
+        if key == "m":
+            return {"m": sorted(([_canon(k), _canon(v)] for k, v in val), key=lambda kv: json.dumps(kv, sort_keys=True))}
+    return recipe
+
+
+def _same_value(a, b) -> bool:
+    if isinstance(a, dict) and isinstance(b, dict):
+        if a.keys() != b.keys():
+            return False
+        if "v" in a and isinstance(a["v"], (int, float)) and isinstance(b["v"], (int, float)) \
+                and not isinstance(a["v"], bool) and not isinstance(b["v"], bool):
+            return math.isclose(a["v"], b["v"], rel_tol=1e-9, abs_tol=1e-12)
+        return all(_same_value(a[k], b[k]) for k in a)
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(_same_value(x, y) for x, y in zip(a, b))
+    return a == b
+
+
+def same_outcome(a: dict | None, b: dict | None) -> bool | None:
+    if a is None or b is None:
+        return None
+    if a["k"] != b["k"]:
+        return False
+    if a["k"] == "ok":
+        return _same_value(_canon(a["r"]), _canon(b["r"]))
+    if a["k"] == "raise":
+        return a["x"] == b["x"]
+    return True
+
+
+def _scalars(recipe):
+    if isinstance(recipe, list):
+        for item in recipe:
+            yield from _scalars(item)
+    elif isinstance(recipe, dict):
+        if len(recipe) == 1 and "v" in recipe:
+            if isinstance(recipe["v"], (str, int, float)) and not isinstance(recipe["v"], bool):
+                yield recipe["v"]
+        else:
+            for item in recipe.values():
+                yield from _scalars(item)
+
+
+def plan_rows(values: list[list[dict]], seeds: list[list[dict]], examples: int, rng: random.Random) -> list[list]:
+    """Argument lists to try: literal calls from your tests, a typical call, each parameter's other
+    values one at a time, then seeded random combinations."""
+    rows, seen = [], set()
+
+    def add(row):
+        key = json.dumps(row, sort_keys=True)
+        if key not in seen:
+            seen.add(key)
+            rows.append(row)
+
+    for seed in seeds:
+        add(seed)
+    typical = [options[0] for options in values]
+    add(typical)
+    for i, options in enumerate(values):
+        for value in options[1:]:
+            add(typical[:i] + [value] + typical[i + 1:])
+    tries = 0
+    while values and len(rows) < examples and tries < examples * 4:
+        add([rng.choice(options) for options in values])
+        tries += 1
+    return rows[:examples]
+
+
+@dataclass
+class Target:
+    rel: str
+    name: str  # bulkPrice, Cart.prototype.total, Cart.create, or Cart (its constructor)
+    kind: str  # function, method, static, class
+    start: int
+    end: int
+    params: list[Param]
+    doc: dict
+    is_async: bool
+    ctor: list[Param] = field(default_factory=list)  # a method's class constructor
+    ctor_doc: dict = field(default_factory=dict)
+    in_base: bool = False
+    old_params: list[Param] | None = None
+    consts: dict = field(default_factory=dict)
+    declared: bool = False
+
+    @property
+    def key(self) -> str:
+        return f"{self.rel}::{self.name}"
+
+    @property
+    def owner(self) -> str:
+        return self.name.split(".")[0]
+
+    @property
+    def member(self) -> str:
+        return self.name.rsplit(".", 1)[-1]
+
+    @property
+    def label(self) -> str:
+        return f"{self.rel}:{self.name.replace('.prototype.', '#')}"
+
+
+@dataclass
+class _Candidate:
+    kind: str
+    target: Target
+    row: dict
+    expect: dict
+    other: dict | None
+    extra: dict = field(default_factory=dict)
+
+
+def _code_constants(lines: list[str], start: int, end: int) -> dict:
+    """Numbers the function compares against (and their neighbours), and its short strings."""
+    body = "\n".join(lines[start - 1:end])
+    numbers = []
+    for raw in re.findall(r"(?<![\w.$])\d+(?:\.\d+)?(?![\w.])", body):
+        value = float(raw) if "." in raw else int(raw)
+        numbers += [value - 1, value, value + 1] if isinstance(value, int) else [value]
+    strings = [s for s in re.findall(r"""['"]([^'"\\\n]{1,20})['"]""", body)]
+    return {"numbers": list(dict.fromkeys(numbers))[:12], "strings": list(dict.fromkeys(strings))[:8]}
+
+
+def find_node(explicit: str | None) -> tuple[str | None, str]:
+    node = explicit or shutil.which("node")
+    if not node:
+        return None, "no node on PATH (install Node 22.18 or later, or pass --node)"
+    run = sandbox.run([node, "--version"], Path.cwd(), dict(os.environ), 30)
+    version = re.match(r"v(\d+)\.(\d+)", run.output.strip())
+    if not version or (int(version.group(1)), int(version.group(2))) < MIN_NODE:
+        return None, f"Node {run.output.strip() or '(unknown)'} is older than 22.18, which runs TypeScript"
+    return node, ""
+
+
+def _last_line(text: str) -> str:
+    lines = [line.strip() for line in (text or "").strip().splitlines() if line.strip()]
+    return lines[0][:200] if lines else "no details"
+
+
+class _JsRun:
+    def __init__(self, root, base, changes, intent, options, ws, say, result, node):
+        from .engine import TITLES, Finding, plural  # here, not at the top: engine imports this module
+        self.TITLES, self.Finding, self.plural = TITLES, Finding, plural
+        self.root, self.base, self.changes, self.intent = root, base, changes, intent
+        self.o, self.ws, self.say, self.result, self.node = options, ws, say, result, node
+        self.memory = options.memory_mb or sandbox.default_memory_mb()
+        self.findings_dir = root / options.out / "findings"
+        self.base_dir: Path | None = None
+        self.rng = random.Random(options.seed)
+        consts = intent.constants() if intent else {}
+        self.intent_consts = {"numbers": [*consts.get("int", []), *consts.get("float", [])],
+                              "strings": list(consts.get("str", []))}
+
+    def note(self, text: str) -> None:
+        self.result.notes.append(text)
+
+    # -------------------------------------------------------------- running Node
+
+    def _node(self, *args: str) -> list[str]:
+        return [self.node, f"--max-old-space-size={self.memory}", "--disable-warning=ExperimentalWarning", *args]
+
+    def _env(self) -> dict:
+        env = self.ws.env({"NODE_NO_WARNINGS": "1"})
+        env.pop("NODE_OPTIONS", None)  # nothing loads into the run that llmproof didn't ask for
+        return env
+
+    def _harness(self, job: dict, timeout: float):
+        out, log = self.ws.file("js-out"), self.ws.file("js-log")
+        job = dict(job, out=str(out), progress=str(log), sandbox=str(self.ws.scratch()))
+        run = sandbox.run(self._node(str(self.ws.js_harness), str(self.ws.file("js-job", job))), self.ws.dir,
+                          self._env(), timeout)
+        data = json.loads(out.read_text(encoding="utf-8")) if out.exists() else None
+        return data, run, log
+
+    def discover(self, tree: Path, rel: str) -> tuple[list | None, str]:
+        data, run, _ = self._harness({"mode": "discover", "file": str(tree / rel)}, 60)
+        if data is None:
+            return None, "timed out" if run.timed_out else _last_line(run.output)
+        if data.get("error"):
+            return None, _last_line(data["error"]["detail"])
+        return data["callables"], ""
+
+    # -------------------------------------------------------------- what changed
+
+    def targets(self, limit: int) -> list[Target]:
+        found: list[Target] = []
+        for change in self.changes:
+            try:
+                lines = (self.root / change.path).read_text(encoding="utf-8").splitlines()
+            except (OSError, UnicodeDecodeError) as exc:
+                self.note(f"could not read {change.path}: {exc}")
+                continue
+            callables, error = self.discover(self.root, change.path)
+            if callables is None:
+                self.note(f"could not import {change.path}: {error}")
+                self.import_errors.append((change.path, error))
+                continue
+            by_name = {c["name"]: c for c in callables}
+            for c in callables:
+                if not any(c["start"] <= n <= c["end"] for n in change.lines):
+                    continue
+                owner = by_name.get(c["name"].split(".")[0]) if c["kind"] == "method" else None
+                t = Target(change.path, c["name"], c["kind"], c["start"], c["end"], parse_params(c["params"]),
+                           jsdoc_types(lines, c["start"]), c["async"],
+                           ctor=parse_params(owner["params"]) if owner else [],
+                           ctor_doc=jsdoc_types(lines, owner["start"]) if owner else {})
+                t.consts = _code_constants(lines, c["start"], c["end"])
+                found.append(t)
+        if len(found) > limit:
+            self.note(f"{len(found)} JavaScript/TypeScript functions changed; only the first {limit} were checked")
+            found = found[:limit]
+        old_paths = {c.path: c.old_path for c in self.changes}
+        if found and self._export_base():
+            for rel in sorted({t.rel for t in found if old_paths.get(t.rel)}):
+                callables, _ = self.discover(self.base_dir, old_paths[rel])
+                old = {c["name"]: c for c in callables or []}
+                for t in found:
+                    if t.rel == rel and t.name in old:
+                        t.in_base, t.old_params = True, parse_params(old[t.name]["params"])
+        return found
+
+    def _export_base(self) -> bool:
+        if self.base_dir is None:
+            if not self.ws.base.exists():
+                try:
+                    gitdiff.export_tree(self.root, self.base.sha, self.ws.base)
+                except (gitdiff.GitError, OSError) as exc:
+                    self.note(f"could not read the base version, so behaviour was not compared: {exc}")
+                    return False
+            self.ws.link_packages(self.root, self.ws.base)  # the old code imports the same packages
+            self.base_dir = self.ws.base
+        return True
+
+    def seeds(self, targets: list[Target]) -> dict[str, list]:
+        """Literal calls to the changed functions in your JavaScript and TypeScript tests."""
+        found: dict[str, list] = {t.key: [] for t in targets}
+        try:
+            listed = gitdiff.git(self.root, "ls-files", "--cached", "--others", "--exclude-standard").splitlines()
+        except gitdiff.GitError:
+            return found
+        for rel in [p for p in listed if is_test(p)][:300]:
+            try:
+                text = (self.root / rel).read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                continue
+            for t in targets:
+                lead = r"new\s+" if t.kind == "class" else (r"\." if t.kind in ("method", "static") else r"(?<![\w$.])")
+                for match in re.finditer(lead + re.escape(t.member) + r"\s*\(", text):
+                    args = call_args(text, match.end() - 1)
+                    if args is not None and len(args) <= len(t.params) and len(found[t.key]) < 20:
+                        found[t.key].append(args)
+        return found
+
+    def plan(self, t: Target, seeds: list) -> list[dict]:
+        consts = {k: [*t.consts.get(k, []), *self.intent_consts.get(k, [])] for k in ("numbers", "strings")}
+        pairs = [param_values(p, t.doc, consts) for p in t.params]
+        rows = plan_rows([v for v, _ in pairs], seeds, self.o.examples, self.rng)
+        t.declared = all(declared for _, declared in pairs)
+        if t.kind != "method":
+            return [{"args": row} for row in rows]
+        made = [param_values(p, t.ctor_doc, consts) for p in t.ctor]
+        t.declared = t.declared and all(declared for _, declared in made)
+        selves = plan_rows([v for v, _ in made], [], 4, self.rng) or [[]]
+        return [{"self": selves[0], "args": row} for row in rows] + [{"self": s, "args": rows[0]} for s in selves[1:]]
+
+    # -------------------------------------------------------------- running both versions
+
+    def run(self, tree: Path, items: list[tuple[Target, list]], repeat: int, rel_of=lambda t: t.rel) -> dict:
+        """{target key: {"status", "outcomes", ...}} for each target, run in ``tree``."""
+        results: dict[str, dict] = {}
+        by_file: dict[str, list] = {}
+        for t, inputs in items:
+            by_file.setdefault(rel_of(t), []).append((t, inputs))
+        for rel, group in by_file.items():
+            pending = [{"key": t.key, "name": t.name, "kind": t.kind, "inputs": inputs, "repeat": repeat,
+                        "call_timeout": self.o.call_timeout, "budget": self.o.function_budget, "start": 0}
+                       for t, inputs in group]
+            for entry in pending:
+                results[entry["key"]] = {"status": "ran", "outcomes": [None] * len(entry["inputs"]),
+                                         "nondeterministic": False}
+            for _ in range(4):
+                limit = 30 + sum(p["budget"] * (2 if p["repeat"] else 1) for p in pending)
+                data, run, log = self._harness({"mode": "run", "file": str(tree / rel), "targets": pending}, limit)
+                if data is not None and data.get("error"):
+                    for p in pending:
+                        results[p["key"]] = {"status": "error", "reason": _last_line(data["error"]["detail"])}
+                    break
+                if data is None and not run.timed_out and not log.exists():
+                    for p in pending:  # Node stopped before it ran anything
+                        results[p["key"]] = {"status": "error", "reason": _last_line(run.output)}
+                    break
+                hung = None
+                if log.exists():
+                    for line in log.read_text(encoding="utf-8").splitlines():
+                        record = json.loads(line)
+                        entry = results.get(record["key"])
+                        if entry is None or "outcomes" not in entry:
+                            continue
+                        if "outcome" in record:
+                            entry["outcomes"][record["i"]] = record["outcome"]
+                            entry["nondeterministic"] = entry["nondeterministic"] or record.get("nondeterministic", False)
+                            hung = None
+                        else:
+                            hung = (record["key"], record["i"])
+                for key, entry in (data or {}).get("targets", {}).items():
+                    if entry.get("status") == "skipped":
+                        results[key] = entry
+                again = []
+                for p in pending:
+                    entry = results[p["key"]]
+                    if "outcomes" not in entry:
+                        continue
+                    if hung and hung[0] == p["key"]:
+                        entry["outcomes"][hung[1]] = {"k": "timeout"}
+                    unrun = [i for i, o in enumerate(entry["outcomes"]) if o is None]
+                    if run.timed_out and unrun and not (data and p["key"] in data.get("targets", {})):
+                        again.append(dict(p, start=unrun[0], repeat=0))
+                pending = again
+                if not pending:
+                    break
+        return results
+
+    # -------------------------------------------------------------- findings
+
+    def compare(self, t: Target, inputs: list, cur: list, old: list) -> _Candidate | None:
+        names = [p.name for p in t.params]
+        old_names = [p.name for p in t.old_params or []]
+        if names[:len(old_names)] != old_names or any(not p.optional for p in t.params[len(old_names):]):
+            self.note(f"{t.label}: its parameters changed, so old and new behaviour were not compared")
+            return None
+        width = len(old_names)
+        usable = [i for i, row in enumerate(inputs) if all(a == {"u": 1} for a in row["args"][width:])]
+        verdicts = {i: same_outcome(old[i], cur[i]) for i in usable}
+        diffs = [i for i, v in verdicts.items() if v is False]
+        if not diffs:
+            return None
+        for i in sorted(diffs, key=lambda i: len(json.dumps(inputs[i]))):
+            try:
+                self._assertion(t, inputs[i], old[i])
+            except NotRenderable:
+                continue
+            return _Candidate("changed", t, inputs[i], old[i], cur[i],
+                              {"differs": len(diffs), "compared": sum(v is not None for v in verdicts.values()),
+                               "diffs": diffs})
+        return None
+
+    def crash(self, t: Target, inputs: list, cur: list) -> _Candidate | None:
+        if not t.declared:
+            return None  # without declared types, llmproof can't tell a bad input from a bug
+        root = str(self.root.resolve())
+        broke = [i for i, o in enumerate(cur) if o and o["k"] == "raise" and o.get("engine") and o.get("at")
+                 and str(Path(o["at"][0]).resolve()).startswith(root) and "node_modules" not in o["at"][0]]
+        for i in sorted(broke, key=lambda i: len(json.dumps(inputs[i]))):
+            try:
+                self._call(t, inputs[i])
+            except NotRenderable:
+                continue
+            return _Candidate("crash", t, inputs[i], cur[i], None, {"count": len(broke), "total": len(inputs)})
+        return None
+
+    def _call(self, t: Target, row: dict) -> str:
+        args = ", ".join(js_value(a) for a in row["args"])
+        binding = self._binding(t)
+        if t.kind == "function":
+            return f"{binding}({args})"
+        if t.kind == "class":
+            return f"new {binding}({args})"
+        if t.kind == "static":
+            return f"{binding}.{t.member}({args})"
+        ctor = ", ".join(js_value(a) for a in row.get("self", []))
+        return f"new {binding}({ctor}).{t.member}({args})"
+
+    @staticmethod
+    def _binding(t: Target) -> str:
+        return t.owner if re.fullmatch(r"[A-Za-z_$][\w$]*", t.owner) and t.owner != "default" else "subjectDefault"
+
+    def _assertion(self, t: Target, row: dict, expect: dict) -> list[str]:
+        call = self._call(t, row)
+        awaited = f"await {call}" if t.is_async else call
+        if expect["k"] == "ok":
+            return [f"assert.deepStrictEqual({awaited}, {js_value(expect['r'])});"]
+        if expect["k"] == "raise":
+            name = expect["x"][0]
+            shape = f", {{ name: {json.dumps(name)} }}" if re.fullmatch(r"\w*Error|\w*Exception", name) else ""
+            if t.is_async:
+                return [f"await assert.rejects(async () => {call}{shape});"]
+            return [f"assert.throws(() => {call}{shape});"]
+        raise NotRenderable("timeout")
+
+    def _source(self, c: _Candidate, stem: str, command: str) -> str:
+        t, short = c.target, self.base.sha[:7]
+        call = self._call(t, c.row)
+        if c.kind == "changed":
+            body = self._assertion(t, c.row, c.expect)
+            title = f"{call} still {present(describe(c.expect))}"
+            doc = [f"llmproof: behaviour changed in {t.label}", "",
+                   f"Before this change ({short}), {call} {describe(c.expect)}.", f"Now it {present(describe(c.other))}.",
+                   "", f"This test pins the old behaviour, so it fails on your code and passes on {short}.",
+                   "If you meant to change this, delete the test. If not, it shows the regression."]
+        else:
+            body = [f"{'await ' if t.is_async else ''}{call}; // {present(describe(c.expect))}"]
+            title = f"{call} does not crash"
+            doc = [f"llmproof: {t.label} crashes on a valid input", "", f"{call} {describe(c.expect)}.",
+                   "Every argument matches the function's declared types, so the input is one callers may send."]
+        importer = os.path.relpath(self.root / t.rel, self.findings_dir).replace(os.sep, "/")
+        importer = importer if importer.startswith(".") else f"./{importer}"
+        lines = [f"// {line}".rstrip() for line in doc + ["", f"Run it:  {command}"]]
+        lines += ['import { test } from "node:test";', 'import assert from "node:assert/strict";',
+                  f"import * as subject from {json.dumps(importer)};", "",
+                  "// A CommonJS module's exports arrive as its default export.",
+                  'const exported = { ...(subject.default && typeof subject.default === "object" ? subject.default : {}),'
+                  " ...subject };",
+                  f"const {self._binding(t)} = exported[{json.dumps(t.owner)}];", "",
+                  f"test({json.dumps(' '.join(title.split())[:200])}, {'async ' if t.is_async else ''}() => {{",
+                  *[f"  {line}" for line in body], "});", ""]
+        return "\n".join(lines)
+
+    def _run_test(self, tree: Path, rel: str) -> tuple[str, str]:
+        hook = tree / self.o.out / "findings" / HOOK_FILE
+        run = sandbox.run(self._node("--import", hook.as_uri(), "--test", str(tree / rel)), self.ws.scratch(),
+                          self._env(), 90)
+        if run.timed_out:
+            return "timeout", ""
+        return ("passed" if run.code == 0 else "failed"), run.output
+
+    def finish(self, candidates: list[_Candidate]) -> None:
+        self.findings_dir.mkdir(parents=True, exist_ok=True)
+        for old in self.findings_dir.glob("*.test.mjs"):
+            if "llmproof" in old.read_text(encoding="utf-8", errors="replace")[:200]:
+                old.unlink()
+        if not candidates:
+            return
+        (self.findings_dir / HOOK_FILE).write_text(RESOLVE_HOOK, encoding="utf-8")
+        out = self.o.out.strip("/\\")
+        written = []
+        for c in candidates[: self.o.max_findings]:
+            stem = re.sub(r"[^0-9a-zA-Z]+", "_", c.target.label).strip("_").lower() + f"_{c.kind}"
+            rel = f"{out}/findings/{stem}.test.mjs"
+            command = f"node --import ./{out}/findings/{HOOK_FILE} --test {rel}"
+            (self.root / rel).write_text(self._source(c, stem, command), encoding="utf-8")
+            written.append((c, rel, stem, command))
+        if written:
+            self.say(f"Checking each of the {self.plural(len(written), 'JavaScript finding')} by running its test twice")
+        for c, rel, stem, command in written:
+            runs = [self._run_test(self.root, rel), self._run_test(self.root, rel)]
+            checked = None
+            if c.kind == "changed" and runs[0][0] == runs[1][0] == "failed" and self.base_dir is not None:
+                copy = self.base_dir / rel
+                copy.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(self.root / rel, copy)
+                shutil.copyfile(self.findings_dir / HOOK_FILE, copy.parent / HOOK_FILE)
+                if self._run_test(self.base_dir, rel)[0] == "passed":
+                    checked = f"fails on your code (2 fresh runs), passes on {self.base.sha[:7]}"
+            elif c.kind == "crash" and runs[0][0] == runs[1][0] == "failed" and c.expect["x"][0] in runs[0][1]:
+                checked = f"fails on your code with {c.expect['x'][0]} (2 fresh runs)"
+            if checked is None:
+                (self.root / rel).unlink()
+                self.result.stats.dropped += 1
+                continue
+            t = c.target
+            call = self._call(t, c.row)
+            at = c.expect.get("at") if c.kind == "crash" else None
+            line = int(at[1]) if at else t.start
+            suspect_rel = Path(at[0]).resolve().relative_to(self.root.resolve()).as_posix() if at else t.rel
+            try:
+                code = (self.root / suspect_rel).read_text(encoding="utf-8").splitlines()[line - 1].strip()
+                suspect = {"file": suspect_rel, "line": line, "code": code} if at else None
+            except (OSError, IndexError, ValueError):
+                suspect = None
+            if c.kind == "changed":
+                facts = [("input", call), ("before", describe(c.expect)), ("now", describe(c.other)),
+                         ("differs on", f"{c.extra['differs']} of {c.extra['compared']} inputs tried")]
+                expected, actual = describe(c.expect), describe(c.other)
+            else:
+                facts = [("input", call), ("now", describe(c.expect)), ("where", f"{suspect_rel}, line {line}"),
+                         ("why it counts", "every argument matches the function's declared types"),
+                         ("crashes on", f"{c.extra['count']} of {c.extra['total']} inputs tried")]
+                expected, actual = "no accidental error", describe(c.expect)
+            self.result.findings.append(self.Finding(
+                c.kind, t.label, t.rel, line, self.TITLES[c.kind], call, facts, expected, actual, suspect, rel, stem,
+                (self.root / rel).read_text(encoding="utf-8"), command, checked))
+
+    # -------------------------------------------------------------- the whole check
+
+    def go(self, limit: int) -> None:
+        self.import_errors: list[tuple] = []
+        self.say(f"Checking the changed JavaScript/TypeScript in {self.plural(len(self.changes), 'file')}")
+        targets = self.targets(limit)
+        self.result.changed += [t.label for t in targets]
+        if not targets:
+            if self.import_errors and not self.result.findings and not self.result.stats.functions:
+                rel, error = self.import_errors[0]
+                self.result.stopped = f"could not import the changed code: {rel}: {error}"
+            return
+        seeds = self.seeds(targets)
+        plans = {t.key: self.plan(t, seeds[t.key]) for t in targets}
+        current = self.run(self.root, [(t, plans[t.key]) for t in targets], repeat=10)
+        ran = []
+        for t in targets:
+            entry = current.get(t.key, {})
+            if entry.get("status") != "ran":
+                self.note(f"skipped {t.label}: {entry.get('reason', 'it did not run')}")
+            elif entry.get("nondeterministic"):
+                self.note(f"skipped {t.label}: it gives different results for the same input "
+                          "(randomness, the clock, or shared state)")
+            else:
+                ran.append(t)
+                self.result.stats.inputs += sum(1 for o in entry["outcomes"] if o is not None)
+        self.result.stats.functions += len(ran)
+        old_paths = {c.path: c.old_path for c in self.changes}
+        olds = [t for t in ran if t.in_base]
+        old = self.run(self.base_dir, [(t, plans[t.key]) for t in olds], repeat=0,
+                       rel_of=lambda t: old_paths[t.rel]) if olds and self.base_dir else {}
+        candidates, intended = [], []
+        for t in ran:
+            cur = current[t.key]["outcomes"]
+            if t.in_base and old.get(t.key, {}).get("status") == "ran":
+                found = self.compare(t, plans[t.key], cur, old[t.key]["outcomes"])
+                if found is None:
+                    continue
+                phrase = None
+                if not self.o.strict and self.intent:
+                    phrase = (self.intent.mentions(t.member) or (self.intent.mentions(t.owner) if t.kind == "class"
+                                                                 else None) or self._names_inputs(found, plans[t.key]))
+                if phrase:
+                    intended.append((found, phrase))
+                else:
+                    candidates.append(found)
+            elif not t.in_base:
+                found = self.crash(t, plans[t.key], cur)
+                if found:
+                    candidates.append(found)
+        for c, phrase in intended:
+            self.result.intended.append({"function": c.target.label, "call": self._call(c.target, c.row),
+                                         "before": describe(c.expect), "now": describe(c.other), "matched": phrase})
+        self.finish(candidates)
+
+    def _names_inputs(self, c: _Candidate, inputs: list) -> str | None:
+        """The intent's words for a value in each input whose behaviour changed, if it names one in each."""
+        phrase = None
+        for i in c.extra.get("diffs", []):
+            found = next(filter(None, (self.intent.names_value(v) for v in _scalars(inputs[i]))), None)
+            if found is None:
+                return None
+            phrase = phrase or found
+        return phrase
+
+
+def check(root: Path, base, changes: list, intent, options, ws, say, result, limit: int) -> None:
+    """The JavaScript and TypeScript part of a check: findings, notes and counts go into ``result``."""
+    changes = [c for c in changes if is_source(c.path) and c.lines]
+    if not changes:
+        return
+    node, why = find_node(getattr(options, "node", None))
+    if node is None:
+        message = f"{len(changes)} changed JavaScript/TypeScript file(s) were not checked: {why}"
+        if result.stats.functions or result.findings:
+            result.notes.append(message)
+        else:
+            result.stopped = message
+        return
+    _JsRun(root, base, changes, intent, options, ws, say, result, node).go(limit)
