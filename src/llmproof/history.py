@@ -21,7 +21,8 @@ def plural(n: int, word: str) -> str:
 KEEP = 5000  # lines; older ones are dropped
 
 
-def _fingerprint(f) -> str:
+def fingerprint(f) -> str:
+    """Which finding this is, across runs: its kind, function and input."""
     return hashlib.sha256(f"{f.kind}|{f.function}|{f.call}".encode("utf-8")).hexdigest()[:16]
 
 
@@ -31,7 +32,7 @@ def record(root: Path, out: str, result, now: float | None = None) -> None:
         return
     entry = {"time": round(now if now is not None else time.time()), "verdict": result.verdict,
              "checked": sorted(result.changed),
-             "findings": [{"id": _fingerprint(f), "kind": f.kind, "function": f.function} for f in result.findings]}
+             "findings": [{"id": fingerprint(f), "kind": f.kind, "function": f.function} for f in result.findings]}
     path = Path(root) / out / FILE
     try:
         path.parent.mkdir(parents=True, exist_ok=True)

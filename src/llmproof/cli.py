@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import sys
 from pathlib import Path
@@ -94,6 +95,14 @@ def _parser() -> argparse.ArgumentParser:
     k.add_argument("--to", default="tests/llmproof", help="where to put them (default: tests/llmproof)")
     k.add_argument("--dry-run", action="store_true", help="say what would be copied, and copy nothing")
 
+    rp = sub.add_parser("replay", help="run earlier findings' tests again: which bugs are still there",
+                        description="Run the tests of earlier findings again, against your code as it is now, "
+                                    "and say which still fail (the bug is still there) and which pass now.")
+    rp.add_argument("which", nargs="*", help="findings to replay, by test name, function or id (default: all)")
+    rp.add_argument("--path", default=".", help="the repository (default: the current folder)")
+    rp.add_argument("--python", help="the Python that runs your tests (default: as for check)")
+    rp.add_argument("--json", action="store_true", help="print the results as JSON")
+
     s = sub.add_parser("stats", help="what llmproof caught lately, and how much of it is fixed")
     s.add_argument("path", nargs="?", default=".", help="the repository (default: the current folder)")
     s.add_argument("--days", type=float, default=7, help="how far back to look (default: 7)")
@@ -183,13 +192,24 @@ def main(argv=None) -> int:
     if args.command == "mcp":
         from . import mcp
         return mcp.run_stdio(args.root)
-    if args.command in ("watch", "keep", "stats"):
+    if args.command in ("watch", "keep", "stats", "replay"):
         from . import gitdiff
         try:
             root = gitdiff.repo_root(Path(args.path).resolve())
         except gitdiff.GitError as exc:
             sys.stderr.write(f"llmproof: {exc}\n")
             return EXIT_STOPPED
+        if args.command == "replay":
+            from . import replay
+            results, problem = replay.replay(root, args.which, python=args.python)
+            if problem:
+                sys.stderr.write(f"llmproof: {problem}\n")
+                return EXIT_STOPPED
+            if args.json:
+                print(json.dumps([dataclasses.asdict(r) for r in results], indent=2))
+            else:
+                sys.stdout.write(replay.text(results))
+            return EXIT_PROOF if any(r.status == "still fails" for r in results) else EXIT_OK
         if args.command == "watch":
             from .watch import watch
             try:

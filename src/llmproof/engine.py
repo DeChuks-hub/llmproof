@@ -102,6 +102,7 @@ class Finding:
     command: str = ""
     checked: str = ""
     mutant: dict | None = None
+    row: list | None = None  # the breaking input as llmproof builds it: the next run tries it first
 
     def to_json(self) -> dict:
         """The fix packet: everything an agent needs to act on the finding without reading the report."""
@@ -190,7 +191,8 @@ def check(options: Options, say: Callable[[str], None] = lambda _msg: None) -> R
     scripts = [c for c in changes if jsengine.is_source(c.path) and c.lines]
     targets, notes = find_targets(root, python, base.sha)
     result.notes += notes
-    session = _open_session(root, base, python, options, result) if targets and options.session else None
+    store = _store(root, options, result) if targets else None  # sessions and remembered findings
+    session = _open_session(root, store, base, python, options, result) if store and options.session else None
     earlier = [t for t in targets if session is not None and t.name in session.done]
     todo = [t for t in targets if t not in earlier]
     if len(todo) > options.max_functions:
@@ -215,6 +217,7 @@ def check(options: Options, say: Callable[[str], None] = lambda _msg: None) -> R
             if todo:
                 run = _Run(root, base, todo, python, intent, options, workspace, say, result)
                 run.deadline = started + options.budget if options.budget > 0 else None
+                run.replays = _replays(store, todo)
                 run.go()
                 completed = [t.name for t in todo if t.key not in run.incomplete]
             if scripts and not result.stopped:
@@ -229,6 +232,12 @@ def check(options: Options, say: Callable[[str], None] = lambda _msg: None) -> R
     _settle(result.stats)
     if session is not None and not result.stopped:
         _resume(session, earlier, completed, root, options, targets, result)
+    if store is not None and not result.stopped:
+        try:
+            session_mod.remember(store, [f for f in result.findings if f.row is not None],
+                                 {t.name: t.import_root for t in targets})
+        except sqlite3.Error:
+            pass  # remembering only helps the next run; this one's result stands
     hidden = redact.result(result)  # what the code returned can hold a secret it read from a local file
     if hidden:
         result.notes.append(f"replaced {plural(hidden, 'secret-looking value')} with {redact.PLACEHOLDER} in this "
@@ -578,20 +587,40 @@ def state_hash(root: Path, changes) -> str:
     return digest.hexdigest()
 
 
-def _open_session(root: Path, base, changes, options: Options, result: Result):
-    """The session for this exact state of your code, or None (with a note) when it can't be used."""
+def _store(root: Path, options: Options, result: Result) -> Path | None:
+    """Where sessions and remembered findings live, or None (with a note) when it can't be trusted."""
     if gitdiff.tracked(root, options.out):
         # Like the planted-bug cache: a session a commit controls could list findings no run made.
-        result.notes.append(f"git tracks files in {options.out}/, so llmproof did not pick up a session from there "
-                            "(remove them with git rm -r --cached)")
+        result.notes.append(f"git tracks files in {options.out}/, so llmproof did not pick up a session or earlier "
+                            "findings from there (remove them with git rm -r --cached)")
         return None
-    path = root / options.out / "session.sqlite"
+    return root / options.out / "session.sqlite"
+
+
+def _replays(store: Path | None, targets: list) -> dict:
+    """{function: inputs that broke it on earlier runs}: a run tries these first, so a bug found once is
+    found again however the other inputs change (Hypothesis keeps its failures the same way)."""
+    if store is None:
+        return {}
+    names = {t.name for t in targets}
+    try:
+        remembered = session_mod.past(store)
+    except (sqlite3.Error, ValueError):
+        return {}
+    found: dict[str, list] = {}
+    for entry in remembered:
+        row = entry["finding"].get("row")
+        if entry["function"] in names and isinstance(row, list) and row not in found.get(entry["function"], []):
+            found.setdefault(entry["function"], []).append(row)
+    return found
+
+
+def _open_session(root: Path, path: Path, base, changes, options: Options, result: Result):
+    """The session for this exact state of your code, or None (with a note) when it can't be used."""
     key = session_mod.key(__version__, base.sha, state_hash(root, changes), options)
     for _ in range(2):
         try:
-            if options.fresh:
-                path.unlink(missing_ok=True)
-            session = session_mod.Session(path, key)
+            session = session_mod.Session(path, key, fresh=options.fresh)  # fresh: past findings stay
             for entry in session.done.values():
                 for f in entry["findings"]:
                     Finding(**f)  # written by another build of llmproof if this fails
@@ -720,6 +749,7 @@ class _Run:
         self.clock = _Clock(result.stats.phases)
         self.switchable: dict[str, tuple] = {}  # file -> (its switched module, the planted bugs it holds)
         self.incomplete: set[str] = set()  # functions left part-checked: the next run of the session redoes them
+        self.replays: dict[str, list] = {}  # function -> inputs that broke it on earlier runs, tried first
         self.findings_dir = root / options.out / "findings"
         self.intent_consts = intent.constants()
         for t in targets:
@@ -858,7 +888,8 @@ class _Run:
 
     def _run_current(self) -> None:
         for (module, import_root), group in self._groups(self.targets):
-            specs = [self._spec(t, repeat=25, seeds=self.seeds.get(t.key, [])) for t in group]
+            specs = [self._spec(t, repeat=25, seeds=self.seeds.get(t.key, []), replay=self.replays.get(t.name, []))
+                     for t in group]
             out = self._harness(self._job(module, self._paths(self.root, import_root), specs))
             lifted = self._lift(module, import_root, _last_line(out["error"]["detail"])) if out.get("error") else None
             if lifted:
@@ -2117,7 +2148,7 @@ class _Run:
                 c.kind, function, file, c.line, TITLES[c.kind], self._call_text(c), self._facts(c), expected, actual,
                 c.suspect, rel, path.stem, path.read_text(encoding="utf-8"), command, checked[rel],
                 None if m is None else {"line": m.line, "before": m.before, "after": m.after, "kind": m.op,
-                                        "origin": m.origin}))
+                                        "origin": m.origin}, c.row))
         if not self.result.findings:
             _clear(self.findings_dir)
 

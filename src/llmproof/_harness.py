@@ -967,12 +967,15 @@ def _seed_rows(params, seeds, typical):
     return rows
 
 
-def plan(params, count: int, gen: Gen, seeds=None):
-    """Inputs for one function: a typical call, calls from your tests, edge cases, then random calls."""
+def plan(params, count: int, gen: Gen, seeds=None, replay=None):
+    """Inputs for one function: inputs that broke it on an earlier run, a typical call, calls from
+    your tests, edge cases, then random calls."""
     if not params:
         return [[]]
     typical = [p.default if p.default is not None else gen.typical(p.spec) for p in params]
-    rows = [typical] + _seed_rows(params, seeds, typical)
+    rows = [list(row) for row in replay or [] if isinstance(row, list) and len(row) == len(params)
+            and all(_fits(recipe, p) for recipe, p in zip(row, params))]
+    rows += [typical] + _seed_rows(params, seeds, typical)
     edge_lists = [gen.edges(p.spec) or [gen.typical(p.spec)] for p in params]
     for k in range(max(len(e) for e in edge_lists)):
         for i, es in enumerate(edge_lists):
@@ -1374,7 +1377,7 @@ def main(job_path: str) -> None:
         inputs = spec.get("inputs")
         if inputs is None:
             inputs = plan(target.params, spec.get("examples", 200), Gen(job.get("seed", 0), spec.get("consts")),
-                          spec.get("seeds"))
+                          spec.get("seeds"), spec.get("replay"))
         entry["inputs"] = inputs
         entry["outcomes"] = [None] * len(inputs)
         repeat = spec.get("repeat", 0)

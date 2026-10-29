@@ -130,6 +130,7 @@ llmproof review --markdown              # the same check, advisory, as a pull-re
 - **The fix packet:** each finding in `--json` carries the input, the expected and actual results, the suspect line, and the test's file, name, source and command.
 - **`--budget SECONDS`:** stop searching after that long, or once there are `--max-findings` proofs, and report what was found and what was left unchecked.
 - **Big branches:** one run checks up to `--max-functions` changed functions (default 40). The next run on the same code picks up where it stopped, and lists everything found so far, so does a run that `--budget` cut short. The progress lives in `.llmproof/session.sqlite`. Change the code and a new session starts; `--fresh` starts one anyway.
+- **Past findings first:** llmproof keeps each finding with the input that broke the code. Every later run tries those inputs first, so a bug found once is found again however the other inputs change, and `llmproof replay` runs their tests again.
 - **Your team's bugs:** list the bugs you know to look for in `pyproject.toml`, and llmproof plants each one wherever `find` appears on a changed line, ahead of its own (Python 3.11 or later reads them):
 
   ```toml
@@ -144,6 +145,7 @@ More commands:
 ```text
 llmproof watch              # check again every time you save (planted bugs off, so it takes seconds)
 llmproof keep               # move the proofs that pass on your code into tests/llmproof
+llmproof replay             # run earlier findings' tests again: which bugs are still there
 llmproof stats              # "llmproof caught 11 bugs in the last 7 days; 9 of them are fixed."
 ```
 

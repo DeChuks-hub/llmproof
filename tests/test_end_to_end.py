@@ -477,3 +477,22 @@ def test_your_teams_operators_plant_the_bugs_it_knows_and_say_why(make_repo):
     result = check(Options(path=str(repo), python=sys.executable, examples=20, jobs=1))
     bugs = [dict(f.facts)["bug"] for f in result.findings if f.kind == "weak-tests"]
     assert any("tzinfo=None" in bug and bug.endswith("(a naive datetime)") for bug in bugs), bugs
+
+
+def test_an_input_that_broke_the_code_once_is_tried_first_ever_after(make_repo, capsys):
+    # Hypothesis keeps each failure and replays it first; llmproof keeps each proof's input the same way.
+    repo = make_repo({"calc.py": "def f(n: int) -> int:\n    return n\n"},
+                     {"calc.py": "def f(n: int) -> int:\n    return -1 if n == 9876 else n\n"})
+
+    def run(examples):
+        return check(Options(path=str(repo), python=sys.executable, examples=examples, jobs=1, mutants=False,
+                             fresh=True))
+
+    assert [f.call for f in run(60).findings] == ["f(9876)"]
+    assert [f.call for f in run(1).findings] == ["f(9876)"]  # one input allowed: the one that broke it before
+    assert cli.main(["replay", "--path", str(repo)]) == 1
+    assert "still fails" in capsys.readouterr().out
+    (repo / "calc.py").write_text("def f(n: int) -> int:\n    return n\n", encoding="utf-8")  # the bug, fixed
+    assert cli.main(["replay", "f", "--path", str(repo)]) == 0
+    assert "1 passes now: what it found is gone." in capsys.readouterr().out
+    assert cli.main(["replay", "nothing_like_this", "--path", str(repo)]) == 2
