@@ -1,0 +1,74 @@
+{
+  "name": "llmproof",
+  "displayName": "llmproof",
+  "description": "Proof, not opinions, for AI-written code: every finding is a failing test llmproof has run.",
+  "version": "0.1.0",
+  "publisher": "dechuks-hub",
+  "license": "MIT",
+  "private": true,
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/DeChuks-hub/llmproof"
+  },
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": [
+    "Testing",
+    "Linters"
+  ],
+  "main": "./out/extension.js",
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false,
+      "description": "llmproof runs your project's code and tests, so it works only in a workspace you trust."
+    }
+  },
+  "contributes": {
+    "commands": [
+      {
+        "command": "llmproof.check",
+        "title": "Check this change",
+        "category": "llmproof"
+      },
+      {
+        "command": "llmproof.showLast",
+        "title": "Show the last result",
+        "category": "llmproof"
+      }
+    ],
+    "configuration": {
+      "title": "llmproof",
+      "properties": {
+        "llmproof.path": {
+          "type": "string",
+          "default": "llmproof",
+          "scope": "machine",
+          "description": "The llmproof command, or the path to it. Only your own settings can change it, never a workspace's."
+        },
+        "llmproof.args": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "More arguments for llmproof check, such as --base origin/main."
+        },
+        "llmproof.checkOnSave": {
+          "type": "boolean",
+          "default": false,
+          "description": "Check the change each time a file is saved."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p .",
+    "test": "tsc -p . && node --test \"out/test/*.test.js\""
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/vscode": "~1.90.0",
+    "typescript": "^5.6.0"
+  }
+}

@@ -5,6 +5,8 @@ on:
       - "benchmarks/**"
       - ".github/workflows/swebench.yml"
       - ".github/workflows/real-repos.yml"
+      - "vscode/**"  # the extension has a workflow of its own (vscode.yml)
+      - ".github/workflows/vscode.yml"
   pull_request:
 
 permissions:

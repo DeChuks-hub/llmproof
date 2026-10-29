@@ -200,6 +200,10 @@ llmproof install cursor     # or: vscode, copilot, gemini, aider, codex
 - **Codex:** keeps one settings file for all your projects, so llmproof prints the lines to add rather than editing it.
 - **Any agent:** `--dry-run` shows what would change first.
 
+### In VS Code
+
+The extension in [`vscode/`](vscode/README.md) runs `llmproof check` from the command palette (**llmproof: Check this change**). Each finding becomes a problem at the line its breaking input runs, with a quick fix that opens the test proving it. The status bar shows the verdict. It works only in a workspace you trust, and only your own settings choose the program it runs. It isn't on the Marketplace yet: build it with `npm test` in `vscode/`.
+
 ### In CI
 
 The GitHub Action comments on each pull request with llmproof's findings. Each finding comes with its test, folded underneath. It uses two workflows, so the code from a pull request never runs next to a token that can write:

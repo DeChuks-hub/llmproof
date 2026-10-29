@@ -9,6 +9,7 @@ writes), SECURITY.md says so, and the rules below pin down how.
 from __future__ import annotations
 
 import ast
+import json
 import pathlib
 import re
 import sys
@@ -301,3 +302,21 @@ def test_actions_pass_inputs_through_the_environment_never_into_scripts():
         blocks = re.findall(r"run: \|\n((?:        .*\n?|\n)+)", path.read_text(encoding="utf-8"))
         assert blocks, path
         assert all("${{" not in block for block in blocks), path
+
+
+def test_the_vscode_extension_starts_llmproof_without_a_shell_and_only_in_trusted_workspaces():
+    # The extension runs llmproof, which runs the project's code: it must never be steered by a repository.
+    folder = ROOT / "vscode"
+    if not folder.exists():
+        pytest.skip("the source archive has no VS Code extension")
+    sources = {p.name: p.read_text(encoding="utf-8") for p in sorted((folder / "src").rglob("*.ts"))}
+    code = "\n".join(sources.values())
+    assert "execFile(" in sources["extension.ts"]  # an argument list, never a command line
+    for banned in (r"\bexec\s*\(", r"\beval\s*\(", r"new\s+Function\s*\(", r"shell\s*:\s*true", r"\bspawn\s*\(",
+                   r"sendText\s*\(", r"child_process\"\)\.exec\b"):
+        assert not re.search(banned, code), banned
+    manifest = json.loads((folder / "package.json").read_text(encoding="utf-8"))
+    assert manifest["capabilities"]["untrustedWorkspaces"]["supported"] is False
+    assert manifest["contributes"]["configuration"]["properties"]["llmproof.path"]["scope"] == "machine"
+    assert not manifest.get("dependencies")  # nothing from npm ships in it, only VS Code's API and Node's own
+    assert 'rel.startsWith(".llmproof/")' in sources["extension.ts"]  # the quick fix opens only llmproof's own tests
