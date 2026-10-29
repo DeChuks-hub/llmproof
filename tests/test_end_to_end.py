@@ -620,3 +620,15 @@ def test_a_command_handler_never_crashes_on_a_namespace_llmproof_made_up(make_re
     repo = make_repo({"handlers.py": "def other() -> int:\n    return 1\n"}, {"handlers.py": handler})
     result = check(Options(path=str(repo), python=sys.executable, examples=10, jobs=1, mutants=False))
     assert not [f for f in result.findings if f.kind == "crash"], [f.actual for f in result.findings]
+
+
+def test_a_method_waiting_for_its_setup_step_never_crashes_on_a_fresh_object(make_repo):
+    # From the proof gallery: _publish_connection_status() "crashed" on self.mqtt_client, which __init__
+    # leaves as None and the app's setup fills in before the method is ever called.
+    base = ("class Client:\n    def is_connected(self) -> bool:\n        return True\n\n\n"
+            "class App:\n    def __init__(self) -> None:\n        self.client = None\n\n"
+            "    def setup(self) -> None:\n        self.client = Client()\n")
+    new = base + "\n    def status(self) -> bool:\n        return self.client.is_connected()\n"
+    repo = make_repo({"app.py": base}, {"app.py": new})
+    result = check(Options(path=str(repo), python=sys.executable, examples=10, jobs=1, mutants=False))
+    assert not [f for f in result.findings if f.kind == "crash"], [f.actual for f in result.findings]

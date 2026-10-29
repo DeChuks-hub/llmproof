@@ -19,6 +19,7 @@ import ast
 import collections
 import contextlib
 import dataclasses
+import functools
 import hashlib
 import json
 import os
@@ -753,6 +754,48 @@ def _invented_attribute(outcome: dict, row: list) -> bool:
     return bool(match) and match.group(1) in _empty_objects(row)
 
 
+_ON_NONE = re.compile(r"'NoneType' object has no attribute '(\w+)'")
+
+
+def _set_up_later(t: Target, outcome: dict, root: Path) -> bool:
+    """An AttributeError on None from an attribute the class's __init__ leaves as None (``self.client =
+    None``) and the method uses as if it were set (``self.client.is_connected()``): the object waits for a
+    setup step, and llmproof's fresh object never had one. Found in the proof gallery, on a method only
+    ever called after the app's setup."""
+    match = _ON_NONE.search(outcome.get("msg") or "") if tuple(outcome.get("x") or ()) == ("builtins", "AttributeError") else None
+    if match is None or "." not in t.qualname:
+        return False
+    try:
+        stat = (root / t.rel).stat()
+    except OSError:
+        return False
+    return match.group(1) in _waiting_for_setup(str(root / t.rel), (stat.st_mtime_ns, stat.st_size), t.qualname)
+
+
+@functools.lru_cache(maxsize=64)
+def _waiting_for_setup(path: str, stamp: tuple, qualname: str) -> frozenset:
+    """The attributes a method reaches through one its class's __init__ leaves as None: {"is_connected"}
+    for ``self.client.is_connected()``. Read once per version of the file (``stamp``), not once per input."""
+    cls_name, method = qualname.rsplit(".", 1)
+    try:
+        tree = ast.parse(Path(path).read_text(encoding="utf-8"))
+    except (OSError, SyntaxError, UnicodeDecodeError, ValueError):
+        return frozenset()
+    cls = next((n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == cls_name), None)
+    body = {n.name: n for n in (cls.body if cls else []) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    if "__init__" not in body or method not in body:
+        return frozenset()
+
+    def on_self(node) -> bool:
+        return isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "self"
+
+    unset = {target.attr for node in ast.walk(body["__init__"]) if isinstance(node, (ast.Assign, ast.AnnAssign))
+             and isinstance(node.value, ast.Constant) and node.value.value is None
+             for target in (node.targets if isinstance(node, ast.Assign) else [node.target]) if on_self(target)}
+    return frozenset(node.attr for node in ast.walk(body[method])
+                     if isinstance(node, ast.Attribute) and on_self(node.value) and node.value.attr in unset)
+
+
 def _invented(outcome: dict, row: list) -> bool:
     """A crash on something llmproof made up, not on a valid input: a dict's missing key, or an empty
     object's missing attribute."""
@@ -1210,6 +1253,7 @@ class _Run:
         # empty, so the callee complaining about its arguments proves nothing.
         forwards = cur.get("forwards", False)
         crashes = [i for i, o in enumerate(outcomes) if oc.is_crash(o, self.root) and not _invented(o, rows[i])
+                   and not _set_up_later(t, o, self.root)
                    and not (forwards and o["x"][1] == "TypeError" and _ARGUMENT_ERROR.search(o.get("msg") or ""))]
         pick = self._pick(rows, crashes, lambda i, imp: render.crash_lines(meta, rows[i], outcomes[i], imp))
         if pick is not None:
