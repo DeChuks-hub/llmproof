@@ -562,3 +562,40 @@ def test_deep_finds_the_input_a_branch_waits_for(make_repo):
     found = run(True)
     assert [f.call for f in found.findings] == ["scale(100000)"]  # CrossHair solved for it; llmproof proved it
     assert any(note.startswith("--deep: CrossHair proposed") for note in found.notes)
+
+
+def test_a_planted_bug_is_replayed_on_its_function_and_the_ones_that_call_it(tmp_path):
+    # On llmshift every planted bug was replayed on every changed function of its file, and replay
+    # took longer than the planted bugs' test runs. Only callers can see a bug's effect.
+    import types
+
+    from llmproof.targets import Target
+
+    (tmp_path / "calc.py").write_text(
+        "def base(x):\n    return x + 1\n\n\ndef caller(x):\n    return base(x) * 2\n\n\n"
+        "def far(x):\n    return caller(x) - 1\n\n\ndef other(x):\n    return x\n\n\n"
+        "class Box:\n    def __eq__(self, other):\n        return True\n", encoding="utf-8")
+    names = ("base", "caller", "far", "other", "Box.__eq__")
+    targets = [Target("calc.py", "calc", "", qualname, 1, 2, changed={1}) for qualname in names]
+    run = types.SimpleNamespace(root=tmp_path, targets=targets, current={t.key: {} for t in targets}, mention_cache={})
+    run._mentions = lambda rel: engine._Run._mentions(run, rel)
+
+    def watched(qualname):
+        bug = types.SimpleNamespace(rel="calc.py", qualname=qualname)
+        return [t.qualname for t in engine._Run._observers(run, bug)]
+
+    assert watched("base") == ["base", "caller", "far"]  # far calls caller, which calls base
+    assert watched("other") == ["other"]
+    assert watched("Box.__eq__") == list(names)  # == runs it without its name being written
+
+
+def test_old_code_whose_built_parts_git_doesnt_keep_runs_where_the_package_is_installed(make_repo):
+    # From the SWE-bench pilot: scikit-learn's and matplotlib's old versions wouldn't import from a copy
+    # of the base commit, since their compiled parts aren't in git. A generated module plays that part.
+    calc = "from _native import SCALE\n\n\ndef scaled(x: int) -> int:\n    return x * SCALE\n"
+    repo = make_repo({".gitignore": "_native.py\n", "calc.py": calc}, {"calc.py": calc.replace("x * SCALE", "x * SCALE + 1")})
+    (repo / "_native.py").write_text("SCALE = 3\n", encoding="utf-8")  # built where it's installed, never committed
+    result = check(Options(path=str(repo), python=sys.executable, examples=10, jobs=1, mutants=False))
+    assert [f.kind for f in result.findings] == ["changed"], result.notes
+    assert "passes on" in result.findings[0].checked  # its test ran against the old code, in place
+    assert any("ran it where your package is installed" in note for note in result.notes)

@@ -1414,6 +1414,8 @@ def main(job_path: str) -> None:
     override = job.get("override")
     if override:
         install_override(job["module"], override["file"], override["replacement"])
+    for swap in job.get("overrides") or []:  # several modules at once: the old version, in place
+        install_override(swap["module"], swap["file"], swap["replacement"])
     watchdog = Watchdog(on_timeout)
     watchdog.start()
     try:

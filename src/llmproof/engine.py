@@ -573,6 +573,9 @@ class _Clock:
 
 
 PHASES = ("inputs", "baseline", "new tests", "replay", "planted bugs", "shrinking", "checks", "javascript")
+OLD_IN_PLACE = "<the old version, in place>"  # a replay against the old code, run where your package is installed
+# Decorators that make a method run without its name being written where it is used.
+_IMPLICIT = {"property", "cached_property", "setter", "getter", "deleter"}
 
 
 def _settle(stats: Stats) -> None:
@@ -762,6 +765,10 @@ class _Run:
         self.clock = _Clock(result.stats.phases)
         self.switchable: dict[str, tuple] = {}  # file -> (its switched module, the planted bugs it holds)
         self.incomplete: set[str] = set()  # functions left part-checked: the next run of the session redoes them
+        self.mention_cache: dict[str, dict] = {}  # file -> {function: the names it mentions}, for _observers
+        self.old_swaps: list | None = None  # the changed files' old versions, for running the old code in place
+        self.base_in_place = False  # whether some old code had to run that way (said once in a note)
+        self.in_place: set[str] = set()  # functions whose old version ran in place, not from the base copy
         self.replays: dict[str, list] = {}  # function -> inputs that broke it on earlier runs, tried first
         self.findings_dir = root / options.out / "findings"
         self.intent_consts = intent.constants()
@@ -1046,14 +1053,38 @@ class _Run:
             specs = [self._spec(t, inputs=self.current[t.key]["inputs"], repeat=10) for t in group]
             out = self._harness(self._job(module, self._paths(self.ws.base, import_root), specs))
             if out.get("error"):
-                detail = out["error"]["detail"]
-                self.note(f"could not import the base version of {module}: {_last_line(detail)}"
-                          f"{_raised_at(detail, self.ws.base)}")
-                continue
+                in_place = self._base_in_place(group, specs)
+                if in_place is None:
+                    detail = out["error"]["detail"]
+                    self.note(f"could not import the base version of {module}: {_last_line(detail)}"
+                              f"{_raised_at(detail, self.ws.base)}")
+                    continue
+                out = in_place
+                self.in_place.update(t.key for t in group)
             for t in group:
                 entry = out["targets"].get(t.qualname)
                 if entry and entry["status"] == "ran" and not entry.get("nondeterministic"):
                     self.old[t.key] = entry
+
+    def _base_in_place(self, group: list, specs: list) -> dict | None:
+        """The old version run where your project is installed, with each changed file swapped back to
+        its old text: for a package whose exported copy can't import, because parts of it are built
+        (compiled extensions) or generated, and git doesn't keep them. None if that fails too."""
+        if self.old_swaps is None:
+            self.old_swaps = self._old_source_swaps()
+        if not self.old_swaps:
+            return None
+        t = group[0]
+        job = dict(self._job(t.module, self._paths(self.root, t.import_root), specs), overrides=self.old_swaps)
+        out = self._harness(job)
+        if out.get("error"):
+            return None
+        if not self.base_in_place:
+            self.base_in_place = True
+            self.note("the old version can't be imported from a copy of the base commit (parts of your package are "
+                      "built or generated, and git doesn't keep them), so llmproof ran it where your package is "
+                      "installed, with the changed files swapped back to their old versions")
+        return out
 
     # ---------------------------------------------------------------- findings from behaviour
 
@@ -1679,7 +1710,7 @@ class _Run:
         """Your inputs replayed with the planted bug in place: {target key: (target, {input: (yours, with
         the bug)})} for each changed function whose behaviour it changes. None when it changes none (or
         can't be replayed), so no test could ever be written to catch it."""
-        group = [t for t in self.targets if t.rel == m.rel and t.key in self.current]
+        group = self._observers(m)
         if not group:
             return None
         specs = [self._spec(t, inputs=self.current[t.key]["inputs"]) for t in group]
@@ -1737,21 +1768,63 @@ class _Run:
         """Several planted bugs of one file replayed in one process, each picked in turn by the switched
         module's flag: {id: what _replay_bug gives}, leaving out any the run didn't reach."""
         m = group[0]
-        targets = [t for t in self.targets if t.rel == m.rel and t.key in self.current]
-        if not targets:
+        watch = {bug.id: self._observers(bug) for bug in group}
+        everyone = [t for t in self.targets if t.rel == m.rel and t.key in self.current]
+        if not everyone:
             return {m.id: None for m in group}
         specs = [self._spec(t, inputs=self.current[t.key]["inputs"], key=f"{bug.id}/{t.qualname}", pick=bug.id)
-                 for bug in group for t in targets]
-        out = self._harness(self._job(m.module, self._paths(self.root, targets[0].import_root), specs),
+                 for bug in group for t in watch[bug.id]]
+        if not specs:
+            return {bug.id: None for bug in group}
+        out = self._harness(self._job(m.module, self._paths(self.root, everyone[0].import_root), specs),
                             replacement=path, file=self.root / m.rel)
         if out.get("error"):
             return {}
         found = {}
         for bug in group:
-            entries = {t.qualname: out["targets"].get(f"{bug.id}/{t.qualname}") for t in targets}
+            entries = {t.qualname: out["targets"].get(f"{bug.id}/{t.qualname}") for t in watch[bug.id]}
             if all(entry is not None for entry in entries.values()):
-                found[bug.id] = self._replayed(bug, targets, entries)
+                found[bug.id] = self._replayed(bug, watch[bug.id], entries)
         return found
+
+    def _observers(self, m: mutate.Mutant) -> list:
+        """The changed functions whose results a planted bug can change: its own, and those in its file
+        that call it, directly or through one another, by name. Only their results are replayed. A
+        dunder method or a property runs without its name being written, so for those it is all of them."""
+        group = [t for t in self.targets if t.rel == m.rel and t.key in self.current]
+        mentions = self._mentions(m.rel)
+        if mentions.get(m.qualname) is None:
+            return group
+        reach, names = {m.qualname}, {m.qualname.rsplit(".", 1)[-1]}
+        grew = True
+        while grew:
+            grew = False
+            for t in group:
+                if t.qualname not in reach and (mentions.get(t.qualname) or set()) & names:
+                    reach.add(t.qualname)
+                    names.add(t.qualname.rsplit(".", 1)[-1])
+                    grew = True
+        return [t for t in group if t.qualname in reach]
+
+    def _mentions(self, rel: str) -> dict:
+        """{qualname: the names its code mentions} for a file's functions, read once per run. None for a
+        function called without its name: a dunder method, or a property."""
+        if rel not in self.mention_cache:
+            try:
+                tree = ast.parse((self.root / rel).read_text(encoding="utf-8"))
+            except (OSError, SyntaxError, UnicodeDecodeError, ValueError):
+                tree = ast.Module(body=[], type_ignores=[])
+            found: dict = {}
+            for qualname, fn in mutate.functions_in(tree):
+                name = qualname.rsplit(".", 1)[-1]
+                implicit = (name.startswith("__") and name.endswith("__")) or any(
+                    (d.attr if isinstance(d, ast.Attribute) else getattr(d, "id", "")) in _IMPLICIT
+                    for d in fn.decorator_list)
+                found[qualname] = None if implicit else \
+                    {n.id for n in ast.walk(fn) if isinstance(n, ast.Name)} | \
+                    {n.attr for n in ast.walk(fn) if isinstance(n, ast.Attribute)}
+            self.mention_cache[rel] = found
+        return self.mention_cache[rel]
 
     def _replayed(self, m: mutate.Mutant, group: list, entries: dict) -> dict | None:
         """What _replay_bug gives, from the planted bug's outcomes ({qualname: harness entry})."""
@@ -1848,9 +1921,12 @@ class _Run:
         """Run planned inputs: {(module, paths, replacement, file): [spec, ...]} -> {key: harness entry}."""
         found: dict = {}
         for (module, paths, replacement, file), specs in groups.items():
-            out = self._harness(self._job(module, list(paths), specs),
-                                replacement=Path(replacement) if replacement else None,
-                                file=Path(file) if file else None)
+            job = self._job(module, list(paths), specs)
+            if replacement == OLD_IN_PLACE:  # the old code, run where your package is installed
+                out = self._harness(dict(job, overrides=self.old_swaps or []))
+            else:
+                out = self._harness(job, replacement=Path(replacement) if replacement else None,
+                                    file=Path(file) if file else None)
             if not out.get("error"):
                 found.update(out["targets"])
         return found
@@ -1859,6 +1935,8 @@ class _Run:
         """Where the version a candidate is compared against lives: (module, paths, replacement, file)."""
         t = c.target
         if c.kind in ("changed", "cant-fail") and self.base_dir is not None:
+            if t.key in self.in_place:
+                return t.module, tuple(self._paths(self.root, t.import_root)), OLD_IN_PLACE, None
             module, import_root = self._base_module(t)
             return module, tuple(self._paths(self.base_dir, import_root)), None, None
         if c.kind in ("weak-tests", "untested"):
@@ -2215,9 +2293,13 @@ class _Run:
             return {}
         rels = [rel for _, _, rel, _ in written]
         runs = [self._run_tests(rels, {}), self._run_tests(rels, {})]
-        against_old = [rel for c, _, rel, _ in written if c.kind in ("changed", "cant-fail")]
-        old = self._run_tests(against_old, {"LLMPROOF_PROJECT_ROOT": str(self.base_dir)}) \
-            if against_old and self.base_dir is not None else {}
+        against_old = [(rel, c.target.key in self.in_place) for c, _, rel, _ in written if c.kind in ("changed", "cant-fail")]
+        exported = [rel for rel, in_place in against_old if not in_place]
+        old = self._run_tests(exported, {"LLMPROOF_PROJECT_ROOT": str(self.base_dir)}) \
+            if exported and self.base_dir is not None else {}
+        in_place = [rel for rel, here in against_old if here]
+        if in_place:  # your package as installed, with the changed files swapped back to their old versions
+            old.update(self._run_tests(in_place, {"LLMPROOF_MUTANT": str(self.ws.file("old-swaps", self.old_swaps or []))}))
         short = self.base.sha[:7]
         checked = {}
         for c, _, rel, _ in written:
