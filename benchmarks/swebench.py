@@ -188,6 +188,11 @@ def inside(task_path: Path, out: Path) -> None:
         result["stopped"] = f"the task's Python is {version}; llmproof needs 3.9 or later"
         (out / "inside.json").write_text(json.dumps(result), encoding="utf-8")
         return
+    if subprocess.run([TESTBED, "-c", "import pytest"], capture_output=True).returncode != 0:
+        # SWE-bench's sympy environments run tests with sympy's own runner; llmproof runs them with pytest.
+        subprocess.run([TESTBED, "-m", "pip", "install", "--quiet", "--no-index", "--find-links", "/bundle/wheels",
+                        "pytest"], capture_output=True, timeout=600)
+        result["installed"] = "pytest"
     base = _git("rev-parse", "HEAD").stdout.strip()
     tests = [t for t in task["tests"] if (Path("/testbed") / t).exists()]
     for case in ("fix", "wrong"):

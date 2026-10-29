@@ -57,8 +57,11 @@ jobs:
           mkdir bundle
           python -I benchmarks/swebench.py select "$RUNNER_TEMP/data" --count "$COUNT" > bundle/pilot.json
           python -m pip wheel --quiet --disable-pip-version-check --no-deps --wheel-dir bundle .
+          # pytest, for tasks whose environment lacks it: installed offline, inside the container
+          python -m pip download --quiet --disable-pip-version-check --only-binary=:all: --python-version 3.9 \
+            --dest bundle/wheels "pytest>=7,<9"
           cp benchmarks/swebench.py bundle/
-          echo "sums=$(cd bundle && sha256sum -- * | base64 -w0)" >> "$GITHUB_OUTPUT"
+          echo "sums=$(cd bundle && find . -type f -print0 | sort -z | xargs -0 sha256sum | base64 -w0)" >> "$GITHUB_OUTPUT"
       - name: Plan one check per patch
         id: plan
         if: inputs.stage == 'run'
