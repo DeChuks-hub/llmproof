@@ -1,5 +1,5 @@
 [build-system]
-requires = ["hatchling>=1.18"]
+requires = ["hatchling==1.27.0"]  # pinned: the same files from the same commit, whenever they are built
 build-backend = "hatchling.build"
 
 [project]
