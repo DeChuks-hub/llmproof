@@ -100,20 +100,35 @@ PAYLOAD = "x <img src=https://evil.example/p.png> @everyone [click](https://evil
 CODE_SPAN = re.compile(r"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)")
 
 
+HTML_CODE = re.compile(r"<code>[^<]*</code>")
+TEMPLATE_TAGS = ("<!-- llmproof -->", "<details>", "</details>", "<summary>", "</summary>")
+
+
 def _rendered_as_markdown(text: str) -> str:
-    """What GitHub renders as Markdown: the comment without its code spans and fenced blocks."""
-    out, fence = [], None
+    """What GitHub renders: the comment without its code spans, fenced blocks and <code> elements. A line that
+    opens an HTML block (<details>...) is HTML up to the next blank line, where backticks make no code span."""
+    out, fence, html = [], None, False
     for line in text.splitlines():
         stripped = line.strip()
         if fence:
             if stripped and set(stripped) == {"`"} and len(stripped) >= len(fence):
                 fence = None
             continue
-        opening = re.match(r"`{3,}", stripped)
-        if opening:
-            fence = opening.group(0)
-            continue
-        out.append(CODE_SPAN.sub("", line))
+        if not stripped:
+            html = False
+        elif not html and re.match(r"<(details|summary)[\s>/]", stripped, re.I):
+            html = True
+        if html:
+            line = HTML_CODE.sub("", line)
+        else:
+            opening = re.match(r"`{3,}", stripped)
+            if opening:
+                fence = opening.group(0)
+                continue
+            line = CODE_SPAN.sub("", line)
+        for tag in TEMPLATE_TAGS:
+            line = line.replace(tag, "")
+        out.append(line)
     return "\n".join(out)
 
 
@@ -134,6 +149,17 @@ def test_no_field_of_a_hostile_report_reaches_the_comment_outside_a_code_span():
         variant = dict(data, stopped=stopped, changed=changed)
         markdown = _rendered_as_markdown(report.comment(report.from_json(variant)))
         assert "evil.example" not in markdown and "@everyone" not in markdown, markdown
+
+
+def test_a_comment_cut_to_githubs_limit_never_ends_inside_a_code_span():
+    # A report too long for one comment is cut. Cut inside a code span, the span never closes, and what
+    # followed its opening backtick, a hostile value included, is read as Markdown.
+    for filler in range(0, 2000, 97):
+        data = report.to_json(_result())
+        data["findings"][0]["facts"] = [{"label": "input", "text": "y" * filler + PAYLOAD + "y" * 1500}] * 12
+        data["findings"] *= 20
+        markdown = _rendered_as_markdown(report.comment(report.from_json(data)))
+        assert "evil.example" not in markdown, (filler, markdown[-400:])
 
 
 CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")

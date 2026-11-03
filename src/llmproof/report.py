@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import re
 from dataclasses import asdict
 
@@ -114,8 +115,8 @@ def comment(result: Result) -> str:
     text = markdown(result)
     if len(text) > COMMENT_LIMIT:
         text = markdown(result, with_tests=False)
-    if len(text) > COMMENT_LIMIT:
-        text = text[:COMMENT_LIMIT] + "\n\n(The rest is in the job's report.json.)\n"
+    if len(text) > COMMENT_LIMIT:  # cut at a line's end: a code span cut short never closes, and what follows is Markdown
+        text = text[: text.rfind("\n", 0, COMMENT_LIMIT) + 1] + "\n(The rest is in the job's report.json.)\n"
     return f"{COMMENT_MARKER}\n{text}"
 
 
@@ -141,7 +142,10 @@ def markdown(result: Result, with_tests: bool = True) -> str:
             out.append(f"| suspect | {_code(_suspect(f))} |")
         out += [f"| checked | {_code(f.checked)} |", ""]
         if with_tests:
-            out += [f"<details><summary>The test, {_code(f.test_file)}</summary>", "",
+            # an HTML block, up to the blank line after it: backticks make no code span there, so the name is
+            # escaped as HTML, on one line
+            out += [f"<details><summary>The test, <code>{html.escape(' '.join(str(f.test_file).split()))}</code>"
+                    "</summary>", "",
                     _fence(f.test_source, "javascript" if f.test_file.endswith(".mjs") else "python"), "",
                     "</details>", ""]
         out.append(f"Run it: {_code(f.command)}")

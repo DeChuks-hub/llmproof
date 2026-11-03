@@ -137,12 +137,21 @@ TEMPLATE_TAGS = ("<!-- llmproof -->", "<details>", "</details>", "<summary>", "<
 
 
 def _outside_code(markdown: str) -> str:
-    out, fence = [], None
+    """What GitHub renders outside code: a line opening an HTML block (<details>...) is HTML up to the next
+    blank line, where backticks make no code span, and only <code> elements hold text safely."""
+    out, fence, html = [], None, False
     for line in markdown.splitlines():
         stripped = line.strip()
         if fence:
             if stripped and set(stripped) == {"`"} and len(stripped) >= len(fence):
                 fence = None
+            continue
+        if not stripped:
+            html = False
+        elif not html and re.match(r"<(details|summary)[\s>/]", stripped, re.I):
+            html = True
+        if html:
+            out.append(re.sub(r"<code>[^<]*</code>", "", line))
             continue
         if stripped.startswith("```"):
             fence = stripped[: len(stripped) - len(stripped.lstrip("`"))]
