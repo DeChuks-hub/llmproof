@@ -374,11 +374,19 @@ def _workspace(folder: Path) -> bool:
     return (folder / _LOCK).is_file() or (folder / "bin" / "llmproof_harness.py").is_file()
 
 
+_EXTENDED = "\\\\?\\"  # Windows' extended-length prefix: paths under it may pass 260 characters
+
+
 def _long(path: str) -> str:
-    """A path Windows can reach past 260 characters (its extended-length form); unchanged elsewhere."""
-    if os.name == "nt" and len(path) > 240 and not path.startswith("\\\\?\\"):
-        return "\\\\?\\" + os.path.abspath(path)
+    """A path Windows can reach past 260 characters (its extended-length form), and so can every path joined
+    under it; unchanged elsewhere."""
+    if os.name == "nt" and not path.startswith(_EXTENDED):
+        return _EXTENDED + os.path.abspath(path)
     return path
+
+
+def _shown(path: str) -> str:
+    return path[len(_EXTENDED):] if path.startswith(_EXTENDED) else path
 
 
 def _is_link(info: os.stat_result) -> bool:
@@ -404,7 +412,7 @@ def _retry(remove, path: str, problems: list[str]) -> None:
                              | (stat.S_IEXEC if os.path.isdir(target) else 0))
                 except OSError:
                     pass
-    problems.append(f"{path}: {error.strerror or error}")
+    problems.append(f"{_shown(path)}: {error.strerror or error}")
 
 
 def _remove(path: str, problems: list[str], info: os.stat_result | None = None) -> None:
@@ -414,7 +422,7 @@ def _remove(path: str, problems: list[str], info: os.stat_result | None = None) 
         except FileNotFoundError:
             return
         except OSError as exc:
-            problems.append(f"{path}: {exc.strerror or exc}")
+            problems.append(f"{_shown(path)}: {exc.strerror or exc}")
             return
     if _is_link(info):  # the link itself goes; what it points to is never touched
         is_dir = stat.S_ISDIR(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & 0x10)
@@ -430,7 +438,7 @@ def _remove(path: str, problems: list[str], info: os.stat_result | None = None) 
             os.chmod(path, stat.S_IRWXU)
             entries = list(os.scandir(path))
         except OSError as exc:
-            problems.append(f"{path}: {exc.strerror or exc}")
+            problems.append(f"{_shown(path)}: {exc.strerror or exc}")
             return
     for entry in entries:
         try:  # on Windows the listing already holds what lstat would say: no call per entry

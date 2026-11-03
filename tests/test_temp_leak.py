@@ -62,6 +62,19 @@ def test_a_runs_temporary_files_go_as_soon_as_it_ends():
         assert ws.cleanup() == []
 
 
+def test_cleanup_removes_paths_longer_than_windows_allows():
+    # llmshift has a test that makes paths past 260 characters. With each run's own temporary folder, 17
+    # characters deeper, its files were left behind: only the top folder got Windows' long-path form.
+    ws = sandbox.Workspace()
+    top = "\\\\?\\" + str(ws.tmp) if os.name == "nt" else str(ws.tmp)  # the long-path form, to make it at all
+    deep = os.path.join(top, *["a_fairly_long_directory_name_x"] * 12)
+    os.makedirs(deep)
+    with open(os.path.join(deep, "app.py"), "w", encoding="utf-8") as fh:
+        fh.write("x = 1\n")
+    assert len(deep) > 300
+    assert ws.cleanup() == [] and not ws.dir.exists()
+
+
 def test_cleanup_removes_read_only_files_and_folders():
     ws = sandbox.Workspace()
     stuck = ws.dir / "run-1" / "readonly.txt"
