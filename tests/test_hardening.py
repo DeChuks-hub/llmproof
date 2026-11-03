@@ -234,6 +234,42 @@ def test_a_projects_own_settings_can_never_let_a_secret_through(make_repo, monke
     assert seen and all(env.get("SERVICE_API_TOKEN") == "fake-value-1a2b3c" for env in seen)
 
 
+# T2: redaction. A secret the code hands back (one it read from a local .env file, say) is shown as <redacted> in
+# everything llmproof writes or says, and is kept only where it stays on this machine: the tests in
+# .llmproof/findings and the session.
+
+def test_a_planted_secret_reaches_no_report_comment_log_or_agent(make_repo, tmp_path, capsys):
+    from llmproof import cli, hook, mcp
+
+    old = (f"def settings() -> dict:\n    return {{'token': '{FAKE_TOKEN}', 'retries': 3}}\n\n\n"
+           f"def connect(retries: int) -> int:\n    if retries < 0:\n        raise ValueError('bad {FAKE_TOKEN}')\n"
+           "    return retries\n")
+    new = old.replace("'retries': 3", "'retries': 4").replace("return retries\n", "return retries + 1\n")
+    test = (f"from conf import connect\n\n\ndef test_connect():\n    print('{FAKE_TOKEN}')\n"
+            "    assert connect(1) >= 1\n")
+    repo = make_repo({"conf.py": old, "test_conf.py": test}, {"conf.py": new})
+    out = tmp_path / "out"
+    out.mkdir()
+    code = cli.main(["check", str(repo), "--examples", "10", "--jobs", "1", "--json-out", str(out / "r.json"),
+                     "--markdown-out", str(out / "r.md"), "--sarif-out", str(out / "r.sarif")])
+    assert code == 1  # proof: settings() and connect() changed
+    said = capsys.readouterr()
+    hook.run(json.dumps({"cwd": str(repo), "stop_hook_active": False}), Options(examples=10, jobs=1))
+    said_by_hook = capsys.readouterr()
+    server = mcp.Server(repo, say=lambda message: None)
+    reply = json.dumps(server.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                      "params": {"name": "llmproof_check", "arguments": {"examples": 10}}}))
+    shown = {"terminal": said.out + said.err, "hook": said_by_hook.out + said_by_hook.err, "mcp": reply}
+    shown.update({p.name: p.read_text(encoding="utf-8") for p in out.iterdir()})
+    for name in ("last.json", "history.jsonl"):
+        shown[name] = (repo / ".llmproof" / name).read_text(encoding="utf-8")
+    for where, text in shown.items():
+        assert FAKE_TOKEN not in text, where
+    assert "<redacted>" in shown["r.json"] and "<redacted>" in shown["terminal"]
+    kept = [p for p in (repo / ".llmproof" / "findings").glob("*.py") if FAKE_TOKEN in p.read_text(encoding="utf-8")]
+    assert kept  # the tests still pin the real value, on this machine
+
+
 # T3: the network. In the harness and your test runs, connections and lookups to other machines are refused in
 # the process itself. What a run starts besides (curl, pip, git, Go's and Node's HTTP clients) is pointed at a
 # proxy that isn't there, so a stray request fails on this machine instead of leaving it.
