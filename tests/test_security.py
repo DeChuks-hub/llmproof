@@ -333,3 +333,16 @@ def test_the_vscode_extension_starts_llmproof_without_a_shell_and_only_in_truste
     shipped = [line for line in (folder / ".vscodeignore").read_text(encoding="utf-8").splitlines()
                if line and not line.startswith("#")]
     assert shipped == ["**", "!package.json", "!README.md", "!out/extension.js", "!out/findings.js"]
+
+
+def test_every_file_that_names_llmproofs_version_names_the_same_one():
+    # A release would otherwise ship a wheel, an extension and a plugin that disagree about what they are.
+    from llmproof import __version__
+
+    version = re.search(r'^version = "([^"]+)"', (ROOT / "pyproject.toml").read_text(encoding="utf-8"), re.M).group(1)
+    assert __version__ == version
+    assert f"## {version} " in (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    for manifest in (ROOT / "vscode" / "package.json", ROOT / "plugin" / ".claude-plugin" / "plugin.json"):
+        if manifest.exists():  # the source archive ships neither
+            assert json.loads(manifest.read_text(encoding="utf-8"))["version"] == version, manifest
+

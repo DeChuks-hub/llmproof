@@ -31,3 +31,48 @@ jobs:
         run: |
           python -m pip install --disable-pip-version-check -e .
           python -m pytest -q tests/test_security.py
+
+  release-files:
+    # What a release would ship, checked before anything is published: built twice from the same commit, which
+    # must give the same bytes; twine's strict check; and what the files hold (tests/test_release_files.py).
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v6.3.0
+        with:
+          python-version: "3.12"
+      - run: python -m pip install --disable-pip-version-check "build==1.2.2.post1" "twine==6.1.0" "pytest>=7"
+      - name: Build twice; the files must come out the same
+        run: |
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          export SOURCE_DATE_EPOCH
+          python -m build --outdir dist-1 .
+          python -m build --outdir dist-2 .
+          (cd dist-1 && sha256sum -- *) > one.sha
+          (cd dist-2 && sha256sum -- *) > two.sha
+          diff one.sha two.sha
+          cat one.sha
+      - run: twine check --strict dist-1/*
+      - name: What the wheel and the source archive hold
+        env:
+          LLMPROOF_DIST: dist-1
+        run: python -m pytest -q tests/test_release_files.py
+
+  go:
+    # llmproof's own Go code: the small reader it builds (_goparse.go), with Go's own vet and vulnerability check.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
+        with:
+          persist-credentials: false
+      - name: go vet and govulncheck on _goparse.go
+        run: |
+          mkdir -p "$RUNNER_TEMP/goparse"
+          cp src/llmproof/_goparse.go "$RUNNER_TEMP/goparse/main.go"
+          cd "$RUNNER_TEMP/goparse"
+          go mod init llmproof.example/goparse
+          go vet ./...
+          go install golang.org/x/vuln/cmd/govulncheck@v1.1.4
+          "$(go env GOPATH)/bin/govulncheck" ./...
