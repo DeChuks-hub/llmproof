@@ -345,7 +345,23 @@ def test_every_file_that_names_llmproofs_version_names_the_same_one():
     assert f"## {version} " in (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
     for manifest in (ROOT / "vscode" / "package.json", ROOT / "plugin" / ".claude-plugin" / "plugin.json"):
         if manifest.exists():  # the source archive ships neither
-            assert json.loads(manifest.read_text(encoding="utf-8"))["version"] == version, manifest
+            assert json.loads(manifest.read_text(encoding="utf-8"))["version"] == _npm_spelling(version), manifest
+
+
+def _npm_spelling(version: str) -> str:
+    """A Python version as npm writes it: 0.1.0rc1 is 0.1.0-rc.1 (RELEASING.md's release candidate)."""
+    match = re.fullmatch(r"(\d+\.\d+\.\d+)(?:(a|b|rc)(\d+))?", version)
+    assert match, f"{version} is not a version RELEASING.md describes"
+    release, kind, number = match.groups()
+    return release if kind is None else f"{release}-{ {'a': 'alpha', 'b': 'beta', 'rc': 'rc'}[kind] }.{number}"
+
+
+def test_a_release_candidates_version_has_one_spelling_for_python_and_one_for_npm():
+    assert _npm_spelling("0.1.0") == "0.1.0"
+    assert (_npm_spelling("0.1.0rc1"), _npm_spelling("1.2.3a2"), _npm_spelling("1.2.3b10")) == \
+        ("0.1.0-rc.1", "1.2.3-alpha.2", "1.2.3-beta.10")
+    with pytest.raises(AssertionError):
+        _npm_spelling("0.1.0.dev1")  # a development version is never released
 
 
 def _pushed_workflows():
