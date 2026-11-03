@@ -169,8 +169,9 @@ def _parser() -> argparse.ArgumentParser:
     h.add_argument("--tests", nargs="+", default=[], metavar="PATH", help="test files or folders to run")
     h.add_argument("--examples", type=int, default=150, help="inputs to try per function (default: 150)")
     h.add_argument("--max-mutants", type=int, default=20, help="most bugs to plant (default: 20)")
-    h.add_argument("--budget", type=float, default=0, metavar="SECONDS",
-                   help="keep searching until SECONDS have passed or --max-findings proofs are found, then report (default: no limit)")
+    h.add_argument("--budget", type=float, default=60, metavar="SECONDS",
+                   help="keep searching until SECONDS have passed or --max-findings proofs are found, then report "
+                        "(default: 60, so the agent isn't kept waiting; 0: no limit)")
     return parser
 
 
