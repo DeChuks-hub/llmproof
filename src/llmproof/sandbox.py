@@ -13,6 +13,7 @@ import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -123,11 +124,162 @@ def own_folder(root: Path, out: str) -> Path:
     return folder
 
 
+PREFIX = "llmproof-"  # every workspace's name starts with it, and the sweep touches nothing else
+_LOCK = ".in-use"  # held, locked, by the process a workspace belongs to; the lock dies with it
+
+
+def _hold(path: Path):
+    """The open, locked file that says a workspace is in use, or None if it can't be locked here."""
+    handle = open(path, "a+b")  # noqa: SIM115 (held for the workspace's life; children don't inherit it)
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        handle.close()
+        return None
+    return handle
+
+
+def _in_use(folder: Path) -> bool:
+    """Whether a live process holds the folder's lock. A folder an older llmproof made has none."""
+    handle = None
+    try:
+        handle = _hold(folder / _LOCK)
+    except OSError:
+        return True  # it can't even be opened: not ours to judge
+    if handle is None:
+        return True
+    handle.close()
+    return False
+
+
+def _long(path: str) -> str:
+    """A path Windows can reach past 260 characters (its extended-length form); unchanged elsewhere."""
+    if os.name == "nt" and len(path) > 240 and not path.startswith("\\\\?\\"):
+        return "\\\\?\\" + os.path.abspath(path)
+    return path
+
+
+def _is_link(info: os.stat_result) -> bool:
+    """A symbolic link, or on Windows any reparse point, such as a junction: never followed."""
+    reparse = getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    return stat.S_ISLNK(info.st_mode) or bool(reparse)
+
+
+def _retry(remove, path: str, problems: list[str]) -> None:
+    """Remove one entry, clearing a read-only flag and waiting briefly for another program to let go."""
+    for wait in (0.0, 0.1, 0.5):
+        time.sleep(wait)
+        try:
+            remove(path)
+            return
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            error = exc
+            for target in (path, os.path.dirname(path)):  # a read-only file, or a folder that can't be written
+                try:
+                    os.chmod(target, os.stat(target, follow_symlinks=False).st_mode | stat.S_IWRITE | stat.S_IREAD
+                             | (stat.S_IEXEC if os.path.isdir(target) else 0))
+                except OSError:
+                    pass
+    problems.append(f"{path}: {error.strerror or error}")
+
+
+def _remove(path: str, problems: list[str]) -> None:
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        problems.append(f"{path}: {exc.strerror or exc}")
+        return
+    if _is_link(info):  # the link itself goes; what it points to is never touched
+        is_dir = stat.S_ISDIR(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & 0x10)
+        _retry(os.rmdir if is_dir and os.name == "nt" else os.unlink, path, problems)
+        return
+    if stat.S_ISDIR(info.st_mode):
+        try:
+            names = os.listdir(path)
+        except OSError:
+            try:  # a folder that can't be read: make it readable, then try once more
+                os.chmod(path, stat.S_IRWXU)
+                names = os.listdir(path)
+            except OSError as exc:
+                problems.append(f"{path}: {exc.strerror or exc}")
+                return
+        for name in names:
+            _remove(os.path.join(path, name), problems)
+        _retry(os.rmdir, path, problems)
+    else:
+        _retry(os.unlink, path, problems)
+
+
+def remove_tree(folder: Path) -> list[str]:
+    """Remove a folder llmproof made, and everything in it, never following a link or junction out of
+    it, and clearing read-only flags as it goes. Returns what could not be removed, as "path: why"."""
+    problems: list[str] = []
+    _remove(_long(str(folder)), problems)
+    return problems
+
+
+def _sweepable(folder: Path) -> bool:
+    """Whose folders a sweep may judge. POSIX checks each folder's owner. On Windows, owners are costly to
+    read, so only a temporary folder inside the user's own profile (the default) is swept."""
+    if os.name != "nt":
+        return True
+    profile = os.environ.get("USERPROFILE") or os.path.expanduser("~")
+    return os.path.normcase(str(folder.resolve())).startswith(os.path.normcase(os.path.abspath(profile)) + os.sep)
+
+
+def sweep(folder: Path | None = None, older_than: float = 24 * 3600, limit: int | None = None) -> list[Path]:
+    """Remove workspaces that runs left behind (a killed run never cleans up): only folders named llmproof-*,
+    untouched for ``older_than`` seconds, this user's, that no live run holds, never through a link.
+    Returns the folders it removed, at most ``limit`` of them."""
+    folder = Path(folder or tempfile.gettempdir())
+    if not _sweepable(folder):
+        return []
+    removed: list[Path] = []
+    now = time.time()
+    try:
+        entries = sorted(os.scandir(folder), key=lambda e: e.name)
+    except OSError:
+        return removed
+    for entry in entries:
+        if limit is not None and len(removed) >= limit:
+            break
+        if not entry.name.startswith(PREFIX):
+            continue
+        try:
+            info = entry.stat(follow_symlinks=False)
+        except OSError:
+            continue
+        mine = os.name == "nt" or info.st_uid == os.getuid()
+        if _is_link(info) or not stat.S_ISDIR(info.st_mode) or now - info.st_mtime < older_than or not mine:
+            continue
+        path = Path(entry.path)
+        if not _in_use(path) and not remove_tree(path):
+            removed.append(path)
+    return removed
+
+
 class Workspace:
     """A temporary folder for one check: the harness, the old code, job files, and scratch folders."""
 
-    def __init__(self, keep: bool = False, keep_env=()):
-        self.dir = Path(tempfile.mkdtemp(prefix="llmproof-"))
+    def __init__(self, keep: bool = False, keep_env=(), parent: Path | None = None):
+        self.dir = Path(tempfile.mkdtemp(prefix=PREFIX, dir=parent))
+        self._lock = _hold(self.dir / _LOCK)
+        # Everything the processes a check starts write to their own temporary folder (pytest's, a nested
+        # run's, go build's) lands inside the workspace, and goes when it goes.
+        self.tmp = self.dir / "tmp"
+        self.tmp.mkdir()
         self.keep = keep
         self._environ, self.hidden = scrub(dict(os.environ), keep_env)
         self.bin = self.dir / "bin"
@@ -188,12 +340,14 @@ class Workspace:
         env = {k: v for k, v in self._environ.items() if not k.upper().startswith("LLMPROOF_")}
         env["PYTHONPATH"] = os.pathsep.join(p for p in (str(self.bin), env.get("PYTHONPATH")) if p)
         env.update({"PYTHONDONTWRITEBYTECODE": "1", "PYTHONHASHSEED": "0", "PYTHONIOENCODING": "utf-8",
-                    "PYTHONUTF8": "1", "LLMPROOF_NO_NETWORK": "1"})
+                    "PYTHONUTF8": "1", "LLMPROOF_NO_NETWORK": "1",
+                    "TEMP": str(self.tmp), "TMP": str(self.tmp), "TMPDIR": str(self.tmp)})
         env.pop("PYTEST_ADDOPTS", None)  # the user's extra options could reorder or parallelise runs
         env.update(extra or {})
         return env
 
-    def cleanup(self) -> None:
+    def cleanup(self) -> list[str]:
+        """Remove the workspace. Returns what could not be removed ("path: why"), which the check reports."""
         for link in self.links:  # first, so removing the folder can never reach into your node_modules
             try:
                 if os.path.islink(link):
@@ -201,10 +355,14 @@ class Workspace:
                 else:
                     os.rmdir(link)  # a junction is removed like an empty folder, its target untouched
             except OSError:
-                pass
+                pass  # remove_tree removes a link it meets without ever following it
         self.links = []
-        if not self.keep:
-            shutil.rmtree(self.dir, ignore_errors=True)
+        if self._lock is not None:
+            self._lock.close()
+            self._lock = None
+        if self.keep:
+            return []
+        return remove_tree(self.dir)
 
 
 def default_memory_mb() -> int:

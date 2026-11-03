@@ -237,7 +237,11 @@ def check(options: Options, say: Callable[[str], None] = lambda _msg: None) -> R
                                    limit=max(0, options.max_functions - len(todo) - len(scripts)))
         finally:
             with _Clock(result.stats.phases)("cleanup"):
-                workspace.cleanup()
+                left = workspace.cleanup()
+                sandbox.sweep(limit=20)  # a few of the folders killed runs left, each time
+        if left:
+            result.notes.append(f"could not remove {plural(len(left), 'item')} from llmproof's temporary folder "
+                                f"({left[0]}{', ...' if len(left) > 1 else ''})")
         if options.keep_workspace:
             result.notes.append(f"working files kept in {workspace.dir}")
     result.stats.seconds = round(time.monotonic() - started, 1)

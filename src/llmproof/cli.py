@@ -135,6 +135,12 @@ def _parser() -> argparse.ArgumentParser:
     r.add_argument("--text", action="store_true", help="plain text instead of Markdown")
     r.add_argument("--sarif", action="store_true", help="SARIF for GitHub code scanning instead of Markdown")
 
+    c = sub.add_parser("clean", help="remove the temporary folders that killed or crashed runs left behind",
+                       description="Remove llmproof-* folders in the temporary folder that no run is using: only "
+                                   "this user's, untouched for --older-than hours, and never by following a link. "
+                                   "Each check also removes a few of them by itself.")
+    c.add_argument("--older-than", type=float, default=24, metavar="HOURS", help="leave younger folders (default: 24)")
+
     d = sub.add_parser("demo", help="run llmproof on a small bundled project with AI-style bugs (no API key)")
     d.add_argument("--json", action="store_true", help="print the result as JSON")
 
@@ -216,6 +222,11 @@ def main(argv=None) -> int:
     if args.command == "mcp":
         from . import mcp
         return mcp.run_stdio(args.root)
+    if args.command == "clean":
+        from . import sandbox
+        removed = sandbox.sweep(older_than=max(0.0, args.older_than) * 3600)
+        print(f"removed {len(removed)} folder{'' if len(removed) == 1 else 's'} that earlier runs left behind")
+        return EXIT_OK
     if args.command == "badge" and not args.stats:
         from .history import badge
         print(badge())

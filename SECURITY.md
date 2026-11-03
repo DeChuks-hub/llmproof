@@ -55,6 +55,12 @@ llmproof never hands a string of code to the interpreter and never starts a proc
 
 **llmproof's own folder.** `.llmproof/` holds a `.gitignore` that keeps it out of commits. llmproof refuses to use it when it, or a folder inside it, is a symbolic link. It never reads a planted-bug cache or a session (`session.sqlite`, what earlier runs on the same code found) that git tracks. Both are keyed by files a commit controls, so a committed cache could mark every planted bug "caught" and switch the check off, and a committed session could list findings no run made. The session keeps the real values the test files hold, so it stays on your machine too. `llmproof install` never writes through a symbolic link either.
 
+**Temporary folders go when the check does.** Each check works in one folder named `llmproof-*` in your temporary folder.
+- The processes it starts get their own temporary folder inside it (TEMP, TMP, TMPDIR), so pytest's folders, a nested run's and `go build`'s are removed with it.
+- Removing it never follows a link or a Windows junction out of it, clears read-only flags, and waits briefly for a file another program holds. Anything it still can't remove is reported, never hidden.
+- A run that is killed can't clean up. While a run is alive, its folder holds a lock that dies with the process. Each later check removes a few folders that are older than a day, belong to you and are unlocked, and `llmproof clean` removes all of them.
+- On Windows, a sweep only touches a temporary folder inside your own user profile, the default.
+
 **The old version is copied exactly.** The base commit's files are read from git's object store, so `export-ignore` and `export-subst` rules can't change them. A name that Windows reads as a path out of the folder (`a\..\..\x.py`, `C:`, `file.py:stream`) is never written.
 
 **Intent text is data.** Commit messages, pull-request text and the agent's task are searched for function names and numbers. They are never run.

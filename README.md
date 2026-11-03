@@ -168,6 +168,7 @@ llmproof replay             # run earlier findings' tests again: which bugs are 
 llmproof browse             # page through the last check's findings: read a test, run it
 llmproof badge              # Markdown for a "proof-checked" badge (--stats adds what it caught)
 llmproof stats              # "llmproof caught 11 bugs in the last 7 days; 9 of them are fixed."
+llmproof clean              # remove temporary folders that killed runs left (each check removes a few itself)
 ```
 
 Add `.llmproof/` to your `.gitignore`. It holds the findings, a cache of planted-bug results, the session a big branch is checked in, and the history behind `stats`. llmproof never reads a cache or session that git tracks, since a commit could plant results in it. Mark a line `# pragma: no mutate` to keep planted bugs off it.
