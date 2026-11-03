@@ -849,6 +849,20 @@ def test_a_function_the_harness_never_reached_is_said_and_checked_again_next_tim
     assert [(f.kind, f.function) for f in again.findings] == [("changed", "m.later")], again.notes
 
 
+def test_the_report_says_what_happened_to_each_planted_bug(make_repo):
+    # S1: a benchmark must show the same work in every run, so the report lists each planted bug and its verdict.
+    test = "from calc import f\n\n\ndef test_f():\n    assert f(1) == 2\n"
+    repo = make_repo({"calc.py": "def f(x: int) -> int:\n    return x\n", "test_calc.py": test},
+                     {"calc.py": "def f(x: int) -> int:\n    str(x)\n    return x + 1\n"})
+    result = check(Options(path=str(repo), python=sys.executable, examples=10, jobs=1))
+    s, planted = result.stats, result.planted
+    assert len(planted) == s.mutants and all(p["file"] == "calc.py" and p["line"] in (2, 3) for p in planted)
+    verdicts = [p["verdict"] for p in planted]
+    assert (verdicts.count("caught"), verdicts.count("survived"), verdicts.count("changes nothing")) == \
+        (s.killed, s.survived, s.skipped)
+    assert report.to_json(result)["planted"] == planted
+
+
 def test_free_workers_are_shared_evenly_by_the_planted_bugs_still_waiting():
     # On llmshift, two surviving bugs reached the end of the queue together: the first got three workers,
     # the second none to spare, and ran its 170 tests alone for two minutes.

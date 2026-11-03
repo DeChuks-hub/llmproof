@@ -146,6 +146,9 @@ class Result:
     notes: list = field(default_factory=list)
     stopped: str | None = None
     intent_sources: list = field(default_factory=list)
+    # Each planted bug and what became of it: {"id", "file", "line", "op", "verdict", "tests"}, verdict one of
+    # "caught", "survived", "changes nothing" (no input shows it), "unchecked" (--budget) or "error"
+    planted: list = field(default_factory=list)
 
     @property
     def verdict(self) -> str:
@@ -2008,6 +2011,12 @@ class _Run:
         for m in mutants:
             if replays[m.id] == "unchecked" or statuses.get(m.id, ("",))[0] == "unchecked":
                 self.incomplete.add(owner.get((m.rel, m.qualname)))
+        verdicts = {m.id: ("unchecked", 0) if replays[m.id] == "unchecked" else ("changes nothing", 0) for m in mutants}
+        for m in observable:
+            status, covering = statuses.get(m.id, ("error", 0))
+            verdicts[m.id] = ({"killed": "caught", "untested": "survived"}.get(status, status), covering)
+        self.result.planted = [{"id": m.id, "file": m.rel, "line": m.line, "op": m.op, "verdict": verdicts[m.id][0],
+                                "tests": verdicts[m.id][1]} for m in mutants]
         survivors = []
         for m in observable:
             status, covering = statuses.get(m.id, ("error", 0))

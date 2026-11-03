@@ -259,4 +259,4 @@ def to_json(result: Result) -> dict:
             "summary": summary(result), "base": result.base, "stopped": result.stopped,
             "changed": result.changed, "intent_sources": result.intent_sources,
             "findings": [f.to_json() for f in result.findings], "intended": result.intended,
-            "stats": asdict(result.stats), "notes": result.notes}
+            "stats": asdict(result.stats), "notes": result.notes, "planted": result.planted}
