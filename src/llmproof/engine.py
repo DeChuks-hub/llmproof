@@ -191,6 +191,9 @@ def check(options: Options, say: Callable[[str], None] = lambda _msg: None) -> R
     except (gitdiff.GitError, OSError) as exc:
         result.stopped = str(exc)
         return result
+    if options.python and not _starts(options.python):
+        result.stopped = f"the Python given with --python can't be started: {options.python}"
+        return result
     result.base = base.label
     python = [c for c in changes if c.path.endswith(".py")]
     scripts = [c for c in changes if jsengine.is_source(c.path) and c.lines]
@@ -276,6 +279,15 @@ def _parts_for(free: int, waiting: int) -> int:
     """How many workers one planted bug's tests are split across: the free ones, shared evenly with the bugs
     still waiting to start. While many wait, each runs whole: splitting only helps at the end."""
     return max(1, free // (waiting + 1))
+
+
+def _starts(program: str) -> bool:
+    """Whether ``program`` starts at all, asked for its version: a missing one would otherwise stop the
+    check with a traceback."""
+    try:
+        return sandbox.run([program, "--version"], Path.cwd(), sandbox.scrub(dict(os.environ))[0], 30).code == 0
+    except OSError:
+        return False
 
 
 def _keep_last(root: Path, out: str, result: Result) -> None:
