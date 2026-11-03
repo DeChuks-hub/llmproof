@@ -52,3 +52,20 @@ def test_a_false_alarm_llmproof_once_raised_stays_fixed(make_repo, name):
     for f in result.findings:  # a test for a gap in your tests pins what your code does, never an accident
         if f.kind in ("untested", "weak-tests"):
             assert "pytest.raises" not in f.test_source, f"{f.call}: {f.expected}"
+
+
+def test_the_same_change_gives_the_same_report_twice(make_repo, tmp_path):
+    # C2: the same input, checked from scratch twice, gives the same verdict, findings, tests and counts.
+    from llmproof import report
+
+    case = CORPUS / "made-up-dict-key"
+    reports = []
+    for name in ("first", "second"):
+        repo = make_repo(_files(case / "base"), _files(case / "new"), name=name)
+        data = report.to_json(check(Options(path=str(repo), python=sys.executable, jobs=1)))
+        data["stats"] = {k: v for k, v in data["stats"].items() if k not in ("seconds", "phases")}
+        data.pop("base")  # names each repository's own commit
+        data["summary"] = data["summary"].split(" in ")[0]  # the time it took
+        reports.append(data)
+    assert reports[0] == reports[1]
+
