@@ -1,0 +1,14 @@
+{
+  "found": "a real repository, 28 Oct 2026: def _create_deviation(self, **kwargs): return Deviation(id=..., **kwargs)",
+  "alarm": "a crash blamed on a function that passes on **kwargs, which llmproof had left empty",
+  "only": [
+    [
+      "crash",
+      "per_item"
+    ],
+    [
+      "untested",
+      "per_item"
+    ]
+  ]
+}

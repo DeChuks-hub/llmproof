@@ -1,0 +1,18 @@
+{
+  "found": "a real repository, 28 Oct 2026: merge_glossary_terms(terms: list[dict]) read term['english']",
+  "alarm": "a crash on a dict llmproof made up, whose keys the type hint never named",
+  "only": [
+    [
+      "crash",
+      "code_for"
+    ],
+    [
+      "untested",
+      "code_for"
+    ],
+    [
+      "untested",
+      "total"
+    ]
+  ]
+}

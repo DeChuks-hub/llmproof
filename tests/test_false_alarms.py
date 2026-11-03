@@ -49,3 +49,6 @@ def test_a_false_alarm_llmproof_once_raised_stays_fixed(make_repo, name):
     found = sorted([f.kind, f.function.rsplit(".", 1)[1]] for f in result.findings)
     assert found == sorted(case["only"]), "\n".join(
         [f"the false alarm was: {case['alarm']}"] + [f"{f.kind}: {f.call} -> {f.actual}" for f in result.findings])
+    for f in result.findings:  # a test for a gap in your tests pins what your code does, never an accident
+        if f.kind in ("untested", "weak-tests"):
+            assert "pytest.raises" not in f.test_source, f"{f.call}: {f.expected}"

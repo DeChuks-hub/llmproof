@@ -2313,9 +2313,12 @@ class _Run:
             rows = self.current[t.key]["inputs"]
             # Inputs whose behaviour the change itself altered are left out: a test there would
             # pin the new behaviour, which is the human's call (see the behaviour-change finding).
-            # So are inputs where your code crashes on an object or dict llmproof made up, such as an
-            # empty argparse.Namespace: a test pinning that crash is no test anyone would keep.
-            stable = {i: pair for i, pair in pairs.items() if i not in changed and not _invented(pair[0], rows[i])}
+            # So are inputs where your code crashes by accident: a test pinning a crash is no test anyone
+            # would keep, whether the crash is a bug (reported as one) or comes from something llmproof
+            # made up (an empty argparse.Namespace, the **kwargs a function passes on, left empty, an
+            # object before its setup step). A deliberate raise is behaviour, and stays.
+            stable = {i: pair for i, pair in pairs.items() if i not in changed
+                      and not oc.is_crash(pair[0], self.root) and not _invented(pair[0], rows[i])}
             if stable:
                 return _Survivor(m, "untested" if status == "untested" else "weak-tests", covering, t, stable)
             if in_change is None and any(i in changed for i in pairs):
