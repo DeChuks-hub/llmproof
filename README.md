@@ -143,7 +143,7 @@ llmproof review --markdown              # the same check, advisory, as a pull-re
 - **`--strict`:** count every behaviour change, even ones the intent names.
 - **`--keep-env NAME`:** let one secret-looking environment variable through to your tests. Repeat it for more.
 - **Which Python runs your tests:** the active virtualenv, else `./.venv`, else the one running llmproof. `--python` picks another.
-- **Exit codes for `check`:** `0` HELD, `1` PROVEN, `2` STOPPED. `review` exits `0` unless it was stopped, so it comments on a pull request without failing it.
+- **Exit codes for `check`:** `0` HELD, `1` PROVEN, `2` STOPPED, `130` stopped with Ctrl+C. `review` exits `0` unless it was stopped, so it comments on a pull request without failing it.
 - **The fix packet:** each finding in `--json` carries the input, the expected and actual results, the suspect line, and the test's file, name, source and command.
 - **`--deep`:** CrossHair searches for the inputs that reach each path of the changed functions, such as the one `if n * 7 + 3 == 700003` waits for, which random inputs never hit. It needs `pip install "llmproof[deep]"` where your tests run. CrossHair only proposes inputs: llmproof runs each one on both versions, as usual.
 - **`--min-score PERCENT`:** fail when your tests catch fewer than that share of the planted bugs that change a result: a mutation-score gate on the changed lines. It fails even `review`.
