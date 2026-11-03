@@ -14,7 +14,7 @@ import time
 from pathlib import Path
 from urllib.parse import quote
 
-from . import sandbox
+from . import gitdiff, sandbox
 
 FILE = "history.jsonl"
 
@@ -22,6 +22,7 @@ FILE = "history.jsonl"
 def plural(n: int, word: str) -> str:
     return f"{n} {word if n == 1 else word + 's'}"
 KEEP = 5000  # lines; older ones are dropped
+MAX_BYTES = 4 * 2**20  # far more than KEEP lines of llmproof's: a bigger file is not one of its own
 
 
 def fingerprint(f) -> str:
@@ -45,26 +46,48 @@ def record(root: Path, out: str, result, now: float | None = None) -> None:
         pass
 
 
-def tally(root: Path, out: str = ".llmproof", days: float = 7, now: float | None = None) -> dict | None:
-    """{"bugs", "fixed", "runs", "held"} over the last ``days``, or None when no check was recorded."""
+def _entries(root: Path, out: str) -> list[dict]:
+    """The history's runs, read as data: lines that aren't one of llmproof's are skipped, and a history git
+    tracks is not read at all, since a commit could otherwise put any score on a README badge."""
     path = Path(root) / out / FILE
     try:
-        entries = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
-    except (OSError, ValueError):
-        entries = []
+        if gitdiff.tracked(Path(root), out) or sandbox.is_link(path) or path.stat().st_size > MAX_BYTES:
+            return []
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return []
+    entries = []
+    for line in text.splitlines():
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        when = entry.get("time") if isinstance(entry, dict) else None
+        if not isinstance(when, (int, float)) or isinstance(when, bool):
+            continue
+        found, checked = entry.get("findings"), entry.get("checked")
+        entries.append({"time": when, "verdict": entry.get("verdict"),
+                        "checked": [c for c in checked if isinstance(c, str)] if isinstance(checked, list) else [],
+                        "findings": [f for f in found if isinstance(f, dict) and isinstance(f.get("id"), str)
+                                     and isinstance(f.get("function"), str)] if isinstance(found, list) else []})
+    return entries
+
+
+def tally(root: Path, out: str = ".llmproof", days: float = 7, now: float | None = None) -> dict | None:
+    """{"bugs", "fixed", "runs", "held"} over the last ``days``, or None when no check was recorded."""
     since = (now if now is not None else time.time()) - days * 86400
-    entries = [e for e in entries if isinstance(e, dict) and e.get("time", 0) >= since]
+    entries = [e for e in _entries(root, out) if e["time"] >= since]
     if not entries:
         return None
     first_seen: dict[str, dict] = {}
     fixed: set[str] = set()
     for entry in entries:
-        present = {f["id"] for f in entry.get("findings", [])}
-        for f in entry.get("findings", []):
+        present = {f["id"] for f in entry["findings"]}
+        for f in entry["findings"]:
             first_seen.setdefault(f["id"], f)
             fixed.discard(f["id"])  # it came back
         for fid, f in first_seen.items():
-            if fid not in present and f["function"] in entry.get("checked", []):
+            if fid not in present and f["function"] in entry["checked"]:
                 fixed.add(fid)
     return {"bugs": len(first_seen), "fixed": len(fixed), "runs": len(entries),
             "held": sum(1 for e in entries if e.get("verdict") == "held")}

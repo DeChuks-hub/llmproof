@@ -82,6 +82,12 @@ export function baseArgs(value: unknown): string[] {
   return ["--base", value];
 }
 
+// Whether .llmproof/last.json is llmproof's own, from `git ls-files -- .llmproof` (null when git failed): a file
+// git tracks came with a commit, and may hold any findings its author liked.
+export function trustLast(gitListing: string | null): boolean {
+  return gitListing !== null && gitListing.trim() === "";
+}
+
 export function statusText(summary: Summary): string {
   const count = summary.marks.length;
   return `llmproof: ${summary.verdict.toUpperCase()}${count ? ` (${count})` : ""}`;

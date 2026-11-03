@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { baseArgs, insidePath, statusText, summarize } from "../findings";
+import { baseArgs, insidePath, statusText, summarize, trustLast } from "../findings";
 
 const RESULT = {
   verdict: "proven",
@@ -63,4 +63,10 @@ test("a workspace's base is a revision, never an option", () => {
   assert.deepEqual(baseArgs("--keep-env"), []); // a workspace setting can't sneak an option in
   assert.deepEqual(baseArgs("main --python x"), []);
   assert.deepEqual(baseArgs(42), []);
+});
+
+test("a last result git tracks is never shown: a repository could commit one with made-up findings", () => {
+  assert.equal(trustLast(""), true);
+  assert.equal(trustLast(".llmproof/last.json\n"), false);
+  assert.equal(trustLast(null), false); // git couldn't say: nothing shows llmproof wrote it here
 });

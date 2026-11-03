@@ -10,7 +10,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import * as vscode from "vscode";
-import { type Summary, baseArgs, insidePath, statusText, summarize } from "./findings";
+import { type Summary, baseArgs, insidePath, statusText, summarize, trustLast } from "./findings";
 
 let problems: vscode.DiagnosticCollection;
 let status: vscode.StatusBarItem;
@@ -91,9 +91,23 @@ async function check(): Promise<void> {
   }
 }
 
+function writtenHere(root: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    execFile("git", ["ls-files", "--", ".llmproof"], { cwd: root, windowsHide: true }, (error, stdout) =>
+      resolve(trustLast(error ? null : String(stdout))),
+    );
+  });
+}
+
 async function showLast(say: boolean): Promise<void> {
   const root = folder();
   if (!root) {
+    return;
+  }
+  if (!(await writtenHere(root.uri.fsPath))) {
+    if (say) {
+      void vscode.window.showInformationMessage("llmproof shows only results it wrote here: run llmproof: Check this change.");
+    }
     return;
   }
   try {

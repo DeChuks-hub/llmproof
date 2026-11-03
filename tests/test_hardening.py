@@ -18,7 +18,7 @@ import pytest
 
 from conftest import git
 from llmproof import _harness as h
-from llmproof import gitdiff, install, jsengine, redact, report, sandbox
+from llmproof import gitdiff, history, install, jsengine, redact, report, sandbox
 from llmproof.engine import Options, check
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -332,4 +332,27 @@ def test_the_hook_writes_its_state_only_into_a_real_llmproof_folder(make_repo, t
     event = json.dumps({"cwd": str(repo), "session_id": "s1"})
     hook.run(event, Options(python=sys.executable, examples=5, mutants=False))
     assert not any(elsewhere.iterdir())
+
+
+# T6: a .llmproof/ folder committed into a repository. Its files are read as data, with a size cap, and the ones
+# git tracks are never trusted: a commit could otherwise skip a check, or fake a verdict or a badge.
+
+def test_a_history_that_git_tracks_is_never_trusted(make_repo):
+    # A committed .llmproof/history.jsonl could put "99 caught, 99 fixed" on a README badge.
+    entry = {"time": 4102444800, "verdict": "proven", "checked": ["m.f"],
+             "findings": [{"id": str(i), "kind": "changed", "function": "m.f"} for i in range(99)]}
+    repo = make_repo({".llmproof/history.jsonl": json.dumps(entry) + "\n", "m.py": "def f() -> int:\n    return 1\n"})
+    assert history.tally(repo, now=4102444800) is None
+    assert "caught" not in history.badge(repo)
+
+
+def test_a_damaged_history_is_read_as_data_and_never_stops_a_command(tmp_path):
+    folder = tmp_path / ".llmproof"
+    folder.mkdir()
+    lines = ['{"time": 100, "findings": [1, {"id": 2}], "checked": 5}', "[]", "not json", '{"time": "soon"}',
+             '{"time": 100, "verdict": "held", "checked": ["m.f"], "findings": [{"id": "a", "function": "m.f"}]}']
+    (folder / "history.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    assert history.tally(tmp_path, now=100) == {"bugs": 1, "fixed": 0, "runs": 2, "held": 1}
+    (folder / "history.jsonl").write_bytes(b"{" * (history.MAX_BYTES + 1))  # too big to be one of llmproof's
+    assert history.tally(tmp_path, now=100) is None
 
