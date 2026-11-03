@@ -190,6 +190,8 @@ def test_no_process_a_check_starts_ever_sees_a_secret(make_repo, monkeypatch):
     # when this machine has them.
     secrets = {"SERVICE_API_TOKEN": "fake-value-1a2b3c", "service_secret": "fake-value-4d5e6f",
                "SERVICE_NOTE": FAKE_TOKEN}  # a token in a known format, under a harmless name
+    for name in [n for n in os.environ if sandbox.scrub({n: os.environ[n]})[1]]:
+        monkeypatch.delenv(name)  # CI's own (GITHUB_TOKEN and 40 more): the note names only the first six hidden
     for name, value in secrets.items():
         monkeypatch.setenv(name, value)
     seen, real = [], sandbox.run

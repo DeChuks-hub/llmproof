@@ -416,8 +416,10 @@ def test_a_test_file_that_cannot_be_imported_does_not_stop_the_others(make_repo)
 
 
 def test_pytest_settings_that_name_a_missing_plugin_are_left_out(make_repo):
-    # Found on a real repository: addopts asked for --cov, and pytest-cov was not installed.
-    repo = make_repo({"calc.py": CALC, "test_calc.py": CALC_TEST, "pytest.ini": "[pytest]\naddopts = --cov=calc\n"},
+    # Found on a real repository: addopts asked for --cov, and pytest-cov was not installed. Where it is (CI
+    # installs it, for coverage), an option no plugin anywhere has stands in for it.
+    settings = "[pytest]\naddopts = --cov=calc --llmproof-test-no-such-plugin\n"
+    repo = make_repo({"calc.py": CALC, "test_calc.py": CALC_TEST, "pytest.ini": settings},
                      {"calc.py": CALC.replace("x * 2", "x + x")})
     result = check(Options(path=str(repo), python=sys.executable, examples=10, jobs=1))
     assert result.stats.mutants and result.stats.killed, result.notes

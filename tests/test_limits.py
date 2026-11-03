@@ -7,6 +7,7 @@ processes, or leaves a child running (in its own session or detached, the way a 
 from __future__ import annotations
 
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -145,7 +146,8 @@ def test_a_run_on_linux_cannot_start_unbounded_processes(tmp_path):
         run = sandbox.run([sys.executable, str(script)], tmp_path, ws.env(), 120)
     finally:
         ws.cleanup()
-    assert "refused after" in run.output and int(run.output.split()[-1]) <= sandbox.PROCESS_LIMIT, run.output[-800:]
+    refused = re.search(r"refused after (\d+)", run.output)
+    assert refused and int(refused.group(1)) <= sandbox.PROCESS_LIMIT, run.output[-1500:]
 
 
 TEST_THAT_STARTS_A_SERVER = '''import os, subprocess, sys, time
@@ -180,7 +182,7 @@ def test_stopping_a_check_with_ctrl_c_leaves_no_process_behind(make_repo, tmp_pa
             time.sleep(0.5)
         assert pids.exists(), "the test never started its server"
         proc.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGINT)
-        assert proc.wait(timeout=60) != 0  # stopped within a minute, not after the test's own sixty seconds
+        assert proc.wait(timeout=60) == 130  # stopped within a minute, with the exit code for a stop
     finally:
         if proc.poll() is None:
             proc.kill()
