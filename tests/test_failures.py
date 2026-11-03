@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import sys
 import threading
+import time
 from pathlib import Path
 
 from conftest import git, write
@@ -58,6 +59,43 @@ def test_a_project_whose_path_has_spaces_and_letters_beyond_ascii(tmp_path, caps
     repo = _two_commits(tmp_path / "my project ü ñ 名前")
     code = cli.main(["check", str(repo), "--base", "HEAD~1", "--examples", "20", "--no-mutants", "--quiet"])
     assert code == EXIT_PROOF, capsys.readouterr()
+
+
+def test_a_second_check_of_a_project_waits_for_the_first(make_repo):
+    # Two checks at once shared .llmproof/findings, and each clears it before writing its own tests: one could
+    # delete the other's test while it was being checked, and drop that finding (CI, Linux).
+    from llmproof import sandbox
+
+    repo = make_repo({"calc.py": CALC}, {"calc.py": CALC_CHANGED})
+    held = sandbox.take_lock(sandbox.own_folder(repo, ".llmproof") / ".check")
+    said, done = [], []
+    worker = threading.Thread(target=lambda: done.append(
+        check(Options(path=str(repo), python=sys.executable, examples=20, jobs=1, mutants=False), say=said.append)))
+    worker.start()
+    deadline = time.monotonic() + 60
+    while worker.is_alive() and not any("another check" in s for s in said) and time.monotonic() < deadline:
+        time.sleep(0.1)
+    assert any("another check" in s for s in said) and not done, said
+    held.close()
+    worker.join(timeout=600)
+    assert done and done[0].verdict == "proven", done
+
+
+def test_a_check_started_by_one_of_llmproofs_own_runs_never_waits_for_it(make_repo, monkeypatch):
+    # A project whose tests run llmproof on itself (llmproof's do, on small projects): the outer check holds the
+    # lock while it runs those tests, and an inner check that waited for it would wait forever.
+    from llmproof import sandbox
+
+    repo = make_repo({"calc.py": CALC}, {"calc.py": CALC_CHANGED})
+    held = sandbox.take_lock(sandbox.own_folder(repo, ".llmproof") / ".check")
+    monkeypatch.setenv("LLMPROOF_RUN", "an-outer-run")  # what every process llmproof starts carries
+    said, done = [], []
+    worker = threading.Thread(target=lambda: done.append(
+        check(Options(path=str(repo), python=sys.executable, examples=20, jobs=1, mutants=False), say=said.append)))
+    worker.start()
+    worker.join(timeout=120)
+    held.close()
+    assert done and not any("another check" in s for s in said), said
 
 
 def test_two_checks_of_one_project_at_once_both_finish_and_agree(make_repo):

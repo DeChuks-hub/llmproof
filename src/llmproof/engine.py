@@ -181,6 +181,41 @@ class _Survivor:
 
 
 def check(options: Options, say: Callable[[str], None] = lambda _msg: None) -> Result:
+    """Check one change, one check of a project at a time: checks share .llmproof/, and each clears its
+    findings folder before writing its own tests, so two at once could drop each other's proofs."""
+    lock = _project_lock(options, say)
+    try:
+        return _check(options, say)
+    finally:
+        if lock is not None:
+            lock.close()
+
+
+def _project_lock(options: Options, say: Callable[[str], None]):
+    """The project's lock (.llmproof/.check), waited for while another check of it runs. None when the
+    folder can't be used (the check itself then says why), and for a check started inside one of llmproof's
+    own runs, whose check holds the lock while it runs the tests that started this one."""
+    if os.environ.get("LLMPROOF_RUN"):
+        return None
+    try:
+        folder = sandbox.own_folder(gitdiff.repo_root(Path(options.path).resolve()), options.out)
+    except (gitdiff.GitError, OSError):
+        return None
+    waited = False
+    while True:
+        try:
+            lock = sandbox.take_lock(folder / ".check")
+        except OSError:
+            return None
+        if lock is not None:
+            return lock
+        if not waited:
+            say("waiting for another check of this project to finish")
+            waited = True
+        time.sleep(0.5)
+
+
+def _check(options: Options, say: Callable[[str], None]) -> Result:
     started = time.monotonic()
     result = Result()
     try:

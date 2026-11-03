@@ -345,6 +345,12 @@ def _hold(path: Path):
     return handle
 
 
+def take_lock(path: Path):
+    """The open, locked file at ``path``, or None while another process, or thread, holds it. Closing it, or
+    the process ending, lets go."""
+    return _hold(path)
+
+
 def _in_use(folder: Path) -> bool:
     """Whether a live process holds the folder's lock. Judging a folder never writes to it."""
     try:
