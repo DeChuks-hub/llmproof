@@ -49,3 +49,11 @@ def test_the_exit_codes_are_the_ones_the_readme_gives():
     for code, meaning in ((EXIT_OK, "HELD"), (EXIT_PROOF, "PROVEN"), (EXIT_STOPPED, "STOPPED"),
                           (EXIT_INTERRUPTED, "stopped with Ctrl+C")):
         assert f"`{code}` {meaning}" in text, (code, meaning)
+
+
+def test_the_readme_says_before_anything_else_what_llmproof_does_not_protect_you_from():
+    # D: llmproof runs the code it checks. A reader learns that before installing it, not in the Limits section.
+    intro = " ".join(README.read_text(encoding="utf-8").split("\n## ", 1)[0].split())
+    for words in ("not a sandbox", "best-effort", "raw sockets", "`ctypes`", "Go's `net.Dial`",
+                  "macOS has no memory or process cap", "only in CI"):
+        assert words in intro, words

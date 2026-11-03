@@ -14,6 +14,8 @@ llmproof answers with tests, for Python, JavaScript, TypeScript and Go. Every fi
 - **HELD:** no proof was found. llmproof says exactly how much it tried. This is a measured absence, never a guarantee.
 - **STOPPED:** the check could not run, and llmproof says why.
 
+**Run it only on code you would run your own tests on.** llmproof runs the code it checks, with your permissions: it is not a sandbox. Secret-looking environment variables never reach that code, and its network calls are blocked, but only best-effort: Python's and Node's connections, and programs that heed proxy settings, stay on this machine, while code that opens its own connections (raw sockets, `ctypes`, Go's `net.Dial`) gets through. Every process has a time limit, and on Windows and Linux a memory and process cap too; macOS has no memory or process cap. Check strangers' pull requests only in CI. [SECURITY.md](SECURITY.md) has the details.
+
 ## Try it in a minute
 
 llmproof is not on PyPI yet. Install it from GitHub, together with pytest:
