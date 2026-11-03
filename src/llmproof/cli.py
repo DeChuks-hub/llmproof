@@ -161,6 +161,12 @@ def _parser() -> argparse.ArgumentParser:
     i.add_argument("agent", choices=AGENTS, help="the agent: " + ", ".join(AGENTS))
     i.add_argument("--path", default=".", help="the project folder (default: the current folder)")
     i.add_argument("--dry-run", action="store_true", help="say what would change, and change nothing")
+    u = sub.add_parser("uninstall", help="take llmproof out of a coding agent's settings in this project",
+                       description="Take out of an agent's settings in this project what `llmproof install` put in, "
+                                   "and nothing else.")
+    u.add_argument("agent", choices=AGENTS, help="the agent: " + ", ".join(AGENTS))
+    u.add_argument("--path", default=".", help="the project folder (default: the current folder)")
+    u.add_argument("--dry-run", action="store_true", help="say what would change, and change nothing")
 
     h = sub.add_parser("hook", help="Claude Code Stop hook: keep the agent working while llmproof has proof",
                        description="Reads Claude Code's hook event on stdin. Exit code 2 (with the findings on "
@@ -308,11 +314,12 @@ def main(argv=None) -> int:
         else:
             _show(report.text(result) if args.text else report.comment(result))
         return EXIT_OK
-    if args.command == "install":
+    if args.command in ("install", "uninstall"):
         from . import install
+        act = install.install if args.command == "install" else install.uninstall
         try:
-            files, next_step = install.install(args.agent, Path(args.path), dry_run=args.dry_run)
-        except install.InstallError as exc:
+            files, next_step = act(args.agent, Path(args.path), dry_run=args.dry_run)
+        except (install.InstallError, OSError) as exc:  # a file that can't be written: say so, change nothing
             sys.stderr.write(f"llmproof: {exc}\n")
             return EXIT_STOPPED
         for path in files:

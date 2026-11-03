@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 
 import pytest
 
 from llmproof import cli
-from llmproof.install import InstallError, install
+from llmproof.install import InstallError, install, uninstall
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
@@ -38,9 +39,15 @@ def test_other_agents_get_the_mcp_server(tmp_path, agent, file, key):
 
 def test_aider_runs_llmproof_as_its_test_command_but_never_overrides_one(tmp_path):
     install("aider", tmp_path)
-    assert "test-cmd: llmproof check --no-mutants --quiet" in (tmp_path / ".aider.conf.yml").read_text()
+    conf = tmp_path / ".aider.conf.yml"
+    assert "test-cmd: llmproof check --no-mutants --quiet" in conf.read_text()
+    once = conf.read_bytes()
+    install("aider", tmp_path)  # llmproof's own test command, again: nothing changes
+    assert conf.read_bytes() == once
+    conf.write_text("test-cmd: make test\n")  # yours
     with pytest.raises(InstallError, match="already sets test-cmd"):
         install("aider", tmp_path)
+    assert conf.read_text() == "test-cmd: make test\n"
 
 
 def test_broken_settings_are_left_alone(tmp_path, capsys):
@@ -83,3 +90,80 @@ def test_the_plugin_ships_the_hook_the_server_and_the_skill():
     assert (plugin / "skills" / "proof-gate" / "SKILL.md").read_text().startswith("---\nname: proof-gate")
     market = json.loads((ROOT / ".claude-plugin" / "marketplace.json").read_text())
     assert market["plugins"][0]["source"] == "./plugin"
+
+
+# T9: install edits the files of the agents you use: whole or not at all, with a backup, the same however often it
+# runs, never giving anything more permissions, and undone by uninstall.
+
+YOURS = {"model": "opus", "permissions": {"allow": ["Bash(make lint)"], "deny": ["Read(.env)"]},
+         "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "make lint"}]}],
+                   "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "audit"}]}]}}
+
+
+def _settings(tmp_path):
+    path = tmp_path / ".claude" / "settings.json"
+    path.parent.mkdir()
+    original = json.dumps(YOURS, indent=4)
+    path.write_text(original, encoding="utf-8")
+    (tmp_path / ".mcp.json").write_text(json.dumps({"mcpServers": {"db": {"command": "db-mcp"}}}), encoding="utf-8")
+    return path, original
+
+
+def test_installing_twice_changes_nothing_keeps_a_backup_and_gives_nothing_more_permission(tmp_path):
+    settings, original = _settings(tmp_path)
+    install("claude", tmp_path)
+    once = settings.read_bytes()
+    install("claude", tmp_path)
+    assert settings.read_bytes() == once
+    data = json.loads(once)
+    assert data["permissions"] == YOURS["permissions"] and data["model"] == "opus"
+    assert data["hooks"]["PreToolUse"] == YOURS["hooks"]["PreToolUse"]
+    backup = tmp_path / ".llmproof" / "backups" / ".claude" / "settings.json"
+    assert backup.read_text(encoding="utf-8") == original  # what the file held before llmproof first changed it
+
+
+def test_an_install_that_fails_halfway_leaves_your_settings_as_they_were(tmp_path, monkeypatch):
+    settings, original = _settings(tmp_path)
+
+    def interrupted(src, dst):
+        raise OSError("the disk filled up")
+
+    monkeypatch.setattr(os, "replace", interrupted)
+    with pytest.raises(OSError):
+        install("claude", tmp_path)
+    assert settings.read_text(encoding="utf-8") == original
+    assert sorted(p.name for p in settings.parent.iterdir()) == ["settings.json"]  # no half-written file left
+
+
+@pytest.mark.parametrize("agent", ["claude", "cursor", "vscode", "gemini", "aider"])
+def test_uninstall_takes_out_only_what_install_put_in(tmp_path, agent):
+    settings, original = _settings(tmp_path)
+    before = {p.relative_to(tmp_path).as_posix(): p.read_text(encoding="utf-8")
+              for p in tmp_path.rglob("*") if p.is_file()}
+    install(agent, tmp_path)
+    uninstall(agent, tmp_path)
+    after = {p.relative_to(tmp_path).as_posix(): p.read_text(encoding="utf-8")
+             for p in tmp_path.rglob("*") if p.is_file() and ".llmproof" not in p.parts}
+    assert {k: json.loads(v) if k.endswith(".json") else v for k, v in after.items()} == \
+        {k: json.loads(v) if k.endswith(".json") else v for k, v in before.items()}
+
+
+def test_uninstall_on_the_command_line(tmp_path, capsys):
+    install("claude", tmp_path)
+    assert cli.main(["uninstall", "claude", "--path", str(tmp_path)]) == 0
+    # a project that had no settings has none again, not files that hold nothing
+    assert not (tmp_path / ".claude").exists() and not (tmp_path / ".mcp.json").exists()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="junctions are Windows's; symbolic links are tested in test_hardening")
+def test_install_never_writes_through_a_junction(tmp_path):
+    import _winapi
+
+    elsewhere = tmp_path / "home-config"
+    elsewhere.mkdir()
+    project = tmp_path / "project"
+    project.mkdir()
+    _winapi.CreateJunction(str(elsewhere), str(project / ".claude"))
+    with pytest.raises(InstallError, match="junction"):
+        install("claude", project)
+    assert not any(elsewhere.iterdir())
