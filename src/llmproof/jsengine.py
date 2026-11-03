@@ -915,14 +915,14 @@ class _JsRun:
                 old.unlink()
         if not candidates:
             return
-        (self.findings_dir / HOOK_FILE).write_text(RESOLVE_HOOK, encoding="utf-8")
+        sandbox.write_own(self.findings_dir / HOOK_FILE, RESOLVE_HOOK)
         out = self.o.out.strip("/\\")
         written = []
         for c in candidates[: self.o.max_findings]:
             stem = re.sub(r"[^0-9a-zA-Z]+", "_", c.target.label).strip("_").lower() + f"_{c.kind}"
             rel = f"{out}/findings/{stem}.test.mjs"
             command = f"node --import ./{out}/findings/{HOOK_FILE} --test {rel}"
-            (self.root / rel).write_text(self._source(c, stem, command), encoding="utf-8")
+            sandbox.write_own(self.root / rel, self._source(c, stem, command))
             written.append((c, rel, stem, command))
         if written:
             self.say(f"Checking each of the {self.plural(len(written), 'JavaScript finding')} by running its test twice")

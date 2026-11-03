@@ -283,7 +283,7 @@ def _keep_last(root: Path, out: str, result: Result) -> None:
     from . import report  # report imports this module
 
     try:
-        (root / out / "last.json").write_text(json.dumps(report.to_json(result)), encoding="utf-8")
+        sandbox.write_own(root / out / "last.json", json.dumps(report.to_json(result)))
     except OSError:
         pass  # browsing is a convenience; the check's result stands
 
@@ -473,8 +473,7 @@ class MutantCache:
             return
         keep = dict(list(self.entries.items())[-self.LIMIT:])
         try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            self.path.write_text(json.dumps(keep), encoding="utf-8")
+            sandbox.write_own(self.path, json.dumps(keep))
         except OSError:
             pass  # a cache that cannot be written only costs time
 
@@ -714,8 +713,8 @@ def _restore_tests(root: Path, options: Options, targets: list, findings: list) 
     folder = root / options.out / "findings"
     folder.mkdir(parents=True, exist_ok=True)
     if not (folder / "conftest.py").exists():
-        (folder / "conftest.py").write_text(
-            render.conftest(os.path.relpath(root, folder), sorted({t.import_root for t in targets})), encoding="utf-8")
+        sandbox.write_own(folder / "conftest.py",
+                          render.conftest(os.path.relpath(root, folder), sorted({t.import_root for t in targets})))
     for f in findings:
         path = root / f.test_file
         if path.resolve().parent != folder.resolve() or path.suffix != ".py" or not f.test_source:
@@ -724,7 +723,7 @@ def _restore_tests(root: Path, options: Options, targets: list, findings: list) 
         while path.exists() and path.read_text(encoding="utf-8", errors="replace") != f.test_source:
             path = folder / f"{Path(f.test_file).stem}_{n}.py"  # this run wrote one of the same name
             n += 1
-        path.write_text(f.test_source, encoding="utf-8")
+        sandbox.write_own(path, f.test_source)
         f.test_file = path.relative_to(root).as_posix()
         f.command = f"python -m pytest {f.test_file}"
 
@@ -2741,8 +2740,7 @@ class _Run:
             return
         self.findings_dir.mkdir(parents=True, exist_ok=True)
         roots = sorted({t.import_root for t in self.targets})
-        (self.findings_dir / "conftest.py").write_text(
-            render.conftest(os.path.relpath(self.root, self.findings_dir), roots), encoding="utf-8")
+        sandbox.write_own(self.findings_dir / "conftest.py", render.conftest(os.path.relpath(self.root, self.findings_dir), roots))
         written, used = [], set()
         for c in ordered[: self.o.max_findings]:
             name = stem = render.name_for_test(c.extra.get("import") or c.target.qualname, SUFFIXES[c.kind])
@@ -2754,7 +2752,7 @@ class _Run:
             rel = path.relative_to(self.root).as_posix()
             command = f"python -m pytest {rel}"
             try:
-                path.write_text(self._source(c, stem, command), encoding="utf-8")
+                sandbox.write_own(path, self._source(c, stem, command))
             except render.NotRenderable:
                 self.result.stats.dropped += 1
                 continue
@@ -2768,7 +2766,7 @@ class _Run:
                 self.result.stats.dropped += 1
                 continue
             if c.kind in ("weak-tests", "untested"):  # its "also catches" list may have shrunk
-                path.write_text(self._source(c, path.stem, command), encoding="utf-8")
+                sandbox.write_own(path, self._source(c, path.stem, command))
             expected, actual = self._expected_actual(c)
             m = c.mutant
             function, file = c.target.name, c.target.rel

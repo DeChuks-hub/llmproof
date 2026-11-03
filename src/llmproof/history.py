@@ -14,6 +14,8 @@ import time
 from pathlib import Path
 from urllib.parse import quote
 
+from . import sandbox
+
 FILE = "history.jsonl"
 
 
@@ -36,10 +38,9 @@ def record(root: Path, out: str, result, now: float | None = None) -> None:
              "findings": [{"id": fingerprint(f), "kind": f.kind, "function": f.function} for f in result.findings]}
     path = Path(root) / out / FILE
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+        lines = path.read_text(encoding="utf-8").splitlines() if path.exists() and not sandbox.is_link(path) else []
         lines = (lines + [json.dumps(entry)])[-KEEP:]
-        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        sandbox.write_own(path, "\n".join(lines) + "\n")
     except OSError:
         pass
 

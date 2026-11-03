@@ -16,6 +16,7 @@ import sqlite3
 import time
 from pathlib import Path
 
+from . import sandbox
 from .history import fingerprint
 
 SCHEMA = "1"
@@ -37,6 +38,9 @@ def key(version: str, base_sha: str, state: str, options) -> str:
 @contextlib.contextmanager
 def _connect(path: Path):
     """One transaction, on a connection closed afterwards: Windows can't remove a file left open."""
+    for name in (path.name, path.name + "-journal", path.name + "-wal", path.name + "-shm"):
+        if sandbox.is_link(path.with_name(name)):  # SQLite would write through it
+            raise OSError(f"{path.with_name(name)} is a symbolic link or a junction")
     path.parent.mkdir(parents=True, exist_ok=True)
     db = sqlite3.connect(path, timeout=30)
     try:

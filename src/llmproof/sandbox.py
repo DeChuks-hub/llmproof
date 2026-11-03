@@ -251,17 +251,65 @@ def scrub(environ: dict, keep=()) -> tuple[dict, list[str]]:
 
 def own_folder(root: Path, out: str) -> Path:
     """llmproof's folder in a project (.llmproof), made on first use with a .gitignore that keeps all
-    of it out of commits. A folder that is a symbolic link is refused: a cloned repository could
-    point it anywhere, and llmproof would write its files there."""
+    of it out of commits. A folder that is, or holds, a symbolic link or a Windows junction is refused:
+    a cloned repository could point it, or a file in it, anywhere, and llmproof would write there."""
     folder = root / out
-    for path in (folder, folder / "findings", folder / "cache"):
-        if path.is_symlink():
-            raise OSError(f"{path} is a symbolic link; llmproof writes only to a real folder inside your project")
+    found = [folder] if is_link(folder) else _links_in(folder)
+    if found:
+        raise OSError(f"{found[0]} is a symbolic link or a junction; llmproof writes only to real files and "
+                      "folders inside your project")
     folder.mkdir(parents=True, exist_ok=True)
     ignore = folder / ".gitignore"
     if not ignore.exists():
-        ignore.write_text("# Written by llmproof: nothing in this folder belongs in a commit.\n*\n", encoding="utf-8")
+        write_own(ignore, "# Written by llmproof: nothing in this folder belongs in a commit.\n*\n")
     return folder
+
+
+def is_link(path) -> bool:
+    """A symbolic link, or on Windows any reparse point, such as a junction (which is_symlink() misses)."""
+    try:
+        return _is_link(os.lstat(path))
+    except OSError:
+        return False
+
+
+def _links_in(folder: Path) -> list[Path]:
+    """The links and junctions anywhere inside ``folder``, never looking through one."""
+    found, todo = [], [str(folder)]
+    while todo:
+        try:
+            entries = list(os.scandir(todo.pop()))
+        except OSError:
+            continue
+        for entry in entries:
+            try:
+                info = entry.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if _is_link(info):
+                found.append(Path(entry.path))
+            elif stat.S_ISDIR(info.st_mode):
+                todo.append(entry.path)
+    return sorted(found)
+
+
+def write_own(path: Path, data) -> None:
+    """Write one of llmproof's own files whole. A link found at its name is replaced, never followed, and
+    nothing reading the file ever sees half of it."""
+    if is_link(path.parent):
+        raise OSError(f"{path.parent} is a symbolic link or a junction; llmproof writes only to real folders")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data.encode("utf-8") if isinstance(data, str) else data)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 PREFIX = "llmproof-"  # every workspace's name starts with it, and the sweep touches nothing else

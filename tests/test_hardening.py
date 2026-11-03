@@ -233,3 +233,58 @@ def test_a_projects_own_settings_can_never_let_a_secret_through(make_repo, monke
                   keep_env=["SERVICE_API_TOKEN"]))  # --keep-env, on the command line, does
     assert seen and all(env.get("SERVICE_API_TOKEN") == "fake-value-1a2b3c" for env in seen)
 
+
+# T5: the filesystem. llmproof writes only inside .llmproof/ and its workspace, and never through a link or a
+# Windows junction, which is_symlink() doesn't see and any Windows user can make.
+
+@pytest.mark.skipif(os.name != "nt", reason="junctions are Windows's; symbolic links are tested above")
+@pytest.mark.parametrize("inside", ["", "findings", "cache"])
+def test_an_llmproof_folder_that_is_a_junction_is_refused(make_repo, tmp_path, inside):
+    import _winapi
+
+    repo = make_repo({"calc.py": CALC_OLD}, {"calc.py": CALC_NEW})
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    folder = repo / ".llmproof" / inside
+    folder.parent.mkdir(parents=True, exist_ok=True)
+    _winapi.CreateJunction(str(elsewhere), str(folder))
+    result = check(Options(path=str(repo), python=sys.executable, examples=5, mutants=False))
+    assert result.verdict == "stopped" and "junction" in result.stopped, result.stopped
+    assert not any(elsewhere.iterdir())
+
+
+@pytest.mark.parametrize("name", ["last.json", "session.sqlite", "session.sqlite-journal", "history.jsonl",
+                                  "hook-state.json", "cache/reach.json", "cache/mutants.json"])
+def test_a_link_committed_inside_llmproofs_folder_is_never_written_through(make_repo, tmp_path, name):
+    # A repository can commit .llmproof/last.json as a link to a file of yours: llmproof would overwrite it.
+    calc_test = "from calc import double\n\n\ndef test_double():\n    assert double(2) == 4\n"
+    repo = make_repo({"calc.py": CALC_OLD, "test_calc.py": calc_test}, {"calc.py": CALC_NEW})
+    precious = tmp_path / "precious.txt"
+    precious.write_text("mine\n", encoding="utf-8")
+    link = repo / ".llmproof" / name
+    link.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.symlink(precious, link)
+    except (OSError, NotImplementedError):
+        pytest.skip("this machine does not let tests make symbolic links")
+    result = check(Options(path=str(repo), python=sys.executable, examples=5, jobs=1))
+    assert precious.read_text(encoding="utf-8") == "mine\n"
+    assert result.verdict == "stopped" and "link" in result.stopped, result.stopped
+
+
+def test_the_hook_writes_its_state_only_into_a_real_llmproof_folder(make_repo, tmp_path):
+    from llmproof import hook
+
+    repo = make_repo({"calc.py": CALC_OLD}, {"calc.py": CALC_NEW})
+    elsewhere = tmp_path / "elsewhere"
+    if os.name == "nt":
+        import _winapi
+
+        elsewhere.mkdir()
+        _winapi.CreateJunction(str(elsewhere), str(repo / ".llmproof"))
+    else:
+        _link(tmp_path, repo / ".llmproof", elsewhere)
+    event = json.dumps({"cwd": str(repo), "session_id": "s1"})
+    hook.run(event, Options(python=sys.executable, examples=5, mutants=False))
+    assert not any(elsewhere.iterdir())
+

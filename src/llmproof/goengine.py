@@ -532,7 +532,7 @@ class _GoRun:
             where = f"-C {c.target.module_dir} " if c.target.module_dir else ""
             command = (f"go test {where}-overlay {listed.replace(os.sep, '/')} -run '^{test}$' "
                        f"{self._package_arg(c.target)}")
-            path.write_text(self._source(c, test, command), encoding="utf-8")
+            sandbox.write_own(path, self._source(c, test, command))
             written.append((c, path, test, command))
         if written:
             self.say(f"Checking each of the {self.plural(len(written), 'Go finding')} by running its test twice")
@@ -569,7 +569,7 @@ class _GoRun:
             backing = os.path.relpath(p, self.root / t.module_dir).replace(os.sep, "/")
             by_file.setdefault(self._overlay_file(t), {})[self._joined(t, f"llmproof_{p.stem}.go").replace(os.sep, "/")] = backing
         for file, replace in by_file.items():
-            file.write_text(json.dumps({"Replace": replace}, indent=1), encoding="utf-8")
+            sandbox.write_own(file, json.dumps({"Replace": replace}, indent=1))
 
     def _overlay_file(self, t: Target) -> Path:
         """The overlay a finding's command names: one per Go module, since its paths are read from there."""

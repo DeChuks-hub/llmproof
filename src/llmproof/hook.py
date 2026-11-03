@@ -19,7 +19,7 @@ import sys
 from pathlib import Path
 
 from . import intent as intent_mod
-from . import report
+from . import report, sandbox
 from .engine import Options, Result, check
 from .history import fingerprint
 
@@ -70,7 +70,8 @@ def run(stdin_text: str, options: Options) -> int:
     if not options.intent:  # what the person asked the agent to do: changes it names were asked for
         options.intent = intent_mod.last_prompt(event.get("transcript_path")) or None
     result = check(options)
-    state_file = Path(options.path).resolve() / options.out / "hook-state.json"
+    root = Path(options.path).resolve()
+    state_file = root / options.out / "hook-state.json"
     try:
         state = json.loads(state_file.read_text(encoding="utf-8"))
         state = state if isinstance(state, dict) else {}
@@ -83,9 +84,8 @@ def run(stdin_text: str, options: Options) -> int:
     fingerprints = _fingerprint(result)
     previous = state.get("fingerprint")
     try:
-        state_file.parent.mkdir(parents=True, exist_ok=True)
-        state_file.write_text(json.dumps({"fingerprint": fingerprints, "session": session,
-                                          "caught": sorted(caught)}), encoding="utf-8")
+        sandbox.write_own(sandbox.own_folder(root, options.out) / "hook-state.json",
+                          json.dumps({"fingerprint": fingerprints, "session": session, "caught": sorted(caught)}))
     except OSError:
         pass  # the score is a courtesy; the hook's answer stands
     if result.stopped or not result.findings:
