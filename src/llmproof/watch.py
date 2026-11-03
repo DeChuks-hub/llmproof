@@ -33,6 +33,11 @@ def snapshot(root: Path, out: str) -> dict:
     return state
 
 
+def finding_line(f) -> str:
+    """One finding, as watch prints it: plain text, whatever the project's names and values hold."""
+    return f"  - {report.plain(f.title)}: {report.plain(f.function)} ({report.plain(f.file)}:{f.line})  {report.plain(f.command)}\n"
+
+
 def watch(options: Options, interval: float = 1.5, runs: int | None = None, out=sys.stdout) -> int:
     root = gitdiff.repo_root(Path(options.path).resolve())
     options = replace(options, path=str(root))
@@ -48,7 +53,7 @@ def watch(options: Options, interval: float = 1.5, runs: int | None = None, out=
             stamp = time.strftime("%H:%M:%S")
             out.write(f"\n[{stamp}] {report.summary(result)}\n")
             for f in result.findings:
-                out.write(f"  - {f.title}: {f.function} ({f.file}:{f.line})  {f.command}\n")
+                out.write(finding_line(f))
             out.flush()
             last = snapshot(root, options.out)  # the check itself writes only into .llmproof/
         else:

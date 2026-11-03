@@ -34,8 +34,10 @@ def page(result, n: int) -> str:
     f = result.findings[n]
     rows = [*f.facts] + ([("suspect", f"{f.suspect['file']}:{f.suspect['line']}  {f.suspect['code']}")]
                          if f.suspect else []) + [("test", f.test_file), ("run", f.command), ("checked", f.checked)]
+    rows = [(report.plain(label), report.plain(value)) for label, value in rows]
     width = max(len(label) for label, _ in rows)
-    lines = [f"[{n + 1}/{len(result.findings)}] {f.title}: {f.function}  ({f.file}:{f.line})"]
+    lines = [f"[{n + 1}/{len(result.findings)}] {report.plain(f.title)}: {report.plain(f.function)}  "
+             f"({report.plain(f.file)}:{f.line})"]
     return "\n".join(lines + [f"   {label.ljust(width)}  {value}" for label, value in rows]) + "\n"
 
 
@@ -43,8 +45,12 @@ def _run_test(root: Path, out: str, rel: str, python: str | None) -> str:
     """Run one finding's test in a fresh process: what pytest says, in a line or two."""
     path = (root / rel).resolve()
     findings = (root / out / "findings").resolve()
-    if path.parent != findings or path.suffix != ".py" or not path.is_file():
-        return f"{rel} is not a test file llmproof wrote here, so it was not run\n"
+    try:
+        sandbox.own_folder(root, out)  # a link or junction in it could point the test anywhere
+    except OSError:
+        return f"{report.plain(rel)} is not a test file llmproof wrote here, so it was not run\n"
+    if path.parent != findings or path.suffix != ".py" or not path.is_file() or sandbox.is_link(root / rel):
+        return f"{report.plain(rel)} is not a test file llmproof wrote here, so it was not run\n"
     ws = sandbox.Workspace()
     try:
         run = sandbox.run([sandbox.find_python(root, python), "-m", "pytest", "-q", "-p", "no:cacheprovider",

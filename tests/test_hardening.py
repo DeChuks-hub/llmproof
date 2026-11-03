@@ -356,3 +356,40 @@ def test_a_damaged_history_is_read_as_data_and_never_stops_a_command(tmp_path):
     (folder / "history.jsonl").write_bytes(b"{" * (history.MAX_BYTES + 1))  # too big to be one of llmproof's
     assert history.tally(tmp_path, now=100) is None
 
+
+# T10: watch and browse. They run code only on your command, never through a link, and print plain text.
+
+def _folder_link(link: Path, target: Path) -> None:
+    target.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        os.symlink(target, link, target_is_directory=True)
+
+
+def test_browse_never_runs_a_test_through_a_link(tmp_path):
+    from llmproof import browse
+
+    root = tmp_path / "project"
+    (root / ".llmproof").mkdir(parents=True)
+    elsewhere = tmp_path / "elsewhere"
+    marker = tmp_path / "ran.txt"
+    elsewhere.mkdir()
+    (elsewhere / "test_x.py").write_text(f"open({str(marker)!r}, 'w').close()\n\n\ndef test_x():\n    pass\n",
+                                         encoding="utf-8")
+    _folder_link(root / ".llmproof" / "findings", elsewhere)
+    said = browse._run_test(root, ".llmproof", ".llmproof/findings/test_x.py", sys.executable)
+    assert "not run" in said and not marker.exists(), said
+
+
+def test_browse_and_watch_print_the_projects_text_as_plain_text():
+    from llmproof import browse, watch
+
+    hostile = "x\x1b]52;c;ZXZpbA==\x07\n::error::injected"
+    finding = report.Finding("changed", "m.f" + hostile, "m.py", 1, "Behaviour changed", "f()", [("input", hostile)],
+                             test_file="t.py", command="python -m pytest t.py", checked=hostile)
+    shown = browse.page(report.Result(findings=[finding]), 0) + watch.finding_line(finding)
+    assert "\x1b" not in shown and "\x07" not in shown
+    assert not [line for line in shown.splitlines() if line.lstrip().startswith("::")], shown
