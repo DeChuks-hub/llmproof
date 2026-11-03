@@ -12,7 +12,8 @@
 | Setting | Default | What it does |
 |---|---|---|
 | `llmproof.path` | `llmproof` | The llmproof command, or the path to it. Only your own settings can change it, never a workspace's. |
-| `llmproof.args` | `[]` | More arguments for `llmproof check`, such as `["--base", "origin/main"]`. |
+| `llmproof.args` | `[]` | More arguments for `llmproof check`, such as `["--no-mutants"]`. Only your own settings can set them, never a workspace's: a repository could otherwise pass `--keep-env` or `--python`. |
+| `llmproof.base` | `""` | The commit, branch or tag to compare with, such as `origin/main`. A workspace may set it; it is never read as an option. |
 | `llmproof.checkOnSave` | `false` | Check the change each time a file is saved. |
 
 ## Safety

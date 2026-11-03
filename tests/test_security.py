@@ -317,6 +317,9 @@ def test_the_vscode_extension_starts_llmproof_without_a_shell_and_only_in_truste
         assert not re.search(banned, code), banned
     manifest = json.loads((folder / "package.json").read_text(encoding="utf-8"))
     assert manifest["capabilities"]["untrustedWorkspaces"]["supported"] is False
-    assert manifest["contributes"]["configuration"]["properties"]["llmproof.path"]["scope"] == "machine"
+    settings = manifest["contributes"]["configuration"]["properties"]
+    # What runs, and with which options, comes only from your own settings: a repository's .vscode/settings.json
+    # could otherwise pass --keep-env GITHUB_TOKEN, or --python a program of its own.
+    assert settings["llmproof.path"]["scope"] == settings["llmproof.args"]["scope"] == "machine"
     assert not manifest.get("dependencies")  # nothing from npm ships in it, only VS Code's API and Node's own
     assert 'rel.startsWith(".llmproof/")' in sources["extension.ts"]  # the quick fix opens only llmproof's own tests

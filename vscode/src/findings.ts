@@ -74,6 +74,14 @@ export function summarize(json: string): Summary {
   return { verdict: text(data.verdict, 20) || "unknown", marks, notes };
 }
 
+// The workspace's llmproof.base as arguments: a commit, branch or tag, never an option or more than one word.
+export function baseArgs(value: unknown): string[] {
+  if (typeof value !== "string" || !/^[A-Za-z0-9_][A-Za-z0-9_./^~@{}-]{0,199}$/.test(value)) {
+    return [];
+  }
+  return ["--base", value];
+}
+
 export function statusText(summary: Summary): string {
   const count = summary.marks.length;
   return `llmproof: ${summary.verdict.toUpperCase()}${count ? ` (${count})` : ""}`;

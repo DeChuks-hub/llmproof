@@ -1,15 +1,16 @@
 // The llmproof extension: "llmproof: Check this change" runs llmproof check on the workspace and shows each
 // finding as a problem at the line it points to, with a quick fix that opens the test proving it.
 //
-// It starts llmproof with execFile and an argument list, never through a shell. The command comes only
-// from your own settings (llmproof.path is machine-scoped), and the extension doesn't run at all in a
-// workspace you haven't trusted, since llmproof runs the project's code.
+// It starts llmproof with execFile and an argument list, never through a shell. The command and its options
+// come only from your own settings (llmproof.path and llmproof.args are machine-scoped); a workspace can only
+// name the base to compare with. The extension doesn't run at all in a workspace you haven't trusted, since
+// llmproof runs the project's code.
 import { execFile } from "node:child_process";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import * as vscode from "vscode";
-import { type Summary, insidePath, statusText, summarize } from "./findings";
+import { type Summary, baseArgs, insidePath, statusText, summarize } from "./findings";
 
 let problems: vscode.DiagnosticCollection;
 let status: vscode.StatusBarItem;
@@ -63,7 +64,10 @@ async function check(): Promise<void> {
   running = true;
   const config = vscode.workspace.getConfiguration("llmproof");
   const command = config.get<string>("path") || "llmproof";
-  const extra = (config.get<unknown[]>("args") ?? []).filter((a): a is string => typeof a === "string");
+  const extra = [
+    ...baseArgs(config.get<unknown>("base")),
+    ...(config.get<unknown[]>("args") ?? []).filter((a): a is string => typeof a === "string"),
+  ];
   const scratch = await mkdtemp(path.join(tmpdir(), "llmproof-vscode-"));
   const out = path.join(scratch, "result.json");
   status.text = "$(sync~spin) llmproof";

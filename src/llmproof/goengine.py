@@ -48,7 +48,7 @@ def find_go(explicit: str | None) -> tuple[str | None, str]:
     go = explicit or shutil.which("go")
     if not go:
         return None, "no go on PATH (install Go, or pass --go)"
-    run = sandbox.run([go, "version"], Path.cwd(), dict(os.environ), 60)
+    run = sandbox.run([go, "version"], Path.cwd(), sandbox.scrub(dict(os.environ))[0], 60)
     if run.code != 0 or not run.output.startswith("go version"):
         return None, f"`{go} version` failed: {_last_line(run.output)}"
     return go, ""

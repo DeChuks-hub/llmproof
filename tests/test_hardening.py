@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -17,7 +18,7 @@ import pytest
 
 from conftest import git
 from llmproof import _harness as h
-from llmproof import gitdiff, install, redact, report, sandbox
+from llmproof import gitdiff, install, jsengine, redact, report, sandbox
 from llmproof.engine import Options, check
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -163,3 +164,72 @@ def test_a_session_that_git_tracks_is_never_trusted(make_repo):
     git(repo, "commit", "-q", "-m", "a session that should not be here")
     again = check(options)
     assert again.changed == ["calc.f0"] and any("did not pick up a session" in note for note in again.notes)
+
+
+CALC_OLD = "def double(x: int) -> int:\n    return x * 2\n"
+CALC_NEW = "def double(x: int) -> int:\n    return x + x\n"
+
+
+# T1: environment secrets. Every process llmproof starts gets the scrubbed environment; only --keep-env, given
+# on the command line, lets a variable through.
+
+def test_secret_names_are_hidden_whatever_their_letter_case():
+    names = ["api_token", "My_Secret", "github_pat", "Aws_Session_Token", "db_password"]
+    env, hidden = sandbox.scrub({**{n: "x" for n in names}, "Path": "/bin"})
+    assert hidden == sorted(names) and env == {"Path": "/bin"}
+    assert sandbox.scrub({"api_token": "x"}, keep=["API_TOKEN"]) == ({"api_token": "x"}, [])
+
+
+PRICE_JS = "export function price(n: number): number {\n  return n * 2;\n}\n"
+PRICE_GO = "package pricing\n\nfunc Price(n int) int {\n\treturn n * 2\n}\n"
+
+
+def test_no_process_a_check_starts_ever_sees_a_secret(make_repo, monkeypatch):
+    # The harness, your tests, the proof checks, and Node and Go (with the probes that ask their version),
+    # when this machine has them.
+    secrets = {"SERVICE_API_TOKEN": "fake-value-1a2b3c", "service_secret": "fake-value-4d5e6f",
+               "SERVICE_NOTE": FAKE_TOKEN}  # a token in a known format, under a harmless name
+    for name, value in secrets.items():
+        monkeypatch.setenv(name, value)
+    seen, real = [], sandbox.run
+
+    def spy(cmd, cwd, env, timeout):
+        seen.append((Path(cmd[0]).stem, env))
+        return real(cmd, cwd, env, timeout)
+
+    monkeypatch.setattr(sandbox, "run", spy)
+    files = {"calc.py": CALC_OLD,
+             "test_calc.py": "from calc import double\n\n\ndef test_double():\n    assert double(2) == 4\n"}
+    changes = {"calc.py": CALC_NEW}
+    if jsengine.find_node(None)[0]:
+        files["price.ts"], changes["price.ts"] = PRICE_JS, PRICE_JS.replace("n * 2", "n + n")
+    if shutil.which("go"):
+        files.update({"go.mod": "module example.com/shop\n\ngo 1.21\n", "pricing/pricing.go": PRICE_GO})
+        changes["pricing/pricing.go"] = PRICE_GO.replace("n * 2", "n + n")
+    repo = make_repo(files, changes)
+    result = check(Options(path=str(repo), python=sys.executable, examples=5, jobs=1))
+    assert len(seen) > 3, [exe for exe, _ in seen]
+    for exe, env in seen:
+        assert not [v for v in secrets.values() if v in env.values()], exe
+    note = next(n for n in result.notes if n.startswith("hid "))
+    assert "SERVICE_API_TOKEN" in note.upper() and not any(v in note for v in secrets.values())
+
+
+def test_a_projects_own_settings_can_never_let_a_secret_through(make_repo, monkeypatch):
+    monkeypatch.setenv("SERVICE_API_TOKEN", "fake-value-1a2b3c")
+    seen, real = [], sandbox.run
+
+    def spy(cmd, cwd, env, timeout):
+        seen.append(env)
+        return real(cmd, cwd, env, timeout)
+
+    monkeypatch.setattr(sandbox, "run", spy)
+    settings = '[tool.llmproof]\nkeep-env = ["SERVICE_API_TOKEN"]\nkeep_env = ["SERVICE_API_TOKEN"]\n'
+    repo = make_repo({"calc.py": CALC_OLD, "pyproject.toml": settings}, {"calc.py": CALC_NEW})
+    check(Options(path=str(repo), python=sys.executable, examples=5, jobs=1, mutants=False))
+    assert seen and not any("SERVICE_API_TOKEN" in {k.upper() for k in env} for env in seen)
+    seen.clear()
+    check(Options(path=str(repo), python=sys.executable, examples=5, jobs=1, mutants=False,
+                  keep_env=["SERVICE_API_TOKEN"]))  # --keep-env, on the command line, does
+    assert seen and all(env.get("SERVICE_API_TOKEN") == "fake-value-1a2b3c" for env in seen)
+

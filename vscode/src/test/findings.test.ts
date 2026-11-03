@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { insidePath, statusText, summarize } from "../findings";
+import { baseArgs, insidePath, statusText, summarize } from "../findings";
 
 const RESULT = {
   verdict: "proven",
@@ -55,4 +55,12 @@ test("a held result shows no problems", () => {
   const summary = summarize(JSON.stringify({ verdict: "held", findings: [] }));
   assert.deepEqual(summary.marks, []);
   assert.equal(statusText(summary), "llmproof: HELD");
+});
+
+test("a workspace's base is a revision, never an option", () => {
+  assert.deepEqual(baseArgs("origin/main"), ["--base", "origin/main"]);
+  assert.deepEqual(baseArgs(""), []);
+  assert.deepEqual(baseArgs("--keep-env"), []); // a workspace setting can't sneak an option in
+  assert.deepEqual(baseArgs("main --python x"), []);
+  assert.deepEqual(baseArgs(42), []);
 });

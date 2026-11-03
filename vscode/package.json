@@ -52,7 +52,13 @@
             "type": "string"
           },
           "default": [],
-          "description": "More arguments for llmproof check, such as --base origin/main."
+          "description": "More arguments for llmproof check, such as --no-mutants. Only your own settings can set them, never a workspace's.",
+          "scope": "machine"
+        },
+        "llmproof.base": {
+          "type": "string",
+          "default": "",
+          "description": "The commit, branch or tag to compare with, such as origin/main (default: llmproof's own choice). A workspace may set it."
         },
         "llmproof.checkOnSave": {
           "type": "boolean",

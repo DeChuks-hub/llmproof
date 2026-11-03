@@ -610,7 +610,7 @@ def find_node(explicit: str | None) -> tuple[str | None, str]:
     node = explicit or shutil.which("node")
     if not node:
         return None, "no node on PATH (install Node 22.18 or later, or pass --node)"
-    run = sandbox.run([node, "--version"], Path.cwd(), dict(os.environ), 30)
+    run = sandbox.run([node, "--version"], Path.cwd(), sandbox.scrub(dict(os.environ))[0], 30)
     version = re.match(r"v(\d+)\.(\d+)", run.output.strip())
     if not version or (int(version.group(1)), int(version.group(2))) < MIN_NODE:
         return None, f"Node {run.output.strip() or '(unknown)'} is older than 22.18, which runs TypeScript"
