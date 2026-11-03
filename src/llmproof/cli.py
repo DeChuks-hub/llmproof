@@ -5,10 +5,12 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import json
+import os
+import signal
 import sys
 from pathlib import Path
 
-from . import __version__, report
+from . import __version__, report, sandbox
 from .engine import Options, Result, check
 from .errors import EXIT_INTERRUPTED, EXIT_OK, EXIT_PROOF, EXIT_STOPPED
 
@@ -223,7 +225,6 @@ def main(argv=None) -> int:
         from . import mcp
         return mcp.run_stdio(args.root)
     if args.command == "clean":
-        from . import sandbox
         removed = sandbox.sweep(older_than=max(0.0, args.older_than) * 3600)
         print(f"removed {len(removed)} folder{'' if len(removed) == 1 else 's'} that earlier runs left behind")
         return EXIT_OK
@@ -326,6 +327,40 @@ def score_gate(result: Result, minimum: float | None) -> str | None:
             f"{s.killed} of the {tried} planted bugs that changed a result")
 
 
+def _stop_runs_on(*signals) -> None:
+    """Ctrl+C (or a stop from CI or the agent) first stops every process llmproof started, then stops llmproof:
+    a run waiting on a test that hangs would otherwise hold the exit, and leave it running."""
+    def stop(signum, frame):
+        sandbox.stop_all()
+        raise KeyboardInterrupt
+
+    for sig in signals:
+        if sig is not None:
+            signal.signal(sig, stop)
+    if os.name == "nt":
+        _stop_runs_on_console_events()
+
+
+_console_handlers: list = []  # kept alive, since Windows calls them
+
+
+def _stop_runs_on_console_events() -> None:
+    """Windows calls a console's Ctrl+C and Ctrl+Break handlers at once, on a thread of their own. Python's
+    handler waits for the main thread, which may be waiting on a run that won't end for minutes: so stop
+    every run there and then, and let Python's handler stop llmproof once the wait is over."""
+    import ctypes
+    from ctypes import wintypes
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.DWORD)
+    def handler(event):
+        if event in (0, 1, 2):  # Ctrl+C, Ctrl+Break, the console closing
+            sandbox.stop_all()
+        return False  # on to the next handler: Python's, which raises KeyboardInterrupt
+
+    if ctypes.WinDLL("kernel32").SetConsoleCtrlHandler(handler, True):
+        _console_handlers.append(handler)
+
+
 def entry() -> None:
     """Console-script entry point."""
     for stream in (sys.stdout, sys.stderr):
@@ -333,6 +368,7 @@ def entry() -> None:
             stream.reconfigure(errors="replace")  # a console that cannot show a character gets '?' instead
         except (AttributeError, ValueError):
             pass
+    _stop_runs_on(signal.SIGINT, signal.SIGTERM, getattr(signal, "SIGBREAK", None))
     try:
         code = main()
     except KeyboardInterrupt:

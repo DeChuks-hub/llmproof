@@ -7,21 +7,25 @@ runs your code the way your test suite does, so only check code you would test.
 
 from __future__ import annotations
 
+import collections
 import itertools
 import json
 import os
 import re
+import secrets
 import shutil
 import signal
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
 
 from . import redact
+from ._harness import ACTIVE_PROCESS, KILL_ON_JOB_CLOSE, PROCESS_LIMIT, PROCESS_MEMORY, memory_limit
 
 _HERE = Path(__file__).resolve().parent
 
@@ -37,39 +41,167 @@ class Run:
         return self.code is None
 
 
+OUTPUT_LIMIT = 64 * 1024  # bytes of a process's output kept: the end, where tracebacks and summaries are
+_live: dict = {}  # token -> (process, Windows job) for every run going on now, so Ctrl+C can stop them all
+_live_lock = threading.Lock()
+_stopping = threading.Event()
+
+
+class _Tail(threading.Thread):
+    """Reads a process's output as it comes, keeping only the last OUTPUT_LIMIT bytes, so a process that
+    floods its output can't fill memory."""
+
+    def __init__(self, stream):
+        super().__init__(daemon=True)
+        self.stream, self.chunks, self.size = stream, collections.deque(), 0
+        self.start()
+
+    def run(self) -> None:
+        try:
+            for chunk in iter(lambda: self.stream.read1(65536), b""):
+                self.chunks.append(chunk)
+                self.size += len(chunk)
+                while self.size - len(self.chunks[0]) >= OUTPUT_LIMIT:
+                    self.size -= len(self.chunks.popleft())
+        except (OSError, ValueError):
+            pass
+
+    def text(self) -> str:
+        return b"".join(self.chunks)[-OUTPUT_LIMIT:].decode("utf-8", "replace")
+
+
 def run(cmd: list[str], cwd: Path, env: dict, timeout: float) -> Run:
-    """Run ``cmd`` and capture its output; stop it and everything it started after ``timeout`` seconds."""
+    """Run ``cmd`` and capture the end of its output. Stop it after ``timeout`` seconds, and whatever way it
+    ends, stop everything it started that is still running: nothing a run starts outlives it."""
+    if _stopping.is_set():
+        return Run(None, "llmproof was stopped", 0.0)
+    token = secrets.token_hex(8)  # in every process the run starts, so ones that left its process group are found
     kwargs: dict = {}
     if os.name == "nt":
         kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
     else:
         kwargs["start_new_session"] = True
     started = time.monotonic()
-    proc = subprocess.Popen(cmd, cwd=str(cwd), env=env, stdin=subprocess.DEVNULL,
+    proc = subprocess.Popen(cmd, cwd=str(cwd), env=dict(env, LLMPROOF_RUN=token), stdin=subprocess.DEVNULL,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **kwargs)
+    job = _windows_job(proc.pid, int(env.get("LLMPROOF_MEMORY_MB") or 0))
+    with _live_lock:
+        _live[token] = (proc, job)
+    tail = _Tail(proc.stdout)
+    code: int | None = None
     try:
-        out, _ = proc.communicate(timeout=timeout)
-        code: int | None = proc.returncode
+        code = proc.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
-        _kill_tree(proc)
-        out, _ = proc.communicate()
-        code = None
-    text = out.decode("utf-8", "replace") if out else ""
-    return Run(code, text[-20000:], time.monotonic() - started)
+        pass
+    finally:
+        with _live_lock:
+            mine = _live.pop(token, None) is not None
+        if mine:  # else stop_all has it: a job's handle is closed once, never twice
+            _stop(proc, job, token)
+    tail.join(timeout=5)  # a process that escaped every kill may hold the pipe open: don't wait for it
+    if not tail.is_alive():
+        proc.stdout.close()
+    return Run(code, tail.text()[-20000:], time.monotonic() - started)
 
 
-def _kill_tree(proc: subprocess.Popen) -> None:
-    if os.name == "nt":
-        subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True)
+def stop_all() -> None:
+    """Stop every run going on now, and refuse new ones: llmproof is being stopped (Ctrl+C)."""
+    _stopping.set()
+    with _live_lock:
+        live = list(_live.items())
+        _live.clear()
+    for token, (proc, job) in live:
+        _stop(proc, job, token)
+
+
+def _windows_job(pid: int, memory_mb: int = 0):
+    """Windows: a job object holding the run's process and everything it starts. Closing it kills every
+    process still in it, and it caps how many run at once and each one's memory. None elsewhere, or when
+    Windows refuses one."""
+    if os.name != "nt":
+        return None
+    import ctypes
+
+    from ._harness import windows_job
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.restype = ctypes.c_void_p
+    kernel32.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    job = windows_job(KILL_ON_JOB_CLOSE | ACTIVE_PROCESS | PROCESS_MEMORY, process_memory=memory_limit(memory_mb),
+                      active_processes=PROCESS_LIMIT)
+    process = kernel32.OpenProcess(0x0101, False, pid)  # PROCESS_SET_QUOTA | PROCESS_TERMINATE
+    try:
+        if job and process and kernel32.AssignProcessToJobObject(job, process):
+            return job
+    finally:
+        if process:
+            kernel32.CloseHandle(process)
+    if job:
+        kernel32.CloseHandle(job)
+    return None
+
+
+def _stop(proc: subprocess.Popen, job, token: str) -> None:
+    """End a run: its process if it still runs, and anything it started that is still running."""
+    if job is not None:
+        import ctypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.TerminateJobObject.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.TerminateJobObject(job, 1)
+        kernel32.CloseHandle(job)
+    elif os.name == "nt":
+        if proc.poll() is None:  # never for a process that has ended: its number may be someone else's by now
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True)
     else:
         try:
-            os.killpg(proc.pid, signal.SIGKILL)
+            os.killpg(proc.pid, signal.SIGKILL)  # the run's process group, even after its first process ended
         except (ProcessLookupError, PermissionError):
             pass
+        for pid in _marked(token):  # and what left the group: a child in its own session, a daemon
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+    if proc.poll() is None:
+        try:
+            proc.kill()
+        except OSError:
+            pass
     try:
-        proc.kill()
-    except OSError:
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
         pass
+
+
+def _marked(token: str) -> list[int]:
+    """This user's processes that carry a run's token in their environment (Linux and macOS)."""
+    mark = f"LLMPROOF_RUN={token}".encode()
+    found = []
+    if sys.platform.startswith("linux"):
+        try:
+            entries = [e.name for e in os.scandir("/proc") if e.name.isdigit()]
+        except OSError:
+            return found
+        for name in entries:
+            try:
+                with open(f"/proc/{name}/environ", "rb") as fh:
+                    if mark in fh.read().split(b"\0"):
+                        found.append(int(name))
+            except OSError:
+                continue
+    elif sys.platform == "darwin":
+        try:
+            out = subprocess.run(["ps", "-axeww", "-o", "pid=,command="], capture_output=True, timeout=30).stdout
+        except (OSError, subprocess.SubprocessError):
+            return found
+        for line in out.splitlines():
+            words = line.split()
+            if mark in words[1:] and words[0].isdigit():
+                found.append(int(words[0]))
+    return [pid for pid in found if pid != os.getpid()]
 
 
 def find_python(root: Path, explicit: str | None = None) -> str:
@@ -297,7 +429,7 @@ def sweep(folder: Path | None = None, older_than: float = 24 * 3600, limit: int 
 class Workspace:
     """A temporary folder for one check: the harness, the old code, job files, and scratch folders."""
 
-    def __init__(self, keep: bool = False, keep_env=(), parent: Path | None = None):
+    def __init__(self, keep: bool = False, keep_env=(), parent: Path | None = None, memory_mb: int = 0):
         self.dir = Path(tempfile.mkdtemp(prefix=PREFIX, dir=parent))
         self._lock = _hold(self.dir / _LOCK)
         # Everything the processes a check starts write to their own temporary folder (pytest's, a nested
@@ -305,6 +437,7 @@ class Workspace:
         self.tmp = self.dir / "tmp"
         self.tmp.mkdir()
         self.keep = keep
+        self.memory_mb = memory_mb  # each process's cap; 0: half this machine's memory, at least 2 GB
         if keep:
             (self.dir / _KEPT).write_text("Kept by --keep: llmproof never removes this folder.\n", encoding="utf-8")
         self._environ, self.hidden = scrub(dict(os.environ), keep_env)
@@ -366,7 +499,7 @@ class Workspace:
         env = {k: v for k, v in self._environ.items() if not k.upper().startswith("LLMPROOF_")}
         env["PYTHONPATH"] = os.pathsep.join(p for p in (str(self.bin), env.get("PYTHONPATH")) if p)
         env.update({"PYTHONDONTWRITEBYTECODE": "1", "PYTHONHASHSEED": "0", "PYTHONIOENCODING": "utf-8",
-                    "PYTHONUTF8": "1", "LLMPROOF_NO_NETWORK": "1",
+                    "PYTHONUTF8": "1", "LLMPROOF_NO_NETWORK": "1", "LLMPROOF_MEMORY_MB": str(self.memory_mb),
                     "TEMP": str(self.tmp), "TMP": str(self.tmp), "TMPDIR": str(self.tmp)})
         env.pop("PYTEST_ADDOPTS", None)  # the user's extra options could reorder or parallelise runs
         env.update(extra or {})

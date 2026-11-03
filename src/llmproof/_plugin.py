@@ -22,6 +22,7 @@ LLMPROOF_SWITCH       JSON file listing planted bugs held by switched modules (s
                       turn and runs its tests until one fails, writing each verdict to a
                       progress file, instead of the usual single pass over the tests
 LLMPROOF_NO_NETWORK=1 refuse network connections, as the harness does
+LLMPROOF_MEMORY_MB    each test process's memory cap, as the harness has (0: half this machine's)
 """
 
 from __future__ import annotations
@@ -34,7 +35,7 @@ import time
 
 import pytest
 
-from llmproof_harness import SWITCH, Watchdog, block_network, install_override, pick_bug
+from llmproof_harness import SWITCH, Watchdog, block_network, install_override, limit_memory, limit_processes, pick_bug
 
 _TRACE = os.environ.get("LLMPROOF_TRACE")
 _OUTCOMES = os.environ.get("LLMPROOF_OUTCOMES")
@@ -51,6 +52,9 @@ _guard: list = []  # the watchdog that ends a run of its own when one test hangs
 
 if os.environ.get("LLMPROOF_NO_NETWORK") == "1":
     block_network()
+if "LLMPROOF_MEMORY_MB" in os.environ:  # a run llmproof started: the same limits as the harness
+    limit_memory(int(os.environ["LLMPROOF_MEMORY_MB"] or 0))
+    limit_processes()
 
 if _MUTANT:
     with open(_MUTANT, encoding="utf-8") as _fh:

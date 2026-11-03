@@ -133,8 +133,12 @@ def _physical_memory() -> int:
         return 0
 
 
-def _windows_memory_limit(limit: int) -> None:
-    """Put this process (and anything it starts) in a Windows job object that caps its memory."""
+PROCESS_LIMIT = 256  # processes one run of llmproof's may have at once: a fork bomb stops there
+KILL_ON_JOB_CLOSE, ACTIVE_PROCESS, PROCESS_MEMORY = 0x2000, 0x8, 0x100  # Windows job object limit flags
+
+
+def windows_job(flags: int, process_memory: int = 0, active_processes: int = 0):
+    """A new Windows job object with these limits (JOBOBJECT_EXTENDED_LIMIT_INFORMATION), or None."""
     import ctypes
     from ctypes import wintypes
 
@@ -151,21 +155,42 @@ def _windows_memory_limit(limit: int) -> None:
     kernel32.CreateJobObjectW.restype = wintypes.HANDLE
     kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
     kernel32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
-    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
-    kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
     info = Extended()
-    info.basic.flags = 0x100  # JOB_OBJECT_LIMIT_PROCESS_MEMORY
-    info.process_memory = limit
+    info.basic.flags = flags
+    info.basic.processes = active_processes
+    info.process_memory = process_memory
     job = kernel32.CreateJobObjectW(None, None)
     if job and kernel32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)):  # extended limits
+        return job
+    if job:
+        kernel32.CloseHandle(job)
+    return None
+
+
+def _windows_memory_limit(limit: int) -> None:
+    """Put this process (and anything it starts) in a Windows job object that caps its memory."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    job = windows_job(PROCESS_MEMORY, process_memory=limit)
+    if job:
         kernel32.AssignProcessToJobObject(job, kernel32.GetCurrentProcess())
+
+
+def memory_limit(megabytes: int = 0) -> int:
+    """The cap in bytes: ``megabytes``, or by default half the machine's memory, at least 2 GB."""
+    return megabytes * 2**20 if megabytes > 0 else max(2 * 2**30, _physical_memory() // 2)
 
 
 def limit_memory(megabytes: int = 0) -> None:
     """Cap this process's memory at ``megabytes``, or by default at half the machine's (at least 2 GB),
     so a call on a generated input such as [0] * (2**31 - 1) raises MemoryError instead of filling
     the machine. Best effort: where the system offers no such limit, nothing changes."""
-    limit = megabytes * 2**20 if megabytes > 0 else max(2 * 2**30, _physical_memory() // 2)
+    limit = memory_limit(megabytes)
     try:
         if os.name == "nt":
             _windows_memory_limit(limit)
@@ -177,6 +202,31 @@ def limit_memory(megabytes: int = 0) -> None:
             limit = min(limit, hard)
         if soft == resource.RLIM_INFINITY or soft > limit:
             resource.setrlimit(resource.RLIMIT_AS, (limit, hard))
+    except (ImportError, OSError, ValueError, AttributeError):
+        pass
+
+
+def limit_processes() -> None:
+    """On Linux, let this process and what it starts make at most PROCESS_LIMIT more processes, so a fork
+    bomb stops there (RLIMIT_NPROC counts all of this user's processes). On Windows the job object each run
+    gets does the same; on macOS nothing changes."""
+    if not sys.platform.startswith("linux"):
+        return
+    try:
+        import resource
+
+        uid = os.getuid()
+        mine = 0
+        for entry in os.scandir("/proc"):
+            if entry.name.isdigit():
+                try:
+                    mine += os.stat(entry.path).st_uid == uid
+                except OSError:
+                    continue
+        soft, hard = resource.getrlimit(resource.RLIMIT_NPROC)
+        limit = mine + PROCESS_LIMIT if hard == resource.RLIM_INFINITY else min(hard, mine + PROCESS_LIMIT)
+        if soft == resource.RLIM_INFINITY or soft > limit:
+            resource.setrlimit(resource.RLIMIT_NPROC, (limit, hard))
     except (ImportError, OSError, ValueError, AttributeError):
         pass
 
@@ -1527,6 +1577,7 @@ def main(job_path: str) -> None:
     if job.get("no_network", True):
         block_network()
     limit_memory(int(job.get("memory_mb") or 0))
+    limit_processes()
     sys.dont_write_bytecode = True
     MAKERS.update(job.get("makers") or {})
     os.chdir(job["sandbox"])

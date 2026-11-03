@@ -214,7 +214,8 @@ def check(options: Options, say: Callable[[str], None] = lambda _msg: None) -> R
     else:
         intent = intent_mod.gather(root, base.sha, options.intent)
         result.intent_sources = intent.sources
-        workspace = sandbox.Workspace(keep=options.keep_workspace, keep_env=options.keep_env)
+        workspace = sandbox.Workspace(keep=options.keep_workspace, keep_env=options.keep_env,
+                                      memory_mb=options.memory_mb)
         if workspace.hidden:
             names = ", ".join(workspace.hidden[:6]) + (", ..." if len(workspace.hidden) > 6 else "")
             result.notes.append(f"hid {plural(len(workspace.hidden), 'secret-looking environment variable')} from "

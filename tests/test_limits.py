@@ -1,0 +1,193 @@
+"""T4: what a process llmproof starts can do to the machine, and that nothing it starts outlives the run.
+
+Each test plays a process that misbehaves by accident: one that floods its output, eats memory, starts too many
+processes, or leaves a child running (in its own session or detached, the way a server or a daemon does).
+"""
+
+from __future__ import annotations
+
+import os
+import signal
+import subprocess
+import sys
+import time
+import tracemalloc
+from pathlib import Path
+
+import pytest
+
+from llmproof import sandbox
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _alive(pid: int) -> bool:
+    if os.name == "nt":
+        import ctypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return False
+        code = ctypes.c_ulong()
+        try:
+            return bool(kernel32.GetExitCodeProcess(handle, ctypes.byref(code))) and code.value == 259  # STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    try:  # a zombie no one has reaped yet is gone in all but name
+        with open(f"/proc/{pid}/stat", encoding="utf-8") as fh:
+            return fh.read().rsplit(")", 1)[1].split()[0] != "Z"
+    except OSError:
+        return True
+
+
+def _gone(pid: int, within: float = 10.0) -> bool:
+    deadline = time.monotonic() + within
+    while time.monotonic() < deadline:
+        if not _alive(pid):
+            return True
+        time.sleep(0.2)
+    return False
+
+
+def _kill(pid: int) -> None:
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        pass
+
+
+LEAVES_A_CHILD = '''import os, subprocess, sys, time
+flags = {"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" \\
+    else {"start_new_session": True}
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **flags)
+print(child.pid, flush=True)
+if "--hang" in sys.argv:
+    time.sleep(120)
+'''
+
+
+@pytest.mark.parametrize("how", ["exits", "--hang"])
+def test_a_child_that_escapes_its_process_group_never_outlives_the_run(tmp_path, how):
+    # A test that starts a server in its own session (setsid), or detached on Windows, and forgets it; or a run
+    # stopped for taking too long while such a child is still running.
+    script = tmp_path / "leaves.py"
+    script.write_text(LEAVES_A_CHILD, encoding="utf-8")
+    run = sandbox.run([sys.executable, str(script), how], tmp_path, dict(os.environ), 15)
+    pid = int(run.output.split()[0])
+    try:
+        assert _gone(pid), f"pid {pid} outlived the run"
+    finally:
+        _kill(pid)
+
+
+def test_a_process_that_floods_its_output_keeps_only_the_end_in_memory(tmp_path):
+    # llmproof read all of a process's output, then kept the last 20,000 characters: 256 MiB of output, here,
+    # held in memory at once.
+    script = tmp_path / "flood.py"
+    script.write_text("import sys\nline = 'x' * 65535 + '\\n'\nfor _ in range(4096):\n    sys.stdout.write(line)\n"
+                      "print('the end')\n", encoding="utf-8")
+    tracemalloc.start()
+    try:
+        run = sandbox.run([sys.executable, str(script)], tmp_path, dict(os.environ), 300)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert run.code == 0 and run.output.rstrip().endswith("the end") and len(run.output) <= 20000
+    assert peak < 16 * 2**20, f"{peak / 2**20:.0f} MiB held at once"
+
+
+def test_the_runs_of_your_tests_have_a_memory_cap_too(tmp_path):
+    # The harness capped its own memory, but your tests ran without one: a planted bug that turns [0] * n
+    # into [0] * n ** 2 could fill the machine.
+    (tmp_path / "test_grow.py").write_text("def test_grow():\n    block = bytearray(1024 * 2**20)\n    assert block\n",
+                                           encoding="utf-8")
+    ws = sandbox.Workspace(memory_mb=256)
+    try:
+        run = sandbox.run([sys.executable, "-m", "pytest", "-q", "-p", "llmproof_plugin", "-p", "no:cacheprovider",
+                           str(tmp_path / "test_grow.py")], tmp_path, ws.env(), 120)
+    finally:
+        ws.cleanup()
+    if sys.platform == "darwin":
+        pytest.skip("macOS does not enforce a cap on address space")
+    assert run.code == 1 and "MemoryError" in run.output, run.output[-1500:]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="the job object is Windows's; POSIX has RLIMIT_NPROC, tested below")
+def test_a_run_on_windows_cannot_start_more_processes_than_its_job_allows(tmp_path):
+    script = tmp_path / "many.py"
+    script.write_text("import subprocess, sys\nstarted = []\ntry:\n    for _ in range(sandbox_limit + 20):\n"
+                      "        started.append(subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']))\n"
+                      "except OSError as exc:\n    print('refused after', len(started), flush=True)\n"
+                      "for p in started:\n    p.kill()\n".replace("sandbox_limit", str(sandbox.PROCESS_LIMIT)),
+                      encoding="utf-8")
+    run = sandbox.run([sys.executable, str(script)], tmp_path, dict(os.environ), 300)
+    assert "refused after" in run.output, run.output[-800:]
+    assert int(run.output.split("refused after")[1].split()[0]) < sandbox.PROCESS_LIMIT
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="RLIMIT_NPROC counts processes per user on Linux")
+def test_a_run_on_linux_cannot_start_unbounded_processes(tmp_path):
+    ws = sandbox.Workspace()
+    try:
+        script = tmp_path / "many.py"
+        script.write_text("import os\nimport llmproof_harness\nllmproof_harness.limit_processes()\nn = 0\n"
+                          "try:\n    while n < 100000:\n        if os.fork() == 0:\n            os.pause()\n"
+                          "        n += 1\nexcept OSError:\n    print('refused after', n, flush=True)\n",
+                          encoding="utf-8")
+        run = sandbox.run([sys.executable, str(script)], tmp_path, ws.env(), 120)
+    finally:
+        ws.cleanup()
+    assert "refused after" in run.output and int(run.output.split()[-1]) <= sandbox.PROCESS_LIMIT, run.output[-800:]
+
+
+TEST_THAT_STARTS_A_SERVER = '''import os, subprocess, sys, time
+from calc import double
+
+
+def test_double():
+    flags = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"], **flags)
+    with open(PIDS, "a", encoding="utf-8") as fh:
+        fh.write(f"{child.pid}\\n")
+    time.sleep(60)
+    assert double(2) == 4
+'''
+
+
+def test_stopping_a_check_with_ctrl_c_leaves_no_process_behind(make_repo, tmp_path):
+    pids = tmp_path / "pids.txt"
+    repo = make_repo({"calc.py": "def double(x: int) -> int:\n    return x * 2\n",
+                      "test_calc.py": TEST_THAT_STARTS_A_SERVER.replace("PIDS", repr(str(pids)))},
+                     {"calc.py": "def double(x: int) -> int:\n    return x + x\n"})
+    temp = tmp_path / "temp"
+    temp.mkdir()
+    env = dict(os.environ, PYTHONUTF8="1", TEMP=str(temp), TMP=str(temp), TMPDIR=str(temp),
+               PYTHONPATH=os.pathsep.join([str(ROOT / "src"), os.environ.get("PYTHONPATH", "")]))
+    flags = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {}
+    proc = subprocess.Popen([sys.executable, "-m", "llmproof", "check", str(repo), "--examples", "5", "--jobs", "1"],
+                            env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **flags)
+    try:
+        deadline = time.monotonic() + 120
+        while not (pids.exists() and pids.read_text(encoding="utf-8").strip()) and time.monotonic() < deadline:
+            time.sleep(0.5)
+        assert pids.exists(), "the test never started its server"
+        proc.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGINT)
+        assert proc.wait(timeout=60) != 0  # stopped within a minute, not after the test's own sixty seconds
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+    started = [int(p) for p in pids.read_text(encoding="utf-8").split()]
+    try:
+        assert all(_gone(pid) for pid in started), started
+    finally:
+        for pid in started:
+            _kill(pid)
+    assert not list(temp.glob("llmproof-*"))  # and it cleaned up after itself
