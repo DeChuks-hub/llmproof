@@ -76,7 +76,8 @@ def test_a_cleanup_that_fails_says_so(monkeypatch):
 
 
 def test_a_check_says_when_its_folder_could_not_be_removed(make_repo, monkeypatch):
-    monkeypatch.setattr(sandbox.Workspace, "cleanup", lambda self: [f"{self.dir}{os.sep}held.txt: in use"])
+    real = sandbox.Workspace.cleanup  # still removes the folder: this test once left one behind on every run
+    monkeypatch.setattr(sandbox.Workspace, "cleanup", lambda self: real(self) + [f"{self.dir}{os.sep}held.txt: in use"])
     repo = make_repo({"calc.py": "def double(x: int) -> int:\n    return x * 2\n"},
                      {"calc.py": "def double(x: int) -> int:\n    return x + x\n"})
     result = check(Options(path=str(repo), python=sys.executable, examples=5, jobs=1, mutants=False))

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import subprocess
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -19,6 +20,21 @@ def _no_ci_event():
     patch.delenv("GITHUB_EVENT_PATH", raising=False)
     yield
     patch.undo()
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _own_temporary_folder(tmp_path_factory):
+    """The tests' temporary files (llmproof's workspaces, nested runs') go to a folder of the session's, never
+    the machine's, and no test may leave a workspace there: one test once left one behind on every run."""
+    folder = tmp_path_factory.mktemp("temp")
+    patch = pytest.MonkeyPatch()
+    for name in ("TEMP", "TMP", "TMPDIR"):
+        patch.setenv(name, str(folder))
+    patch.setattr(tempfile, "tempdir", str(folder))
+    yield folder
+    patch.undo()
+    left = sorted(p.name for p in folder.iterdir() if p.name.startswith("llmproof-"))
+    assert not left, f"tests left llmproof's folders behind: {left}"
 
 
 def git(repo: Path, *args: str) -> str:
