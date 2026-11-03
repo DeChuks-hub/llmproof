@@ -389,3 +389,15 @@ def test_the_test_matrix_skips_pushes_of_documents_no_test_reads():
                     verdict = not negated
             assert verdict is runs, (event, doc, patterns)
 
+
+def test_the_published_metadata_holds_no_e_mail_address():
+    # PyPI shows the author's address to everyone. Reports go through GitHub's private vulnerability reporting.
+    address = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}")
+    pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    assert not address.search(pyproject) and 'authors = [{ name = "Chukwu Nzubechi" }]' in pyproject
+    for name in ("action.yml", "comment/action.yml", "vscode/package.json", "plugin/.claude-plugin/plugin.json",
+                 ".claude-plugin/marketplace.json"):
+        path = ROOT / name
+        if path.exists():
+            assert not address.search(path.read_text(encoding="utf-8")), name
+

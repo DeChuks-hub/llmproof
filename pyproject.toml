@@ -9,7 +9,7 @@ description = "Proof, not opinions, for AI-written code: every finding is a fail
 readme = "README.md"
 requires-python = ">=3.9"
 license = { text = "MIT" }
-authors = [{ name = "Chukwu Nzubechi" }]
+authors = [{ name = "Chukwu Nzubechi" }]  # no address: reports go through GitHub (SECURITY.md)
 keywords = ["testing", "mutation-testing", "differential-testing", "fuzzing", "pytest", "ai", "llm", "code-review", "coding-agents"]
 classifiers = [
     "Development Status :: 3 - Alpha",
