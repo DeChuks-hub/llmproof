@@ -125,12 +125,12 @@ def own_folder(root: Path, out: str) -> Path:
 
 
 PREFIX = "llmproof-"  # every workspace's name starts with it, and the sweep touches nothing else
+_NAME = re.compile(r"llmproof-[a-z0-9_]{8}")  # what mkdtemp makes of the prefix
 _LOCK = ".in-use"  # held, locked, by the process a workspace belongs to; the lock dies with it
+_KEPT = ".kept"  # a workspace you asked to keep (--keep): the sweep leaves it to you
 
 
-def _hold(path: Path):
-    """The open, locked file that says a workspace is in use, or None if it can't be locked here."""
-    handle = open(path, "a+b")  # noqa: SIM115 (held for the workspace's life; children don't inherit it)
+def _lock(handle) -> bool:
     try:
         if os.name == "nt":
             import msvcrt
@@ -142,22 +142,46 @@ def _hold(path: Path):
 
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
+        return False
+    return True
+
+
+def _hold(path: Path):
+    """The open, locked file that says a workspace is in use, or None if it can't be locked here."""
+    handle = open(path, "a+b")  # noqa: SIM115 (held for the workspace's life; children don't inherit it)
+    if not _lock(handle):
         handle.close()
         return None
     return handle
 
 
 def _in_use(folder: Path) -> bool:
-    """Whether a live process holds the folder's lock. A folder an older llmproof made has none."""
-    handle = None
+    """Whether a live process holds the folder's lock. Judging a folder never writes to it."""
     try:
-        handle = _hold(folder / _LOCK)
+        handle = open(folder / _LOCK, "r+b")  # noqa: SIM115
+    except FileNotFoundError:
+        return False  # made by an llmproof older than the lock
     except OSError:
         return True  # it can't even be opened: not ours to judge
-    if handle is None:
-        return True
-    handle.close()
-    return False
+    try:
+        if not _lock(handle):
+            return True
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        return False
+    finally:
+        handle.close()
+
+
+def _workspace(folder: Path) -> bool:
+    """Whether llmproof made ``folder`` for a check, and you didn't ask to keep it: mkdtemp named it, and it
+    holds the lock file (or, from before the lock, llmproof's harness). A folder of yours that only shares
+    the prefix, such as a clone named llmproof-llmshift, is never one."""
+    if not _NAME.fullmatch(folder.name) or os.path.lexists(folder / _KEPT):
+        return False
+    return (folder / _LOCK).is_file() or (folder / "bin" / "llmproof_harness.py").is_file()
 
 
 def _long(path: str) -> str:
@@ -240,9 +264,9 @@ def _sweepable(folder: Path) -> bool:
 
 
 def sweep(folder: Path | None = None, older_than: float = 24 * 3600, limit: int | None = None) -> list[Path]:
-    """Remove workspaces that runs left behind (a killed run never cleans up): only folders named llmproof-*,
-    untouched for ``older_than`` seconds, this user's, that no live run holds, never through a link.
-    Returns the folders it removed, at most ``limit`` of them."""
+    """Remove workspaces that runs left behind (a killed run never cleans up): only folders llmproof made
+    for a check, untouched for ``older_than`` seconds, this user's, that no live run holds, never through a
+    link. Returns the folders it removed, at most ``limit`` of them."""
     folder = Path(folder or tempfile.gettempdir())
     if not _sweepable(folder):
         return []
@@ -265,7 +289,7 @@ def sweep(folder: Path | None = None, older_than: float = 24 * 3600, limit: int 
         if _is_link(info) or not stat.S_ISDIR(info.st_mode) or now - info.st_mtime < older_than or not mine:
             continue
         path = Path(entry.path)
-        if not _in_use(path) and not remove_tree(path):
+        if _workspace(path) and not _in_use(path) and not remove_tree(path):
             removed.append(path)
     return removed
 
@@ -281,6 +305,8 @@ class Workspace:
         self.tmp = self.dir / "tmp"
         self.tmp.mkdir()
         self.keep = keep
+        if keep:
+            (self.dir / _KEPT).write_text("Kept by --keep: llmproof never removes this folder.\n", encoding="utf-8")
         self._environ, self.hidden = scrub(dict(os.environ), keep_env)
         self.bin = self.dir / "bin"
         self.base = self.dir / "base"

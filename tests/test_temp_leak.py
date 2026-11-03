@@ -83,20 +83,28 @@ def test_a_check_says_when_its_folder_could_not_be_removed(make_repo, monkeypatc
     assert any("could not remove" in note and "held.txt" in note for note in result.notes), result.notes
 
 
-def _stale(folder: Path, name: str, hours: float) -> Path:
-    path = folder / name
-    (path / "run-1").mkdir(parents=True)
-    (path / "run-1" / "x.json").write_text("{}", encoding="utf-8")
+def _age(path: Path, hours: float) -> Path:
     when = time.time() - hours * 3600
-    for p in (path / "run-1" / "x.json", path / "run-1", path):
+    for p in sorted(path.rglob("*"), reverse=True) + [path]:
         os.utime(p, (when, when))
     return path
 
 
+def _abandoned(folder: Path, hours: float) -> Path:
+    """What a killed run leaves: its workspace, with the lock gone with the process."""
+    ws = sandbox.Workspace(parent=folder)
+    ws._lock.close()
+    (ws.dir / "run-1").mkdir()
+    (ws.dir / "run-1" / "x.json").write_text("{}", encoding="utf-8")
+    return _age(ws.dir, hours)
+
+
 def test_the_sweep_removes_only_old_abandoned_llmproof_folders(tmp_path):
-    old = _stale(tmp_path, "llmproof-abandoned", 48)
-    fresh = _stale(tmp_path, "llmproof-recent", 2)
-    other = _stale(tmp_path, "someone-elses", 48)
+    old = _abandoned(tmp_path, 48)
+    fresh = _abandoned(tmp_path, 2)
+    other = tmp_path / "someone-elses"
+    other.mkdir()
+    _age(other, 48)
     busy = sandbox.Workspace(parent=tmp_path)  # a run going on now, made long ago
     try:
         when = time.time() - 48 * 3600
@@ -114,7 +122,7 @@ def test_the_sweep_never_follows_a_link_out_of_a_folder_it_removes(tmp_path):
     (precious / "pkg" / "index.js").write_text("module.exports = 1\n", encoding="utf-8")
     temp = tmp_path / "temp"
     temp.mkdir()
-    old = _stale(temp, "llmproof-killed-js-run", 48)
+    old = _abandoned(temp, 48)  # a killed JavaScript run
     link = old / "base" / "node_modules"
     link.parent.mkdir()
     if os.name == "nt":
@@ -130,9 +138,31 @@ def test_the_sweep_never_follows_a_link_out_of_a_folder_it_removes(tmp_path):
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX owners; on Windows only the user's own temporary folder is swept")
 def test_the_sweep_leaves_another_users_folders_alone(tmp_path, monkeypatch):
-    old = _stale(tmp_path, "llmproof-not-mine", 48)
+    old = _abandoned(tmp_path, 48)
     monkeypatch.setattr(os, "getuid", lambda: os.stat(old).st_uid + 1)
     assert sandbox.sweep(tmp_path, older_than=DAY) == [] and old.exists()
+
+
+def test_the_sweep_never_touches_a_folder_llmproof_did_not_make(tmp_path):
+    # This project's own clone of llmshift lived in %TEMP% as llmproof-llmshift, and vanished once. A name
+    # is not enough: the sweep removes only workspaces, and writes nothing into folders it leaves.
+    clone = tmp_path / "llmproof-llmshift"  # eight letters, like a name mkdtemp makes
+    (clone / ".git").mkdir(parents=True)
+    (clone / "README.md").write_text("mine\n", encoding="utf-8")
+    fork = tmp_path / "llmproof-fork"
+    fork.mkdir()
+    for path in (clone, fork):
+        _age(path, 72)
+    assert sandbox.sweep(tmp_path, older_than=DAY) == []
+    assert sorted(p.name for p in clone.iterdir()) == [".git", "README.md"] and not list(fork.iterdir())
+
+
+def test_a_workspace_kept_on_purpose_is_never_swept(tmp_path):
+    ws = sandbox.Workspace(keep=True, parent=tmp_path)  # --keep: you asked to look inside it
+    assert ws.cleanup() == []
+    _age(ws.dir, 72)
+    assert sandbox.sweep(tmp_path, older_than=DAY) == [] and (ws.bin / "llmproof_harness.py").is_file()
+    sandbox.remove_tree(ws.dir)
 
 
 NESTING_TEST = '''import subprocess, sys
@@ -186,8 +216,8 @@ def test_many_quick_checks_leave_nothing_behind(make_repo, tmp_path, monkeypatch
 def test_llmproof_clean_removes_what_killed_runs_left_and_nothing_else(tmp_path, monkeypatch, capsys):
     from llmproof import cli
 
-    old = _stale(tmp_path, "llmproof-left-by-a-killed-run", 30)
-    young = _stale(tmp_path, "llmproof-from-this-morning", 3)
+    old = _abandoned(tmp_path, 30)  # left by a killed run
+    young = _abandoned(tmp_path, 3)  # from this morning
     monkeypatch.setattr("tempfile.tempdir", str(tmp_path))
     assert cli.main(["clean"]) == 0
     assert not old.exists() and young.exists()

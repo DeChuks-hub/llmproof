@@ -59,6 +59,7 @@ llmproof never hands a string of code to the interpreter and never starts a proc
 - The processes it starts get their own temporary folder inside it (TEMP, TMP, TMPDIR), so pytest's folders, a nested run's and `go build`'s are removed with it.
 - Removing it never follows a link or a Windows junction out of it, clears read-only flags, and waits briefly for a file another program holds. Anything it still can't remove is reported, never hidden.
 - A run that is killed can't clean up. While a run is alive, its folder holds a lock that dies with the process. Each later check removes a few folders that are older than a day, belong to you and are unlocked, and `llmproof clean` removes all of them.
+- The sweep only removes folders llmproof made for a check: named the way it names them, with its lock file or its harness inside. A folder of yours that only starts with `llmproof-` (a clone, say) is never touched, nor is a workspace you kept with `--keep`. Judging a folder never writes to it.
 - On Windows, a sweep only touches a temporary folder inside your own user profile, the default.
 
 **The old version is copied exactly.** The base commit's files are read from git's object store, so `export-ignore` and `export-subst` rules can't change them. A name that Windows reads as a path out of the folder (`a\..\..\x.py`, `C:`, `file.py:stream`) is never written.
