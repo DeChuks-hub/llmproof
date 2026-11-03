@@ -180,3 +180,21 @@ To run it: Actions → swebench → Run workflow, with stage `run`. The `tools` 
 - Report an existing test that fails on the change and passes on the base, as a proof of its own.
 - Inputs for objects like sympy's expressions, which untyped scientific code takes.
 - Show what differs between two objects whose text is the same, such as `<MutableDenseNDimArray object>` before and after.
+
+## Speed
+
+`speed.py` times llmproof on [llmshift](https://github.com/DeChuks-hub/llmshift), at pinned commits, so that every time compares like with like:
+
+```text
+git clone https://github.com/DeChuks-hub/llmshift ~/Documents/bench/llmshift
+git -C ~/Documents/bench/llmshift checkout --detach d57d29f
+git -C ~/Documents/bench/llmshift worktree add --detach ../llmshift-9a36b94 9a36b94
+python benchmarks/speed.py edit
+```
+
+The cases:
+- **edit:** one agent's edit, 9a36b94 against its parent: 6 changed functions, 34 planted bugs.
+- **branch:** the whole branch since 8efa417, at d57d29f.
+- **hook:** the edit with the Claude Code hook's settings: 150 inputs per function, at most 20 planted bugs, and a 60 s budget. What counts here is how many planted bugs get a verdict in time.
+
+A measurement is a cold run (no `.llmproof` folder), three warm runs (only the map of which tests reach which code kept, as a second run would see it), and a cold run again. Each run records its work: the functions checked, the inputs tried, each planted bug and its verdict, the findings, and anything left out. A faster run that did less work is marked. After the runs, the false-alarm corpus (`tests/false_alarms`) runs with the same llmproof. `--rev REV` times llmproof as committed at REV. Runs wait while a render is going, and run below normal priority. Every measurement is added to `speed-results.json`.

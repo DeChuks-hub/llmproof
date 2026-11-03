@@ -1,0 +1,3218 @@
+[
+ {
+  "case": "edit",
+  "label": "before (S1 baseline)",
+  "llmproof": "378aa90",
+  "llmshift": "9a36b94",
+  "when": "2026-11-03 23:48",
+  "cpus": 12,
+  "cold first": 458.9,
+  "warm median": 321.1,
+  "cold last": 441.2,
+  "warm": [
+   457.6,
+   321.1,
+   316.4
+  ],
+  "same work in every run": true,
+  "planted bugs with a verdict": [
+   "34/34",
+   "34/34",
+   "34/34",
+   "34/34",
+   "34/34"
+  ],
+  "false-alarm corpus": {
+   "cases": 10,
+   "false alarms": 0,
+   "exit": 0,
+   "note": "run on its own after the timing runs: the first try passed pytest a path it mangled"
+  },
+  "runs": [
+   {
+    "seconds": 458.9,
+    "warm": false,
+    "disturbed by": null,
+    "phases": {
+     "setup": 5.2,
+     "inputs": 5.5,
+     "faults": 1.7,
+     "making bugs": 0.5,
+     "baseline": 115.9,
+     "new tests": 4.8,
+     "replay": 4.9,
+     "planted bugs": 311.5,
+     "checks": 7.2,
+     "cleanup": 0.2
+    },
+    "planted": 34,
+    "with a verdict": 34,
+    "work": {
+     "verdict": "proven",
+     "functions": 6,
+     "inputs": 458,
+     "planted": [
+      [
+       "src/llmshift/config.py",
+       121,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       122,
+       "negate",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       124,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       125,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       126,
+       "negate",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       128,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       130,
+       "arithmetic",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       131,
+       "negate",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       133,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       134,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       137,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       140,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       147,
+       "return",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       153,
+       "swap",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       154,
+       "arithmetic",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       154,
+       "logic",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       154,
+       "negate",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       154,
+       "return",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       154,
+       "swap",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       158,
+       "negate",
+       "survived"
+      ],
+      [
+       "src/llmshift/config.py",
+       158,
+       "return",
+       "survived"
+      ],
+      [
+       "src/llmshift/config.py",
+       165,
+       "negate",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       165,
+       "negate",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       166,
+       "bool",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       166,
+       "return",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       169,
+       "constant",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       169,
+       "constant",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       169,
+       "logic",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       169,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       169,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       169,
+       "return",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       171,
+       "bool",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       171,
+       "return",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       469,
+       "arithmetic",
+       "caught"
+      ]
+     ],
+     "findings": [
+      [
+       "weak-tests",
+       "llmshift.config._windows_rules",
+       "_windows_rules()"
+      ]
+     ],
+     "left out": []
+    },
+    "same work": true
+   },
+   {
+    "seconds": 457.6,
+    "warm": true,
+    "disturbed by": null,
+    "phases": {
+     "setup": 1.7,
+     "inputs": 5.2,
+     "faults": 1.8,
+     "making bugs": 0.4,
+     "baseline": 53.9,
+     "new tests": 4.3,
+     "replay": 5.3,
+     "planted bugs": 378.8,
+     "checks": 5.6,
+     "cleanup": 0.1
+    },
+    "planted": 34,
+    "with a verdict": 34,
+    "work": {
+     "verdict": "proven",
+     "functions": 6,
+     "inputs": 458,
+     "planted": [
+      [
+       "src/llmshift/config.py",
+       121,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       122,
+       "negate",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       124,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       125,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       126,
+       "negate",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       128,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       130,
+       "arithmetic",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       131,
+       "negate",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       133,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       134,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       137,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       140,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       147,
+       "return",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       153,
+       "swap",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       154,
+       "arithmetic",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       154,
+       "logic",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       154,
+       "negate",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       154,
+       "return",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       154,
+       "swap",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       158,
+       "negate",
+       "survived"
+      ],
+      [
+       "src/llmshift/config.py",
+       158,
+       "return",
+       "survived"
+      ],
+      [
+       "src/llmshift/config.py",
+       165,
+       "negate",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       165,
+       "negate",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       166,
+       "bool",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       166,
+       "return",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       169,
+       "constant",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       169,
+       "constant",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       169,
+       "logic",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       169,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       169,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       169,
+       "return",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       171,
+       "bool",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       171,
+       "return",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       469,
+       "arithmetic",
+       "caught"
+      ]
+     ],
+     "findings": [
+      [
+       "weak-tests",
+       "llmshift.config._windows_rules",
+       "_windows_rules()"
+      ]
+     ],
+     "left out": []
+    },
+    "same work": true
+   },
+   {
+    "seconds": 321.1,
+    "warm": true,
+    "disturbed by": null,
+    "phases": {
+     "setup": 2.0,
+     "inputs": 4.1,
+     "faults": 1.3,
+     "making bugs": 0.3,
+     "baseline": 38.0,
+     "new tests": 3.0,
+     "replay": 3.6,
+     "planted bugs": 263.2,
+     "checks": 4.9,
+     "cleanup": 0.1
+    },
+    "planted": 34,
+    "with a verdict": 34,
+    "work": {
+     "verdict": "proven",
+     "functions": 6,
+     "inputs": 458,
+     "planted": [
+      [
+       "src/llmshift/config.py",
+       121,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       122,
+       "negate",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       124,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       125,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       126,
+       "negate",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       128,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       130,
+       "arithmetic",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       131,
+       "negate",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       133,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       134,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       137,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       140,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       147,
+       "return",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       153,
+       "swap",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       154,
+       "arithmetic",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       154,
+       "logic",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       154,
+       "negate",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       154,
+       "return",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       154,
+       "swap",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       158,
+       "negate",
+       "survived"
+      ],
+      [
+       "src/llmshift/config.py",
+       158,
+       "return",
+       "survived"
+      ],
+      [
+       "src/llmshift/config.py",
+       165,
+       "negate",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       165,
+       "negate",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       166,
+       "bool",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       166,
+       "return",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       169,
+       "constant",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       169,
+       "constant",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       169,
+       "logic",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       169,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       169,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       169,
+       "return",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       171,
+       "bool",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       171,
+       "return",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       469,
+       "arithmetic",
+       "caught"
+      ]
+     ],
+     "findings": [
+      [
+       "weak-tests",
+       "llmshift.config._windows_rules",
+       "_windows_rules()"
+      ]
+     ],
+     "left out": []
+    },
+    "same work": true
+   },
+   {
+    "seconds": 316.4,
+    "warm": true,
+    "disturbed by": null,
+    "phases": {
+     "setup": 1.4,
+     "inputs": 3.7,
+     "faults": 1.2,
+     "making bugs": 0.3,
+     "baseline": 35.1,
+     "new tests": 3.0,
+     "replay": 3.5,
+     "planted bugs": 261.3,
+     "checks": 6.3,
+     "cleanup": 0.1
+    },
+    "planted": 34,
+    "with a verdict": 34,
+    "work": {
+     "verdict": "proven",
+     "functions": 6,
+     "inputs": 458,
+     "planted": [
+      [
+       "src/llmshift/config.py",
+       121,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       122,
+       "negate",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       124,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       125,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       126,
+       "negate",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       128,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       130,
+       "arithmetic",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       131,
+       "negate",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       133,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       134,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       137,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       140,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       147,
+       "return",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       153,
+       "swap",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       154,
+       "arithmetic",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       154,
+       "logic",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       154,
+       "negate",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       154,
+       "return",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       154,
+       "swap",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       158,
+       "negate",
+       "survived"
+      ],
+      [
+       "src/llmshift/config.py",
+       158,
+       "return",
+       "survived"
+      ],
+      [
+       "src/llmshift/config.py",
+       165,
+       "negate",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       165,
+       "negate",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       166,
+       "bool",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       166,
+       "return",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       169,
+       "constant",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       169,
+       "constant",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       169,
+       "logic",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       169,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       169,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       169,
+       "return",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       171,
+       "bool",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       171,
+       "return",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       469,
+       "arithmetic",
+       "caught"
+      ]
+     ],
+     "findings": [
+      [
+       "weak-tests",
+       "llmshift.config._windows_rules",
+       "_windows_rules()"
+      ]
+     ],
+     "left out": []
+    },
+    "same work": true
+   },
+   {
+    "seconds": 441.2,
+    "warm": false,
+    "disturbed by": null,
+    "phases": {
+     "setup": 1.4,
+     "inputs": 4.0,
+     "faults": 1.3,
+     "making bugs": 0.3,
+     "baseline": 106.4,
+     "new tests": 5.5,
+     "replay": 5.1,
+     "planted bugs": 309.1,
+     "checks": 7.5,
+     "cleanup": 0.1
+    },
+    "planted": 34,
+    "with a verdict": 34,
+    "work": {
+     "verdict": "proven",
+     "functions": 6,
+     "inputs": 458,
+     "planted": [
+      [
+       "src/llmshift/config.py",
+       121,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       122,
+       "negate",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       124,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       125,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       126,
+       "negate",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       128,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       130,
+       "arithmetic",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       131,
+       "negate",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       133,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       134,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       137,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       140,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       147,
+       "return",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       153,
+       "swap",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       154,
+       "arithmetic",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       154,
+       "logic",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       154,
+       "negate",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       154,
+       "return",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       154,
+       "swap",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       158,
+       "negate",
+       "survived"
+      ],
+      [
+       "src/llmshift/config.py",
+       158,
+       "return",
+       "survived"
+      ],
+      [
+       "src/llmshift/config.py",
+       165,
+       "negate",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       165,
+       "negate",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       166,
+       "bool",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       166,
+       "return",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       169,
+       "constant",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       169,
+       "constant",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       169,
+       "logic",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       169,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       169,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       169,
+       "return",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       171,
+       "bool",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       171,
+       "return",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       469,
+       "arithmetic",
+       "caught"
+      ]
+     ],
+     "findings": [
+      [
+       "weak-tests",
+       "llmshift.config._windows_rules",
+       "_windows_rules()"
+      ]
+     ],
+     "left out": []
+    },
+    "same work": true
+   }
+  ]
+ },
+ {
+  "case": "hook",
+  "label": "before (S1 baseline)",
+  "llmproof": "378aa90",
+  "llmshift": "9a36b94",
+  "when": "2026-11-04 00:00",
+  "cpus": 12,
+  "cold first": 125.2,
+  "warm median": 56.9,
+  "cold last": 120.7,
+  "warm": [
+   66.3,
+   54.8,
+   56.9
+  ],
+  "same work in every run": true,
+  "planted bugs with a verdict": [
+   "0/20",
+   "0/20",
+   "0/20",
+   "0/20",
+   "0/20"
+  ],
+  "false-alarm corpus": null,
+  "runs": [
+   {
+    "seconds": 125.2,
+    "warm": false,
+    "disturbed by": null,
+    "phases": {
+     "setup": 2.1,
+     "inputs": 4.7,
+     "faults": 1.7,
+     "making bugs": 0.5,
+     "baseline": 107.4,
+     "new tests": 6.5,
+     "replay": 1.0,
+     "planted bugs": 0.1,
+     "cleanup": 0.1
+    },
+    "planted": 20,
+    "with a verdict": 0,
+    "work": {
+     "verdict": "held",
+     "functions": 6,
+     "inputs": 358,
+     "planted": [
+      [
+       "src/llmshift/config.py",
+       121,
+       "negate",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       122,
+       "negate",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       124,
+       "negate",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       125,
+       "negate",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       126,
+       "negate",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       128,
+       "negate",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       147,
+       "return",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       153,
+       "swap",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       154,
+       "arithmetic",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       154,
+       "logic",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       154,
+       "negate",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       154,
+       "swap",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       158,
+       "negate",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       158,
+       "return",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       165,
+       "negate",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       165,
+       "negate",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       166,
+       "bool",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       169,
+       "negate",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       171,
+       "bool",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       469,
+       "arithmetic",
+       "unchecked"
+      ]
+     ],
+     "findings": [],
+     "left out": []
+    },
+    "same work": true
+   },
+   {
+    "seconds": 66.3,
+    "warm": true,
+    "disturbed by": null,
+    "phases": {
+     "setup": 3.2,
+     "inputs": 7.0,
+     "faults": 2.5,
+     "making bugs": 0.8,
+     "baseline": 47.4,
+     "new tests": 4.1,
+     "replay": 0.5,
+     "planted bugs": 0.1
+    },
+    "planted": 20,
+    "with a verdict": 0,
+    "work": {
+     "verdict": "held",
+     "functions": 6,
+     "inputs": 358,
+     "planted": [
+      [
+       "src/llmshift/config.py",
+       121,
+       "negate",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       122,
+       "negate",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       124,
+       "negate",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       125,
+       "negate",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       126,
+       "negate",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       128,
+       "negate",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       147,
+       "return",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       153,
+       "swap",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       154,
+       "arithmetic",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       154,
+       "logic",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       154,
+       "negate",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       154,
+       "swap",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       158,
+       "negate",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       158,
+       "return",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       165,
+       "negate",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       165,
+       "negate",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       166,
+       "bool",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       169,
+       "negate",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       171,
+       "bool",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       469,
+       "arithmetic",
+       "unchecked"
+      ]
+     ],
+     "findings": [],
+     "left out": []
+    },
+    "same work": true
+   },
+   {
+    "seconds": 54.8,
+    "warm": true,
+    "disturbed by": null,
+    "phases": {
+     "setup": 1.7,
+     "inputs": 4.2,
+     "faults": 1.5,
+     "making bugs": 0.4,
+     "baseline": 41.8,
+     "new tests": 4.1,
+     "replay": 0.5,
+     "planted bugs": 0.1
+    },
+    "planted": 20,
+    "with a verdict": 0,
+    "work": {
+     "verdict": "held",
+     "functions": 6,
+     "inputs": 358,
+     "planted": [
+      [
+       "src/llmshift/config.py",
+       121,
+       "negate",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       122,
+       "negate",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       124,
+       "negate",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       125,
+       "negate",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       126,
+       "negate",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       128,
+       "negate",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       147,
+       "return",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       153,
+       "swap",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       154,
+       "arithmetic",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       154,
+       "logic",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       154,
+       "negate",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       154,
+       "swap",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       158,
+       "negate",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       158,
+       "return",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       165,
+       "negate",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       165,
+       "negate",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       166,
+       "bool",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       169,
+       "negate",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       171,
+       "bool",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       469,
+       "arithmetic",
+       "unchecked"
+      ]
+     ],
+     "findings": [],
+     "left out": []
+    },
+    "same work": true
+   },
+   {
+    "seconds": 56.9,
+    "warm": true,
+    "disturbed by": null,
+    "phases": {
+     "setup": 1.9,
+     "inputs": 4.5,
+     "faults": 1.4,
+     "making bugs": 0.4,
+     "baseline": 43.2,
+     "new tests": 4.3,
+     "replay": 0.5,
+     "planted bugs": 0.1
+    },
+    "planted": 20,
+    "with a verdict": 0,
+    "work": {
+     "verdict": "held",
+     "functions": 6,
+     "inputs": 358,
+     "planted": [
+      [
+       "src/llmshift/config.py",
+       121,
+       "negate",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       122,
+       "negate",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       124,
+       "negate",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       125,
+       "negate",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       126,
+       "negate",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       128,
+       "negate",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       147,
+       "return",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       153,
+       "swap",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       154,
+       "arithmetic",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       154,
+       "logic",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       154,
+       "negate",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       154,
+       "swap",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       158,
+       "negate",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       158,
+       "return",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       165,
+       "negate",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       165,
+       "negate",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       166,
+       "bool",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       169,
+       "negate",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       171,
+       "bool",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       469,
+       "arithmetic",
+       "unchecked"
+      ]
+     ],
+     "findings": [],
+     "left out": []
+    },
+    "same work": true
+   },
+   {
+    "seconds": 120.7,
+    "warm": false,
+    "disturbed by": null,
+    "phases": {
+     "setup": 1.9,
+     "inputs": 4.8,
+     "faults": 1.6,
+     "making bugs": 0.5,
+     "baseline": 106.6,
+     "new tests": 4.2,
+     "replay": 0.5,
+     "planted bugs": 0.1
+    },
+    "planted": 20,
+    "with a verdict": 0,
+    "work": {
+     "verdict": "held",
+     "functions": 6,
+     "inputs": 358,
+     "planted": [
+      [
+       "src/llmshift/config.py",
+       121,
+       "negate",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       122,
+       "negate",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       124,
+       "negate",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       125,
+       "negate",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       126,
+       "negate",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       128,
+       "negate",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       147,
+       "return",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       153,
+       "swap",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       154,
+       "arithmetic",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       154,
+       "logic",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       154,
+       "negate",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       154,
+       "swap",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       158,
+       "negate",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       158,
+       "return",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       165,
+       "negate",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       165,
+       "negate",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       166,
+       "bool",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       169,
+       "negate",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       171,
+       "bool",
+       "unchecked"
+      ],
+      [
+       "src/llmshift/config.py",
+       469,
+       "arithmetic",
+       "unchecked"
+      ]
+     ],
+     "findings": [],
+     "left out": []
+    },
+    "same work": true
+   }
+  ]
+ },
+ {
+  "case": "edit",
+  "label": "S3: read-only files removed at once",
+  "llmproof": "a78269d",
+  "llmshift": "9a36b94",
+  "when": "2026-11-04 00:46",
+  "cpus": 12,
+  "cold first": 404.0,
+  "warm median": 253.2,
+  "cold last": 412.5,
+  "warm": [
+   269.6,
+   253.2,
+   252.6
+  ],
+  "same work in every run": true,
+  "planted bugs with a verdict": [
+   "34/34",
+   "34/34",
+   "34/34",
+   "34/34",
+   "34/34"
+  ],
+  "false-alarm corpus": {
+   "cases": 10,
+   "false alarms": 0,
+   "exit": 0
+  },
+  "runs": [
+   {
+    "seconds": 404.0,
+    "warm": false,
+    "disturbed by": null,
+    "phases": {
+     "setup": 4.6,
+     "inputs": 11.0,
+     "faults": 3.2,
+     "making bugs": 1.2,
+     "baseline": 142.5,
+     "new tests": 4.8,
+     "replay": 4.8,
+     "planted bugs": 217.2,
+     "checks": 12.5,
+     "cleanup": 0.1
+    },
+    "planted": 34,
+    "with a verdict": 34,
+    "work": {
+     "verdict": "proven",
+     "functions": 6,
+     "inputs": 458,
+     "planted": [
+      [
+       "src/llmshift/config.py",
+       121,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       122,
+       "negate",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       124,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       125,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       126,
+       "negate",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       128,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       130,
+       "arithmetic",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       131,
+       "negate",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       133,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       134,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       137,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       140,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       147,
+       "return",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       153,
+       "swap",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       154,
+       "arithmetic",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       154,
+       "logic",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       154,
+       "negate",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       154,
+       "return",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       154,
+       "swap",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       158,
+       "negate",
+       "survived"
+      ],
+      [
+       "src/llmshift/config.py",
+       158,
+       "return",
+       "survived"
+      ],
+      [
+       "src/llmshift/config.py",
+       165,
+       "negate",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       165,
+       "negate",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       166,
+       "bool",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       166,
+       "return",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       169,
+       "constant",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       169,
+       "constant",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       169,
+       "logic",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       169,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       169,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       169,
+       "return",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       171,
+       "bool",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       171,
+       "return",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       469,
+       "arithmetic",
+       "caught"
+      ]
+     ],
+     "findings": [
+      [
+       "weak-tests",
+       "llmshift.config._windows_rules",
+       "_windows_rules()"
+      ]
+     ],
+     "left out": []
+    },
+    "same work": true
+   },
+   {
+    "seconds": 269.6,
+    "warm": true,
+    "disturbed by": null,
+    "phases": {
+     "setup": 2.0,
+     "inputs": 5.3,
+     "faults": 1.6,
+     "making bugs": 0.5,
+     "baseline": 32.4,
+     "new tests": 4.5,
+     "replay": 4.8,
+     "planted bugs": 211.1,
+     "checks": 6.2,
+     "cleanup": 0.2
+    },
+    "planted": 34,
+    "with a verdict": 34,
+    "work": {
+     "verdict": "proven",
+     "functions": 6,
+     "inputs": 458,
+     "planted": [
+      [
+       "src/llmshift/config.py",
+       121,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       122,
+       "negate",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       124,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       125,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       126,
+       "negate",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       128,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       130,
+       "arithmetic",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       131,
+       "negate",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       133,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       134,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       137,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       140,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       147,
+       "return",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       153,
+       "swap",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       154,
+       "arithmetic",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       154,
+       "logic",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       154,
+       "negate",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       154,
+       "return",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       154,
+       "swap",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       158,
+       "negate",
+       "survived"
+      ],
+      [
+       "src/llmshift/config.py",
+       158,
+       "return",
+       "survived"
+      ],
+      [
+       "src/llmshift/config.py",
+       165,
+       "negate",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       165,
+       "negate",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       166,
+       "bool",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       166,
+       "return",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       169,
+       "constant",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       169,
+       "constant",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       169,
+       "logic",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       169,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       169,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       169,
+       "return",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       171,
+       "bool",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       171,
+       "return",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       469,
+       "arithmetic",
+       "caught"
+      ]
+     ],
+     "findings": [
+      [
+       "weak-tests",
+       "llmshift.config._windows_rules",
+       "_windows_rules()"
+      ]
+     ],
+     "left out": []
+    },
+    "same work": true
+   },
+   {
+    "seconds": 253.2,
+    "warm": true,
+    "disturbed by": null,
+    "phases": {
+     "setup": 1.8,
+     "inputs": 4.4,
+     "faults": 1.4,
+     "making bugs": 0.4,
+     "baseline": 27.9,
+     "new tests": 3.9,
+     "replay": 4.5,
+     "planted bugs": 201.8,
+     "checks": 6.4,
+     "cleanup": 0.1
+    },
+    "planted": 34,
+    "with a verdict": 34,
+    "work": {
+     "verdict": "proven",
+     "functions": 6,
+     "inputs": 458,
+     "planted": [
+      [
+       "src/llmshift/config.py",
+       121,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       122,
+       "negate",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       124,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       125,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       126,
+       "negate",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       128,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       130,
+       "arithmetic",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       131,
+       "negate",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       133,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       134,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       137,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       140,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       147,
+       "return",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       153,
+       "swap",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       154,
+       "arithmetic",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       154,
+       "logic",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       154,
+       "negate",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       154,
+       "return",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       154,
+       "swap",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       158,
+       "negate",
+       "survived"
+      ],
+      [
+       "src/llmshift/config.py",
+       158,
+       "return",
+       "survived"
+      ],
+      [
+       "src/llmshift/config.py",
+       165,
+       "negate",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       165,
+       "negate",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       166,
+       "bool",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       166,
+       "return",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       169,
+       "constant",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       169,
+       "constant",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       169,
+       "logic",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       169,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       169,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       169,
+       "return",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       171,
+       "bool",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       171,
+       "return",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       469,
+       "arithmetic",
+       "caught"
+      ]
+     ],
+     "findings": [
+      [
+       "weak-tests",
+       "llmshift.config._windows_rules",
+       "_windows_rules()"
+      ]
+     ],
+     "left out": []
+    },
+    "same work": true
+   },
+   {
+    "seconds": 252.6,
+    "warm": true,
+    "disturbed by": null,
+    "phases": {
+     "setup": 1.8,
+     "inputs": 4.5,
+     "faults": 1.4,
+     "making bugs": 0.4,
+     "baseline": 28.3,
+     "new tests": 3.8,
+     "replay": 4.4,
+     "planted bugs": 201.0,
+     "checks": 6.3,
+     "cleanup": 0.1
+    },
+    "planted": 34,
+    "with a verdict": 34,
+    "work": {
+     "verdict": "proven",
+     "functions": 6,
+     "inputs": 458,
+     "planted": [
+      [
+       "src/llmshift/config.py",
+       121,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       122,
+       "negate",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       124,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       125,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       126,
+       "negate",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       128,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       130,
+       "arithmetic",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       131,
+       "negate",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       133,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       134,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       137,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       140,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       147,
+       "return",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       153,
+       "swap",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       154,
+       "arithmetic",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       154,
+       "logic",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       154,
+       "negate",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       154,
+       "return",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       154,
+       "swap",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       158,
+       "negate",
+       "survived"
+      ],
+      [
+       "src/llmshift/config.py",
+       158,
+       "return",
+       "survived"
+      ],
+      [
+       "src/llmshift/config.py",
+       165,
+       "negate",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       165,
+       "negate",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       166,
+       "bool",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       166,
+       "return",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       169,
+       "constant",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       169,
+       "constant",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       169,
+       "logic",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       169,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       169,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       169,
+       "return",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       171,
+       "bool",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       171,
+       "return",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       469,
+       "arithmetic",
+       "caught"
+      ]
+     ],
+     "findings": [
+      [
+       "weak-tests",
+       "llmshift.config._windows_rules",
+       "_windows_rules()"
+      ]
+     ],
+     "left out": []
+    },
+    "same work": true
+   },
+   {
+    "seconds": 412.5,
+    "warm": false,
+    "disturbed by": null,
+    "phases": {
+     "setup": 1.8,
+     "inputs": 4.5,
+     "faults": 1.4,
+     "making bugs": 0.4,
+     "baseline": 104.3,
+     "new tests": 6.7,
+     "replay": 8.3,
+     "planted bugs": 277.9,
+     "checks": 6.7,
+     "cleanup": 0.1
+    },
+    "planted": 34,
+    "with a verdict": 34,
+    "work": {
+     "verdict": "proven",
+     "functions": 6,
+     "inputs": 458,
+     "planted": [
+      [
+       "src/llmshift/config.py",
+       121,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       122,
+       "negate",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       124,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       125,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       126,
+       "negate",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       128,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       130,
+       "arithmetic",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       131,
+       "negate",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       133,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       134,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       137,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       140,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       147,
+       "return",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       153,
+       "swap",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       154,
+       "arithmetic",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       154,
+       "logic",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       154,
+       "negate",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       154,
+       "return",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       154,
+       "swap",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       158,
+       "negate",
+       "survived"
+      ],
+      [
+       "src/llmshift/config.py",
+       158,
+       "return",
+       "survived"
+      ],
+      [
+       "src/llmshift/config.py",
+       165,
+       "negate",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       165,
+       "negate",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       166,
+       "bool",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       166,
+       "return",
+       "caught"
+      ],
+      [
+       "src/llmshift/config.py",
+       169,
+       "constant",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       169,
+       "constant",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       169,
+       "logic",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       169,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       169,
+       "negate",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       169,
+       "return",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       171,
+       "bool",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       171,
+       "return",
+       "changes nothing"
+      ],
+      [
+       "src/llmshift/config.py",
+       469,
+       "arithmetic",
+       "caught"
+      ]
+     ],
+     "findings": [
+      [
+       "weak-tests",
+       "llmshift.config._windows_rules",
+       "_windows_rules()"
+      ]
+     ],
+     "left out": []
+    },
+    "same work": true
+   }
+  ]
+ }
+]
