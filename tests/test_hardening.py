@@ -234,6 +234,51 @@ def test_a_projects_own_settings_can_never_let_a_secret_through(make_repo, monke
     assert seen and all(env.get("SERVICE_API_TOKEN") == "fake-value-1a2b3c" for env in seen)
 
 
+# T3: the network. In the harness and your test runs, connections and lookups to other machines are refused in
+# the process itself. What a run starts besides (curl, pip, git, Go's and Node's HTTP clients) is pointed at a
+# proxy that isn't there, so a stray request fails on this machine instead of leaving it.
+
+FETCH_JS = "fetch('http://example.invalid/').then(() => console.log('reached')).catch((e) => console.log(String(e.cause ?? e)));\n"
+FETCH_PY = ("import urllib.request\ntry:\n    urllib.request.urlopen('http://example.invalid/', timeout=20)\n"
+            "except Exception as exc:\n    print(type(exc).__name__, exc)\nelse:\n    print('reached')\n")
+
+
+def _run_in_workspace(cmd: list, tmp_path: Path) -> sandbox.Run:
+    ws = sandbox.Workspace()
+    try:
+        return sandbox.run(cmd, tmp_path, ws.env(), 60)
+    finally:
+        ws.cleanup()
+
+
+@pytest.mark.parametrize("url", ["http://example.invalid/", "https://example.invalid/"])
+def test_curl_started_by_a_test_cannot_reach_another_machine(tmp_path, url):
+    curl = shutil.which("curl")
+    if not curl:
+        pytest.skip("needs curl")
+    run = _run_in_workspace([curl, "-sS", "--max-time", "20", url], tmp_path)
+    # without the proxy, curl would look the name up ("Could not resolve host"): it never gets that far
+    assert run.code != 0 and "127.0.0.1" in run.output and "resolve" not in run.output.lower(), run.output
+
+
+def test_a_python_a_test_starts_without_llmproofs_plugin_cannot_reach_another_machine(tmp_path):
+    script = tmp_path / "fetch.py"
+    script.write_text(FETCH_PY, encoding="utf-8")
+    run = _run_in_workspace([sys.executable, str(script)], tmp_path)
+    assert "reached" not in run.output and ("refused" in run.output.lower() or "10061" in run.output), run.output
+    assert "getaddrinfo" not in run.output and "11001" not in run.output  # no lookup of example.invalid at all
+
+
+def test_node_fetch_started_by_a_test_cannot_reach_another_machine(tmp_path):
+    node = jsengine.find_node(None)[0]
+    if not node:
+        pytest.skip("needs Node 22.18 or later")
+    script = tmp_path / "fetch.mjs"
+    script.write_text(FETCH_JS, encoding="utf-8")
+    run = _run_in_workspace([node, str(script)], tmp_path)
+    assert "reached" not in run.output and "ENOTFOUND" not in run.output, run.output  # refused by the proxy, not looked up
+
+
 # T5: the filesystem. llmproof writes only inside .llmproof/ and its workspace, and never through a link or a
 # Windows junction, which is_symlink() doesn't see and any Windows user can make.
 

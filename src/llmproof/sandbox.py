@@ -41,6 +41,7 @@ class Run:
         return self.code is None
 
 
+DEAD_PROXY = "http://127.0.0.1:9"  # the discard port, where nothing listens: a request through it fails at once
 OUTPUT_LIMIT = 64 * 1024  # bytes of a process's output kept: the end, where tracebacks and summaries are
 _live: dict = {}  # token -> (process, Windows job) for every run going on now, so Ctrl+C can stop them all
 _live_lock = threading.Lock()
@@ -565,6 +566,12 @@ class Workspace:
                     "PYTHONUTF8": "1", "LLMPROOF_NO_NETWORK": "1", "LLMPROOF_MEMORY_MB": str(self.memory_mb),
                     "TEMP": str(self.tmp), "TMP": str(self.tmp), "TMPDIR": str(self.tmp), "LLMPROOF_TMP": str(self.tmp)})
         env.pop("PYTEST_ADDOPTS", None)  # the user's extra options could reorder or parallelise runs
+        # Python and Node refuse other machines in the process itself; what a run starts besides (curl, pip,
+        # git, Go's HTTP client, Node's fetch) is sent to a proxy that isn't there, so a stray request fails
+        # here instead of leaving the machine. Your own machine is left out of it.
+        for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+            env[name] = DEAD_PROXY
+        env.update(NO_PROXY="localhost,127.0.0.1,::1", no_proxy="localhost,127.0.0.1,::1", NODE_USE_ENV_PROXY="1")
         env.update(extra or {})
         return env
 
