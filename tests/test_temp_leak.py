@@ -104,6 +104,27 @@ def test_a_cleanup_that_fails_says_so(monkeypatch):
     ws.cleanup()
 
 
+def test_a_workspace_that_could_not_all_be_removed_is_still_swept_later(tmp_path, monkeypatch):
+    # A cleanup that failed on one file had already removed the lock file and the harness: what was left no
+    # longer looked like a workspace, so no sweep would ever finish it. Six such folders sat in %TEMP%.
+    ws = sandbox.Workspace(parent=tmp_path)
+    (ws.dir / "zz-held.txt").write_text("x", encoding="utf-8")
+    real = os.unlink
+
+    def refuse(path, *args, **kwargs):  # as an antivirus scanner holding the file would
+        if str(path).endswith("zz-held.txt"):
+            raise PermissionError(13, "in use", str(path))
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "unlink", refuse)
+    monkeypatch.setattr(os, "remove", refuse)
+    assert ws.cleanup()
+    monkeypatch.undo()
+    assert sandbox._workspace(ws.dir)  # it still says what it is
+    _age(ws.dir, 48)
+    assert sandbox.sweep(tmp_path, older_than=DAY) == [ws.dir] and not ws.dir.exists()
+
+
 def test_a_check_says_when_its_folder_could_not_be_removed(make_repo, monkeypatch):
     real = sandbox.Workspace.cleanup  # still removes the folder: this test once left one behind on every run
     monkeypatch.setattr(sandbox.Workspace, "cleanup", lambda self: real(self) + [f"{self.dir}{os.sep}held.txt: in use"])

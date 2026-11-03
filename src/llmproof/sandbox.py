@@ -459,6 +459,29 @@ def remove_tree(folder: Path) -> list[str]:
     return problems
 
 
+def _remove_workspace(folder: Path) -> list[str]:
+    """Remove a workspace, the files that mark it as one (its lock file, its harness) last: a workspace that
+    could not all be removed (a file another program holds) still says what it is, so a later sweep finishes it."""
+    top, problems = _long(str(folder)), []
+    try:
+        entries = list(os.scandir(top))
+    except FileNotFoundError:
+        return problems
+    except OSError as exc:
+        return [f"{_shown(top)}: {exc.strerror or exc}"]
+    for entry in entries:
+        if entry.name in (_LOCK, "bin"):
+            continue
+        try:
+            info = entry.stat(follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            info = None
+        _remove(entry.path, problems, info)
+    return problems or remove_tree(folder)
+
+
 def _sweepable(folder: Path) -> bool:
     """Whose folders a sweep may judge. POSIX checks each folder's owner. On Windows, owners are costly to
     read, so only a temporary folder inside the user's own profile (the default) is swept."""
@@ -494,7 +517,7 @@ def sweep(folder: Path | None = None, older_than: float = 24 * 3600, limit: int 
         if _is_link(info) or not stat.S_ISDIR(info.st_mode) or now - info.st_mtime < older_than or not mine:
             continue
         path = Path(entry.path)
-        if _workspace(path) and not _in_use(path) and not remove_tree(path):
+        if _workspace(path) and not _in_use(path) and not _remove_workspace(path):
             removed.append(path)
     return removed
 
@@ -600,7 +623,7 @@ class Workspace:
             self._lock = None
         if self.keep:
             return []
-        return remove_tree(self.dir)
+        return _remove_workspace(self.dir)
 
 
 def default_memory_mb() -> int:
