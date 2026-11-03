@@ -1,0 +1,59 @@
+# Testing llmproof
+
+llmproof claims proof, so its own tests have to hold it to that. This file says what the tests cover, how to run
+them, and how each gate in [HARDENING.md](HARDENING.md) is checked.
+
+## Run the tests
+
+```text
+python -m venv .venv
+.venv/bin/python -m pip install -e ".[dev]"     # on Windows: .venv\Scripts\python
+.venv/bin/python -m pytest
+```
+
+The whole suite takes about 17 minutes on a laptop (261 tests on 3 November 2026): most tests run llmproof on a small
+project, which starts real processes. The JavaScript and TypeScript tests need Node 22.18 or later, and the Go tests need Go on `PATH`; without
+them, those tests are skipped and say why. The VS Code extension has tests of its own: `npm test` in `vscode/`.
+
+Each test session gets a temporary folder of its own, so nothing a test makes lands in your machine's temporary
+folder. If a test leaves one of llmproof's workspaces behind there, the session fails.
+
+## What the tests cover
+
+| File | What it holds |
+|---|---|
+| `test_end_to_end.py` | llmproof on small projects, each a finding or a quiet change, including every false alarm found so far |
+| `test_false_alarms.py` | The false-alarm corpus: every false alarm llmproof has raised, kept as a project in `false_alarms/`, checked with the command line's default settings. No proof of a gap in your tests may pin an exception there |
+| `test_security.py` | Rules over everything the source archive ships: no `exec` or `eval` (not even as text), no shell, argument lists only, pinned actions, workflows that never put pull-request text into a script |
+| `test_hardening.py` | Each control in SECURITY.md's threat model, with an attack: secrets in the environment and in reports, the network, links and junctions in `.llmproof/`, committed caches, sessions and histories |
+| `test_limits.py` | What a process llmproof starts can do to the machine: an output flood, a memory hog, too many processes, a child that leaves its process group, Ctrl+C. Nothing a run starts may outlive it |
+| `test_temp_leak.py` | Known bug K1: workspaces killed in every phase, 20 quick runs (500 with `LLMPROOF_LEAK_RUNS=500`), the sweep, `llmproof clean` |
+| `test_comments.py` | The pull-request comment, the terminal and the GitHub Actions log, built from a hostile report |
+| `test_agents.py` | The MCP server and the Claude Code hook |
+| `test_install.py` | `llmproof install` and `uninstall` against existing settings |
+| `test_properties.py` | Property tests (Hypothesis) on the diff parser, file-name guards, value recipes and input plans |
+| `test_release_files.py` | What the wheel and the source archive hold, when `LLMPROOF_DIST` names a folder of built files (CI builds them) |
+| `test_harness.py`, `test_mutate.py`, `test_render.py`, ... | The parts on their own |
+
+## How a fix is made
+
+1. Write the test first, and run it against the code as it is: it must fail, for the reason the bug gives.
+2. Fix the code, and run the test again: it must pass.
+3. Run the whole suite.
+4. Commit the test and the fix together, one fix per commit, and tick the item in HARDENING.md with the commit.
+
+A test is never weakened, skipped or deleted to make something pass. A false alarm gets a folder in
+`tests/false_alarms/` before it is fixed.
+
+## Evidence for the gates
+
+| Gate | How it is checked |
+|---|---|
+| G1 | CI on every push runs Linux (Python 3.9, 3.11, 3.13), Windows and macOS (3.13), Node 24 and the VS Code extension. The full matrix (every system with Python 3.9 to 3.14, and 3.15 allowed to fail) runs on demand |
+| G2 | The suite five times in random order, with warnings as errors |
+| G3 | `ruff check src tests benchmarks` and `mypy src/llmproof` |
+| G4 | `pytest --cov` |
+| G5 | The `security` workflow: Bandit, pip-audit, CodeQL; `npm audit` in `vscode/`; `govulncheck` and `go vet` on `_goparse.go` |
+| G6 | `test_temp_leak.py` and `test_limits.py` |
+| G7 | The false-alarm corpus on every run; repeated benchmark runs compared |
+| G8 | A scan of the whole git history for secrets and personal data |

@@ -188,7 +188,7 @@ It adds llmproof's MCP server to `.mcp.json` and the Stop hook to `.claude/setti
 /plugin install llmproof@llmproof
 ```
 
-When the agent tries to finish, the hook checks the change, reading the task from the session as the intent, and hands any findings back to the agent to fix. If the same findings remain after a retry, the hook lets the agent stop. That way a bug the agent can't fix never traps it in a loop. When the agent finishes, you see the session's score: "llmproof caught 3 bugs in this session; the agent fixed all 3."
+When the agent tries to finish, the hook checks the change, reading the task from the session as the intent, and hands any findings back to the agent to fix. If the same findings remain after a retry, the hook lets the agent stop. So does a third retry in a row with new findings. That way a bug the agent can't fix never traps it in a loop. The hook searches for 60 seconds at most (`llmproof hook --budget SECONDS`), and `LLMPROOF_HOOK=off` in the environment, or under `env` in Claude Code's settings, switches it off. When the agent finishes, you see the session's score: "llmproof caught 3 bugs in this session; the agent fixed all 3."
 
 ### With other agents
 
@@ -199,11 +199,11 @@ llmproof install cursor     # or: vscode, copilot, gemini, aider, codex
 - **Cursor, VS Code Copilot and Gemini CLI:** each gets the MCP server in its own settings file.
 - **aider:** gets llmproof as its test command, so it fixes what llmproof proves after every change.
 - **Codex:** keeps one settings file for all your projects, so llmproof prints the lines to add rather than editing it.
-- **Any agent:** `--dry-run` shows what would change first.
+- **Any agent:** `--dry-run` shows what would change first, and `llmproof uninstall <agent>` takes llmproof out again.
 
 ### In VS Code
 
-The extension in [`vscode/`](vscode/README.md) runs `llmproof check` from the command palette (**llmproof: Check this change**). Each finding becomes a problem at the line its breaking input runs, with a quick fix that opens the test proving it. The status bar shows the verdict. It works only in a workspace you trust, and only your own settings choose the program it runs. It isn't on the Marketplace yet: build it with `npm test` in `vscode/`.
+The extension in [`vscode/`](vscode/README.md) runs `llmproof check` from the command palette (**llmproof: Check this change**). Each finding becomes a problem at the line its breaking input runs, with a quick fix that opens the test proving it. The status bar shows the verdict. It works only in a workspace you trust, and only your own settings choose the program it runs and its options; a workspace can only name the base to compare with (`llmproof.base`). It isn't on the Marketplace yet: build it with `npm test` in `vscode/`.
 
 ### In CI
 

@@ -25,19 +25,16 @@ Time limits, memory caps, refused connections, throwaway folders, and never edit
 
 | Who | What they might try | What stops it | What is left to you |
 |---|---|---|---|
-| The author of a repository or pull request | Code that steals a token or calls out when llmproof runs it | Secret-looking variables never reach the code. Python and JavaScript connections and lookups to other machines are refused. Every process has a time limit; the harness has a memory cap | Malicious code still runs with your permissions: check untrusted pull requests only in CI on `pull_request`, with no secrets |
-| The same author, through text | A function name, value or error message that injects Markdown, HTML or @mentions into a pull-request comment | The comment is rebuilt from type-checked JSON, every value cut to length and put in a code span | Nothing, if the escaping holds |
-| A coding agent driving `llmproof mcp` or the hook, after a prompt injection | Checking folders outside the project, passing options as test paths, running a command | Paths must resolve inside the project, and test paths can't start with `-`. There is no command parameter. The hook lets the agent stop when the same proofs come back after a retry | The agent itself can still run code; llmproof doesn't make an agent safe |
-| A `.llmproof/` folder committed into a repository | A cache that marks every planted bug "caught", a session listing findings no run made, a symbolic link that sends llmproof's writes elsewhere | Caches and sessions git tracks are never read. Symbolic links are refused. Nothing in the folder is ever run | Nothing |
+| The author of a repository or pull request | Code that steals a token or calls out when llmproof runs it | Secret-looking variables never reach the code. Python and JavaScript connections and lookups to other machines are refused, and anything else a run starts is sent to a proxy that isn't there. Every process has a time limit and a memory cap, a run can't start more than 256 processes, and nothing a run starts outlives it (on macOS, see below) | Malicious code still runs with your permissions: check untrusted pull requests only in CI on `pull_request`, with no secrets |
+| The same author, through text | A function name, value or error message that puts Markdown, HTML, @mentions or links into a pull-request comment, escape codes into your terminal, or workflow commands into GitHub's log | The comment is rebuilt from type-checked JSON: every value is cut to length and put in a code span, and titles and labels are llmproof's own words. The terminal gets each value on one line, with control characters made visible. In GitHub Actions' log, workflow commands are stopped while the report prints | Nothing, if the escaping holds; tests try to break it |
+| A coding agent driving `llmproof mcp` or the hook, after a prompt injection | Checking folders outside the project, passing options as test paths, running a command | Paths must resolve inside the project, and test paths can't start with `-`. There is no command parameter. A reply holds 1 MB at most and says that the project's text in it is data. The hook lets the agent stop when the same proofs come back after a retry, or after three retries in a row; it searches for 60 seconds at most, and `LLMPROOF_HOOK=off` switches it off. A workspace's VS Code settings can't pass llmproof options | The agent itself can still run code; llmproof doesn't make an agent safe |
+| A `.llmproof/` folder committed into a repository | A cache that marks every planted bug "caught", a session listing findings no run made, a link or Windows junction that sends llmproof's writes elsewhere | Caches, sessions and histories git tracks are never read, nor is a last result in VS Code. A folder that is, or holds anywhere inside it, a link or a junction is refused, and each file llmproof writes there replaces whatever stands at its name instead of writing through it. Nothing in the folder is ever run | Nothing |
 | Someone else on the same machine | Reading the copies of your code in a workspace, or planting folders for the sweep | Workspaces are private to you (`mkdtemp`). The sweep removes only your own unlocked workspaces, and never follows a link | A shared temporary folder whose permissions an administrator loosened |
 | The supply chain | A compromised dependency, action or release step | No runtime dependencies. Actions pinned to full commits. Scans before every release. Trusted publishing with signed attestations | Checking the attestation of a file you download |
 
-**Known gaps, being closed** (each has a row in `HARDENING.md`):
-- Go tests llmproof runs can still reach the network (T3).
-- A process's output is read in full before it is cut to the last 20,000 characters, so a flood can use a lot of memory (T4).
-- A `.llmproof` folder that is a Windows junction, not a symbolic link, isn't refused (T5).
-- The hook has no off switch and no time limit of its own, and blocks again whenever a retry finds different proofs (T8).
-- Text from the repository reaches the terminal, the agent and GitHub's logs as it is: escape codes and workflow commands aren't neutralised, and the MCP reply doesn't mark it as data (T7, T8).
+**Known gaps** (each has a row in `HARDENING.md`):
+- Code that opens connections itself, without Python's or Node's socket modules or an HTTP client that heeds proxy settings, can still reach the network: Go's `net.Dial`, `ctypes`, Python's `_socket` (T3). Only a sandbox stops that.
+- macOS offers a process no cap on its memory or on how many processes it starts, so runs there have neither.
 
 ## How llmproof is kept safe
 
@@ -82,12 +79,19 @@ llmproof never hands a string of code to the interpreter and never starts a proc
 
 **Secrets stay out of reports.** A finding quotes what your code returned. If that holds a secret (a token a function read from a local `.env` file), every report llmproof writes shows `<redacted>` in its place. That covers the terminal, the JSON fix packet, the pull-request comment, the uploaded artifact, and the reply to a coding agent. The test file in `.llmproof/findings` keeps the real value, so it stays on your machine.
 
-**A cap on memory.** The process that calls your functions may use at most half this machine's memory (at least 2 GB; `--memory MB` changes it). A generated input such as `[0] * (2**31 - 1)` then raises `MemoryError` instead of filling the machine. On Windows the cap is a job object; on Linux it is `RLIMIT_AS`. macOS doesn't enforce one.
+**Limits on what a run can do.** Each process llmproof starts, whether it calls your functions or runs your tests, may use at most half this machine's memory (at least 2 GB; `--memory MB` changes it). A generated input such as `[0] * (2**31 - 1)`, or a planted bug that grows a list without end, then raises `MemoryError` instead of filling the machine.
+- **Windows:** each run is a job object. It caps each process's memory and the run's number of processes (256), and when the run ends, times out or is stopped, closing it ends every process still in it, however it was started.
+- **Linux:** the caps are `RLIMIT_AS` and `RLIMIT_NPROC`. When a run ends, llmproof stops its process group, and any process that still carries the run's token in its environment, such as a server a test started in a session of its own.
+- **macOS:** a run ends as on Linux, found through `ps`, but there is no cap on memory or processes.
+- A process's output is read as it comes, and only its last 64 KB is kept, so a flood can't fill memory either.
+- Ctrl+C, or a stop from CI, stops every run at once, before llmproof itself stops and cleans up.
 
-**llmproof's own folder.** `.llmproof/` holds a `.gitignore` that keeps it out of commits. llmproof refuses to use it when it, or a folder inside it, is a symbolic link. It never reads a planted-bug cache or a session (`session.sqlite`, what earlier runs on the same code found) that git tracks. Both are keyed by files a commit controls, so a committed cache could mark every planted bug "caught" and switch the check off, and a committed session could list findings no run made. The session keeps the real values the test files hold, so it stays on your machine too. `llmproof install` never writes through a symbolic link either.
+**llmproof's own folder.** `.llmproof/` holds a `.gitignore` that keeps it out of commits. llmproof refuses to use it when it, or anything inside it, is a symbolic link or a Windows junction (which a check for symbolic links misses). Each file llmproof writes there is written whole to a new file and moved into place, so a link at that name is replaced, never followed. It never reads a planted-bug cache or a session (`session.sqlite`, what earlier runs on the same code found) that git tracks. Both are keyed by files a commit controls, so a committed cache could mark every planted bug "caught" and switch the check off, and a committed session could list findings no run made. The session keeps the real values the test files hold, so it stays on your machine too. `llmproof install` never writes through a link or a junction either. It writes each file whole or not at all, keeps a copy of what the file held in `.llmproof/backups` before it first changes it, changes nothing when run again, and never gives anything more permissions. `llmproof uninstall` takes out what it put in, and nothing else.
+
+**Results kept in the project are data.** `llmproof stats` and `llmproof badge --stats` read `.llmproof/history.jsonl` line by line as checked data, never one git tracks or one bigger than llmproof writes. `llmproof browse` runs a test only from a real `.llmproof/findings`, never through a link, and only when you ask. The VS Code extension shows `.llmproof/last.json` only when git doesn't track it, so a commit can't put findings in your editor.
 
 **Temporary folders go when the check does.** Each check works in one folder named `llmproof-*` in your temporary folder.
-- The processes it starts get their own temporary folder inside it (TEMP, TMP, TMPDIR), so pytest's folders, a nested run's and `go build`'s are removed with it.
+- The processes it starts get their own temporary folder inside it (TEMP, TMP, TMPDIR), one per run, removed as soon as that run ends, so pytest's folders, a nested run's and `go build`'s go with it.
 - Removing it never follows a link or a Windows junction out of it, clears read-only flags, and waits briefly for a file another program holds. Anything it still can't remove is reported, never hidden.
 - A run that is killed can't clean up. While a run is alive, its folder holds a lock that dies with the process. Each later check removes a few folders that are older than a day, belong to you and are unlocked, and `llmproof clean` removes all of them.
 - The sweep only removes folders llmproof made for a check: named the way it names them, with its lock file or its harness inside. A folder of yours that only starts with `llmproof-` (a clone, say) is never touched, nor is a workspace you kept with `--keep`. Judging a folder never writes to it.
@@ -97,7 +101,9 @@ llmproof never hands a string of code to the interpreter and never starts a proc
 
 **Intent text is data.** Commit messages, pull-request text and the agent's task are searched for function names and numbers. They are never run.
 
-**This is not a sandbox.** Refusing network connections stops accidental calls: TCP connections, UDP sends and name lookups to anything but this machine. It does not stop code that is trying to get around it. Only run llmproof on code you would run your own tests on.
+**The network, and its limits.** In the harness and in your test runs, Python and Node refuse TCP connections, UDP sends and name lookups to anything but this machine. Every process a run starts also gets `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY` (and Node's `NODE_USE_ENV_PROXY`) pointing at a port on this machine where nothing listens, with this machine itself left out. So `curl`, `pip`, `git`, Go's HTTP client and Node's `fetch`, started by a test, fail here instead of reaching out.
+
+**This is not a sandbox.** All of this stops accidental calls. It does not stop code that is trying to get around it: code that opens its own connections (Go's `net.Dial`, `ctypes`, Python's `_socket`) or ignores proxy settings still can. Only run llmproof on code you would run your own tests on.
 
 **A verdict is only as honest as the tests it runs.** A change that also edits its own tests, `conftest.py` or pytest settings can make planted bugs look caught. Review those edits as closely as the code. llmproof's checks of the change itself (old against new behaviour) don't depend on them.
 
@@ -119,7 +125,7 @@ The Action splits the work in two, so a pull request's code never runs next to a
 - **The check step's outputs** (`verdict`, `findings`) come from a job that ran the pull request's code. Don't paste them into a script in a job that can write.
 - **Every third-party action** in this repository's workflows is pinned to a full commit, with its version in a comment for Dependabot. A test enforces it.
 - **The comment job** only edits a comment its own token posted (`github-actions[bot]`).
-- `llmproof mcp` only checks folders inside the project it was started in. It refuses test arguments that look like command-line options.
+- `llmproof mcp` only checks folders inside the project it was started in. It refuses test arguments that look like command-line options. Each reply holds 1 MB at most, and begins by saying that the project's text in it is data, not instructions.
 
 ## The real-repository benchmark
 
