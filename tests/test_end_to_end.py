@@ -235,6 +235,38 @@ def test_a_planted_bug_that_changes_no_result_never_costs_a_test_run(make_repo):
     assert "changed no result" in report.summary(result)
 
 
+WITHIN = ("import os\nfrom pathlib import Path\n\n\ndef within(path: Path, folder: Path) -> bool:\n"
+          "    inner, outer = os.path.normcase(str(path)), os.path.normcase(str(folder)).rstrip('\\\\/')\n"
+          "    return inner == outer or inner.startswith(outer + os.sep)\n")
+
+
+def test_a_planted_bug_that_changes_nothing_on_this_system_costs_no_test_run(make_repo, monkeypatch):
+    # From the llmshift run (m8): rstrip -> lstrip on a folder name. Windows paths never start with a separator,
+    # so there it changed nothing, yet cost a full 173-test run. On Linux, llmshift's own tests catch it.
+    test = ("from pathlib import Path\n\nfrom paths import within\n\n\n"
+            "def test_within():\n    assert within(Path.cwd() / 'a', Path.cwd())\n")
+    repo = make_repo({"paths.py": WITHIN.replace(".rstrip('\\\\/')", ""), "test_paths.py": test},
+                     {"paths.py": WITHIN})
+    planted, ran = [], []
+    real_plant, real_run = engine._Run._mutants, engine._Run._run_mutants
+
+    def plant(self):
+        mutants = real_plant(self)
+        planted.extend(m.after for m in mutants)
+        return mutants
+
+    def run(self, mutants, suite):
+        ran.extend(m.after for m in mutants)
+        return real_run(self, mutants, suite)
+
+    monkeypatch.setattr(engine._Run, "_mutants", plant)
+    monkeypatch.setattr(engine._Run, "_run_mutants", run)
+    result = check(Options(path=str(repo), python=sys.executable, examples=20, jobs=1))
+    assert [a for a in planted if ".lstrip(" in a], planted
+    assert not [a for a in ran if ".lstrip(" in a], ran  # no input it can be replayed on shows it
+    assert result.stats.skipped >= 1
+
+
 def test_a_test_for_code_that_asks_which_system_it_runs_on_runs_only_there(make_repo):
     # Found on llmshift: a bare `assert _windows_rules() is True` fails on Linux and macOS, where False is right.
     test = "from rules import windows_rules\n\n\ndef test_it_runs():\n    windows_rules()\n"
