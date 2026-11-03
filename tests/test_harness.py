@@ -9,6 +9,7 @@ import json
 import os
 import socket
 import sys
+import time
 import types
 import typing
 from decimal import Decimal
@@ -229,6 +230,70 @@ def test_a_shared_session_gives_each_planted_bug_its_own_verdict_and_fresh_fixtu
                         "test_calc.py"], cwd=project, env=env, capture_output=True, timeout=60)
         assert json.loads(progress.read_text(encoding="utf-8")) == {"off": "killed", "same": "survived",
                                                                       "hung": "slow"}
+    finally:
+        ws.cleanup()
+
+
+SLOW_TESTS = '''import time
+
+import pytest
+
+from calc import total
+
+
+@pytest.fixture(scope="module")
+def snapshot():
+    return total(3)
+
+
+@pytest.mark.parametrize("n", [0, 1, 2, 4, 5])
+def test_slowly(snapshot, n):
+    time.sleep(0.4)
+    assert snapshot == 3 and total(n) == n
+'''
+# "three" changes only total(3), which no test calls itself: only the module fixture, built with it in place, sees it
+SWITCHED_THREE = '''_llmproof_active = None
+
+
+def total(n: int) -> int:
+    if _llmproof_active == "three" and n == 3:
+        return 99
+    return n
+'''
+
+
+def test_a_shared_session_leaves_a_bug_it_has_not_caught_in_time_to_a_run_of_its_own(tmp_path):
+    # From llmshift: one session held two planted bugs its tests let through. It ran all of each bug's 170 tests,
+    # 238 s, while the other three sessions were done in 6 s, and then each bug ran them all again in a run of its
+    # own, the run that decides a bug the tests miss. A session now gives each bug a time of its own to be caught
+    # in; one it hasn't caught by then goes on to its own run, with the fixtures torn down first.
+    from llmproof import sandbox
+
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "calc.py").write_text("def total(n: int) -> int:\n    return n\n", encoding="utf-8")
+    (project / "test_calc.py").write_text(SLOW_TESTS, encoding="utf-8")
+    (tmp_path / "switched.py").write_text(SWITCHED_THREE, encoding="utf-8")
+    ws = sandbox.Workspace()
+    try:
+        tests = [f"test_calc.py::test_slowly[{n}]" for n in (0, 1, 2, 4, 5)]
+        swap = ws.file("mutant", [{"module": "calc", "file": str(project / "calc.py"),
+                                   "replacement": str(tmp_path / "switched.py")}])
+        progress = tmp_path / "progress.json"
+        # "same" is no bug at all (your code): every test passes, so within 1 s it can't be caught. "three" is
+        # caught only if the module fixture is built again with it in place, not kept from "same"
+        runs = [{"id": i, "module": "calc", "tests": tests, "limit": 30, "budget": 1.0} for i in ("same", "three")]
+        job = ws.file("switch", {"progress": str(progress), "runs": runs})
+        env = dict(os.environ, PYTHONPATH=os.pathsep.join([str(ws.bin), str(project)]), LLMPROOF_MUTANT=str(swap),
+                   LLMPROOF_SWITCH=str(job), PYTHONDONTWRITEBYTECODE="1")
+        import subprocess
+
+        started = time.monotonic()
+        subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "llmproof_plugin", "-p", "no:cacheprovider",
+                        "test_calc.py"], cwd=project, env=env, capture_output=True, timeout=60)
+        took = time.monotonic() - started
+        assert json.loads(progress.read_text(encoding="utf-8")) == {"same": "unfinished", "three": "killed"}
+        assert took < 5 * 0.4 + 0.4 + 3  # "same" stopped after about 1 s of its 2 s of tests
     finally:
         ws.cleanup()
 

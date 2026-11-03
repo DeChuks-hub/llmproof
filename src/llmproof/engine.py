@@ -313,6 +313,13 @@ def _hang_limits(tests, seconds: dict) -> dict:
     return {n: max(HANG_FLOOR, HANG_FACTOR * seconds.get(n, 1.0)) for n in tests}
 
 
+def _session_budget(tests, seconds: dict) -> float:
+    """How long a shared session tries to catch one planted bug: a share of its tests' running time, and at
+    least a few seconds. On llmshift, two bugs the tests let through ran all 170 of their tests in one session
+    (238 s, with three workers idle) and then all of them again in runs of their own, which decide such a bug."""
+    return max(SESSION_FLOOR, SESSION_SHARE * sum(seconds.get(n, 1.0) for n in tests))
+
+
 def _parts_for(free: int, waiting: int) -> int:
     """How many workers one planted bug's tests are split across: the free ones, shared evenly with the bugs
     still waiting to start. While many wait, each runs whole: splitting only helps at the end."""
@@ -837,6 +844,9 @@ SEQUENCES = 40  # sequences of method calls tried on each class with a changed m
 FAULT_INPUTS = 8  # inputs each failure is tried on, the simplest on which both versions agree
 HARNESS_RESTARTS = 4  # times the harness restarts after calls that hang, for one module, before it stops
 HANG_FACTOR, HANG_FLOOR = 10, 5.0  # with a planted bug in place, a test that runs this much longer has hung
+# A shared session tries a planted bug for this share of its tests' time (and at least this long) before leaving
+# it to a run of its own. It only catches early: a bug it misses runs all its tests again on its own anyway.
+SESSION_SHARE, SESSION_FLOOR = 0.1, 5.0
 FAULT_MESSAGE = "made to fail by llmproof"  # what _harness.fault_patch raises with, so the tests say the same
 # Calls that fail in ordinary use, as the code names them, and how the real call fails: what unittest.mock.patch
 # names, the exception it raises (and its arguments, when one message isn't enough), and when that happens.
@@ -2098,7 +2108,8 @@ class _Run:
 
         # First a few shared sessions, about one per worker, try every planted bug a switched module
         # holds: a bug they catch is settled. One that survives runs again on its own below, since
-        # one session can carry state from one planted bug to the next, and so can't prove a miss.
+        # one session can carry state from one planted bug to the next, and so can't prove a miss; so
+        # does one they haven't caught within its share of time (_session_budget).
         verdict: dict[str, str] = self._switch_sessions(work, suite, likeliest_first)
         workers = self._workers()
         pending, running = collections.deque((m, t) for m, t in work if m.id not in verdict), {}  # future -> id
@@ -2165,7 +2176,8 @@ class _Run:
                       "replacement": str(self.switchable[rel][0])} for rel in rels]
             progress = self.ws.file("progress")
             job = {"progress": str(progress), "runs": [{"id": m.id, "module": m.module, "tests": order(m, tests),
-                                                       "limit": cost[m.id]} for m, tests in group]}
+                                                       "limit": cost[m.id], "budget": _session_budget(tests, suite["seconds"])}
+                                                      for m, tests in group]}
             if self.deadline is not None:
                 job["stop_after"] = max(0.0, self.deadline - min(10.0, 0.2 * self.o.budget) - time.monotonic())
             tests = sorted({n for _, t in group for n in t})

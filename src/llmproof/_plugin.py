@@ -20,7 +20,9 @@ LLMPROOF_SHARD        JSON file: this run's share of the tests, {"index", "count
 LLMPROOF_SWITCH       JSON file listing planted bugs held by switched modules (see
                       mutate.switch), each with its tests: the session picks each bug in
                       turn and runs its tests until one fails, writing each verdict to a
-                      progress file, instead of the usual single pass over the tests
+                      progress file, instead of the usual single pass over the tests. A bug
+                      with a "budget" that no test has caught when it runs out is
+                      "unfinished": a run of its own decides it
 LLMPROOF_NO_NETWORK=1 refuse network connections, as the harness does
 LLMPROOF_MEMORY_MB    each test process's memory cap, as the harness has (0: half this machine's)
 """
@@ -301,8 +303,15 @@ def pytest_runtestloop(session):
         running[0] = run["id"]
         pick_bug(module, run["id"])
         verdict = "survived"
+        started = time.monotonic()
         try:
             for i, item in enumerate(items):
+                if i and time.monotonic() - started > run.get("budget", 1e9):
+                    # Not caught in its time: a run of its own decides it, and would run all its tests again
+                    # anyway if none fails. The fixtures kept for this test, which won't run now, go first.
+                    verdict = "unfinished"
+                    clean = _teardown_all(session)
+                    break
                 nextitem = items[i + 1] if i + 1 < len(items) else None
                 _failed[0] = False
                 # Each test has a limit of its own, from how long it took with no bug in place: a test the
