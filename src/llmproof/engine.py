@@ -832,6 +832,7 @@ _ON_NONE = re.compile(r"'NoneType' object has no attribute '(\w+)'")
 _TEST_DEF = re.compile(r"^\s*(?:async\s+)?def test", re.M)  # roughly how many tests a file holds
 SEQUENCES = 40  # sequences of method calls tried on each class with a changed method
 FAULT_INPUTS = 8  # inputs each failure is tried on, the simplest on which both versions agree
+HARNESS_RESTARTS = 4  # times the harness restarts after calls that hang, for one module, before it stops
 HANG_FACTOR, HANG_FLOOR = 10, 5.0  # with a planted bug in place, a test that runs this much longer has hung
 FAULT_MESSAGE = "made to fail by llmproof"  # what _harness.fault_patch raises with, so the tests say the same
 # Calls that fail in ordinary use, as the code names them, and how the real call fails: what unittest.mock.patch
@@ -1051,7 +1052,7 @@ class _Run:
             job["override"] = {"file": str(file), "replacement": str(replacement)}
         merged: dict = {"targets": {}, "error": None}
         pending = job["targets"]
-        for _ in range(4):
+        for _ in range(HARNESS_RESTARTS):
             out_file = self.ws.file("harness-out")
             job_file = self.ws.file("harness-job", dict(job, targets=pending, out=str(out_file)))
             limit = 30 + sum(t.get("budget", 15) * (2 if t.get("repeat") else 1) for t in pending)
@@ -1063,11 +1064,11 @@ class _Run:
             if out.get("error"):
                 merged["error"] = out["error"]
                 return merged
-            again = []
+            unreached, resumed = [], []
             for spec in pending:
                 entry = out["targets"].get(_key(spec))
                 if entry is None:  # not reached: an earlier call hung
-                    again.append(spec)
+                    unreached.append(spec)
                     continue
                 kept = merged["targets"].setdefault(_key(spec), entry)
                 if kept is not entry:
@@ -1077,10 +1078,15 @@ class _Run:
                     kept["nondeterministic"] = kept.get("nondeterministic") or entry.get("nondeterministic")
                 stop = entry.get("stopped_at")
                 if stop is not None and not entry.get("budget_hit") and stop + 1 < len(entry["inputs"]):
-                    again.append(dict(spec, inputs=entry["inputs"], start=stop + 1, repeat=0))
-            pending = again
+                    resumed.append(dict(spec, inputs=entry["inputs"], start=stop + 1, repeat=0))
+            # What a hang kept from running goes first, so a function whose every call hangs can't use up the
+            # restarts while the functions after it wait (on llmshift, two were left out that way).
+            pending = unreached + resumed
             if not pending:
                 break
+        for spec in pending:  # out of restarts: never counted as checked
+            if _key(spec) in merged["targets"]:
+                merged["targets"][_key(spec)]["unfinished"] = True
         return merged
 
     def _job(self, module: str, paths: list[str], specs: list[dict]) -> dict:
@@ -1143,7 +1149,15 @@ class _Run:
             for t in group:
                 entry = out["targets"].get(t.qualname)
                 if entry is None:
+                    self.note(f"{t.name} not checked: calls of the functions before it in {t.rel} kept hanging, and "
+                              "the harness stopped before reaching it")
+                    self.incomplete.add(t.key)  # the next run of the session checks it
                     continue
+                if entry.get("unfinished"):
+                    done = sum(1 for o in entry["outcomes"] if o is not None)
+                    self.note(f"{t.name}: checked on {done} of {len(entry['outcomes'])} inputs; the rest were not "
+                              "tried, after calls that kept hanging")
+                    self.incomplete.add(t.key)
                 if entry["status"] != "ran":
                     self.note(f"skipped {t.name}: {entry.get('reason')}")
                 elif entry.get("nondeterministic"):

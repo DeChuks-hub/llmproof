@@ -820,6 +820,35 @@ def test_a_narrower_except_that_still_catches_the_real_failure_is_no_change(make
     assert result.stats.phases.get("faults", 0) > 0  # the failures were made to happen, and changed nothing
 
 
+HANGS_THEN_CHANGES = ("import time\n\n\ndef stuck(x: int) -> int:\n    time.sleep(60)\n    return x\n\n\n"
+                      "def later(x: int) -> int:\n    return x + 1\n")
+
+
+HANGS_BEFORE = HANGS_THEN_CHANGES.replace("x + 1", "x + 2").replace("    return x\n", "    return x - 1\n")
+
+
+def test_a_function_whose_calls_hang_never_keeps_the_next_one_from_being_checked(make_repo):
+    # S0, measuring llmshift: the branch checked 37 functions, not 39. The harness restarts after a call that
+    # hangs, four times per module, in the same order: a function that hung each time used them all, and the
+    # functions after it were left out, with no note, and counted as checked by the session.
+    repo = make_repo({"m.py": HANGS_BEFORE}, {"m.py": HANGS_THEN_CHANGES})
+    options = Options(path=str(repo), python=sys.executable, examples=10, jobs=1, mutants=False, call_timeout=0.5)
+    result = check(options)
+    assert [(f.kind, f.function) for f in result.findings] == [("changed", "m.later")], result.notes
+    assert any(n.startswith("m.stuck: checked on") for n in result.notes), result.notes  # and says how little
+
+
+def test_a_function_the_harness_never_reached_is_said_and_checked_again_next_time(make_repo, monkeypatch):
+    repo = make_repo({"m.py": HANGS_BEFORE}, {"m.py": HANGS_THEN_CHANGES})
+    options = Options(path=str(repo), python=sys.executable, examples=10, jobs=1, mutants=False, call_timeout=0.5)
+    monkeypatch.setattr(engine, "HARNESS_RESTARTS", 1)  # so few restarts that `later` is never reached
+    result = check(options)
+    assert any("m.later" in n and "not checked" in n for n in result.notes), result.notes
+    monkeypatch.undo()
+    again = check(options)  # the session must not have counted it as checked
+    assert [(f.kind, f.function) for f in again.findings] == [("changed", "m.later")], again.notes
+
+
 def test_free_workers_are_shared_evenly_by_the_planted_bugs_still_waiting():
     # On llmshift, two surviving bugs reached the end of the queue together: the first got three workers,
     # the second none to spare, and ran its 170 tests alone for two minutes.
