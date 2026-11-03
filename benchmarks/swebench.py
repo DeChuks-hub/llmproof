@@ -185,8 +185,6 @@ def _git(*args: str, stdin: str | None = None) -> subprocess.CompletedProcess:
 def inside(task_path: Path, out: Path) -> None:
     """In the container: install llmproof (no network: from the bundle), then for each case reset the
     repository to the task's base, apply the patch, commit it, and run llmproof against the base."""
-    import time
-
     task = json.loads(task_path.read_text(encoding="utf-8"))
     wheel = next(Path("/bundle").glob("llmproof-*.whl"))
     subprocess.run([sys.executable, "-m", "pip", "install", "--quiet", "--no-index", "--no-deps", str(wheel)], check=True)
