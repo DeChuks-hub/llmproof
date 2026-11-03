@@ -1,0 +1,8 @@
+{
+  "found": "a real repository, 28 Oct 2026: 'Add IMX500 Converter 3.19' made get_tpc('3.19') return",
+  "alarm": "a behaviour change the commit asked for, counted as a finding",
+  "options": {
+    "intent": "Add IMX500 Converter 3.19 test badges"
+  },
+  "only": []
+}

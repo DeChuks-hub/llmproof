@@ -1,0 +1,10 @@
+{
+  "found": "the first demo, Oct 2026: string concatenation rewritten as an f-string",
+  "alarm": "none yet: a refactor that keeps behaviour must stay quiet",
+  "only": [
+    [
+      "untested",
+      "greet"
+    ]
+  ]
+}

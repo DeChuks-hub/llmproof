@@ -1,0 +1,10 @@
+{
+  "found": "stateful checks, 29 Oct 2026: a rewrite that a sequence of calls must not blame",
+  "alarm": "a behaviour change from a rewrite that leaves the object holding the same things",
+  "only": [
+    [
+      "untested",
+      "put"
+    ]
+  ]
+}

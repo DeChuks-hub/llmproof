@@ -1,0 +1,10 @@
+{
+  "found": "a real repository, 28 Oct 2026: a session file written by one function",
+  "alarm": "a behaviour change: the file one run wrote made another function return a fresh timestamp",
+  "only": [
+    [
+      "changed",
+      "start_session"
+    ]
+  ]
+}

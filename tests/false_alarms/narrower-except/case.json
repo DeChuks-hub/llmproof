@@ -1,0 +1,5 @@
+{
+  "found": "fault injection, 29 Oct 2026: an except clause narrowed to what the call really raises",
+  "alarm": "a changed error handling: except ValueError became except json.JSONDecodeError",
+  "only": []
+}

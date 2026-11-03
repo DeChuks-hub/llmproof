@@ -8,6 +8,9 @@ from pathlib import Path
 
 import pytest
 
+# Small projects that tests/test_false_alarms.py runs llmproof on: their own tests are not llmproof's.
+collect_ignore = ["false_alarms"]
+
 
 @pytest.fixture(autouse=True, scope="session")
 def _no_ci_event():

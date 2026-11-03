@@ -1,0 +1,5 @@
+{
+  "found": "the proof gallery, 29 Oct 2026: command handlers in a command-line tool",
+  "alarm": "a crash on an empty argparse.Namespace(), which argparse never passes; then 'no test covers this change', proven only by a test that pinned that crash",
+  "only": []
+}

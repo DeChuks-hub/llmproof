@@ -1,0 +1,10 @@
+{
+  "found": "a real repository, 28 Oct 2026: a function that read a .js file next to its module",
+  "alarm": "a behaviour change: the copy of the old version had left out every file but the Python ones",
+  "only": [
+    [
+      "untested",
+      "sidebar_items"
+    ]
+  ]
+}
