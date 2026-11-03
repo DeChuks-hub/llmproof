@@ -86,6 +86,21 @@ def test_cleanup_removes_read_only_files_and_folders():
     assert not ws.dir.exists()
 
 
+def test_read_only_files_are_removed_without_waiting(tmp_path):
+    # git makes the files of its object store read-only. On Windows each one refused the first try, and the
+    # second came 0.1 s later: a run of llmshift's tests left 1,536 files (750 of them git's), and removing them
+    # took 38 s, while the next planted bug waited. A read-only flag needs no waiting, only clearing.
+    folder = tmp_path / "run"
+    objects = folder / "repo" / ".git" / "objects" / "ab"
+    objects.mkdir(parents=True)
+    for i in range(40):
+        (objects / f"{i:038x}").write_bytes(b"blob")
+        os.chmod(objects / f"{i:038x}", stat.S_IREAD)
+    started = time.monotonic()
+    assert sandbox.remove_tree(folder) == []
+    assert not folder.exists() and time.monotonic() - started < 1.0
+
+
 def test_a_cleanup_that_fails_says_so(monkeypatch):
     ws = sandbox.Workspace()
     (ws.dir / "held.txt").write_text("x", encoding="utf-8")

@@ -402,9 +402,12 @@ def _is_link(info: os.stat_result) -> bool:
 
 
 def _retry(remove, path: str, problems: list[str]) -> None:
-    """Remove one entry, clearing a read-only flag and waiting briefly for another program to let go."""
-    for wait in (0.0, 0.1, 0.5):
-        time.sleep(wait)
+    """Remove one entry, clearing a read-only flag and waiting briefly for another program to let go. The try
+    after clearing the flag comes at once: git makes its objects read-only, and waiting before each of them
+    cost 38 s on one run of llmshift's tests."""
+    for wait in (0.0, 0.0, 0.1, 0.5):
+        if wait:
+            time.sleep(wait)
         try:
             remove(path)
             return
