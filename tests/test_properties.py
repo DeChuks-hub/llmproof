@@ -9,6 +9,7 @@ import decimal
 import difflib
 import json
 import os
+import re
 import typing
 from pathlib import Path
 
@@ -123,3 +124,80 @@ def test_an_input_plan_is_the_same_for_a_seed_and_holds_only_distinct_buildable_
     assert len({json.dumps(r, sort_keys=True) for r in rows}) == len(rows)
     for row in rows:
         assert len(row) == len(params) and all(h._fits(recipe, p) for recipe, p in zip(row, params))
+
+
+# ---------------------------------------------------------------- escaping and redaction (C3, for T2 and T7)
+
+ANY_TEXT = st.text(alphabet=st.characters(codec="utf-8", exclude_categories=["Cs"]), max_size=200)
+HOSTILE = st.sampled_from(["@everyone", "<img src=x>", "[a](https://evil.example)", "![i](https://evil.example/i)",
+                           "`", "``", "|", "\n::error::x", "\x1b[2J", "\r", "<!-- -->", "</details>", "</summary>"])
+HOSTILE_TEXT = st.lists(st.one_of(ANY_TEXT, HOSTILE), max_size=6).map("".join)
+CODE_SPAN = re.compile(r"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)")
+TEMPLATE_TAGS = ("<!-- llmproof -->", "<details>", "</details>", "<summary>", "</summary>")
+
+
+def _outside_code(markdown: str) -> str:
+    out, fence = [], None
+    for line in markdown.splitlines():
+        stripped = line.strip()
+        if fence:
+            if stripped and set(stripped) == {"`"} and len(stripped) >= len(fence):
+                fence = None
+            continue
+        if stripped.startswith("```"):
+            fence = stripped[: len(stripped) - len(stripped.lstrip("`"))]
+            continue
+        out.append(CODE_SPAN.sub("", line))
+    text = "\n".join(out)
+    for tag in TEMPLATE_TAGS:
+        text = text.replace(tag, "")
+    return text
+
+
+@FAST
+@given(HOSTILE_TEXT)
+def test_plain_text_is_one_line_with_no_control_characters(text):
+    from llmproof import report
+
+    shown = report.plain(text)
+    assert "\n" not in shown and "\r" not in shown
+    assert not any(ord(c) < 32 or 127 <= ord(c) < 160 for c in shown if c != "\t") and "\t" not in shown
+
+
+@FAST
+@given(HOSTILE_TEXT)
+def test_a_code_span_holds_any_text_whole(text):
+    from llmproof import report
+
+    span = report._code(text)
+    assert "\n" not in span and CODE_SPAN.fullmatch(span), span
+
+
+@FAST
+@given(st.lists(HOSTILE_TEXT, min_size=8, max_size=8))
+def test_no_text_from_a_report_reaches_a_comment_outside_code(texts):
+    from llmproof import report
+    from llmproof.engine import Finding, Result
+
+    function, file, call, label, value, test, command, note = texts
+    finding = Finding("changed", function, file, 3, "Behaviour changed", call, [(label, value)], value, value,
+                      {"file": file, "line": 4, "code": value}, file, "t", test, command, value)
+    result = Result(base=note, changed=["m.f"], findings=[finding], notes=[note])
+    for live in (result, Result(base=note, stopped=note), Result(base=note)):
+        markdown = report.comment(report.from_json(json.loads(json.dumps(report.to_json(live)))))
+        outside = _outside_code(markdown)
+        for marker in ("<", "@", "](", "\x1b"):
+            assert marker not in outside, (marker, outside)
+
+
+@FAST
+@given(ANY_TEXT, ANY_TEXT, st.sampled_from(["ghp_", "github_pat_", "sk-ant-", "xoxb-", "AKIA"]))
+def test_a_token_anywhere_in_any_text_is_redacted_and_redacting_twice_changes_nothing(before, after, prefix):
+    from llmproof import redact
+
+    body = {"ghp_": "A1b2C3d4" * 5, "github_pat_": "A1b2C3d4_" * 6, "sk-ant-": "A1b2C3d4" * 4, "xoxb-": "123-abcDEF-9",
+            "AKIA": "ABCDEFGHIJ234567"}[prefix]
+    token = prefix + body
+    once, count = redact.text(f"{before} {token} {after}")
+    assert token not in once and count >= 1
+    assert redact.text(once)[0] == once
