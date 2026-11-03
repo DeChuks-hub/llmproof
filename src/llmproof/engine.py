@@ -191,7 +191,7 @@ def check(options: Options, say: Callable[[str], None] = lambda _msg: None) -> R
     except (gitdiff.GitError, OSError) as exc:
         result.stopped = str(exc)
         return result
-    if options.python and not _starts(options.python):
+    if options.python and not _starts(options.python, options.keep_env):
         result.stopped = f"the Python given with --python can't be started: {options.python}"
         return result
     result.base = base.label
@@ -281,11 +281,11 @@ def _parts_for(free: int, waiting: int) -> int:
     return max(1, free // (waiting + 1))
 
 
-def _starts(program: str) -> bool:
+def _starts(program: str, keep_env=()) -> bool:
     """Whether ``program`` starts at all, asked for its version: a missing one would otherwise stop the
-    check with a traceback."""
+    check with a traceback. It gets the environment every process llmproof starts gets."""
     try:
-        return sandbox.run([program, "--version"], Path.cwd(), sandbox.scrub(dict(os.environ))[0], 30).code == 0
+        return sandbox.run([program, "--version"], Path.cwd(), sandbox.scrub(dict(os.environ), keep_env)[0], 30).code == 0
     except OSError:
         return False
 
