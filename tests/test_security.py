@@ -9,6 +9,7 @@ writes), SECURITY.md says so, and the rules below pin down how.
 from __future__ import annotations
 
 import ast
+import fnmatch
 import json
 import pathlib
 import re
@@ -345,4 +346,46 @@ def test_every_file_that_names_llmproofs_version_names_the_same_one():
     for manifest in (ROOT / "vscode" / "package.json", ROOT / "plugin" / ".claude-plugin" / "plugin.json"):
         if manifest.exists():  # the source archive ships neither
             assert json.loads(manifest.read_text(encoding="utf-8"))["version"] == version, manifest
+
+
+def _pushed_workflows():
+    own = sorted((ROOT / ".github" / "workflows").glob("*.yml"))
+    return [p for p in own if re.search(r"^  push:", p.read_text(encoding="utf-8"), re.M)
+            and "tags:" not in p.read_text(encoding="utf-8").split("\npermissions:")[0]]
+
+
+def test_a_new_push_cancels_the_run_it_replaces():
+    # Each push costs about 140 billed minutes (macOS counts ten times): a run a newer push made pointless
+    # stops. release.yml (tags) never does, nor does security.yml when release.yml calls it.
+    workflows = _pushed_workflows()
+    if not workflows:
+        pytest.skip("the source archive has no workflows")
+    assert {p.name for p in workflows} >= {"ci.yml", "security.yml", "codeql.yml", "vscode.yml"}
+    for path in workflows:
+        block = re.search(r"^concurrency:[^\n]*\n((?:  .*\n)+)", path.read_text(encoding="utf-8"), re.M)
+        assert block and "group: " in block.group(1) and "cancel-in-progress: " in block.group(1), path.name
+    security = (ROOT / ".github" / "workflows" / "security.yml").read_text(encoding="utf-8")
+    assert "cancel-in-progress: ${{ github.workflow == 'security' }}" in security  # not inside release.yml's call
+    assert "concurrency:" not in (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+
+
+def test_the_test_matrix_skips_pushes_of_documents_no_test_reads():
+    path = ROOT / ".github" / "workflows" / "ci.yml"
+    if not path.exists():
+        pytest.skip("the source archive has no workflows")
+    trigger = path.read_text(encoding="utf-8").split("\npermissions:")[0]
+    for event in ("push", "pull_request"):
+        rules = re.search(rf"^  {event}:\n    paths:.*\n((?:      - .*\n)+)", trigger, re.M)
+        assert rules, event
+        patterns = re.findall(r'- "([^"]+)"', rules.group(1))
+        # the last pattern that matches a path decides, as GitHub reads them
+        for doc, runs in (("HARDENING.md", False), ("docs/x.md", False), ("README.md", True), ("CHANGELOG.md", True),
+                          ("plugin/skills/proof-gate/SKILL.md", True), ("tests/false_alarms/README.md", True),
+                          ("src/llmproof/engine.py", True), ("benchmarks/bench.py", False)):
+            verdict = None
+            for pattern in patterns:
+                negated, glob = pattern.startswith("!"), pattern.lstrip("!")
+                if fnmatch.fnmatchcase(doc, glob.replace("**", "*")):
+                    verdict = not negated
+            assert verdict is runs, (event, doc, patterns)
 

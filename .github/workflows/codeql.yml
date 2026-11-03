@@ -8,6 +8,10 @@ on:
   schedule:
     - cron: "41 3 * * 3"
 
+concurrency:  # a newer push makes this run pointless
+  group: codeql-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 

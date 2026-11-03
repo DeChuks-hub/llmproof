@@ -1,13 +1,35 @@
 name: ci
 on:
   push:
-    paths-ignore:  # a change to the benchmarks alone runs no test matrix (macOS minutes cost ten times more)
-      - "benchmarks/**"
-      - ".github/workflows/swebench.yml"
-      - ".github/workflows/real-repos.yml"
-      - "vscode/**"  # the extension has a workflow of its own (vscode.yml)
-      - ".github/workflows/vscode.yml"
+    paths:  # documents no test reads, the benchmarks and the extension (vscode.yml) run no test matrix
+      - "**"
+      - "!**.md"
+      - "README.md"  # the doc tests read these
+      - "CHANGELOG.md"
+      - "plugin/**"
+      - "tests/**"
+      - "!benchmarks/**"
+      - "!.github/workflows/swebench.yml"
+      - "!.github/workflows/real-repos.yml"
+      - "!vscode/**"
+      - "!.github/workflows/vscode.yml"
   pull_request:
+    paths:  # documents no test reads, the benchmarks and the extension (vscode.yml) run no test matrix
+      - "**"
+      - "!**.md"
+      - "README.md"  # the doc tests read these
+      - "CHANGELOG.md"
+      - "plugin/**"
+      - "tests/**"
+      - "!benchmarks/**"
+      - "!.github/workflows/swebench.yml"
+      - "!.github/workflows/real-repos.yml"
+      - "!vscode/**"
+      - "!.github/workflows/vscode.yml"
+
+concurrency:  # a newer push makes this run pointless (each costs about 140 billed minutes; macOS counts ten times)
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read

@@ -10,6 +10,10 @@ on:
       - "vscode/**"
       - ".github/workflows/vscode.yml"
 
+concurrency:  # a newer push makes this run pointless
+  group: vscode-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 

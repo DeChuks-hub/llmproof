@@ -9,6 +9,12 @@ on:
     - cron: "23 4 * * 1"
   workflow_call:
 
+concurrency:
+  # Run on its own, a newer push makes this run pointless. Called by release.yml, the github context is the
+  # release's: the group is the release's own, and nothing cancels a release's scans.
+  group: security-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.workflow == 'security' }}
+
 permissions:
   contents: read
 
