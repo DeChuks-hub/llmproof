@@ -12,6 +12,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -285,6 +286,21 @@ def _run_in_workspace(cmd: list, tmp_path: Path) -> sandbox.Run:
         return sandbox.run(cmd, tmp_path, ws.env(), 60)
     finally:
         ws.cleanup()
+
+
+def test_python_refuses_the_dead_proxy_itself_at_once(monkeypatch):
+    # Inside Python, a request to another machine was refused at once; through the proxy it reached the
+    # system, which on Windows takes 2 s to refuse a closed port, every time: on llmshift's edit the planted
+    # bugs took 386 s instead of 241 s. The harness and the plugin refuse the proxy's port themselves.
+    for owner, name in ((socket.socket, "connect"), (socket.socket, "connect_ex"), (socket.socket, "sendto"),
+                        (socket, "getaddrinfo"), (socket, "gethostbyname"), (socket, "gethostbyname_ex")):
+        monkeypatch.setattr(owner, name, getattr(owner, name))  # restored after the test
+    h.block_network()
+    started = time.monotonic()
+    with pytest.raises(OSError, match="llmproof blocked"):
+        socket.create_connection(("127.0.0.1", h.DEAD_PORT), timeout=10)
+    assert time.monotonic() - started < 0.5
+    assert sandbox.DEAD_PROXY == f"http://127.0.0.1:{h.DEAD_PORT}"
 
 
 @pytest.mark.parametrize("url", ["http://example.invalid/", "https://example.invalid/"])

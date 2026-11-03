@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import redact
-from ._harness import ACTIVE_PROCESS, KILL_ON_JOB_CLOSE, PROCESS_LIMIT, PROCESS_MEMORY, memory_limit
+from ._harness import ACTIVE_PROCESS, DEAD_PORT, KILL_ON_JOB_CLOSE, PROCESS_LIMIT, PROCESS_MEMORY, memory_limit
 
 _HERE = Path(__file__).resolve().parent
 
@@ -41,7 +41,7 @@ class Run:
         return self.code is None
 
 
-DEAD_PROXY = "http://127.0.0.1:9"  # the discard port, where nothing listens: a request through it fails at once
+DEAD_PROXY = f"http://127.0.0.1:{DEAD_PORT}"  # where nothing listens: a request through it fails on this machine
 OUTPUT_LIMIT = 64 * 1024  # bytes of a process's output kept: the end, where tracebacks and summaries are
 _live: dict = {}  # token -> (process, Windows job) for every run going on now, so Ctrl+C can stop them all
 _live_lock = threading.Lock()
