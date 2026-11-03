@@ -313,3 +313,64 @@ def test_a_class_llmproof_cannot_build_is_made_by_its_factories_and_your_tests(m
                        {"newp": [module, name, [{"d": [[{"v": "a"}, {"v": 1}]]}], {}]}]  # and so was the bad call
     made = h.build(h.Gen(0).typical(spec))
     assert isinstance(made, _Registry) and made.entries == {"x": 0}
+
+
+def _hang_env(ws, project: Path, swap: Path, limits: dict, **extra) -> dict:
+    return dict(os.environ, PYTHONPATH=os.pathsep.join([str(ws.bin), str(project)]), LLMPROOF_MUTANT=str(swap),
+                LLMPROOF_TEST_LIMITS=str(ws.file("limits", limits)), PYTHONDONTWRITEBYTECODE="1", **extra)
+
+
+def test_a_test_a_planted_bug_makes_hang_is_caught_in_seconds_in_a_shared_session(tmp_path):
+    # From llmshift: a planted bug made a config search loop forever, and its session waited out an allowance
+    # sized for all 171 of the bug's tests, nearly five minutes. Each test now has a limit of its own.
+    import subprocess
+    import time
+
+    from llmproof import sandbox
+
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "calc.py").write_text("def total(n: int) -> int:\n    return n\n", encoding="utf-8")
+    (project / "test_calc.py").write_text(TOTAL_TESTS, encoding="utf-8")
+    (tmp_path / "switched.py").write_text(SWITCHED_TOTAL, encoding="utf-8")
+    ws = sandbox.Workspace()
+    try:
+        tests = ["test_calc.py::test_total", "test_calc.py::test_more"]
+        swap = ws.file("mutant", [{"module": "calc", "file": str(project / "calc.py"),
+                                   "replacement": str(tmp_path / "switched.py")}])
+        progress = tmp_path / "progress.json"
+        job = ws.file("switch", {"progress": str(progress),
+                                 "runs": [{"id": "slow", "module": "calc", "tests": tests, "limit": 120}]})
+        started = time.monotonic()
+        subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "llmproof_plugin", "-p", "no:cacheprovider",
+                        "test_calc.py"], cwd=project, capture_output=True, timeout=200,
+                       env=_hang_env(ws, project, swap, {t: 2.0 for t in tests}, LLMPROOF_SWITCH=str(job)))
+        assert json.loads(progress.read_text(encoding="utf-8")) == {"hung": "slow"}
+        assert time.monotonic() - started < 30  # the run's own allowance was 120 seconds
+    finally:
+        ws.cleanup()
+
+
+def test_a_test_a_planted_bug_makes_hang_ends_its_own_run_as_caught(tmp_path):
+    import subprocess
+    import time
+
+    from llmproof import sandbox
+
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "calc.py").write_text("def total(n: int) -> int:\n    return n\n", encoding="utf-8")
+    (project / "test_calc.py").write_text("from calc import total\n\n\ndef test_total():\n    assert total(3) == 3\n",
+                                          encoding="utf-8")
+    (tmp_path / "hang.py").write_text("def total(n: int) -> int:\n    while True:\n        n += 1\n", encoding="utf-8")
+    ws = sandbox.Workspace()
+    try:
+        swap = ws.file("mutant", {"module": "calc", "file": str(project / "calc.py"),
+                                  "replacement": str(tmp_path / "hang.py")})
+        started = time.monotonic()
+        run = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "llmproof_plugin", "-p", "no:cacheprovider",
+                              "test_calc.py"], cwd=project, capture_output=True, timeout=90,
+                             env=_hang_env(ws, project, swap, {"test_calc.py::test_total": 2.0}))
+        assert run.returncode == 1 and time.monotonic() - started < 30  # failed: the bug was caught, quickly
+    finally:
+        ws.cleanup()

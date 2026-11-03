@@ -784,3 +784,11 @@ def test_a_narrower_except_that_still_catches_the_real_failure_is_no_change(make
     result = check(Options(path=str(repo), python=sys.executable, examples=20, jobs=1, mutants=False))
     assert not result.findings, [(f.kind, f.call, f.actual) for f in result.findings]
     assert result.stats.phases.get("faults", 0) > 0  # the failures were made to happen, and changed nothing
+
+
+def test_free_workers_are_shared_evenly_by_the_planted_bugs_still_waiting():
+    # On llmshift, two surviving bugs reached the end of the queue together: the first got three workers,
+    # the second none to spare, and ran its 170 tests alone for two minutes.
+    assert engine._parts_for(4, 10) == 1  # a long queue: each bug runs whole
+    assert (engine._parts_for(4, 1), engine._parts_for(2, 0), engine._parts_for(3, 0)) == (2, 2, 3)
+    assert engine._hang_limits(["a", "b"], {"a": 0.2, "b": 3.0}) == {"a": 5.0, "b": 30.0}

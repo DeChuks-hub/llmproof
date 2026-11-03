@@ -264,6 +264,19 @@ def check(options: Options, say: Callable[[str], None] = lambda _msg: None) -> R
     return result
 
 
+def _hang_limits(tests, seconds: dict) -> dict:
+    """Each test's time limit with a planted bug in place: ten times what it took with none, and at least a
+    few seconds. A test that runs longer has hung, and a hang counts as caught. One limit for all of a
+    bug's tests waited out the whole allowance: on llmshift, nearly five minutes for one hang."""
+    return {n: max(HANG_FLOOR, HANG_FACTOR * seconds.get(n, 1.0)) for n in tests}
+
+
+def _parts_for(free: int, waiting: int) -> int:
+    """How many workers one planted bug's tests are split across: the free ones, shared evenly with the bugs
+    still waiting to start. While many wait, each runs whole: splitting only helps at the end."""
+    return max(1, free // (waiting + 1))
+
+
 def _keep_last(root: Path, out: str, result: Result) -> None:
     """The result as JSON in .llmproof/last.json, for `llmproof browse`: written after secrets are hidden."""
     from . import report  # report imports this module
@@ -772,6 +785,7 @@ _ON_NONE = re.compile(r"'NoneType' object has no attribute '(\w+)'")
 _TEST_DEF = re.compile(r"^\s*(?:async\s+)?def test", re.M)  # roughly how many tests a file holds
 SEQUENCES = 40  # sequences of method calls tried on each class with a changed method
 FAULT_INPUTS = 8  # inputs each failure is tried on, the simplest on which both versions agree
+HANG_FACTOR, HANG_FLOOR = 10, 5.0  # with a planted bug in place, a test that runs this much longer has hung
 FAULT_MESSAGE = "made to fail by llmproof"  # what _harness.fault_patch raises with, so the tests say the same
 # Calls that fail in ordinary use, as the code names them, and how the real call fails: what unittest.mock.patch
 # names, the exception it raises (and its arguments, when one message isn't enough), and when that happens.
@@ -2003,8 +2017,10 @@ class _Run:
             selection = self.ws.file("select", likeliest_first(m, tests))
             files = sorted({nodeid.split("::")[0] for nodeid in tests})
             limit = 20 + 3 * sum(suite["seconds"].get(n, 1.0) for n in tests)
+            limits = self.ws.file("limits", _hang_limits(tests, suite["seconds"]))
             run = sandbox.run(self._pytest(["-x", *files]), self.root,
-                              self._suite_env({"LLMPROOF_MUTANT": self._mutant_job(m), "LLMPROOF_SELECT": str(selection)}),
+                              self._suite_env({"LLMPROOF_MUTANT": self._mutant_job(m), "LLMPROOF_SELECT": str(selection),
+                                               "LLMPROOF_TEST_LIMITS": str(limits)}),
                               limit)
             if run.timed_out or run.code == 1:
                 return "killed"  # a hang counts: your tests did not let the bug through
@@ -2026,10 +2042,10 @@ class _Run:
                         self.stopped_by = self.stopped_by or ("time" if self._out_of_time() else "proofs")
                         verdict[m.id] = "unchecked"
                         continue
-                    # When the queue runs dry, idle workers share this bug's tests: a bug that survives
-                    # has to run every one of them, and would otherwise run them alone.
-                    idle = workers - len(running) - len(pending)
-                    parts = _split_tests(likeliest_first(m, tests), suite["seconds"], idle) if idle > 1 else [tests]
+                    # When the queue runs dry, free workers share this bug's tests: a bug that survives has
+                    # to run every one of them, and would otherwise run them alone.
+                    share = _parts_for(workers - len(running), len(pending))
+                    parts = _split_tests(likeliest_first(m, tests), suite["seconds"], share) if share > 1 else [tests]
                     parts_left[m.id] = len(parts)
                     for part in parts:
                         running[pool.submit(run_chunk, m, part)] = m.id
@@ -2085,7 +2101,8 @@ class _Run:
             tests = sorted({n for _, t in group for n in t})
             env = self._suite_env({"LLMPROOF_MUTANT": str(self.ws.file("mutant", swaps)),
                                    "LLMPROOF_SELECT": str(self.ws.file("select", tests)),
-                                   "LLMPROOF_SWITCH": str(self.ws.file("switch", job))})
+                                   "LLMPROOF_SWITCH": str(self.ws.file("switch", job)),
+                                   "LLMPROOF_TEST_LIMITS": str(self.ws.file("limits", _hang_limits(tests, suite["seconds"])))})
             sandbox.run(self._pytest(sorted({n.split("::")[0] for n in tests})), self.root, env,
                         30 + sum(cost[m.id] for m, _ in group))
             try:

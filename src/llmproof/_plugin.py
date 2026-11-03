@@ -11,6 +11,9 @@ LLMPROOF_MUTANT       JSON file naming a module, its real file, and a replacemen
 LLMPROOF_SELECT       JSON list of test ids; every other test is deselected (an id also
                       selects its parametrised variants, id[...], and a file path every
                       test in the file)
+LLMPROOF_TEST_LIMITS  JSON file: {test id: seconds}. With a planted bug in place, a test that
+                      runs longer has hung, which counts as caught: in a shared session the
+                      bug's verdict says so, and a run of its own ends as failed
 LLMPROOF_SHARD        JSON file: this run's share of the tests, {"index", "count", "weights"},
                       for a long run split across processes that run side by side (each
                       collects the same tests and keeps the same share of them)
@@ -39,6 +42,12 @@ _MUTANT = os.environ.get("LLMPROOF_MUTANT")
 _SELECT = os.environ.get("LLMPROOF_SELECT")
 _SWITCH = os.environ.get("LLMPROOF_SWITCH")
 _SHARD = os.environ.get("LLMPROOF_SHARD")
+_LIMITS = os.environ.get("LLMPROOF_TEST_LIMITS")
+_limits: dict = {}
+if _LIMITS:
+    with open(_LIMITS, encoding="utf-8") as _fh:
+        _limits = json.load(_fh)
+_guard: list = []  # the watchdog that ends a run of its own when one test hangs (made on first use)
 
 if os.environ.get("LLMPROOF_NO_NETWORK") == "1":
     block_network()
@@ -217,13 +226,29 @@ def _keep_selected(config, items) -> None:
     items[:] = keep
 
 
+def _test_guard():
+    """In a run of one planted bug, a watchdog that ends the run as failed (caught) if a test hangs. A
+    shared session (LLMPROOF_SWITCH) watches its tests itself."""
+    if not _LIMITS or _SWITCH:
+        return None
+    if not _guard:
+        _guard.append(Watchdog(lambda: os._exit(1)))
+        _guard[0].start()
+    return _guard[0]
+
+
 @pytest.hookimpl(hookwrapper=True)
 def pytest_runtest_protocol(item, nextitem):
     if _recorder is not None:
         _recorder.begin(item.nodeid)
+    guard = _test_guard()
+    if guard is not None:
+        guard.deadline = time.monotonic() + _limits.get(item.nodeid, 60.0)
     try:
         yield
     finally:
+        if guard is not None:
+            guard.deadline = None
         if _recorder is not None:
             _recorder.end()
 
@@ -271,12 +296,14 @@ def pytest_runtestloop(session):
             continue
         running[0] = run["id"]
         pick_bug(module, run["id"])
-        watchdog.deadline = time.monotonic() + run["limit"]
         verdict = "survived"
         try:
             for i, item in enumerate(items):
                 nextitem = items[i + 1] if i + 1 < len(items) else None
                 _failed[0] = False
+                # Each test has a limit of its own, from how long it took with no bug in place: a test the
+                # planted bug made hang is caught in seconds, not after the allowance for all its tests.
+                watchdog.deadline = time.monotonic() + _limits.get(item.nodeid, run["limit"])
                 item.ihook.pytest_runtest_protocol(item=item, nextitem=nextitem)
                 if _failed[0]:
                     verdict = "killed"
