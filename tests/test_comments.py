@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 
 from llmproof import cli, report
 from llmproof.engine import Finding, Result
@@ -90,3 +91,83 @@ def test_the_score_gate_fails_only_below_the_minimum_and_says_by_how_much():
     assert cli.score_gate(result, 75) is None and cli.score_gate(result, None) is None
     result.stats.killed = result.stats.survived = 0
     assert cli.score_gate(result, 99) is None  # no planted bug changed a result: nothing to score
+
+
+# T7: everything built from the project's text (and, in the comment job, from a report a stranger's pull request
+# may have written) is escaped: no Markdown, HTML, @mention, terminal escape code or workflow command gets through.
+
+PAYLOAD = "x <img src=https://evil.example/p.png> @everyone [click](https://evil.example) ![i](https://evil.example/i)"
+CODE_SPAN = re.compile(r"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)")
+
+
+def _rendered_as_markdown(text: str) -> str:
+    """What GitHub renders as Markdown: the comment without its code spans and fenced blocks."""
+    out, fence = [], None
+    for line in text.splitlines():
+        stripped = line.strip()
+        if fence:
+            if stripped and set(stripped) == {"`"} and len(stripped) >= len(fence):
+                fence = None
+            continue
+        opening = re.match(r"`{3,}", stripped)
+        if opening:
+            fence = opening.group(0)
+            continue
+        out.append(CODE_SPAN.sub("", line))
+    return "\n".join(out)
+
+
+def _poisoned(value):
+    if isinstance(value, str):
+        return PAYLOAD
+    if isinstance(value, dict):
+        return {k: _poisoned(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_poisoned(v) for v in value]
+    return value
+
+
+def test_no_field_of_a_hostile_report_reaches_the_comment_outside_a_code_span():
+    data = _poisoned(report.to_json(_result()))
+    data["tool"] = "llmproof"
+    for stopped, changed in ((None, ["shop.f"]), (None, []), (PAYLOAD, ["shop.f"])):
+        variant = dict(data, stopped=stopped, changed=changed)
+        markdown = _rendered_as_markdown(report.comment(report.from_json(variant)))
+        assert "evil.example" not in markdown and "@everyone" not in markdown, markdown
+
+
+CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+
+
+def test_the_terminal_never_receives_control_characters_or_workflow_commands_from_the_project(capsys):
+    hostile = "a\x1b]52;c;ZXZpbA==\x07b\x1b[2J\rc\x9b31m\n::error title=x::injected\n  ::set-output name=a::b"
+    result = _result()
+    finding = result.findings[0]
+    finding.facts = [("input", hostile), ("before", hostile)]
+    finding.actual = finding.expected = finding.checked = hostile
+    finding.suspect = {"file": "a.py", "line": 1, "code": hostile}
+    result.notes = [hostile]
+    result.intended = [{"function": "f", "call": hostile, "before": hostile, "now": "returned " + hostile,
+                        "matched": "x"}]
+    for text in (report.text(result), report.text(Result(stopped=hostile))):
+        assert not CONTROL.search(text), repr(text)
+        assert not [line for line in text.splitlines() if line.lstrip().startswith("::")], text
+    cli._progress(False)(hostile)
+    err = capsys.readouterr().err
+    assert not CONTROL.search(err) and not [line for line in err.splitlines() if line.lstrip().startswith("::")]
+
+
+def test_in_github_actions_the_report_runs_no_workflow_command(tmp_path, monkeypatch, capsys):
+    path = tmp_path / "report.json"
+    data = report.to_json(_result())
+    data["findings"][0]["test"]["source"] = "x = 1\n::error title=injected::from a stranger\n"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    assert cli.main(["render", str(path)]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    first, last = lines[0], lines[-1]
+    assert first.startswith("::stop-commands::") and len(first.split("::")[2]) >= 32
+    assert last == f"::{first.split('::')[2]}::"  # workflow commands resume only after llmproof's own output
+    monkeypatch.delenv("GITHUB_ACTIONS")
+    assert cli.main(["render", str(path)]) == 0
+    assert not capsys.readouterr().out.startswith("::stop-commands::")

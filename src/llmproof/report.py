@@ -21,12 +21,22 @@ def _tried(result: Result) -> str:
     return " and ".join(parts)
 
 
-def summary(result: Result) -> str:
-    """One line: the verdict, and what it rests on."""
+_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
+def plain(value) -> str:
+    """One line a terminal shows as it is. Control characters (escape codes, carriage returns) become visible,
+    and line breaks become spaces, so text from the project can't restyle the terminal, write to its
+    clipboard, or start a line of its own (a GitHub Actions workflow command, say)."""
+    return _CONTROL.sub(lambda m: " " if m.group() in "\n\r\t" else f"\\x{ord(m.group()):02x}", str(value))
+
+
+def summary(result: Result, quote=plain) -> str:
+    """One line: the verdict, and what it rests on. ``quote`` marks up the parts that come from the project."""
     if result.stopped:
-        return f"STOPPED: {result.stopped}"
+        return f"STOPPED: {quote(result.stopped)}"
     if not result.changed:
-        return f"HELD: nothing to check; no Python functions changed since {result.base}."
+        return f"HELD: nothing to check; no Python functions changed since {quote(result.base)}."
     seconds = f"{result.stats.seconds:.1f}s"
     if not result.findings and not result.stats.functions and not result.stats.mutants:
         which = "the changed function" if len(result.changed) == 1 else f"any of the {len(result.changed)} changed functions"
@@ -40,7 +50,7 @@ def summary(result: Result) -> str:
 
 def spent(result: Result) -> str:
     """Where the time went, phase by phase in the order they ran: "inputs 3.1s, baseline 12.0s, ..."."""
-    return ", ".join(f"{name} {seconds:.1f}s" for name, seconds in result.stats.phases.items())
+    return ", ".join(f"{plain(name)} {seconds:.1f}s" for name, seconds in result.stats.phases.items())
 
 
 def _suspect(f) -> str:
@@ -48,20 +58,23 @@ def _suspect(f) -> str:
 
 
 def text(result: Result) -> str:
+    """The report for people, in a terminal: every value from the project on one line, shown as it is."""
     if result.stopped:
         return summary(result) + "\n"
-    lines = [f"llmproof {__version__}: {plural(len(result.changed), 'changed function')}, compared with {result.base}"]
+    lines = [f"llmproof {__version__}: {plural(len(result.changed), 'changed function')}, "
+             f"compared with {plain(result.base)}"]
     if result.intent_sources:
-        lines.append(f"intent from: {', '.join(result.intent_sources)}")
+        lines.append(f"intent from: {plain(', '.join(result.intent_sources))}")
     for n, f in enumerate(result.findings, 1):
         rows = [*f.facts] + ([("suspect", _suspect(f))] if f.suspect else []) + \
                [("test", f.test_file), ("run", f.command), ("checked", f.checked)]
+        rows = [(plain(label), plain(value)) for label, value in rows]
         width = max(len(label) for label, _ in rows)
-        lines += ["", f"{n}. {f.title}: {f.function}  ({f.file}:{f.line})"]
+        lines += ["", f"{n}. {plain(f.title)}: {plain(f.function)}  ({plain(f.file)}:{f.line})"]
         lines += [f"   {label.ljust(width)}  {value}" for label, value in rows]
     if result.intended:
         lines += ["", "Asked for, so not counted (the intent names these functions):"]
-        lines += [f"   {i['function']}: {i['call']} {i['before']} before; now it {present(i['now'])}"
+        lines += [plain(f"   {i['function']}: {i['call']} {i['before']} before; now it {present(i['now'])}")
                   for i in result.intended]
     lines += ["", summary(result)]
     if any(f.kind == "changed" for f in result.findings):
@@ -69,7 +82,7 @@ def text(result: Result) -> str:
                      "Every other proof is a bug or a gap in your tests.")
     if result.stats.phases:
         lines.append(f"time: {spent(result)}")
-    lines += [f"note: {note}" for note in result.notes]
+    lines += [f"note: {plain(note)}" for note in result.notes]
     return "\n".join(lines) + "\n"
 
 
@@ -106,17 +119,24 @@ def comment(result: Result) -> str:
     return f"{COMMENT_MARKER}\n{text}"
 
 
+def _label(text: str) -> str:
+    """A fact's label as plain words: nothing GitHub would read as Markdown, HTML, a mention or a link."""
+    return re.sub(r"[^A-Za-z0-9 ,'-]", "", str(text)) or "-"
+
+
 def markdown(result: Result, with_tests: bool = True) -> str:
-    """A pull-request comment: the verdict first, then each finding with its test folded underneath."""
-    verdict, _, rest = summary(result).partition(": ")
-    out = [f"### llmproof: {verdict}", "", rest.replace("@", "&#64;")]
+    """A pull-request comment: the verdict first, then each finding with its test folded underneath. Text from
+    the project (or from a report a stranger's pull request may have written) only ever goes in code spans
+    and fenced blocks; titles and labels are llmproof's own words."""
+    verdict, _, rest = summary(result, quote=_code).partition(": ")
+    out = [f"### llmproof: {verdict}", "", rest]
     if result.stopped:
         return "\n".join(out) + "\n"
     out += ["", f"{plural(len(result.changed), 'changed function')}, compared with {_code(result.base)}."]
     for n, f in enumerate(result.findings, 1):
-        out += ["", f"#### {n}. {f.title}: {_code(f.function)} ({_code(f'{f.file}:{f.line}')})", "",
-                "| | |", "|---|---|"]
-        out += [f"| {label} | {_code(value)} |" for label, value in f.facts]
+        out += ["", f"#### {n}. {TITLES.get(f.kind, 'Finding')}: {_code(f.function)} ({_code(f'{f.file}:{f.line}')})",
+                "", "| | |", "|---|---|"]
+        out += [f"| {_label(label)} | {_code(value)} |" for label, value in f.facts]
         if f.suspect:
             out.append(f"| suspect | {_code(_suspect(f))} |")
         out += [f"| checked | {_code(f.checked)} |", ""]
@@ -174,7 +194,7 @@ def from_json(data) -> Result:
                  for x in list(f.get("facts") or [])[:12] if isinstance(x, dict)]
         result.findings.append(Finding(
             _text(f.get("kind"), 40), _text(f.get("function"), 300), _text(f.get("file"), 300),
-            int(_number(f.get("line"))), _text(f.get("title"), 100), _text(f.get("input"), 2000), facts,
+            int(_number(f.get("line"))), TITLES.get(_text(f.get("kind"), 40), "Finding"), _text(f.get("input"), 2000), facts,
             _text(f.get("expected"), 2000), _text(f.get("actual"), 2000),
             None if suspect is None else {"file": _text(suspect.get("file"), 300),
                                           "line": int(_number(suspect.get("line"))),

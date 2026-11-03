@@ -6,7 +6,9 @@ import argparse
 import dataclasses
 import json
 import os
+import secrets
 import signal
+import stat
 import sys
 from pathlib import Path
 
@@ -175,9 +177,28 @@ def _parser() -> argparse.ArgumentParser:
 def _progress(quiet: bool):
     def say(message: str) -> None:
         if not quiet:
-            sys.stderr.write(f"llmproof: {message}\n")
+            sys.stderr.write(f"llmproof: {report.plain(message)}\n")
             sys.stderr.flush()
     return say
+
+
+def _to_actions_log() -> bool:
+    """Whether stdout is GitHub Actions' log, which runs workflow commands, rather than a file it was sent to."""
+    if os.environ.get("GITHUB_ACTIONS") != "true":
+        return False
+    try:
+        return not stat.S_ISREG(os.fstat(sys.stdout.fileno()).st_mode)  # > comment.md is a file, not the log
+    except (OSError, ValueError, AttributeError):
+        return True
+
+
+def _show(text: str) -> None:
+    """Print a report. In GitHub Actions' log, the project's text in it can't run workflow commands (a line
+    that starts with ::): they stop before it and resume after it, with a token no one can guess."""
+    if _to_actions_log():
+        token = secrets.token_hex(16)
+        text = f"::stop-commands::{token}\n{text.rstrip(chr(10))}\n::{token}::\n"
+    sys.stdout.write(text)
 
 
 def _emit(result: Result, args) -> None:
@@ -193,9 +214,9 @@ def _emit(result: Result, args) -> None:
     if args.json:
         print(json.dumps(report.to_json(result), indent=2))
     elif getattr(args, "markdown", False):
-        sys.stdout.write(report.markdown(result))
+        _show(report.markdown(result))
     else:
-        sys.stdout.write(report.text(result))
+        _show(report.text(result))
 
 
 def _options(args) -> Options:
@@ -284,7 +305,7 @@ def main(argv=None) -> int:
         if args.sarif:
             print(json.dumps(report.sarif(result), indent=2))
         else:
-            sys.stdout.write(report.text(result) if args.text else report.comment(result))
+            _show(report.text(result) if args.text else report.comment(result))
         return EXIT_OK
     if args.command == "install":
         from . import install
