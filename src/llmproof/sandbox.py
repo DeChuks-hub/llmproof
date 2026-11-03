@@ -81,8 +81,14 @@ def run(cmd: list[str], cwd: Path, env: dict, timeout: float) -> Run:
         kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
     else:
         kwargs["start_new_session"] = True
+    env = dict(env, LLMPROOF_RUN=token)
+    scratch = None
+    if env.get("LLMPROOF_TMP"):  # a workspace's run: its temporary files go as soon as it ends, not at the end
+        scratch = Path(env["LLMPROOF_TMP"]) / token
+        scratch.mkdir()
+        env.update(TEMP=str(scratch), TMP=str(scratch), TMPDIR=str(scratch))
     started = time.monotonic()
-    proc = subprocess.Popen(cmd, cwd=str(cwd), env=dict(env, LLMPROOF_RUN=token), stdin=subprocess.DEVNULL,
+    proc = subprocess.Popen(cmd, cwd=str(cwd), env=env, stdin=subprocess.DEVNULL,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **kwargs)
     job = _windows_job(proc.pid, int(env.get("LLMPROOF_MEMORY_MB") or 0))
     with _live_lock:
@@ -101,6 +107,8 @@ def run(cmd: list[str], cwd: Path, env: dict, timeout: float) -> Run:
     tail.join(timeout=5)  # a process that escaped every kill may hold the pipe open: don't wait for it
     if not tail.is_alive():
         proc.stdout.close()
+    if scratch is not None:
+        remove_tree(scratch)  # what can't go yet goes with the workspace
     return Run(code, tail.text()[-20000:], time.monotonic() - started)
 
 
@@ -349,33 +357,40 @@ def _retry(remove, path: str, problems: list[str]) -> None:
     problems.append(f"{path}: {error.strerror or error}")
 
 
-def _remove(path: str, problems: list[str]) -> None:
-    try:
-        info = os.lstat(path)
-    except FileNotFoundError:
-        return
-    except OSError as exc:
-        problems.append(f"{path}: {exc.strerror or exc}")
-        return
+def _remove(path: str, problems: list[str], info: os.stat_result | None = None) -> None:
+    if info is None:
+        try:
+            info = os.lstat(path)
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            problems.append(f"{path}: {exc.strerror or exc}")
+            return
     if _is_link(info):  # the link itself goes; what it points to is never touched
         is_dir = stat.S_ISDIR(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & 0x10)
         _retry(os.rmdir if is_dir and os.name == "nt" else os.unlink, path, problems)
         return
-    if stat.S_ISDIR(info.st_mode):
-        try:
-            names = os.listdir(path)
-        except OSError:
-            try:  # a folder that can't be read: make it readable, then try once more
-                os.chmod(path, stat.S_IRWXU)
-                names = os.listdir(path)
-            except OSError as exc:
-                problems.append(f"{path}: {exc.strerror or exc}")
-                return
-        for name in names:
-            _remove(os.path.join(path, name), problems)
-        _retry(os.rmdir, path, problems)
-    else:
+    if not stat.S_ISDIR(info.st_mode):
         _retry(os.unlink, path, problems)
+        return
+    try:
+        entries = list(os.scandir(path))
+    except OSError:
+        try:  # a folder that can't be read: make it readable, then try once more
+            os.chmod(path, stat.S_IRWXU)
+            entries = list(os.scandir(path))
+        except OSError as exc:
+            problems.append(f"{path}: {exc.strerror or exc}")
+            return
+    for entry in entries:
+        try:  # on Windows the listing already holds what lstat would say: no call per entry
+            found = entry.stat(follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            found = None
+        _remove(entry.path, problems, found)
+    _retry(os.rmdir, path, problems)
 
 
 def remove_tree(folder: Path) -> list[str]:
@@ -500,7 +515,7 @@ class Workspace:
         env["PYTHONPATH"] = os.pathsep.join(p for p in (str(self.bin), env.get("PYTHONPATH")) if p)
         env.update({"PYTHONDONTWRITEBYTECODE": "1", "PYTHONHASHSEED": "0", "PYTHONIOENCODING": "utf-8",
                     "PYTHONUTF8": "1", "LLMPROOF_NO_NETWORK": "1", "LLMPROOF_MEMORY_MB": str(self.memory_mb),
-                    "TEMP": str(self.tmp), "TMP": str(self.tmp), "TMPDIR": str(self.tmp)})
+                    "TEMP": str(self.tmp), "TMP": str(self.tmp), "TMPDIR": str(self.tmp), "LLMPROOF_TMP": str(self.tmp)})
         env.pop("PYTEST_ADDOPTS", None)  # the user's extra options could reorder or parallelise runs
         env.update(extra or {})
         return env

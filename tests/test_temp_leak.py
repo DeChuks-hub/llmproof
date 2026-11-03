@@ -46,6 +46,22 @@ def test_processes_a_check_starts_keep_their_temporary_files_inside_its_workspac
     assert not ws.dir.exists()
 
 
+def test_a_runs_temporary_files_go_as_soon_as_it_ends():
+    # On llmshift, cleaning up took a minute: every run's pytest folders piled up in the workspace until the
+    # end. Now each run's go when it ends, in the worker that ran it, while the others keep working.
+    ws = sandbox.Workspace()
+    try:
+        script = ws.dir / "many.py"
+        script.write_text("import pathlib, tempfile\nfor i in range(200):\n    pathlib.Path(tempfile.mkdtemp(), 'f')"
+                          ".write_text('x')\nprint(tempfile.gettempdir())\n", encoding="utf-8")
+        run = sandbox.run([sys.executable, str(script)], ws.dir, ws.env(), 60)
+        used = Path(run.output.strip().splitlines()[-1])
+        assert _inside(used, ws.tmp) and not used.exists(), used
+        assert not list(ws.tmp.iterdir())
+    finally:
+        assert ws.cleanup() == []
+
+
 def test_cleanup_removes_read_only_files_and_folders():
     ws = sandbox.Workspace()
     stuck = ws.dir / "run-1" / "readonly.txt"
