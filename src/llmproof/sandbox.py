@@ -203,7 +203,8 @@ def _marked(token: str) -> list[int]:
                 continue
     elif sys.platform == "darwin":
         try:
-            out = subprocess.run(["ps", "-axeww", "-o", "pid=,command="], capture_output=True, timeout=30).stdout
+            # -E adds each process's environment; on macOS -e means "every process", not that
+            out = subprocess.run(["ps", "-axwwE", "-o", "pid=,command="], capture_output=True, timeout=30).stdout
         except (OSError, subprocess.SubprocessError):
             return found
         for line in out.splitlines():
