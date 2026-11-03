@@ -1,0 +1,7 @@
+# What the packaged extension holds: the compiled extension, its manifest and its README. Nothing else
+# (sources, tests, settings, node_modules) ships.
+**
+!package.json
+!README.md
+!out/extension.js
+!out/findings.js

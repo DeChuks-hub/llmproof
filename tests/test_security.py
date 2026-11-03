@@ -323,3 +323,13 @@ def test_the_vscode_extension_starts_llmproof_without_a_shell_and_only_in_truste
     assert settings["llmproof.path"]["scope"] == settings["llmproof.args"]["scope"] == "machine"
     assert not manifest.get("dependencies")  # nothing from npm ships in it, only VS Code's API and Node's own
     assert 'rel.startsWith(".llmproof/")' in sources["extension.ts"]  # the quick fix opens only llmproof's own tests
+    assert "createWebview" not in code  # no web views: nothing for a content-security policy to guard yet
+    # The tools that build it are pinned exactly (npm's lock file holds the hashes), and the package ships the
+    # compiled extension, its manifest and its README, never its sources, tests or settings.
+    assert all(v[:1].isdigit() for v in manifest["devDependencies"].values()), manifest["devDependencies"]
+    lock = json.loads((folder / "package-lock.json").read_text(encoding="utf-8"))["packages"]
+    assert lock[""]["devDependencies"] == manifest["devDependencies"]
+    assert all(lock[f"node_modules/{name}"]["version"] == v for name, v in manifest["devDependencies"].items())
+    shipped = [line for line in (folder / ".vscodeignore").read_text(encoding="utf-8").splitlines()
+               if line and not line.startswith("#")]
+    assert shipped == ["**", "!package.json", "!README.md", "!out/extension.js", "!out/findings.js"]
