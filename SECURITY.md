@@ -8,6 +8,37 @@ The report goes only to the maintainer. Fixes ship in a new release, and the CHA
 
 Only the latest release gets security fixes.
 
+## Threat model
+
+llmproof runs the code it checks, on purpose: your tests, the bugs it plants, the replays of old and new code, `--deep`, fault injection, and the Go and JavaScript harnesses. That decides what it can protect you from.
+
+**What it contains: accidents.** Code that does what its authors meant, but something you don't want while llmproof runs it:
+- a function or test that hangs, eats memory, or floods its output;
+- a stray network call, a file written where the code runs, a process left running;
+- a planted bug that makes code loop, or write and delete in the wrong place.
+
+Time limits, memory caps, refused connections, throwaway folders, and never editing your files stop these. `HARDENING.md` lists each control with the test that proves it.
+
+**What it does not contain: code written to attack you.** Every process llmproof starts runs with your permissions. Code that means harm can read your files, start other programs, reach the network in ways llmproof doesn't block, and outlive the run. Only an isolation boundary stops that: a container, a virtual machine, or a CI job with no secrets. Run llmproof on code you don't trust only there.
+
+**Who might attack it, and what stands in the way:**
+
+| Who | What they might try | What stops it | What is left to you |
+|---|---|---|---|
+| The author of a repository or pull request | Code that steals a token or calls out when llmproof runs it | Secret-looking variables never reach the code. Python and JavaScript connections and lookups to other machines are refused. Every process has a time limit; the harness has a memory cap | Malicious code still runs with your permissions: check untrusted pull requests only in CI on `pull_request`, with no secrets |
+| The same author, through text | A function name, value or error message that injects Markdown, HTML or @mentions into a pull-request comment | The comment is rebuilt from type-checked JSON, every value cut to length and put in a code span | Nothing, if the escaping holds |
+| A coding agent driving `llmproof mcp` or the hook, after a prompt injection | Checking folders outside the project, passing options as test paths, running a command | Paths must resolve inside the project, and test paths can't start with `-`. There is no command parameter. The hook lets the agent stop when the same proofs come back after a retry | The agent itself can still run code; llmproof doesn't make an agent safe |
+| A `.llmproof/` folder committed into a repository | A cache that marks every planted bug "caught", a session listing findings no run made, a symbolic link that sends llmproof's writes elsewhere | Caches and sessions git tracks are never read. Symbolic links are refused. Nothing in the folder is ever run | Nothing |
+| Someone else on the same machine | Reading the copies of your code in a workspace, or planting folders for the sweep | Workspaces are private to you (`mkdtemp`). The sweep removes only your own unlocked workspaces, and never follows a link | A shared temporary folder whose permissions an administrator loosened |
+| The supply chain | A compromised dependency, action or release step | No runtime dependencies. Actions pinned to full commits. Scans before every release. Trusted publishing with signed attestations | Checking the attestation of a file you download |
+
+**Known gaps, being closed** (each has a row in `HARDENING.md`):
+- Go tests llmproof runs can still reach the network (T3).
+- A process's output is read in full before it is cut to the last 20,000 characters, so a flood can use a lot of memory (T4).
+- A `.llmproof` folder that is a Windows junction, not a symbolic link, isn't refused (T5).
+- The hook has no off switch and no time limit of its own, and blocks again whenever a retry finds different proofs (T8).
+- Text from the repository reaches the terminal, the agent and GitHub's logs as it is: escape codes and workflow commands aren't neutralised, and the MCP reply doesn't mark it as data (T7, T8).
+
 ## How llmproof is kept safe
 
 - **Tests on every run.** `tests/test_security.py` runs with the rest of the tests, including from the source archive. It fails if llmproof's own code:
