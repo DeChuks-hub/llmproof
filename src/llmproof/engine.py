@@ -1828,16 +1828,21 @@ class _Run:
 
     def _traced(self, args: list, env: dict, spec: dict, chosen: list | None) -> tuple[sandbox.Run, dict | None]:
         """A run of your tests with the line recorder on: the run, and what it recorded (None if nothing).
-        A long run is split into shares that run side by side, one per worker. Then the run stands for
-        all of them (the first that went wrong, if one did) and their records are merged."""
+        A long run is split into shares that run side by side, one per worker, each taking the next chunk of
+        tests none of the others has taken. Then the run stands for all of them (the first that went wrong, if
+        one did) and their records are merged."""
         weights = self._past_seconds()
         count = self._share_count(args, weights, chosen)
+        job = None
+        if count > 1:
+            claims = self.ws.scratch()  # an empty folder: each chunk a share takes leaves a file here
+            job = str(self.ws.file("shard", {"count": count, "weights": weights, "claims": str(claims)}))
 
         def share(index: int) -> tuple:
             trace = self.ws.file("trace", spec)
             extra = dict(env, LLMPROOF_TRACE=str(trace))
-            if count > 1:
-                extra["LLMPROOF_SHARD"] = str(self.ws.file("shard", {"index": index, "count": count, "weights": weights}))
+            if job is not None:
+                extra["LLMPROOF_SHARD"] = job
             run = sandbox.run(self._pytest(args), self.root, self._suite_env(extra), self.o.suite_timeout)
             try:
                 return run, json.loads(Path(str(trace) + ".out").read_text(encoding="utf-8"))
@@ -1850,7 +1855,7 @@ class _Run:
             parts = list(pool.map(share, range(count)))
         wrong = [run for run, data in parts if run.timed_out or run.code not in (0, 1, 5)
                  or (run.code in (0, 1) and data is None)]
-        if wrong or all(run.code == 5 for run, _ in parts):  # a share with no tests of its own exits with 5
+        if wrong or all(run.code == 5 for run, _ in parts):  # each exits with 5 when there are no tests at all
             return (wrong or [parts[0][0]])[0], None
         merged: dict = {"tests": {}, "broken": {}, "reached": {}}
         hits: dict[tuple, set] = {}

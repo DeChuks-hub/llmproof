@@ -14,9 +14,10 @@ LLMPROOF_SELECT       JSON list of test ids; every other test is deselected (an 
 LLMPROOF_TEST_LIMITS  JSON file: {test id: seconds}. With a planted bug in place, a test that
                       runs longer has hung, which counts as caught: in a shared session the
                       bug's verdict says so, and a run of its own ends as failed
-LLMPROOF_SHARD        JSON file: this run's share of the tests, {"index", "count", "weights"},
-                      for a long run split across processes that run side by side (each
-                      collects the same tests and keeps the same share of them)
+LLMPROOF_SHARD        JSON file: {"count", "weights", "claims"}, for a long run split across
+                      processes that run side by side. Each collects the same tests, cuts them
+                      into the same chunks, and runs the next chunk none of the others has
+                      claimed (an empty file in the "claims" folder is the claim)
 LLMPROOF_SWITCH       JSON file listing planted bugs held by switched modules (see
                       mutate.switch), each with its tests: the session picks each bug in
                       turn and runs its tests until one fails, writing each verdict to a
@@ -186,37 +187,64 @@ def pytest_collection_modifyitems(session, config, items):
     if _SELECT:
         _keep_selected(config, items)
     if _SHARD:
-        _keep_share(config, items)
+        with open(_SHARD, encoding="utf-8") as fh:
+            _share.update(json.load(fh))
+        _share["chunks"] = _chunks(_share, items)
 
 
-def _keep_share(config, items) -> None:
-    """Keep this process's share of the tests. Every share sees the same tests and splits them the same
-    way: whole files, the longest first, each to the share with the least work so far, except that a
-    file longer than half a fair share is split test by test. Work is last run's seconds where known."""
-    with open(_SHARD, encoding="utf-8") as fh:
-        job = json.load(fh)
-    count, weights = job["count"], job.get("weights") or {}
+_share: dict = {}  # LLMPROOF_SHARD's job, and the chunks every share cuts the tests into
+
+
+def _chunks(job: dict, items) -> list:
+    """The tests as every share of a split run cuts them: whole files, so a file's fixtures are shared as
+    before, except that a file longer than half a fair share is cut test by test; the longest first. Length
+    is last run's seconds where known, else each test counts the same."""
+    weights = job.get("weights") or {}
     known = sorted(weights.values())
     usual = known[len(known) // 2] if known else 1.0
     cost = {item.nodeid: weights.get(item.nodeid, usual) for item in items}
     files: dict = {}
     for item in items:
-        files.setdefault(item.nodeid.split("::")[0], []).append(item.nodeid)
-    fair = sum(cost.values()) / count
+        files.setdefault(item.nodeid.split("::")[0], []).append(item)
+    fair = sum(cost.values()) / max(1, job.get("count", 1))
     chunks = []
-    for nodeids in files.values():
-        whole = sum(cost[n] for n in nodeids) <= fair / 2
-        chunks += [nodeids] if whole else [[n] for n in nodeids]
-    loads, mine = [0.0] * count, set()
-    for chunk in sorted(chunks, key=lambda c: (-sum(cost[n] for n in c), c[0])):
-        share = loads.index(min(loads))
-        loads[share] += sum(cost[n] for n in chunk)
-        if share == job["index"]:
-            mine.update(chunk)
-    drop = [item for item in items if item.nodeid not in mine]
-    if drop:
-        config.hook.pytest_deselected(items=drop)
-    items[:] = [item for item in items if item.nodeid in mine]  # in their order, so fixtures are shared as before
+    for group in files.values():  # each in collection order
+        whole = sum(cost[i.nodeid] for i in group) <= fair / 2
+        chunks += [group] if whole else [[i] for i in group]
+    return sorted(chunks, key=lambda c: (-sum(cost[i.nodeid] for i in c), c[0].nodeid))
+
+
+def _claimed_loop(session) -> bool:
+    """LLMPROOF_SHARD: run the next chunk no other share has claimed, until none is left. Shares used to split
+    the tests up front, by last run's seconds or, on a first run, by count: on llmshift's first run one share
+    drew 72 s of tests and another 20 s. Claimed as they go, a share that drew quick tests takes more, and each
+    test still runs once, in whichever share got to it first."""
+    chunks, folder = _share["chunks"], _share["claims"]
+    order = iter(range(len(chunks)))
+
+    def claim():
+        for i in order:
+            try:  # made only if it isn't there, in one step: two shares can't both claim a chunk
+                os.close(os.open(os.path.join(folder, str(i)), os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+            except FileExistsError:
+                continue
+            return chunks[i]
+        return None
+
+    chunk = claim()
+    while chunk is not None:
+        upcoming = None
+        for j, item in enumerate(chunk):
+            if j + 1 == len(chunk):
+                upcoming = claim()  # before the chunk's last test, so pytest knows which fixtures the next one needs
+            nextitem = chunk[j + 1] if j + 1 < len(chunk) else (upcoming[0] if upcoming else None)
+            item.config.hook.pytest_runtest_protocol(item=item, nextitem=nextitem)  # as pytest's own loop does
+            if session.shouldfail:
+                raise session.Failed(session.shouldfail)
+            if session.shouldstop:
+                raise session.Interrupted(session.shouldstop)
+        chunk = upcoming
+    return True
 
 
 def _keep_selected(config, items) -> None:
@@ -273,8 +301,13 @@ def _teardown_all(session) -> bool:
 def pytest_runtestloop(session):
     """LLMPROOF_SWITCH: try several planted bugs in this one session. Each is picked in turn in its
     switched module, and its tests run, likeliest catcher first, until one fails. Fixtures are torn
-    down between planted bugs, so none is built with one bug and used with the next."""
-    if not _SWITCH or session.config.option.collectonly:
+    down between planted bugs, so none is built with one bug and used with the next. LLMPROOF_SHARD:
+    this process's turns at a split run (_claimed_loop)."""
+    if session.config.option.collectonly:
+        return None
+    if _SHARD and not _SWITCH:
+        return _claimed_loop(session)
+    if not _SWITCH:
         return None
     with open(_SWITCH, encoding="utf-8") as fh:
         job = json.load(fh)

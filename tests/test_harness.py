@@ -322,7 +322,10 @@ def test_a_call_records_the_changed_lines_it_runs_and_only_those(tmp_path, monke
         h.LineTrace.release()  # this pytest process lives on: nothing may listen to its lines afterwards
 
 
-def test_the_shares_of_a_split_run_run_every_test_once_balanced_by_last_time(tmp_path):
+def test_the_shares_of_a_split_run_take_turns_so_each_test_runs_once(tmp_path):
+    # Shares used to split the tests up front, by last run's seconds or, on a first run, by count: on llmshift's
+    # first run one share drew 72 s of tests and another 20 s, and the run took as long as the slowest. Now each
+    # share runs the next chunk no other has claimed, the longest first, until none is left.
     import subprocess
 
     from llmproof import sandbox
@@ -336,23 +339,37 @@ def test_the_shares_of_a_split_run_run_every_test_once_balanced_by_last_time(tmp
     weights = {f"test_long.py::test_l{i}": 2.0 for i in range(6)}  # last time the long file took 12 of 12.6 seconds
     weights.update({f"test_short{n}.py::test_{x}": 0.1 for n in range(3) for x in "ab"})
     ws = sandbox.Workspace()
-    shares = []
+
+    def shares(count: int, claims: Path) -> list:
+        job = ws.file("shard", {"count": 3, "weights": weights, "claims": str(claims)})
+        outs = [tmp_path / f"{claims.name}-{i}.json" for i in range(count)]
+        runs = [subprocess.Popen([sys.executable, "-m", "pytest", "-q", "-p", "llmproof_plugin", "-p", "no:cacheprovider"],
+                                 cwd=project, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                 env=dict(os.environ, PYTHONPATH=str(ws.bin), LLMPROOF_SHARD=str(job),
+                                          LLMPROOF_OUTCOMES=str(out), PYTHONDONTWRITEBYTECODE="1"))
+                for out in outs]  # side by side, as llmproof runs them
+        for run in runs:
+            run.wait(timeout=60)
+        return [sorted(json.loads(out.read_text(encoding="utf-8"))["tests"]) for out in outs]
+
     try:
-        for index in range(3):
-            out = tmp_path / f"outcomes{index}.json"
-            job = ws.file("shard", {"index": index, "count": 3, "weights": weights})
-            env = dict(os.environ, PYTHONPATH=str(ws.bin), LLMPROOF_SHARD=str(job), LLMPROOF_OUTCOMES=str(out),
-                       PYTHONDONTWRITEBYTECODE="1")
-            subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "llmproof_plugin", "-p", "no:cacheprovider"],
-                           cwd=project, env=env, capture_output=True, timeout=60)
-            shares.append(sorted(json.loads(out.read_text(encoding="utf-8"))["tests"]))
+        together = tmp_path / "together"
+        together.mkdir()
+        found = shares(3, together)
+        every = [test for share in found for test in share]
+        assert len(every) == len(set(every)) == 12  # each test in exactly one share
+        for share in found:  # a short file is kept whole, its fixtures shared as before
+            for short in {t.split("::")[0] for t in share if t.startswith("test_short")}:
+                assert sum(t.startswith(short + "::") for t in share) == 2, share
+        # The long file is cut test by test and comes first: with its six tests claimed by others, a share runs
+        # the short files, whole, and nothing else.
+        taken = tmp_path / "taken"
+        taken.mkdir()
+        for chunk in range(6):
+            (taken / str(chunk)).touch()
+        assert shares(1, taken) == [sorted(f"test_short{n}.py::test_{x}" for n in range(3) for x in "ab")]
     finally:
         ws.cleanup()
-    every = [test for share in shares for test in share]
-    assert len(every) == len(set(every)) == 12  # each test in exactly one share
-    for share in shares:  # the long file split evenly; a short file kept whole, its fixtures shared as before
-        assert sum(test.startswith("test_long.py") for test in share) == 2
-        assert len({test.split("::")[0] for test in share if test.startswith("test_short")}) == 1
 
 
 class _Registry:
