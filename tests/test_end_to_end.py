@@ -182,6 +182,35 @@ def test_tests_are_split_into_groups_of_about_the_same_time():
     assert engine._split_tests(["a"], {}, 4) == [["a"]]
 
 
+def test_a_budget_also_ends_a_planted_bugs_own_run_and_leaves_the_bug_unchecked(make_repo, monkeypatch):
+    # From llmshift, with the hook's settings: two planted bugs started their own runs just before the 60 s budget
+    # ran out, and the check took 100 s. An own run now ends with the budget, and its bug is left unchecked: never
+    # counted as caught, the way a run that ends because a test hung is.
+    import time
+
+    tests = ("import time\n\nfrom calc import scale\n\n\ndef test_a():\n    time.sleep(2.5)\n    assert scale(1) > 0\n\n\n"
+             "def test_b():\n    time.sleep(2.5)\n    assert scale(2) > 0\n")
+    repo = make_repo({"calc.py": "def scale(x: int) -> int:\n    return x * 2\n", "test_calc.py": tests},
+                     {"calc.py": "def scale(x: int) -> int:\n    return x * 3\n"})
+    monkeypatch.setattr(engine.mutate, "switch", lambda text, mutants: (text, []))  # no shared session: own runs only
+    spent = []
+    run_mutants = engine._Run._run_mutants
+
+    def with_a_deadline(self, mutants, suite):
+        self.deadline = time.monotonic() + 1.5  # what is left of the budget when the planted bugs' runs start
+        started = time.monotonic()
+        try:
+            return run_mutants(self, mutants, suite)
+        finally:
+            spent.append(time.monotonic() - started)
+
+    monkeypatch.setattr(engine._Run, "_run_mutants", with_a_deadline)
+    result = check(Options(path=str(repo), python=sys.executable, examples=5, jobs=1, max_mutants=1, session=False))
+    assert [p["verdict"] for p in result.planted] == ["unchecked"], result.planted
+    assert spent and spent[0] < 1.5 + 3.0, spent  # its tests needed 5 s
+    assert any("budget ran out" in note for note in result.notes), result.notes
+
+
 def test_a_budget_stops_the_search_and_says_what_was_left(make_repo):
     # "Keep searching until 30 s or 5 proofs": a budget already spent leaves every planted bug unchecked.
     test = "from calc import double\n\n\ndef test_double():\n    assert double(2) == 4\n"

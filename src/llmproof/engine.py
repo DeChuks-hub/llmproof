@@ -2093,15 +2093,23 @@ class _Run:
             return sorted(tests, key=lambda n: (name not in n.lower(), suite["seconds"].get(n, 1.0), n))
 
         def run_chunk(m, tests):
-            """One pytest run of ``tests`` with planted bug ``m`` in place: killed, survived or error."""
+            """One pytest run of ``tests`` with planted bug ``m`` in place: killed, survived or error; unchecked
+            when --budget runs out first. A run of its own ends with the budget: on llmshift, two that started
+            just before it took the check 40 s past it."""
+            if self._out_of_time():
+                return "unchecked"  # it waited for a worker until the budget was gone
             selection = self.ws.file("select", likeliest_first(m, tests))
             files = sorted({nodeid.split("::")[0] for nodeid in tests})
             limit = 20 + 3 * sum(suite["seconds"].get(n, 1.0) for n in tests)
+            left = None if self.deadline is None else self.deadline - time.monotonic()
+            cut = left is not None and left < limit
             limits = self.ws.file("limits", _hang_limits(tests, suite["seconds"]))
             run = sandbox.run(self._pytest(["-x", *files]), self.root,
                               self._suite_env({"LLMPROOF_MUTANT": self._mutant_job(m), "LLMPROOF_SELECT": str(selection),
                                                "LLMPROOF_TEST_LIMITS": str(limits)}),
-                              limit)
+                              max(1.0, left) if cut and left is not None else limit)
+            if run.timed_out and cut:
+                return "unchecked"  # the budget ended it, not a hang: it says nothing about the bug
             if run.timed_out or run.code == 1:
                 return "killed"  # a hang counts: your tests did not let the bug through
             return "survived" if run.code == 0 else "error"
@@ -2142,6 +2150,8 @@ class _Run:
                             verdict[owner] = "survived"
                             survived += 1
                     else:
+                        if status == "unchecked":
+                            self.stopped_by = self.stopped_by or "time"
                         verdict[owner] = status
                         for other, whose in list(running.items()):
                             if whose == owner:
