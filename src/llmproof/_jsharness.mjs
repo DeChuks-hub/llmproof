@@ -45,9 +45,7 @@ function blockNetwork() {
     else if (typeof first === 'string' && !/^\d+$/.test(first)) path = first; // a local socket file or pipe
     else host = typeof args[1] === 'string' ? args[1] : undefined;
     if (path === undefined && !isLocal(host)) throw blocked('connection to', host);
-    const port = first && typeof first === 'object' ? first.port : args[0];
-    if (path === undefined && Number(port) === 9) throw blocked('connection through its proxy at', host); // at once
-    return connect.apply(this, args);
+    return connect.apply(this, args); // through the run's proxy too: llmproof's own listener refuses it at once
   };
   const lookup = dns.lookup;
   dns.lookup = function (host, ...rest) {

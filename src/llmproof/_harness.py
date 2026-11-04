@@ -64,11 +64,9 @@ def _is_local(host: object) -> bool:
     return address.is_loopback or bool(mapped and mapped.is_loopback)
 
 
-DEAD_PORT = 9  # the discard port, where nothing listens: every run's proxy points here (sandbox.DEAD_PROXY)
-
-
 def block_network() -> None:
-    """Refuse connections to anything but this machine, and to the proxy that isn't there.
+    """Refuse connections to anything but this machine. A request sent through the run's proxy (HTTP_PROXY)
+    goes to llmproof's own listener on this machine, which refuses it at once (sandbox.Refuser).
 
     This stops accidental network calls from the code under test. It is not a
     security boundary: code that is trying to get around it can.
@@ -82,10 +80,6 @@ def block_network() -> None:
     def check(address):
         if isinstance(address, tuple) and address and not _is_local(address[0]):
             raise OSError(f"llmproof blocked a network connection to {address[0]}")
-        if isinstance(address, tuple) and len(address) > 1 and address[1] == DEAD_PORT:
-            # a request sent through the proxy every run is pointed at: refused here, at once (Windows takes
-            # two seconds to refuse a closed port)
-            raise ConnectionRefusedError(f"llmproof blocked a network connection through its proxy at {address[0]}")
 
     def connect(self, address):
         check(address)

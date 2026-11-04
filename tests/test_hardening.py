@@ -8,11 +8,15 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
 import sys
+import threading
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 import pytest
@@ -275,11 +279,19 @@ def test_a_planted_secret_reaches_no_report_comment_log_or_agent(make_repo, tmp_
 
 # T3: the network. In the harness and your test runs, connections and lookups to other machines are refused in
 # the process itself. What a run starts besides (curl, pip, git, Go's and Node's HTTP clients) is pointed at a
-# proxy that isn't there, so a stray request fails on this machine instead of leaving it.
+# proxy of llmproof's own, which refuses every request at once, so a stray request fails on this machine instead
+# of leaving it.
 
-FETCH_JS = "fetch('http://example.invalid/').then(() => console.log('reached')).catch((e) => console.log(String(e.cause ?? e)));\n"
-FETCH_PY = ("import urllib.request\ntry:\n    urllib.request.urlopen('http://example.invalid/', timeout=20)\n"
-            "except Exception as exc:\n    print(type(exc).__name__, exc)\nelse:\n    print('reached')\n")
+# Each prints what came back and how long the request took ("in 0.01s"), or "reached" for an answer from elsewhere.
+FETCH_JS = ("const started = performance.now();\n"
+            "const took = () => `in ${((performance.now() - started) / 1000).toFixed(2)}s`;\n"
+            "fetch('http://example.invalid/').then((r) => console.log(r.status === 403 ? `403 ${took()}` : 'reached'))"
+            ".catch((e) => console.log(`${String(e.cause ?? e)} ${took()}`));\n")
+FETCH_PY = ("import time, urllib.request\nstarted = time.monotonic()\ntry:\n"
+            "    urllib.request.urlopen('http://example.invalid/', timeout=20)\n"
+            "except Exception as exc:\n    print(type(exc).__name__, exc, f'in {time.monotonic() - started:.2f}s')\n"
+            "else:\n    print('reached')\n")
+PROXY_NAMES = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
 
 
 def _run_in_workspace(cmd: list, tmp_path: Path) -> sandbox.Run:
@@ -290,19 +302,96 @@ def _run_in_workspace(cmd: list, tmp_path: Path) -> sandbox.Run:
         ws.cleanup()
 
 
-def test_python_refuses_the_dead_proxy_itself_at_once(monkeypatch):
-    # Inside Python, a request to another machine was refused at once; through the proxy it reached the
-    # system, which on Windows takes 2 s to refuse a closed port, every time: on llmshift's edit the planted
-    # bugs took 386 s instead of 241 s. The harness and the plugin refuse the proxy's port themselves.
+def _took(output: str) -> float:
+    """The request's own seconds, as the script above printed them."""
+    found = re.search(r"in (\d+\.\d+)s", output)
+    assert found, output
+    return float(found.group(1))
+
+
+def _ask(url: str, request: bytes) -> tuple[bytes, float]:
+    """Send ``request`` to the proxy at ``url`` ("http://127.0.0.1:PORT"): its whole answer, and the seconds it took."""
+    port = int(url.rsplit(":", 1)[1])
+    started = time.monotonic()
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as conn:
+        conn.sendall(request)
+        answer = b""
+        while True:
+            part = conn.recv(65536)
+            if not part:
+                return answer, time.monotonic() - started
+            answer += part
+
+
+def test_each_run_has_a_proxy_of_its_own_that_refuses_every_request_at_once():
+    # The proxy was 127.0.0.1:9, where nothing listens. Windows takes 2 s to refuse each connection there, and any
+    # program may listen on port 9: the discard server of Windows' Simple TCP/IP Services takes a request and
+    # never answers, so the request hangs. Now each run has a listener of its own on a free port of this machine.
+    first, second = sandbox.Workspace(), sandbox.Workspace()
+    try:
+        urls = {first.env()[name] for name in PROXY_NAMES}
+        assert len(urls) == 1
+        url = urls.pop()
+        assert url.startswith("http://127.0.0.1:") and not url.endswith(":9") and url != second.env()["HTTP_PROXY"]
+        for request in (b"GET http://example.invalid/ HTTP/1.1\r\nHost: example.invalid\r\n\r\n",
+                        b"CONNECT example.invalid:443 HTTP/1.1\r\nHost: example.invalid:443\r\n\r\n",
+                        b"POST http://example.invalid/up HTTP/1.1\r\nHost: example.invalid\r\nContent-Length: 5\r\n\r\nhello",
+                        b"not http at all\r\n\r\n"):
+            answer, seconds = _ask(url, request)
+            assert answer.startswith(b"HTTP/1.1 403 network blocked by llmproof\r\n"), answer
+            assert answer.endswith(b"\r\n\r\nnetwork blocked by llmproof\n") and seconds < 0.5, (answer, seconds)
+    finally:
+        first.cleanup()
+        second.cleanup()
+    with pytest.raises(OSError):  # it goes with its run
+        _ask(url, b"GET http://example.invalid/ HTTP/1.1\r\n\r\n")
+
+
+def test_a_flood_of_connections_to_the_proxy_never_makes_a_request_wait():
+    # Code under test can open as many connections to the proxy as it likes, and send nothing on them. Each one
+    # answered holds a thread of llmproof's own for a moment, so only so many are answered at once; the rest are
+    # closed as they come, which fails as fast.
+    ws, idle = sandbox.Workspace(), []
+    try:
+        threads = threading.active_count()
+        port = int(ws.env()["HTTP_PROXY"].rsplit(":", 1)[1])
+        for _ in range(2 * sandbox.Refuser.AT_ONCE):
+            idle.append(socket.create_connection(("127.0.0.1", port), timeout=5))
+        started = time.monotonic()
+        try:  # accepted after every idle one, so they have all been dealt with by the time it ends
+            answer, _ = _ask(ws.env()["HTTP_PROXY"], b"GET http://example.invalid/ HTTP/1.1\r\n\r\n")
+        except OSError:
+            answer = b""  # closed at once: the request failed here too
+        assert time.monotonic() - started < 1.0
+        assert not answer or answer.startswith(b"HTTP/1.1 403 network blocked by llmproof\r\n"), answer
+        assert threading.active_count() - threads <= sandbox.Refuser.AT_ONCE
+    finally:
+        for conn in idle:
+            conn.close()
+        ws.cleanup()
+
+
+def test_python_in_a_run_is_refused_at_once_through_the_proxy(monkeypatch):
+    # In the harness and your test runs, a request to another machine is refused in the process itself; one sent
+    # through the proxy (urllib heeds HTTP_PROXY) reaches llmproof's listener. Through the old proxy Windows took
+    # 2 s to refuse each one: on llmshift's edit the planted bugs took 386 s instead of 241 s.
     for owner, name in ((socket.socket, "connect"), (socket.socket, "connect_ex"), (socket.socket, "sendto"),
                         (socket, "getaddrinfo"), (socket, "gethostbyname"), (socket, "gethostbyname_ex")):
         monkeypatch.setattr(owner, name, getattr(owner, name))  # restored after the test
     h.block_network()
-    started = time.monotonic()
-    with pytest.raises(OSError, match="llmproof blocked"):
-        socket.create_connection(("127.0.0.1", h.DEAD_PORT), timeout=10)
-    assert time.monotonic() - started < 0.5
-    assert sandbox.DEAD_PROXY == f"http://127.0.0.1:{h.DEAD_PORT}"
+    ws = sandbox.Workspace()
+    try:
+        proxy = ws.env()["HTTP_PROXY"]
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+        for url, refused in (("http://example.invalid/", urllib.error.HTTPError), ("https://example.invalid/", OSError)):
+            started = time.monotonic()
+            with pytest.raises(refused, match="403.*network blocked by llmproof") as caught:
+                opener.open(url, timeout=10)
+            assert time.monotonic() - started < 0.5, url
+            if isinstance(caught.value, urllib.error.HTTPError):
+                caught.value.close()
+    finally:
+        ws.cleanup()
 
 
 @pytest.mark.parametrize("url", ["http://example.invalid/", "https://example.invalid/"])
@@ -310,27 +399,36 @@ def test_curl_started_by_a_test_cannot_reach_another_machine(tmp_path, url):
     curl = shutil.which("curl")
     if not curl:
         pytest.skip("needs curl")
-    run = _run_in_workspace([curl, "-sS", "--max-time", "20", url], tmp_path)
+    # -f: a 403 is a failure, as in any script that checks what it fetched
+    run = _run_in_workspace([curl, "-sS", "-f", "--max-time", "20", "-w", "in %{time_total}s", url], tmp_path)
     # without the proxy, curl would look the name up ("Could not resolve host"): it never gets that far
-    assert run.code != 0 and "127.0.0.1" in run.output and "resolve" not in run.output.lower(), run.output
+    assert run.code != 0 and "403" in run.output and "resolve" not in run.output.lower(), run.output
+    assert _took(run.output) < 0.5, run.output
 
 
 def test_a_python_a_test_starts_without_llmproofs_plugin_cannot_reach_another_machine(tmp_path):
     script = tmp_path / "fetch.py"
     script.write_text(FETCH_PY, encoding="utf-8")
     run = _run_in_workspace([sys.executable, str(script)], tmp_path)
-    assert "reached" not in run.output and ("refused" in run.output.lower() or "10061" in run.output), run.output
+    assert "reached" not in run.output and "403: network blocked by llmproof" in run.output, run.output
     assert "getaddrinfo" not in run.output and "11001" not in run.output  # no lookup of example.invalid at all
+    assert _took(run.output) < 0.5, run.output
 
 
-def test_node_fetch_started_by_a_test_cannot_reach_another_machine(tmp_path):
+def test_node_fetch_started_by_a_test_cannot_reach_another_machine(tmp_path, monkeypatch):
     node = jsengine.find_node(None)[0]
     if not node:
         pytest.skip("needs Node 22.18 or later")
+    asked = []  # each connection llmproof's proxy answered
+    answer = sandbox.Refuser._answer
+    monkeypatch.setattr(sandbox.Refuser, "_answer", lambda self, conn: (asked.append(1), answer(self, conn))[1])
     script = tmp_path / "fetch.mjs"
     script.write_text(FETCH_JS, encoding="utf-8")
     run = _run_in_workspace([node, str(script)], tmp_path)
-    assert "reached" not in run.output and "ENOTFOUND" not in run.output, run.output  # refused by the proxy, not looked up
+    # Node asks its proxy to CONNECT even for http://, and on the 403 drops the request ("Request was cancelled"):
+    # it went to llmproof's proxy, was never looked up, and failed at once
+    assert "reached" not in run.output and "ENOTFOUND" not in run.output and "EAI_AGAIN" not in run.output, run.output
+    assert asked and _took(run.output) < 0.5, run.output
 
 
 # T5: the filesystem. llmproof writes only inside .llmproof/ and its workspace, and never through a link or a

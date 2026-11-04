@@ -15,6 +15,7 @@ import re
 import secrets
 import shutil
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -25,7 +26,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import redact
-from ._harness import ACTIVE_PROCESS, DEAD_PORT, KILL_ON_JOB_CLOSE, PROCESS_LIMIT, PROCESS_MEMORY, memory_limit
+from ._harness import ACTIVE_PROCESS, KILL_ON_JOB_CLOSE, PROCESS_LIMIT, PROCESS_MEMORY, memory_limit
 
 _HERE = Path(__file__).resolve().parent
 
@@ -41,7 +42,7 @@ class Run:
         return self.code is None
 
 
-DEAD_PROXY = f"http://127.0.0.1:{DEAD_PORT}"  # where nothing listens: a request through it fails on this machine
+BLOCKED = "network blocked by llmproof"  # what every request sent through a run's proxy gets back
 OUTPUT_LIMIT = 64 * 1024  # bytes of a process's output kept: the end, where tracebacks and summaries are
 _live: dict = {}  # token -> (process, Windows job) for every run going on now, so Ctrl+C can stop them all
 _live_lock = threading.Lock()
@@ -531,8 +532,91 @@ def sweep(folder: Path | None = None, older_than: float = 24 * 3600, limit: int 
     return removed
 
 
+_REFUSAL = (f"HTTP/1.1 403 {BLOCKED}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {len(BLOCKED) + 1}"
+            f"\r\nConnection: close\r\n\r\n{BLOCKED}\n").encode()
+
+
+class Refuser:
+    """The proxy every process a check starts is pointed at (HTTP_PROXY and the rest): a listener of llmproof's
+    own on a free port of this machine. It answers every request, and every CONNECT, with a 403 "network blocked
+    by llmproof" and closes, so curl, pip, git, and Go's and Node's HTTP clients fail here in milliseconds instead
+    of leaving the machine. A port where nothing listens would take Windows two seconds to refuse each time, and
+    another program could be listening there: the discard server of Windows' Simple TCP/IP Services takes a
+    request and never answers it. Only the request's first lines are read, never kept, and never parsed."""
+
+    AT_ONCE = 32  # connections answered at the same time, each in a thread of its own; more are closed as they come
+    WAIT = 2.0  # seconds a connection gets to send its request's first lines before it is answered anyway
+
+    def __init__(self) -> None:
+        self._server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._server.bind(("127.0.0.1", 0))  # this machine only, a port the system picks
+        self._server.listen(64)
+        self.address = self._server.getsockname()
+        self.url = f"http://127.0.0.1:{self.address[1]}"
+        self._closing = threading.Event()
+        self._slots = threading.BoundedSemaphore(self.AT_ONCE)
+        self._thread = threading.Thread(target=self._serve, name="llmproof-refuser", daemon=True)
+        self._thread.start()
+
+    def _serve(self) -> None:
+        try:
+            while True:
+                try:
+                    conn, _ = self._server.accept()
+                except OSError:
+                    return
+                if self._closing.is_set():
+                    conn.close()
+                    return
+                if not self._slots.acquire(blocking=False):
+                    conn.close()  # a flood: closed at once, which fails as fast
+                    continue
+                try:
+                    threading.Thread(target=self._answer, args=(conn,), name="llmproof-refusal", daemon=True).start()
+                except RuntimeError:  # no thread to spare: closed at once too
+                    self._slots.release()
+                    conn.close()
+        finally:
+            self._server.close()
+
+    def _answer(self, conn: socket.socket) -> None:
+        try:
+            conn.settimeout(self.WAIT)
+            head = b""
+            try:
+                while b"\r\n\r\n" not in head and len(head) < 65536:
+                    part = conn.recv(65536)
+                    if not part:
+                        break
+                    head += part
+            except OSError:
+                pass  # nothing more came in time: answered anyway
+            conn.sendall(_REFUSAL)
+            conn.shutdown(socket.SHUT_WR)
+            conn.settimeout(1.0)
+            for _ in range(16):  # what else was sent (a body) is read, so closing can't reset the connection
+                if not conn.recv(65536):  # before the answer is read
+                    break
+        except OSError:
+            pass
+        finally:
+            conn.close()
+            self._slots.release()
+
+    def close(self) -> None:
+        if self._closing.is_set():
+            return
+        self._closing.set()
+        try:
+            socket.create_connection(self.address, timeout=1).close()  # wakes the listener, which then stops
+        except OSError:
+            pass
+        self._thread.join(timeout=2)
+
+
 class Workspace:
-    """A temporary folder for one check: the harness, the old code, job files, and scratch folders."""
+    """A temporary folder for one check: the harness, the old code, job files, scratch folders, and the proxy
+    that refuses every request its processes send (Refuser)."""
 
     def __init__(self, keep: bool = False, keep_env=(), parent: Path | None = None, memory_mb: int = 0):
         self.dir = Path(tempfile.mkdtemp(prefix=PREFIX, dir=parent))
@@ -555,6 +639,7 @@ class Workspace:
         self.links: list[Path] = []  # links into your project, removed before the folder is
         (self.dir / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
         self._ids = itertools.count(1)
+        self.proxy = Refuser()
 
     @property
     def harness(self) -> Path:
@@ -608,16 +693,17 @@ class Workspace:
                     "TEMP": str(self.tmp), "TMP": str(self.tmp), "TMPDIR": str(self.tmp), "LLMPROOF_TMP": str(self.tmp)})
         env.pop("PYTEST_ADDOPTS", None)  # the user's extra options could reorder or parallelise runs
         # Python and Node refuse other machines in the process itself; what a run starts besides (curl, pip,
-        # git, Go's HTTP client, Node's fetch) is sent to a proxy that isn't there, so a stray request fails
-        # here instead of leaving the machine. Your own machine is left out of it.
+        # git, Go's HTTP client, Node's fetch) is sent to llmproof's own proxy, which refuses it at once, so a
+        # stray request fails here instead of leaving the machine. Your own machine is left out of it.
         for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
-            env[name] = DEAD_PROXY
+            env[name] = self.proxy.url
         env.update(NO_PROXY="localhost,127.0.0.1,::1", no_proxy="localhost,127.0.0.1,::1", NODE_USE_ENV_PROXY="1")
         env.update(extra or {})
         return env
 
     def cleanup(self) -> list[str]:
         """Remove the workspace. Returns what could not be removed ("path: why"), which the check reports."""
+        self.proxy.close()
         for link in self.links:  # first, so removing the folder can never reach into your node_modules
             try:
                 if os.path.islink(link):
