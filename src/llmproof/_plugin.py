@@ -400,3 +400,20 @@ def pytest_sessionfinish(session, exitstatus):
         hits = [[name, line, sorted(ids)] for (name, line), ids in _recorder.hits.items()]
         with open(_TRACE + ".out", "w", encoding="utf-8") as fh:
             json.dump({"tests": tests, "hits": hits, "broken": _broken, "reached": _recorder.reached}, fh)
+    _status.append(int(exitstatus))
+
+
+_status: list = []  # the session's exit code, once it has ended
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_unconfigure(config):
+    """A run of your tests with the line recorder on and no planted bug in place (the baseline) ends here, once
+    pytest has said all it has to say, instead of waiting for what the tests left running: Python waits for threads
+    that aren't daemons when it exits, and on llmshift one test's thread pool held a run up 29 s that way. llmproof
+    stops whatever is still running. A run with a planted bug in place exits as usual, since a bug that keeps a
+    process from ending is one a test suite notices."""
+    if _TRACE and not _MUTANT and _status:
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(_status[-1])

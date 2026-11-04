@@ -322,6 +322,56 @@ def test_a_call_records_the_changed_lines_it_runs_and_only_those(tmp_path, monke
         h.LineTrace.release()  # this pytest process lives on: nothing may listen to its lines afterwards
 
 
+LINGERS = '''import threading
+import time
+
+
+def test_leaves_work_behind():
+    threading.Thread(target=time.sleep, args=(6,)).start()  # not a daemon: Python waits for it when it exits
+
+
+def test_fails():
+    assert False
+'''
+
+
+def test_a_run_of_your_tests_with_no_planted_bug_ends_without_waiting_for_what_they_left_running(tmp_path):
+    # From llmshift: a test leaves two thread-pool workers busy, and Python waits for them when it exits; in the
+    # baseline's share that held it, 29 s after the last test, on every first run. A run with no planted bug in
+    # place has written down all it found when its session ends, so it ends there, with pytest's exit code. A run
+    # with a planted bug in place still exits as usual: a bug that keeps a process from ending is one a test
+    # suite notices.
+    import subprocess
+
+    from llmproof import sandbox
+
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "calc.py").write_text("def total(n: int) -> int:\n    return n\n", encoding="utf-8")
+    (project / "test_lingers.py").write_text(LINGERS, encoding="utf-8")
+    ws = sandbox.Workspace()
+    try:
+        took = {}
+        for traced in (True, False):
+            out = tmp_path / f"outcomes-{traced}.json"
+            env = dict(os.environ, PYTHONPATH=str(ws.bin), LLMPROOF_OUTCOMES=str(out), PYTHONDONTWRITEBYTECODE="1")
+            trace = ws.file("trace", {"files": {str(project / "calc.py"): [2]}, "root": str(project)})
+            if traced:
+                env["LLMPROOF_TRACE"] = str(trace)
+            started = time.monotonic()
+            done = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "llmproof_plugin", "-p", "no:cacheprovider"],
+                                  cwd=project, env=env, capture_output=True, text=True, timeout=60)
+            took[traced] = time.monotonic() - started
+            assert done.returncode == 1 and "1 failed, 1 passed" in done.stdout, done.stdout  # the summary, whole
+            tests = json.loads(out.read_text(encoding="utf-8"))["tests"]
+            assert {n: t["outcome"] for n, t in tests.items()} == {"test_lingers.py::test_leaves_work_behind": "passed",
+                                                                 "test_lingers.py::test_fails": "failed"}
+            assert Path(str(trace) + ".out").exists() is traced  # the line recorder's record, written at the end
+        assert took[True] < 5.0 and took[False] >= 6.0, took
+    finally:
+        ws.cleanup()
+
+
 def test_the_shares_of_a_split_run_take_turns_so_each_test_runs_once(tmp_path):
     # Shares used to split the tests up front, by last run's seconds or, on a first run, by count: on llmshift's
     # first run one share drew 72 s of tests and another 20 s, and the run took as long as the slowest. Now each
