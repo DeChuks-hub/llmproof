@@ -118,7 +118,7 @@ def block_network() -> None:
 def _physical_memory() -> int:
     """This machine's memory in bytes, or 0 when it can't be told."""
     try:
-        if os.name == "nt":
+        if sys.platform == "win32":
             import ctypes
 
             class Status(ctypes.Structure):
@@ -140,6 +140,8 @@ KILL_ON_JOB_CLOSE, ACTIVE_PROCESS, PROCESS_MEMORY = 0x2000, 0x8, 0x100  # Window
 
 def windows_job(flags: int, process_memory: int = 0, active_processes: int = 0):
     """A new Windows job object with these limits (JOBOBJECT_EXTENDED_LIMIT_INFORMATION), or None."""
+    if sys.platform != "win32":
+        return None
     import ctypes
     from ctypes import wintypes
 
@@ -171,6 +173,8 @@ def windows_job(flags: int, process_memory: int = 0, active_processes: int = 0):
 
 def _windows_memory_limit(limit: int) -> None:
     """Put this process (and anything it starts) in a Windows job object that caps its memory."""
+    if sys.platform != "win32":
+        return
     import ctypes
     from ctypes import wintypes
 
@@ -193,7 +197,7 @@ def limit_memory(megabytes: int = 0) -> None:
     the machine. Best effort: where the system offers no such limit, nothing changes."""
     limit = memory_limit(megabytes)
     try:
-        if os.name == "nt":
+        if sys.platform == "win32":
             _windows_memory_limit(limit)
             return
         import resource

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import io
 import json
 import os
 import secrets
@@ -377,6 +378,8 @@ def _stop_runs_on_console_events() -> None:
     """Windows calls a console's Ctrl+C and Ctrl+Break handlers at once, on a thread of their own. Python's
     handler waits for the main thread, which may be waiting on a run that won't end for minutes: so stop
     every run there and then, and let Python's handler stop llmproof once the wait is over."""
+    if sys.platform != "win32":
+        return
     import ctypes
     from ctypes import wintypes
 
@@ -393,10 +396,11 @@ def _stop_runs_on_console_events() -> None:
 def entry() -> None:
     """Console-script entry point."""
     for stream in (sys.stdout, sys.stderr):
-        try:
-            stream.reconfigure(errors="replace")  # a console that cannot show a character gets '?' instead
-        except (AttributeError, ValueError):
-            pass
+        if isinstance(stream, io.TextIOWrapper):  # a console that cannot show a character gets '?' instead
+            try:
+                stream.reconfigure(errors="replace")
+            except ValueError:
+                pass
     _stop_runs_on(signal.SIGINT, signal.SIGTERM, getattr(signal, "SIGBREAK", None))
     try:
         code = main()

@@ -79,7 +79,7 @@ def run(cmd: list[str], cwd: Path, env: dict, timeout: float) -> Run:
         return Run(None, "llmproof was stopped", 0.0)
     token = secrets.token_hex(8)  # in every process the run starts, so ones that left its process group are found
     kwargs: dict = {}
-    if os.name == "nt":
+    if sys.platform == "win32":
         kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
     else:
         kwargs["start_new_session"] = True
@@ -128,7 +128,7 @@ def _windows_job(pid: int, memory_mb: int = 0):
     """Windows: a job object holding the run's process and everything it starts. Closing it kills every
     process still in it, and it caps how many run at once and each one's memory. None elsewhere, or when
     Windows refuses one."""
-    if os.name != "nt":
+    if sys.platform != "win32":
         return None
     import ctypes
 
@@ -154,7 +154,7 @@ def _windows_job(pid: int, memory_mb: int = 0):
 
 def _stop(proc: subprocess.Popen, job, token: str) -> None:
     """End a run: its process if it still runs, and anything it started that is still running."""
-    if job is not None:
+    if sys.platform == "win32" and job is not None:  # a job object is only ever made on Windows
         import ctypes
 
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -323,7 +323,7 @@ _KEPT = ".kept"  # a workspace you asked to keep (--keep): the sweep leaves it t
 
 def _lock(handle) -> bool:
     try:
-        if os.name == "nt":
+        if sys.platform == "win32":
             import msvcrt
 
             handle.seek(0)
@@ -363,7 +363,7 @@ def _in_use(folder: Path) -> bool:
     try:
         if not _lock(handle):
             return True
-        if os.name == "nt":
+        if sys.platform == "win32":
             import msvcrt
 
             msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
@@ -660,7 +660,7 @@ class Workspace:
                 continue
             link.parent.mkdir(parents=True, exist_ok=True)
             try:
-                if os.name == "nt":
+                if sys.platform == "win32":
                     import _winapi  # a directory junction: needs no special permission on Windows
                     _winapi.CreateJunction(str(found), str(link))
                 else:
