@@ -42,8 +42,10 @@ jobs:
       matrix:
         # Every supported Python on Linux, the newest on Windows and macOS (macOS minutes cost ten times more).
         os: [ubuntu-latest]
-        python-version: ["3.9", "3.11", "3.13"]
+        python-version: ["3.11", "3.13"]
         include:
+          - os: ubuntu-24.04  # setup-python has no 3.9 for Ubuntu 26.04, ubuntu-latest since November 2026
+            python-version: "3.9"
           - os: windows-latest
             python-version: "3.13"
           - os: macos-latest
