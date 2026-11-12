@@ -10,6 +10,7 @@ import sys
 
 import pytest
 
+from conftest import git
 from llmproof import cli, demo, engine, report
 from llmproof.engine import Options, check
 
@@ -137,6 +138,83 @@ def test_the_next_run_starts_with_only_the_tests_that_reached_the_change(make_re
     (repo / "test_both.py").write_text(tests + "\n\ndef test_more():\n    assert double(1) == 2\n", encoding="utf-8")
     third = check(options)  # an edited test file runs whole, and the map learns its new test
     assert not any("traced" in note for note in third.notes) and third.stats.killed >= first.stats.killed
+
+
+TURN_OLD = "def price(cost: int, n: int) -> int:\n    return cost * n\n"
+TURN_NEW = ("def price(cost: int, n: int) -> int:\n    if n >= 10 and cost > 0:\n        return cost * n - n\n"
+            "    return cost * n\n")
+TURN_TESTS = {
+    "test_price.py": "from calc import price\n\n\ndef test_price():\n    assert price(2, 1) == 2\n",
+    "test_data.py": ("import json\nfrom pathlib import Path\n\nfrom calc import price\n\n\ndef test_from_data():\n"
+                     "    n = json.loads((Path(__file__).parent / 'data.json').read_text(encoding='utf-8'))['n']\n"
+                     "    assert price(3, n) == 3 * n\n"),
+    "test_process.py": ("import subprocess\nimport sys\n\nfrom calc import price\n\n\ndef test_with_a_process():\n"
+                        "    subprocess.run([sys.executable, '--version'], check=True, capture_output=True)\n"
+                        "    assert price(1, 1) == 1\n"),
+    "data.json": '{"n": 2}',
+}
+TURN_ADDED = "from calc import price\n\n\ndef test_bulk():\n    assert price(1, 10) == 0\n"
+
+
+def _turn(make_repo, monkeypatch, name: str):
+    """A repository after the first check of a change, and a list each later check adds what its baseline ran."""
+    repo = make_repo({"calc.py": TURN_OLD, **TURN_TESTS}, {"calc.py": TURN_NEW}, name=name)
+    ran: list = []
+    traced = engine._Run._traced
+    monkeypatch.setattr(engine._Run, "_traced", lambda self, args, env, spec, chosen: (
+        ran.append(sorted(chosen or ["(every test)"])), traced(self, args, env, spec, chosen))[1])
+    options = Options(path=str(repo), python=sys.executable, examples=10, jobs=1, session=False)
+    check(options)  # the first turn: no map of what reaches what yet, so every test runs, and is kept
+    ran.clear()
+    return repo, options, ran
+
+
+def _verdicts(result) -> list:
+    return sorted((p["line"], p["op"], p["verdict"], p["tests"]) for p in result.planted)
+
+
+def test_a_turn_that_only_adds_a_test_runs_only_that_test_and_reaches_the_same_verdicts(make_repo, monkeypatch):
+    # The hook checks the change each time the agent stops, and the agent's next turn often only adds the test
+    # llmproof gave it. Then the other tests' results and the planted bugs' verdicts still hold: only the new test
+    # runs, in the baseline and against each bug it could catch, and the verdicts are the ones a check without
+    # anything kept from the last one reaches.
+    repo, options, ran = _turn(make_repo, monkeypatch, "added")
+    (repo / "test_bulk.py").write_text(TURN_ADDED, encoding="utf-8")
+    turn = check(options)
+    assert ran == [["test_bulk.py", "test_process.py::test_with_a_process"]]  # it started a process: it runs again
+    assert any(note.startswith("reused the results of 2 tests from the last check") for note in turn.notes)
+    assert turn.stats.cached > 0 and any(p["verdict"] == "caught" for p in turn.planted)
+    for name in ("turn.json", "mutants.json"):
+        (repo / ".llmproof" / "cache" / name).unlink()
+    afresh = check(options)
+    assert _verdicts(turn) == _verdicts(afresh) and [f.kind for f in turn.findings] == [f.kind for f in afresh.findings]
+
+
+def test_a_turn_reuses_nothing_a_change_could_have_moved(make_repo, monkeypatch):
+    repo, options, ran = _turn(make_repo, monkeypatch, "moved")
+    (repo / "data.json").write_text('{"n": 4}', encoding="utf-8")  # a file a test read while it ran
+    check(options)
+    assert ran[-1] == ["test_data.py::test_from_data", "test_process.py::test_with_a_process"]
+    (repo / "calc.py").write_text(TURN_NEW + "\n\nEXTRA = 1\n", encoding="utf-8")  # your code: nothing holds
+    changed = check(options)
+    assert len(ran[-1]) == 3 and not any("from the last check" in note for note in changed.notes)
+    check(options)
+    (repo / "conftest.py").write_text("import pytest\n", encoding="utf-8")  # the tests' configuration: nothing holds
+    configured = check(options)
+    assert not any("from the last check" in note for note in configured.notes)
+
+
+def test_a_turn_cache_that_git_tracks_is_never_trusted(make_repo, monkeypatch):
+    # Like the planted-bug cache: a commit could plant results there, so a check would skip tests and bugs.
+    repo, options, ran = _turn(make_repo, monkeypatch, "tracked")
+    options.base = git(repo, "rev-parse", "HEAD").strip()  # the same base after the commit below: only git's say
+    check(options)
+    ran.clear()
+    git(repo, "add", "-f", ".llmproof/cache/turn.json")
+    git(repo, "commit", "-q", "-m", "a cache that should not be here")
+    again = check(options)
+    assert not any("from the last check" in note for note in again.notes) and again.stats.cached == 0
+    assert ran == [["(every test)"]]
 
 
 def test_idle_workers_share_one_planted_bugs_tests_and_agree_with_one_worker(make_repo):

@@ -535,6 +535,148 @@ class MutantCache:
             pass  # a cache that cannot be written only costs time
 
 
+class TurnCache:
+    """What the last check found that the next can reuse while nothing it depends on has changed: each test's
+    baseline result (its outcome, its seconds, the changed lines it ran) and each planted bug's verdict with the
+    tests it ran against. The hook checks the change every time the agent stops, and the agent's next turn often
+    only adds a test, such as the one llmproof gave it: then only that test needs to run.
+
+    Nothing is reused unless llmproof, the Python, the base, the options that change results, the test configuration
+    (conftest.py files and what they import) and every changed source file are as they were. A test's result is
+    reused only if its file and the test modules it imports are unchanged, every project file it opened and folder it
+    listed while it ran are too, and it started no process (what that reads, nothing here sees). A cache git tracks
+    is never read, nor one that isn't the shape llmproof writes (see T6 in HARDENING.md).
+    """
+
+    SCHEMA = 1
+    LIMIT = 20_000  # test results kept; a bigger file is not one of llmproof's
+
+    def __init__(self, path: Path | None, key: str, root: Path):
+        self.path, self.key, self.root = path, key, root
+        self.tests: dict = {}  # test module -> its hash now
+        self.results: dict = {}  # test id -> {"outcome", "seconds", "hits", "opened", "listed", "spawned"}
+        self.verdicts: dict = {}  # planted bug (file and source) -> {"status", "tests"}
+        self.imports: dict = {}  # test module -> the module names it imports (their last parts)
+        self.old: dict = {}  # what the last check left, if it can be used at all
+        self._hashes: dict = {}
+        if path is None:
+            return
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if (isinstance(data, dict) and data.get("schema") == self.SCHEMA and data.get("key") == key
+                and all(isinstance(data.get(k), dict) for k in ("tests", "imports", "results", "verdicts"))
+                and len(data["results"]) <= self.LIMIT):
+            self.old = data
+
+    def hash(self, rel: str) -> str:
+        """A project file's content hash ("-" when it can't be read), or a folder's names'."""
+        if rel not in self._hashes:
+            path = self.root / rel
+            if path.is_dir():
+                try:
+                    names = sorted(os.listdir(path))
+                except OSError:
+                    names = ["-"]
+                self._hashes[rel] = hashlib.sha256("\n".join(names).encode("utf-8")).hexdigest()
+            else:
+                self._hashes[rel] = _file_hash(path)
+        return self._hashes[rel]
+
+    def reusable(self, test_modules: list[str], conftests: list[str]) -> set:
+        """The test ids whose last results still hold."""
+        self.tests = {rel: self.hash(rel) for rel in test_modules}
+        if not self.old:
+            return set()
+        changed = {rel for rel, digest in self.old["tests"].items() if self.tests.get(rel) != digest}
+        changed |= set(self.tests) - set(self.old["tests"])
+        stems = {Path(rel).stem for rel in changed}
+        if stems and any(_imports_one_of(_imports(self.root / rel), stems) for rel in conftests):
+            return set()  # a fixture can be built from it: anything could depend on it
+        stale = changed | {rel for rel, names in self.old["imports"].items()
+                           if not isinstance(names, list) or _imports_one_of(set(names), stems)}
+        reuse = set()
+        for nodeid, entry in self.old["results"].items():
+            if not isinstance(entry, dict) or entry.get("spawned") is not False or nodeid.split("::")[0] in stale:
+                continue
+            opened, listed = entry.get("opened"), entry.get("listed")
+            if not isinstance(opened, dict) or not isinstance(listed, dict):
+                continue
+            if all(self.hash(rel) == digest for rel, digest in [*opened.items(), *listed.items()]):
+                reuse.add(nodeid)
+        return reuse
+
+    def record(self, data: dict | None, reused: set) -> None:
+        """Keep this run's baseline: the results reused, and the ones that ran now with what they depended on."""
+        old_tests, old_imports = self.old.get("tests", {}), self.old.get("imports", {})
+        self.imports = {rel: old_imports[rel] if old_tests.get(rel) == digest and isinstance(old_imports.get(rel), list)
+                        else sorted(_imports(self.root / rel)) for rel, digest in self.tests.items()}
+        data = data or {}
+        results = {n: self.old["results"][n] for n in reused}
+        deps = data.get("deps") or {}
+        hits: dict = {}
+        for name, line, ids in data.get("hits") or []:
+            for nodeid in ids:
+                hits.setdefault(nodeid, []).append([name, line])
+        for nodeid, test in (data.get("tests") or {}).items():
+            if nodeid in reused:
+                continue
+            d = deps.get(nodeid) or {"spawned": True}  # nothing written down: never reused
+            results[nodeid] = {"outcome": test.get("outcome"), "seconds": test.get("seconds", 0.0),
+                               "hits": hits.get(nodeid, []), "spawned": bool(d.get("spawned")),
+                               "opened": {rel: self.hash(rel) for rel in d.get("opened") or []},
+                               "listed": {rel: self.hash(rel) for rel in d.get("listed") or []}}
+        self.results = dict(list(results.items())[: self.LIMIT])
+
+    def merged(self, data: dict | None, reused: set) -> dict:
+        """This run's baseline record with the reused results put back in, as one run of all of them would give."""
+        out = {"tests": {}, "hits": [], "broken": {}, "reached": {}, "deps": {}}
+        if data is not None:
+            out.update({k: data.get(k) or out[k] for k in out})
+            out["hits"] = list(out["hits"])
+        by_line: dict = {}
+        for nodeid in reused:
+            entry = self.old["results"][nodeid]
+            out["tests"][nodeid] = {"outcome": entry["outcome"], "seconds": entry["seconds"], "failure": ""}
+            for name, line in entry["hits"]:
+                by_line.setdefault((name, line), []).append(nodeid)
+        out["hits"] += [[name, line, ids] for (name, line), ids in by_line.items()]
+        return out
+
+    def bug(self, m: mutate.Mutant) -> str:
+        return f"{m.rel}:{hashlib.sha256(m.source.encode('utf-8')).hexdigest()}"
+
+    def save(self) -> None:
+        if self.path is None or not self.tests:
+            return
+        data = {"schema": self.SCHEMA, "key": self.key, "tests": self.tests, "imports": self.imports,
+                "results": self.results, "verdicts": self.verdicts}
+        try:
+            sandbox.write_own(self.path, json.dumps(data))
+        except OSError:
+            pass  # a cache that cannot be written only costs time
+
+
+def _imports_one_of(names: set, stems: set) -> bool:
+    return "*" in names or bool(names & stems)
+
+
+def _imports(path: Path) -> set:
+    """The last part of each module name a Python file imports: enough to tell whether it imports one of yours."""
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+    except (OSError, SyntaxError, ValueError):
+        return {"*"}  # unreadable: as if it imported everything
+    names = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names |= {part for alias in node.names for part in alias.name.split(".")}
+        elif isinstance(node, ast.ImportFrom):
+            names |= set((node.module or "").split(".")) | {alias.name for alias in node.names}
+    return names
+
+
 def _last_line(text: str) -> str:
     lines = [line.strip() for line in (text or "").strip().splitlines() if line.strip()]
     return lines[-1][:200] if lines else "no details"
@@ -963,6 +1105,9 @@ class _Run:
         self.base_in_place = False  # whether some old code had to run that way (said once in a note)
         self.in_place: set[str] = set()  # functions whose old version ran in place, not from the base copy
         self.replays: dict[str, list] = {}  # function -> inputs that broke it on earlier runs, tried first
+        self.turn: TurnCache | None = None  # what the last check found that still holds (made with the baseline)
+        self.reused: set[str] = set()  # the tests whose baseline results came from it
+        self.killers: dict[str, str] = {}  # planted bug -> the test that failed with it (unknown after a hang)
         # The tests behind "no test runs this line", when they are not all of yours.
         self.tests_run = "the tests you named (--tests)" if options.tests else None
         self.findings_dir = root / options.out / "findings"
@@ -1693,6 +1838,15 @@ class _Run:
     def _reach_path(self) -> Path:
         return self.root / self.o.out / "cache" / "reach.json"
 
+    def _turn_cache(self) -> TurnCache:
+        """The last check's baseline and verdicts (TurnCache), under a key that changes with anything that could
+        change them all: llmproof, the base, the options, the Python, the test configuration, your changed code."""
+        code = sorted((c.path, _file_hash(self.root / c.path)) for c in self.changes if not is_test_file(c.path))
+        state = json.dumps([code, self._config_hash(), self.python, os.path.abspath(self.root)])
+        key = session_mod.key(__version__, self.base.sha, hashlib.sha256(state.encode("utf-8")).hexdigest(), self.o)
+        trusted = not self.o.tests and not gitdiff.tracked(self.root, self.o.out)  # like the other caches (T6)
+        return TurnCache(self.root / self.o.out / "cache" / "turn.json" if trusted else None, key, self.root)
+
     def _config_hash(self) -> str:
         """llmproof's version and the test configuration: change either and the map of reached files is stale."""
         digest = hashlib.sha256(__version__.encode())
@@ -1771,14 +1925,31 @@ class _Run:
         env: dict = {}
         reach = self._reached_before() if select is None and files is None else None
         args = list(files or self.o.tests)
-        if reach is not None:  # the tests (and new test files) that reached the changed files last time
+        reused: set = set()
+        if select is None and files is None:  # a full baseline: results the last check left that still hold
+            self.turn = self._turn_cache()  # need no run (TurnCache), and this run's are kept for the next
+            conftests = [r for r in seeds_mod.test_files(self.root, "conftest.py") if r.endswith("conftest.py")]
+            holds = self.turn.reusable(seeds_mod.test_files(self.root), conftests)
+            if reach is not None:
+                reused = holds & {r for r in reach if "::" in r}
+                reach = [r for r in reach if r not in reused]
+            if reused:
+                self.note(f"reused the results of {plural(len(reused), 'test')} from the last check "
+                          f"({self.o.out}/cache/turn.json): nothing they depend on has changed")
+        if reach:  # the tests (and new test files) that reached the changed files last time
             env["LLMPROOF_SELECT"] = str(self.ws.file("select", reach))
             args = sorted({item.split("::")[0] for item in reach})
         if select is not None:
             env["LLMPROOF_SELECT"] = str(self.ws.file("select", select))
             args = sorted({s.split("::")[0] for s in select})
-        run, data = self._traced(args, env, {"files": lines, "root": os.path.abspath(self.root)},
-                                 select if select is not None else reach)
+        if reach is not None and not reach:  # every one of them has a result that still holds
+            run, data = sandbox.Run(0, "", 0.0), None
+        else:
+            run, data = self._traced(args, env, {"files": lines, "root": os.path.abspath(self.root)},
+                                     select if select is not None else reach)
+        if reused and run.code in (0, 1, 5):
+            fresh, data = data, self.turn.merged(data, reused)  # as one run of all of them would give
+            run = sandbox.Run(run.code if run.code != 5 else 0, run.output, run.seconds)
         if run.timed_out:
             related = self._related_tests() if select is None and files is None and not self.o.tests else []
             if related:
@@ -1806,6 +1977,10 @@ class _Run:
             return None
         if select is None:
             self._remember_reach(data, reach if files is None else files)
+        if self.turn is not None and files is None and select is None:
+            self.turn.record(fresh if reused else data, reused)
+            self.turn.save()
+            self.reused = reused
         passed = {nodeid for nodeid, t in data["tests"].items() if t["outcome"] == "passed"}
         failing = sum(1 for t in data["tests"].values() if t["outcome"] == "failed")
         if failing and select is None:
@@ -2080,15 +2255,33 @@ class _Run:
             self.note(f"git tracks files in {self.o.out}/, so llmproof did not use its planted-bug cache: a commit "
                       "could plant results there (remove them with git rm -r --cached)")
         cache = MutantCache(cache_path, self._state_hash())
-        work = []
+        last = self.turn.old.get("verdicts", {}) if self.turn is not None else {}
+        work, every = [], {}  # every: bug -> all the tests that run its line, when it runs against only some
         for m in mutants:
             key = (os.path.normcase(os.path.abspath(self.root / m.rel)), m.line)
             tests = sorted(suite["hits"].get(key, set()))
+            then = last.get(self.turn.bug(m)) if self.turn is not None else None
+            if not isinstance(then, dict) or not isinstance(then.get("tests"), list):
+                then = None
+            # The same bug in the same code (TurnCache keys both): a test unchanged since that failed with it still
+            # does, and unchanged tests that passed with it still do. Only the others need to run.
+            held = set(then["tests"]) & self.reused if then is not None and then.get("status") == "survived" else set()
             if not tests:
                 statuses[m.id] = ("untested", 0)
             elif cache.get(m, tests) is not None:
                 statuses[m.id] = (cache.get(m, tests), len(tests))
                 self.result.stats.cached += 1
+            elif then is not None and then.get("status") == "killed" and then.get("killer") in self.reused \
+                    and then.get("killer") in tests:
+                statuses[m.id] = ("killed", len(tests))
+                self.killers[m.id] = then["killer"]
+                self.result.stats.cached += 1
+            elif held and not set(tests) - held:
+                statuses[m.id] = ("survived", len(tests))
+                self.result.stats.cached += 1
+            elif held:
+                every[m.id] = tests
+                work.append((m, [n for n in tests if n not in held]))
             else:
                 work.append((m, tests))
 
@@ -2109,12 +2302,19 @@ class _Run:
             left = None if self.deadline is None else self.deadline - time.monotonic()
             cut = left is not None and left < limit
             limits = self.ws.file("limits", _hang_limits(tests, suite["seconds"]))
+            record = self.ws.file("outcomes")
             run = sandbox.run(self._pytest(["-x", *files]), self.root,
                               self._suite_env({"LLMPROOF_MUTANT": self._mutant_job(m), "LLMPROOF_SELECT": str(selection),
-                                               "LLMPROOF_TEST_LIMITS": str(limits)}),
+                                               "LLMPROOF_TEST_LIMITS": str(limits), "LLMPROOF_OUTCOMES": str(record)}),
                               max(1.0, left) if cut and left is not None else limit)
             if run.timed_out and cut:
                 return "unchecked"  # the budget ended it, not a hang: it says nothing about the bug
+            if run.code == 1 and not run.timed_out:
+                try:  # the test that caught it, so the next check can reuse the verdict while that test is unchanged
+                    ran = json.loads(record.read_text(encoding="utf-8"))["tests"]
+                    self.killers.setdefault(m.id, next(n for n, t in ran.items() if t.get("outcome") == "failed"))
+                except (OSError, ValueError, KeyError, StopIteration, AttributeError):
+                    pass
             if run.timed_out or run.code == 1:
                 return "killed"  # a hang counts: your tests did not let the bug through
             return "survived" if run.code == 0 else "error"
@@ -2163,10 +2363,19 @@ class _Run:
                                 other.cancel()  # its chunks that haven't started never will
         for m, tests in work:
             status = verdict.get(m.id, "error")
+            tests = every.get(m.id, tests)
             statuses[m.id] = (status, len(tests))
             if status in ("killed", "survived"):
                 cache.put(m, tests, status)
         cache.save()
+        if self.turn is not None:  # each verdict, with the tests it holds against, for the next check
+            for m in mutants:
+                status = statuses.get(m.id, ("",))[0]
+                if status in ("killed", "survived"):
+                    key = (os.path.normcase(os.path.abspath(self.root / m.rel)), m.line)
+                    self.turn.verdicts[self.turn.bug(m)] = {"status": status, "killer": self.killers.get(m.id),
+                                                            "tests": sorted(suite["hits"].get(key, set()))}
+            self.turn.save()
         return statuses
 
     def _switch_sessions(self, work: list, suite: dict, order) -> dict:
@@ -2209,6 +2418,9 @@ class _Run:
             caught = {i: "killed" for i, status in done.items() if status == "killed"}
             if isinstance(done.get("hung"), str):
                 caught[done["hung"]] = "killed"  # a hang counts: your tests did not let the bug through
+            killers = done.get("killers")
+            if isinstance(killers, dict):
+                self.killers.update({i: n for i, n in killers.items() if isinstance(n, str) and i in caught})
             return caught
 
         caught: dict = {}

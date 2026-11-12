@@ -229,7 +229,8 @@ def test_a_shared_session_gives_each_planted_bug_its_own_verdict_and_fresh_fixtu
         subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "llmproof_plugin", "-p", "no:cacheprovider",
                         "test_calc.py"], cwd=project, env=env, capture_output=True, timeout=60)
         assert json.loads(progress.read_text(encoding="utf-8")) == {"off": "killed", "same": "survived",
-                                                                      "hung": "slow"}
+                                                                      "hung": "slow",  # and the test that caught it
+                                                                      "killers": {"off": "test_calc.py::test_total"}}
     finally:
         ws.cleanup()
 
@@ -292,7 +293,8 @@ def test_a_shared_session_leaves_a_bug_it_has_not_caught_in_time_to_a_run_of_its
         subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "llmproof_plugin", "-p", "no:cacheprovider",
                         "test_calc.py"], cwd=project, env=env, capture_output=True, timeout=60)
         took = time.monotonic() - started
-        assert json.loads(progress.read_text(encoding="utf-8")) == {"same": "unfinished", "three": "killed"}
+        assert json.loads(progress.read_text(encoding="utf-8")) == {
+            "same": "unfinished", "three": "killed", "killers": {"three": "test_calc.py::test_slowly[0]"}}
         assert took < 5 * 0.4 + 0.4 + 3  # "same" stopped after about 1 s of its 2 s of tests
     finally:
         ws.cleanup()

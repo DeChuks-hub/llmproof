@@ -395,6 +395,7 @@ def pytest_runtestloop(session):
                 item.ihook.pytest_runtest_protocol(item=item, nextitem=nextitem)
                 if _failed[0]:
                     verdict = "killed"
+                    done.setdefault("killers", {})[run["id"]] = item.nodeid  # the test that caught it
                     if nextitem is not None:  # it kept fixtures for a test that won't run now
                         clean = _teardown_all(session)
                     break
