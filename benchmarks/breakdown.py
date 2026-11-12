@@ -91,6 +91,8 @@ def _instrument(engine, sandbox) -> tuple[list, dict]:
             tests = json.loads(record.read_text(encoding="utf-8")).get("tests", {})
             entry["tests"] = len(tests)
             entry["test seconds"] = round(sum(t.get("seconds", 0.0) for t in tests.values()), 3)
+            # pytest writes the record as its session ends: what comes after is exit, and removing the run's folder
+            entry["after the session"] = round(time.time() - record.stat().st_mtime, 3)
         with _lock:
             processes.append(entry)
         return out
