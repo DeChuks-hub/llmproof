@@ -322,6 +322,60 @@ def test_a_call_records_the_changed_lines_it_runs_and_only_those(tmp_path, monke
         h.LineTrace.release()  # this pytest process lives on: nothing may listen to its lines afterwards
 
 
+DEPENDS = '''import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).parent
+
+
+def test_reads_data():
+    assert json.loads((HERE / "data.json").read_text(encoding="utf-8"))["n"] == 1
+
+
+def test_lists_its_folder():
+    assert "data.json" in os.listdir(HERE)
+
+
+def test_starts_a_process():
+    subprocess.run([sys.executable, "--version"], check=True, capture_output=True)
+
+
+def test_pure():
+    assert 1 + 1 == 2
+'''
+
+
+def test_a_baseline_run_writes_down_what_else_each_test_depends_on(tmp_path):
+    # So a later check can reuse a test's result only while all of it is unchanged: the project files it opened
+    # and the folders it listed while it ran (besides the code it ran, which the line recorder sees), and whether
+    # it started a process, whose reads nothing here can see.
+    import subprocess
+
+    from llmproof import sandbox
+
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "data.json").write_text('{"n": 1}', encoding="utf-8")
+    (project / "test_depends.py").write_text(DEPENDS, encoding="utf-8")
+    ws = sandbox.Workspace()
+    try:
+        trace = ws.file("trace", {"files": {}, "root": str(project)})
+        env = dict(os.environ, PYTHONPATH=str(ws.bin), LLMPROOF_TRACE=str(trace), PYTHONDONTWRITEBYTECODE="1")
+        subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "llmproof_plugin", "-p", "no:cacheprovider"],
+                       cwd=project, env=env, capture_output=True, timeout=60)
+        deps = json.loads(Path(str(trace) + ".out").read_text(encoding="utf-8"))["deps"]
+    finally:
+        ws.cleanup()
+    data = os.path.normcase("data.json")
+    assert data in deps["test_depends.py::test_reads_data"]["opened"]
+    assert "." in deps["test_depends.py::test_lists_its_folder"]["listed"]
+    assert [n for n, d in deps.items() if d["spawned"]] == ["test_depends.py::test_starts_a_process"]
+    assert deps["test_depends.py::test_pure"] == {"opened": [], "listed": [], "spawned": False}
+
+
 LINGERS = '''import threading
 import time
 

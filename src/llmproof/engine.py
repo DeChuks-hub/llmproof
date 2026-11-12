@@ -1857,7 +1857,7 @@ class _Run:
                  or (run.code in (0, 1) and data is None)]
         if wrong or all(run.code == 5 for run, _ in parts):  # each exits with 5 when there are no tests at all
             return (wrong or [parts[0][0]])[0], None
-        merged: dict = {"tests": {}, "broken": {}, "reached": {}}
+        merged: dict = {"tests": {}, "broken": {}, "reached": {}, "deps": {}}
         hits: dict[tuple, set] = {}
         for _, data in parts:
             for key in merged:

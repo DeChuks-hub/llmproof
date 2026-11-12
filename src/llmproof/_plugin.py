@@ -70,9 +70,17 @@ def _norm(path: str) -> str:
     return os.path.normcase(os.path.abspath(path))
 
 
+# Audit events that start a process: what it reads, nothing here can see
+_SPAWNS = frozenset({"subprocess.Popen", "os.system", "os.posix_spawn", "os.spawn", "os.startfile", "os.exec",
+                     "os.fork", "os.forkpty", "_winapi.CreateProcess", "pty.spawn"})
+_NOT_THE_PROJECTS = (".git", ".llmproof", "__pycache__")  # folders a test may touch without depending on them
+
+
 class _LineRecorder:
-    """Remembers which test was running each time a changed line ran, and which of the project's
-    files each test reached at all (so the next run can start with only the tests that matter)."""
+    """Remembers which test was running each time a changed line ran, which of the project's files each test
+    reached at all (so the next run can start with only the tests that matter), and what else of the project
+    each test depended on: the files it opened and the folders it listed while it ran, and whether it started
+    a process (so the next run can reuse its result only while all of that is unchanged)."""
 
     def __init__(self, files: dict, root: str | None = None):
         self.files = {_norm(f): set(lines) for f, lines in files.items()}
@@ -80,20 +88,53 @@ class _LineRecorder:
         self.current = None
         self.hits: dict = {}
         self.reached: dict = {}  # test -> the project files whose code it ran
+        self.deps: dict = {}  # test -> {"opened": files, "listed": folders, "spawned": bool}, relative to the project
+        self._deps: dict | None = None  # the running test's
         self._seen: set = set()  # code objects the current test started
         self._codes: dict = {}
         self._tool = None
 
     def begin(self, nodeid) -> None:
         self.current, self._seen = nodeid, set()
+        self._deps = self.deps.setdefault(nodeid, {"opened": set(), "listed": set(), "spawned": False})
         monitoring = getattr(sys, "monitoring", None)
         if self._tool is not None and monitoring is not None:
             monitoring.restart_events()  # each test sees each function start (and line) at least once
 
+    def _relative(self, path) -> str | None:
+        """``path`` relative to the project, if it is in the project and not in a folder it doesn't depend on."""
+        if isinstance(path, bytes):
+            path = os.fsdecode(path)
+        if not isinstance(path, (str, os.PathLike)) or self.root is None:
+            return None  # a file descriptor
+        full = _norm(os.fspath(path))
+        if not (full + os.sep).startswith(self.root):
+            return None
+        parts = full[len(self.root):].split(os.sep)
+        return None if any(p in _NOT_THE_PROJECTS for p in parts) else (os.sep.join(parts) or ".")
+
+    def _audit(self, event: str, args: tuple) -> None:
+        deps = self._deps
+        if deps is None:
+            return
+        try:  # whatever goes wrong here must never reach the test's own open() or listdir()
+            if event == "open" and args:
+                rel = self._relative(args[0])
+                if rel is not None:
+                    deps["opened"].add(rel)
+            elif event in ("os.listdir", "os.scandir") and args:
+                rel = self._relative("." if args[0] is None else args[0])
+                if rel is not None:
+                    deps["listed"].add(rel)
+            elif event in _SPAWNS:
+                deps["spawned"] = True
+        except Exception:
+            deps["spawned"] = True  # something it did that this couldn't read: never reuse its result
+
     def end(self) -> None:
         # Stop recording first: reading the file names calls functions of its own, which would land in the set.
         nodeid, seen = self.current, self._seen
-        self.current, self._seen = None, set()
+        self.current, self._seen, self._deps = None, set(), None
         if nodeid is not None and self.root:
             files = {_norm(code.co_filename) for code in seen}
             self.reached[nodeid] = sorted(f for f in files if f.startswith(self.root))
@@ -113,6 +154,7 @@ class _LineRecorder:
             self.hits.setdefault((name, line), set()).add(self.current)
 
     def start(self) -> None:
+        sys.addaudithook(self._audit)  # for good: a hook can't be taken out again, so it does nothing between tests
         monitoring = getattr(sys, "monitoring", None)
         if monitoring is not None:  # Python 3.12+: cheap, per-location events
             tool = next((t for t in (3, 4, 0, 2, 5, 1) if monitoring.get_tool(t) is None), None)
@@ -399,7 +441,9 @@ def pytest_sessionfinish(session, exitstatus):
     if _TRACE and _recorder is not None:
         hits = [[name, line, sorted(ids)] for (name, line), ids in _recorder.hits.items()]
         with open(_TRACE + ".out", "w", encoding="utf-8") as fh:
-            json.dump({"tests": tests, "hits": hits, "broken": _broken, "reached": _recorder.reached}, fh)
+            deps = {nodeid: {"opened": sorted(d["opened"]), "listed": sorted(d["listed"]), "spawned": d["spawned"]}
+                    for nodeid, d in _recorder.deps.items()}
+            json.dump({"tests": tests, "hits": hits, "broken": _broken, "reached": _recorder.reached, "deps": deps}, fh)
     _status.append(int(exitstatus))
 
 
