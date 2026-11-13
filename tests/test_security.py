@@ -142,8 +142,10 @@ def test_no_bind_all_interfaces_literal():
 
 def test_no_exec_or_eval_text_in_anything_shipped():
     # Some scanners match text, not syntax: a call written inside a string or a help message
-    # counts. This covers the tests too, since the source archive ships them.
-    pattern = re.compile(r"\b(?:exec|eval)\s*\(")
+    # counts. This covers the tests too, since the source archive ships them, and the import builtin
+    # called by name, which a test once used to skip itself (compile is left to the AST rule above, as
+    # re.compile is everywhere).
+    pattern = re.compile(r"\b(?:exec|eval)\s*\(|__import__\s*\(")
     hits = [
         f"{path.relative_to(ROOT).as_posix()}:{n}"
         for path in SHIPPED
