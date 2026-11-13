@@ -150,10 +150,7 @@ def changed_files(root: Path, base_sha: str, exclude=()) -> list[ChangedFile]:
     diff = git(root, "diff", "--no-color", "--no-ext-diff", "--unified=0", "-M", base_sha, "--", *specs)
     files = parse_diff(diff)
     for rel in git(root, "ls-files", "--others", "--exclude-standard", "--", *specs).splitlines():
-        rel = rel.strip()
-        if not rel:
-            continue
-        try:
+        try:  # each line is a name, spaces and all (core.quotePath=false): " spaced.py" is a file of its own
             count = len((root / rel).read_text(encoding="utf-8").splitlines())
         except (OSError, UnicodeDecodeError):
             continue
