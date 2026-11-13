@@ -1,7 +1,8 @@
 name: full
 # The evidence for gates G1 and G2 in HARDENING.md, started by hand, since it is costly: every system with every
 # supported Python (3.15 may fail), and the whole suite five times in random order, with warnings as errors.
-# On GitHub's free plan, a run costs about 1,300 billed minutes: macOS minutes count ten times, Windows twice.
+# On GitHub's free plan, a run costs about 1,000 billed minutes (from November 2026's job times: Linux 12 minutes a job,
+# Windows 22, macOS 8): macOS minutes count ten times, Windows twice.
 on:
   workflow_dispatch:
 
@@ -12,11 +13,18 @@ jobs:
   matrix:
     runs-on: ${{ matrix.os }}
     continue-on-error: ${{ matrix.python-version == '3.15' }}
+    timeout-minutes: 45  # a hung test would otherwise run for six hours: on macOS, 3,600 billed minutes
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
         python-version: ["3.9", "3.10", "3.11", "3.12", "3.13", "3.14", "3.15"]
+        exclude:
+          - os: ubuntu-latest  # Ubuntu 26.04 has no Python 3.9 in setup-python: it runs on 24.04 below
+            python-version: "3.9"
+        include:
+          - os: ubuntu-24.04
+            python-version: "3.9"
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
         with:
@@ -35,6 +43,7 @@ jobs:
 
   random-order:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
