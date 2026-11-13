@@ -201,3 +201,15 @@ The cases:
 A measurement is a cold run (no `.llmproof` folder), three warm runs (only the map of which tests reach which code kept, as a second run would see it), and a cold run again. Each run records its work: the functions checked, the inputs tried, each planted bug and its verdict, the findings, and anything left out. A faster run that did less work is marked. After the runs, the false-alarm corpus (`tests/false_alarms`) runs with the same llmproof. `--rev REV` times llmproof as committed at REV. Runs wait while a render is going, and run below normal priority. Every measurement is added to `speed-results.json`.
 
 `breakdown.py` shows where one run's time goes, by phase and by process: how long each kind of process took, how many tests it ran and their seconds as pytest timed them, the rest outside the tests (start, imports, collection, exit, removing its temporary folder), and llmproof's own costs in between. `python benchmarks/breakdown.py edit` profiles the working tree on the edit, warm.
+
+### Results, November 2026 (one laptop: Windows 11, 12 logical cores, 16 GB)
+
+| llmproof | case | warm (median of 3) | cold (first, last) | notes |
+|---|---|---|---|---|
+| 378aa90, before this round's speed work | edit | 321.1 s | 458.9 s, 441.2 s | |
+| 78ba649 (4 November) | edit | 109.3 s | 192.4 s, 191.7 s | |
+| 61b74a9 (12 November, laptop busier) | edit | 173.3 s | 224.2 s, 370.2 s | 78ba649 the same day: 169.0 s warm |
+| 378aa90 | hook | 56.9 s | 125.2 s, 120.7 s | none of the 20 planted bugs decided in the 60 s budget |
+| 2ba9fd9 (13 November, laptop busy) | turn | 56.4 s | 98.7 s, 105.9 s | warm: all 20 decided, as a full check decides them, in two of three turns |
+
+Every run did the same work as the others of its case (the turn's: the same verdicts as a full check whenever all were decided), and the false-alarm corpus found no false alarm with any of these versions. On the edit, the floor with the default four workers is about 75 to 80 s: the two planted bugs llmshift's tests let through must each pass all 170 tests that run their line, in fresh processes, after the run that maps which test runs which line.
