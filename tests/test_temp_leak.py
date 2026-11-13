@@ -263,6 +263,7 @@ def test_a_check_killed_in_any_phase_leaves_at_most_its_own_folder(make_repo, tm
     finally:
         proc.kill()
         proc.wait(timeout=60)
+        proc.stderr.close()  # left open, its pipe is a ResourceWarning: an error under -W error (G2)
     time.sleep(3)  # anything it started has had time to do more harm
     assert len(_ours(temp)) <= 1, [p.name for p in _ours(temp)]
 
