@@ -18,6 +18,8 @@ def _result() -> Result:
                       "def test_bulk_price_changed():\n    assert bulk_price(2.5, 10) == 22.5\n",
                       "python -m pytest .llmproof/findings/test_bulk_price_changed.py", "fails on your code")
     result = Result(base="main (abc1234)", changed=["shop.pricing.bulk_price"], findings=[finding])
+    result.intended = [{"function": "shop.pricing.apply_discount", "call": "apply_discount(2.5, 2.5)",
+                        "before": "raised ValueError", "now": "returned 2.44", "matched": "apply_discount"}]
     result.stats.inputs, result.stats.seconds = 200, 3.2
     result.stats.phases = {"inputs": 1.1, "planted bugs": 1.9, "other": 0.2}
     return result
@@ -146,8 +148,14 @@ def test_no_field_of_a_hostile_report_reaches_the_comment_outside_a_code_span():
     data = _poisoned(report.to_json(_result()))
     data["tool"] = "llmproof"
     for stopped, changed in ((None, ["shop.f"]), (None, []), (PAYLOAD, ["shop.f"])):
-        variant = dict(data, stopped=stopped, changed=changed)
-        markdown = _rendered_as_markdown(report.comment(report.from_json(variant)))
+        # entries of the wrong shape are left out, and the rest still rendered: changes the intent asked for too
+        variant = dict(data, stopped=stopped, changed=changed, findings=[42, *data["findings"]],
+                       intended=["not an object", *data["intended"]])
+        back = report.from_json(variant)
+        assert (len(back.findings), len(back.intended)) == (1, 1)
+        comment = report.comment(back)
+        assert ("Asked for, so not counted" in comment) is (stopped is None)  # a stopped check shows only why
+        markdown = _rendered_as_markdown(comment)
         assert "evil.example" not in markdown and "@everyone" not in markdown, markdown
 
 
