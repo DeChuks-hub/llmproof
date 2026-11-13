@@ -9,6 +9,8 @@ on:
       - "plugin/**"
       - "tests/**"
       - "!benchmarks/**"
+      - "benchmarks/README.md"  # its speed table is checked against the results
+      - "benchmarks/speed-results.json"
       - "!.github/workflows/swebench.yml"
       - "!.github/workflows/real-repos.yml"
       - "!vscode/**"
@@ -22,6 +24,8 @@ on:
       - "plugin/**"
       - "tests/**"
       - "!benchmarks/**"
+      - "benchmarks/README.md"  # its speed table is checked against the results
+      - "benchmarks/speed-results.json"
       - "!.github/workflows/swebench.yml"
       - "!.github/workflows/real-repos.yml"
       - "!vscode/**"

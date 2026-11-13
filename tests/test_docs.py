@@ -57,3 +57,22 @@ def test_the_readme_says_before_anything_else_what_llmproof_does_not_protect_you
     for words in ("not a sandbox", "best-effort", "raw sockets", "`ctypes`", "Go's `net.Dial`",
                   "macOS has no memory or process cap", "only in CI"):
         assert words in intro, words
+
+
+def test_the_speed_figures_in_the_benchmark_readme_are_the_recorded_ones():
+    # C8: each row of benchmarks/README.md's speed table names a version and a case; a measurement of them in
+    # benchmarks/speed-results.json must have exactly its warm median and its two cold runs.
+    import json
+
+    readme, results = README.parent / "benchmarks" / "README.md", README.parent / "benchmarks" / "speed-results.json"
+    if not readme.exists() or not results.exists():
+        pytest.skip("the source archive has no benchmarks")
+    records = json.loads(results.read_text(encoding="utf-8"))
+    table = readme.read_text(encoding="utf-8").split("### Results, November 2026", 1)[1].split("\n\n", 2)[1]
+    rows = [[cell.strip() for cell in line.strip("|").split("|")] for line in table.splitlines()[2:]]
+    assert len(rows) >= 5, table
+    for version, case, warm, cold, _ in rows:
+        rev = version[:7]  # each row starts with one
+        cold_first, cold_last = (float(c.strip().removesuffix(" s")) for c in cold.split(","))
+        assert any(r["llmproof"].startswith(rev) and r["case"] == case and r["warm median"] == float(warm.removesuffix(" s"))
+                   and (r["cold first"], r["cold last"]) == (cold_first, cold_last) for r in records), (version, case)
