@@ -10,6 +10,7 @@ import difflib
 import json
 import os
 import re
+import sys
 import typing
 from pathlib import Path
 
@@ -286,8 +287,7 @@ def _toml(value) -> str:
     return str(value) if isinstance(value, int) else json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
 
 
-@pytest.mark.skipif(not hasattr(__import__("sys"), "version_info") or __import__("sys").version_info < (3, 11),
-                    reason="Python reads TOML from 3.11 on")
+@pytest.mark.skipif(sys.version_info < (3, 11), reason="Python reads TOML from 3.11 on")
 @FAST
 @given(st.lists(ENTRY, max_size=6), st.sampled_from(["tables", "not a list", "llmproof not a table", "tool not a table"]))
 def test_any_operators_in_pyproject_are_read_or_left_out_with_a_note_never_a_traceback(tmp_path_factory, entries, shape):
