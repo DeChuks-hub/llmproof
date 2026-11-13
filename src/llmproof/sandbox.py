@@ -92,6 +92,7 @@ def run(cmd: list[str], cwd: Path, env: dict, timeout: float) -> Run:
     started = time.monotonic()
     proc = subprocess.Popen(cmd, cwd=str(cwd), env=env, stdin=subprocess.DEVNULL,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **kwargs)
+    assert proc.stdout is not None  # a pipe: asked for above
     job = _windows_job(proc.pid, int(env.get("LLMPROOF_MEMORY_MB") or 0))
     with _live_lock:
         _live[token] = (proc, job)
@@ -162,7 +163,7 @@ def _stop(proc: subprocess.Popen, job, token: str) -> None:
         kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
         kernel32.TerminateJobObject(job, 1)
         kernel32.CloseHandle(job)
-    elif os.name == "nt":
+    elif sys.platform == "win32":
         if proc.poll() is None:  # never for a process that has ended: its number may be someone else's by now
             subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True)
     else:
@@ -189,7 +190,7 @@ def _stop(proc: subprocess.Popen, job, token: str) -> None:
 def _marked(token: str) -> list[int]:
     """This user's processes that carry a run's token in their environment (Linux and macOS)."""
     mark = f"LLMPROOF_RUN={token}".encode()
-    found = []
+    found: list[int] = []
     if sys.platform.startswith("linux"):
         try:
             entries = [e.name for e in os.scandir("/proc") if e.name.isdigit()]
@@ -472,7 +473,8 @@ def remove_tree(folder: Path) -> list[str]:
 def _remove_workspace(folder: Path) -> list[str]:
     """Remove a workspace, the files that mark it as one (its lock file, its harness) last: a workspace that
     could not all be removed (a file another program holds) still says what it is, so a later sweep finishes it."""
-    top, problems = _long(str(folder)), []
+    top = _long(str(folder))
+    problems: list[str] = []
     try:
         entries = list(os.scandir(top))
     except FileNotFoundError:
@@ -523,7 +525,10 @@ def sweep(folder: Path | None = None, older_than: float = 24 * 3600, limit: int 
             info = entry.stat(follow_symlinks=False)
         except OSError:
             continue
-        mine = os.name == "nt" or info.st_uid == os.getuid()
+        if sys.platform == "win32":
+            mine = True  # Windows: _sweepable already kept the sweep to this user's own temporary folder
+        else:
+            mine = info.st_uid == os.getuid()
         if _is_link(info) or not stat.S_ISDIR(info.st_mode) or now - info.st_mtime < older_than or not mine:
             continue
         path = Path(entry.path)

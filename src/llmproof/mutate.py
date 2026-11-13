@@ -14,6 +14,7 @@ import dataclasses
 import io
 import itertools
 import re
+import sys
 import tokenize
 from dataclasses import dataclass
 from pathlib import Path
@@ -97,7 +98,7 @@ _PRIORITY = {"boundary": 0, "negate": 1, "logic": 1, "constant": 1, "arithmetic"
              "entry": 2, "return": 3, "delete": 3, "flow": 3, "llm": 0}
 
 
-def _gap_token(src: Source, a: int, b: int, token: str):
+def _gap_token(src: Source, a: int, b: int, token: str) -> tuple[int, int] | None:
     """Where ``token`` sits between two operands, if the gap holds nothing but it, spaces and brackets."""
     gap = src.text[a:b]
     if re.sub(r"\s+", " ", gap.strip("()\\ \t\r\n")) != token:
@@ -130,6 +131,7 @@ def _entries(node, src: Source):
         if src.text[start:a].strip() or b > end:
             continue  # it shares its line with code before it, or spans lines
         comma = re.match(r"[ \t]*,?", src.text[b:end])
+        assert comma is not None  # it matches any text, if only with ""
         if re.fullmatch(r"[ \t]*(#.*)?\s*", src.text[b + comma.end():end]):
             yield _Edit(a, b + comma.end(), "", "entry")
 
@@ -295,6 +297,14 @@ def generate(root: Path, targets: list[Target], per_function: int = 12, total: i
 OPERATOR_LIMIT = 50  # operators read from pyproject.toml, at most
 
 
+def _toml(text: str) -> dict:
+    """A TOML file's contents. Only Python 3.11 and later can read TOML; operators() checks first."""
+    if sys.version_info >= (3, 11):
+        import tomllib
+        return tomllib.loads(text)
+    return {}
+
+
 def operators(root: Path) -> tuple[list[dict], list[str]]:
     """The bugs your team knows to look for, from your pyproject.toml, and notes on entries left out:
 
@@ -312,12 +322,10 @@ def operators(root: Path) -> tuple[list[dict], list[str]]:
         return [], []
     if "tool.llmproof" not in text:
         return [], []
-    try:
-        import tomllib
-    except ImportError:  # Python 3.10 and older
+    if sys.version_info < (3, 11):  # no tomllib before 3.11
         return [], ["the operators in pyproject.toml need Python 3.11 or later to read; they were left out"]
     try:
-        entries = tomllib.loads(text).get("tool", {}).get("llmproof", {}).get("operators", [])
+        entries = _toml(text).get("tool", {}).get("llmproof", {}).get("operators", [])
     except ValueError as exc:
         return [], [f"could not read pyproject.toml, so its operators were left out: {exc}"]
     found, notes = [], []
@@ -336,7 +344,7 @@ def operators(root: Path) -> tuple[list[dict], list[str]]:
 
 def from_operators(root: Path, targets: list[Target], ops: list[dict], total: int = 40) -> list[Mutant]:
     """The bugs ``ops`` plant in the changed lines of ``targets``, at most ``total``."""
-    out = []
+    out: list[Mutant] = []
     for target in targets:
         src = Source((root / target.rel).read_text(encoding="utf-8"))
         for line in sorted(target.changed):
@@ -511,11 +519,13 @@ def switch(text: str, mutants: list[Mutant]) -> tuple[str, list[str]]:
     for qualname in dict.fromkeys(m.qualname for m in mutants):
         fn = functions.get(qualname)
         body = _body(fn, src) if fn is not None and [q for q, _ in defs].count(qualname) == 1 else None
-        if body is None:
+        if fn is None or body is None:
             continue
-        indent = re.match(r"[ \t]*", text[src._line_span(body[0].lineno)[0]:]).group()
+        found = re.match(r"[ \t]*", text[src._line_span(body[0].lineno)[0]:])
+        assert found is not None  # it matches any text, if only with ""
+        indent = found.group()
         unit = "\t" if "\t" in indent else "    "
-        new = []
+        new: list[str] = []
         for m in mutants:
             if m.qualname != qualname:
                 continue
@@ -526,15 +536,16 @@ def switch(text: str, mutants: list[Mutant]) -> tuple[str, list[str]]:
             mfn = dict(functions_in(mtree)).get(qualname)
             msrc = Source(m.source)
             mbody = _body(mfn, msrc) if mfn is not None and _frame(mfn) == _frame(fn) else None
-            if mbody is None:
+            if mfn is None or mbody is None:
                 continue
             trees[m.id] = mtree
             new.append(f"{indent}{'elif' if new else 'if'} {ACTIVE} == {m.id!r}:{eol}")
-            new += _deeper(msrc, mbody[0].lineno, mfn.end_lineno, indent, unit, eol)
+            new += _deeper(msrc, mbody[0].lineno, mfn.end_lineno or mfn.lineno, indent, unit, eol)
         if new:
             new.append(f"{indent}else:{eol}")
-            new += _deeper(src, body[0].lineno, fn.end_lineno, indent, unit, eol)
-            swaps.append((body[0].lineno, fn.end_lineno, new))
+            end = fn.end_lineno or fn.lineno  # a parsed function always has its end
+            new += _deeper(src, body[0].lineno, end, indent, unit, eol)
+            swaps.append((body[0].lineno, end, new))
     if not swaps:
         return text, []
     first = next(n for i, n in enumerate(tree.body)

@@ -92,7 +92,7 @@ class _LineRecorder:
         self._deps: dict | None = None  # the running test's
         self._seen: set = set()  # code objects the current test started
         self._codes: dict = {}
-        self._tool = None
+        self._tool: int | None = None  # the sys.monitoring tool id taken, on Python 3.12+
 
     def begin(self, nodeid) -> None:
         self.current, self._seen = nodeid, set()
@@ -204,7 +204,8 @@ class _LineRecorder:
             monitoring.free_tool_id(self._tool)
             self._tool = None
         else:
-            threading.settrace(None)
+            # None turns tracing off, as it does for sys.settrace; typeshed allows threading.settrace a function only
+            threading.settrace(None)  # type: ignore[arg-type]
             sys.settrace(None)
 
 
@@ -227,7 +228,7 @@ def pytest_configure(config):
 
 def pytest_collection_modifyitems(session, config, items):
     if _SELECT:
-        _keep_selected(config, items)
+        _keep_selected(config, items, _SELECT)
     if _SHARD:
         with open(_SHARD, encoding="utf-8") as fh:
             _share.update(json.load(fh))
@@ -289,8 +290,8 @@ def _claimed_loop(session) -> bool:
     return True
 
 
-def _keep_selected(config, items) -> None:
-    with open(_SELECT, encoding="utf-8") as fh:
+def _keep_selected(config, items, path: str) -> None:
+    with open(path, encoding="utf-8") as fh:
         order = {nodeid: i for i, nodeid in enumerate(json.load(fh))}  # the list is in priority order
     rank = [order.get(item.nodeid, order.get(item.nodeid.split("[", 1)[0], order.get(item.nodeid.split("::", 1)[0])))
             for item in items]

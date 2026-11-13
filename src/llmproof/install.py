@@ -133,7 +133,9 @@ def _unclaude(root: Path, dry_run: bool) -> list[Path]:
     settings_path = root / ".claude" / "settings.json"
     settings = _load(settings_path)
     hooks = settings.get("hooks")
-    stop = hooks.get("Stop") if isinstance(hooks, dict) else None
+    if not isinstance(hooks, dict):
+        return files
+    stop = hooks.get("Stop")
     if not isinstance(stop, list) or not any(_is_ours(h) for g in stop if isinstance(g, dict) for h in g.get("hooks", [])):
         return files
     kept = []

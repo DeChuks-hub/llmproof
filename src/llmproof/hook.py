@@ -94,6 +94,7 @@ def run(stdin_text: str, options: Options) -> int:
     previous = state.get("fingerprint")
     # a stop the agent makes while it is still working because of this hook; a new request starts the count again
     sent_back = int(state.get("blocks") or 0) if same_session and event.get("stop_hook_active") else 0
+    answer: str | int | None  # nothing, why the agent may stop anyway, or BLOCK: keep the agent working
     if result.stopped or not result.findings:
         answer = None
     elif event.get("stop_hook_active") and previous == fingerprints:
@@ -110,7 +111,7 @@ def run(stdin_text: str, options: Options) -> int:
         pass  # the score is a courtesy; the hook's answer stands
     if answer is None:
         return _finish(len(caught), 0)
-    if answer != BLOCK:
+    if isinstance(answer, str):  # why the agent may stop anyway
         sys.stderr.write(answer + report.text(result))
         return _finish(len(caught), len(now))
     sys.stderr.write(_message(result) + "\n")

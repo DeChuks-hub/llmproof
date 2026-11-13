@@ -149,7 +149,7 @@ def jsdoc_types(source_lines: list[str], start: int) -> dict[str, str]:
 NUMBERS = [1, 0, -1, 2, 10, 100, 2.5, -0.5, 1000000, 2147483647]
 STRINGS = ["hello", "", "a", " ", "Hello World", "0", "ünïcödé", "x" * 40]
 DATES = ["2024-01-15T10:30:00.000Z", "1970-01-01T00:00:00.000Z", "2000-02-29T23:59:59.000Z"]
-GENERIC = [{"v": 1}, {"v": "hello"}, {"v": 0}, {"v": ""}, {"v": True}, {"v": False}, {"v": None}, {"u": 1},
+GENERIC: list[dict] = [{"v": 1}, {"v": "hello"}, {"v": 0}, {"v": ""}, {"v": True}, {"v": False}, {"v": None}, {"u": 1},
            {"v": -1}, {"v": 2.5}, {"a": []}, {"a": [{"v": 1}, {"v": 2}]}, {"o": []}, {"o": [["a", {"v": 1}]]}]
 
 
@@ -204,8 +204,9 @@ def candidates(kind: str, consts: dict, depth: int = 0) -> list[dict] | None:
         return candidates(t[9:], consts, depth)
     inner = t[:-2] if t.endswith("[]") else None
     match = re.fullmatch(r"(?:Readonly)?Array<(.+)>", t)
-    if inner is not None or match:
-        items = candidates(inner if inner is not None else match.group(1), consts, depth + 1)
+    element = inner if inner is not None else match.group(1) if match else None
+    if element is not None:
+        items = candidates(element, consts, depth + 1)
         if items is None:
             return None
         first, rest = items[0], items[1:] or items
@@ -221,9 +222,10 @@ def candidates(kind: str, consts: dict, depth: int = 0) -> list[dict] | None:
                                            {"o": [["a", items[0]], ["b", items[-1]]]}]
     if t.startswith("[") and t.endswith("]"):
         slots = [candidates(part, consts, depth + 1) for part in split_top(t[1:-1], ",")]
-        if any(s is None for s in slots):
+        known = [s for s in slots if s is not None]
+        if len(known) < len(slots):
             return None
-        return [{"a": [s[0] for s in slots]}, {"a": [s[-1] for s in slots]}]
+        return [{"a": [s[0] for s in known]}, {"a": [s[-1] for s in known]}]
     if t.startswith("{") and t.endswith("}"):
         return _object_type(t[1:-1], consts, depth)
     return None
@@ -336,7 +338,8 @@ class _Literal:
         raise ValueError
 
     def string(self, quote: str) -> str:
-        out, i = [], self.i + 1
+        out: list[str] = []
+        i = self.i + 1
         while i < len(self.text):
             c = self.text[i]
             if c == quote:
@@ -359,7 +362,7 @@ class _Literal:
 
     def items(self, close: str, read):
         self.i += 1
-        out = []
+        out: list = []
         while True:
             self.space()
             if self.text[self.i:self.i + 1] == close:
@@ -526,7 +529,7 @@ def _scalars(recipe):
                 yield from _scalars(item)
 
 
-def plan_rows(values: list[list[dict]], seeds: list[list[dict]], examples: int, rng: random.Random) -> list[list]:
+def plan_rows(values: list[list], seeds: list[list], examples: int, rng: random.Random) -> list[list]:
     """Argument lists to try: literal calls from your tests, a typical call, each parameter's other
     values one at a time, then seeded random combinations."""
     rows, seen = [], set()
@@ -598,7 +601,7 @@ class _Candidate:
 def _code_constants(lines: list[str], start: int, end: int) -> dict:
     """Numbers the function compares against (and their neighbours), and its short strings."""
     body = "\n".join(lines[start - 1:end])
-    numbers = []
+    numbers: list[float] = []
     for raw in re.findall(r"(?<![\w.$])\d+(?:\.\d+)?(?![\w.])", body):
         value = float(raw) if "." in raw else int(raw)
         numbers += [value - 1, value, value + 1] if isinstance(value, int) else [value]
@@ -695,7 +698,7 @@ class _JsRun:
             self.note(f"{len(found)} JavaScript/TypeScript functions changed; only the first {limit} were checked")
             found = found[:limit]
         old_paths = {c.path: c.old_path for c in self.changes}
-        if found and self._export_base():
+        if found and self._export_base() and self.base_dir is not None:
             for rel in sorted({t.rel for t in found if old_paths.get(t.rel)}):
                 callables, _ = self.discover(self.base_dir, old_paths[rel])
                 old = {c["name"]: c for c in callables or []}
@@ -778,12 +781,12 @@ class _JsRun:
                 if log.exists():
                     for line in log.read_text(encoding="utf-8").splitlines():
                         record = json.loads(line)
-                        entry = results.get(record["key"])
-                        if entry is None or "outcomes" not in entry:
+                        logged = results.get(record["key"])
+                        if logged is None or "outcomes" not in logged:
                             continue
                         if "outcome" in record:
-                            entry["outcomes"][record["i"]] = record["outcome"]
-                            entry["nondeterministic"] = entry["nondeterministic"] or record.get("nondeterministic", False)
+                            logged["outcomes"][record["i"]] = record["outcome"]
+                            logged["nondeterministic"] = logged["nondeterministic"] or record.get("nondeterministic", False)
                             hung = None
                         else:
                             hung = (record["key"], record["i"])

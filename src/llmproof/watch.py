@@ -22,7 +22,7 @@ def snapshot(root: Path, out: str) -> dict:
         files = gitdiff.git(root, "ls-files", "--cached", "--others", "--exclude-standard", "--", "*.py").splitlines()
     except gitdiff.GitError:
         return {}
-    state = {}
+    state: dict[str, int | None] = {}
     for rel in files:
         if rel.startswith(out.strip("/") + "/"):
             continue

@@ -226,6 +226,7 @@ def export_tree(root: Path, sha: str, dest: Path, max_bytes: int = 20_000_000) -
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     except FileNotFoundError:
         raise GitError("git is not installed or not on PATH") from None
+    assert proc.stdin is not None and proc.stdout is not None  # both are pipes: asked for above
     try:
         for blob, parts, executable in wanted:  # one object at a time, so neither pipe can fill up
             proc.stdin.write(blob.encode("ascii") + b"\n")

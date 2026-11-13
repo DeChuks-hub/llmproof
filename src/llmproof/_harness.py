@@ -94,8 +94,9 @@ def block_network() -> None:
             raise socket.gaierror(f"llmproof blocked a network lookup of {host}")
         return real_getaddrinfo(host, *args, **kwargs)
 
-    socket.socket.connect = connect
-    socket.socket.connect_ex = connect_ex
+    # This process's own socket methods, replaced on purpose: the network block (mypy can't see a method set)
+    socket.socket.connect = connect  # type: ignore[method-assign]
+    socket.socket.connect_ex = connect_ex  # type: ignore[method-assign]
     socket.getaddrinfo = getaddrinfo
     real_sendto = socket.socket.sendto
 
@@ -110,7 +111,7 @@ def block_network() -> None:
             return real(host, *args, **kwargs)
         return blocked
 
-    socket.socket.sendto = sendto
+    socket.socket.sendto = sendto  # type: ignore[method-assign]  # as connect, above
     socket.gethostbyname = lookup(socket.gethostbyname)
     socket.gethostbyname_ex = lookup(socket.gethostbyname_ex)
 
@@ -302,7 +303,7 @@ def pick_bug(module, pick) -> None:
             for obj in list(vars(value).values()) if isinstance(value, type) else [value]:
                 obj = obj.__func__ if isinstance(obj, (staticmethod, classmethod)) else obj
                 if type(obj).__name__ == "_lru_cache_wrapper":
-                    obj.cache_clear()
+                    getattr(obj, "cache_clear")()  # functools.lru_cache's, known by its type's name
         except Exception:
             continue
     setattr(module, SWITCH, pick)
@@ -683,8 +684,8 @@ def canon(x, depth: int = 0, budget=None):
         return {"dc": [cls.__module__, cls.__qualname__,
                        {f.name: canon(getattr(x, f.name), sub, budget) for f in dataclasses.fields(x)}]}
     if isinstance(x, tuple) and hasattr(x, "_fields"):
-        cls = type(x)
-        return {"nt": [cls.__module__, cls.__qualname__, [canon(v, sub, budget) for v in x]]}
+        named = type(x)
+        return {"nt": [named.__module__, named.__qualname__, [canon(v, sub, budget) for v in x]]}
     if isinstance(x, tuple):
         return {"t": [canon(v, sub, budget) for v in x]}
     if isinstance(x, list):
@@ -745,7 +746,7 @@ _TIMEDELTA_EDGES = (0.0, 1.0, -1.0, 0.5, 60.0, 3600.0, 86400.0, -86400.0)
 _DECIMAL_EDGES = ("0", "1", "-1", "0.01", "0.5", "1.005", "2.675", "100", "-100.50", "1E+3", "12345678.90")
 _FRACTION_EDGES = ("0", "1", "-1", "1/2", "1/3", "-2/3", "22/7")
 _PATH_EDGES = ("data.txt", "a/b/c.txt", "no_extension", "UPPER.TXT", ".hidden", "file.tar.gz", "with space.txt")
-_ANY_POOL = ({"v": 0}, {"v": 1}, {"v": -1}, {"f": "2.5"}, {"v": ""}, {"v": "a"}, {"v": "abc"}, {"v": None},
+_ANY_POOL: tuple[dict, ...] = ({"v": 0}, {"v": 1}, {"v": -1}, {"f": "2.5"}, {"v": ""}, {"v": "a"}, {"v": "abc"}, {"v": None},
              {"v": True}, {"l": []}, {"l": [{"v": 1}, {"v": 2}]}, {"d": [[{"v": "a"}, {"v": 1}]]})
 _ANYKEY_POOL = ({"v": 0}, {"v": 1}, {"v": -1}, {"v": ""}, {"v": "a"}, {"v": "abc"}, {"v": None}, {"v": True})
 _LETTERS = "abcdefghijklmnopqrstuvwxyz"
@@ -1235,7 +1236,7 @@ def resolve_target(module, qualname: str) -> Target:
         raise _Skip(f"class {parts[0]} not found in the module")
     attr = parts[1]
     if attr == "__init__":
-        params, _ = _params_of(cls.__init__, skip_first=True)
+        params, _ = _params_of(getattr(cls, "__init__"), skip_first=True)  # as the class has it, inherited too
         return Target("init", cls, params, inspect.Parameter.empty)
     raw = inspect.getattr_static(cls, attr, None)
     if raw is None:
@@ -1562,8 +1563,8 @@ def same(a: dict, b: dict) -> bool:
 def main(job_path: str) -> None:
     with open(job_path, encoding="utf-8") as fh:
         job = json.load(fh)
-    result = {"targets": {}, "error": None}
-    state = {"target": None, "index": None}
+    result: dict[str, typing.Any] = {"targets": {}, "error": None}
+    state: dict[str, typing.Any] = {"target": None, "index": None}
 
     def flush():
         tmp = job["out"] + ".tmp"
@@ -1611,7 +1612,7 @@ def main(job_path: str) -> None:
         here = os.path.join(job["sandbox"], f"f{number}")
         os.makedirs(here, exist_ok=True)
         os.chdir(here)
-        entry = {"status": "ran", "inputs": [], "outcomes": [], "params": []}
+        entry: dict[str, typing.Any] = {"status": "ran", "inputs": [], "outcomes": [], "params": []}
         result["targets"][name] = entry
         if spec.get("sequence"):  # a class's methods called in turn on one object (run_sequence)
             inputs = spec.get("inputs") or []

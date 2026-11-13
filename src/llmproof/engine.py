@@ -32,7 +32,7 @@ import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Callable
+from typing import Any, Callable
 
 from . import __version__, gitdiff, goengine, history, jsengine, mutate, redact, render, sandbox
 from . import deep as deep_mod
@@ -171,6 +171,12 @@ class _Candidate:
     suspect: dict | None = None
     extra: dict = field(default_factory=dict)
 
+    @property
+    def bug(self) -> mutate.Mutant:
+        """The planted bug a weak-tests or untested candidate is about: such a candidate always has one."""
+        assert self.mutant is not None, self.kind
+        return self.mutant
+
 
 @dataclass
 class _Survivor:
@@ -279,11 +285,11 @@ def _check(options: Options, say: Callable[[str], None]) -> Result:
                                    limit=max(0, options.max_functions - len(todo) - len(scripts)))
         finally:
             with _Clock(result.stats.phases)("cleanup"):
-                left = workspace.cleanup()
+                unremoved = workspace.cleanup()
                 sandbox.sweep(limit=20)  # a few of the folders killed runs left, each time
-        if left:
-            result.notes.append(f"could not remove {plural(len(left), 'item')} from llmproof's temporary folder "
-                                f"({left[0]}{', ...' if len(left) > 1 else ''})")
+        if unremoved:
+            result.notes.append(f"could not remove {plural(len(unremoved), 'item')} from llmproof's temporary folder "
+                                f"({unremoved[0]}{', ...' if len(unremoved) > 1 else ''})")
         if options.keep_workspace:
             result.notes.append(f"working files kept in {workspace.dir}")
     result.stats.seconds = round(time.monotonic() - started, 1)
@@ -392,7 +398,7 @@ def _uses_any(recipe, consts: dict) -> bool:
 def _simpler(recipe: dict) -> list:
     """Smaller versions of one input value, for shrinking."""
     (key, val), = recipe.items()
-    out = []
+    out: list[dict] = []
     if key == "v" and isinstance(val, int) and not isinstance(val, bool):
         out = [{"v": n} for n in (0, 1, -1, val // 2, val - (1 if val > 0 else -1)) if abs(n) < abs(val)]
     elif key == "v" and isinstance(val, str) and val:
@@ -631,7 +637,7 @@ class TurnCache:
 
     def merged(self, data: dict | None, reused: set) -> dict:
         """This run's baseline record with the reused results put back in, as one run of all of them would give."""
-        out = {"tests": {}, "hits": [], "broken": {}, "reached": {}, "deps": {}}
+        out: dict[str, Any] = {"tests": {}, "hits": [], "broken": {}, "reached": {}, "deps": {}}
         if data is not None:
             out.update({k: data.get(k) or out[k] for k in out})
             out["hits"] = list(out["hits"])
@@ -787,13 +793,15 @@ class _Clock:
     def __call__(self, name: str):
         now = time.monotonic()
         if self.open:
-            self._spend(*self.open[-1], now)
+            outer, since = self.open[-1]
+            self._spend(outer, since, now)
         self.open.append([name, now])
         try:
             yield
         finally:
             now = time.monotonic()
-            self._spend(*self.open.pop(), now)
+            inner, since = self.open.pop()
+            self._spend(inner, since, now)
             if self.open:
                 self.open[-1][1] = now
 
@@ -977,7 +985,7 @@ def _invented_attribute(outcome: dict, row: list) -> bool:
     if tuple(outcome.get("x") or ()) != ("builtins", "AttributeError"):
         return False
     match = _NO_ATTRIBUTE.search(outcome.get("msg") or "")
-    return bool(match) and match.group(1) in _empty_objects(row)
+    return match is not None and match.group(1) in _empty_objects(row)
 
 
 _ON_NONE = re.compile(r"'NoneType' object has no attribute '(\w+)'")
@@ -1048,9 +1056,11 @@ def _waiting_for_setup(path: str, stamp: tuple, qualname: str) -> frozenset:
 
     unset = {target.attr for node in ast.walk(body["__init__"]) if isinstance(node, (ast.Assign, ast.AnnAssign))
              and isinstance(node.value, ast.Constant) and node.value.value is None
-             for target in (node.targets if isinstance(node, ast.Assign) else [node.target]) if on_self(target)}
+             for target in (node.targets if isinstance(node, ast.Assign) else [node.target])
+             if isinstance(target, ast.Attribute) and on_self(target)}
     return frozenset(node.attr for node in ast.walk(body[method])
-                     if isinstance(node, ast.Attribute) and on_self(node.value) and node.value.attr in unset)
+                     if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Attribute) and on_self(node.value)
+                     and node.value.attr in unset)
 
 
 def _invented(outcome: dict, row: list) -> bool:
@@ -1268,6 +1278,7 @@ class _Run:
         return groups.items()
 
     def _base_module(self, t: Target) -> tuple[str, str]:
+        assert t.base_rel is not None  # asked only for functions the base has
         found = module_name(self.ws.base, t.base_rel)
         return self.lifts.get(found, found)
 
@@ -1366,6 +1377,7 @@ class _Run:
                           f"can't tell whether the change broke it ({why})")
                 continue
             where = _frame(detail, self.root)
+            assert where is not None  # the innermost frame is in your project: checked above
             name, _, message = error.partition(": ")
             exc_module, _, exc_name = name.rpartition(".")
             self.candidates.append(_Candidate(
@@ -1591,7 +1603,8 @@ class _Run:
         plans = [[c, x, *y] for c in starts for x in names for y in ([], *([z] for z in names))] + \
                 [[x, c, y] for c in starts for x in names if x != c for y in names]
         rng.shuffle(plans)
-        sequences, seen = [], set()
+        sequences: list[dict] = []  # each {"self": how to make the object, "steps": [[method, arguments], ...]}
+        seen: set = set()
         for n in range(SEQUENCES * 3):
             if len(sequences) >= SEQUENCES:
                 break
@@ -1675,9 +1688,11 @@ class _Run:
         the failure is handled, which a rewrite makes when it drops or narrows a try/except."""
         for t in self.targets:
             cur, old = self.current.get(t.key), self.old.get(t.key)
-            usable = self._comparable(old, cur) if cur and old and t.key not in self.in_place else None
+            if not cur or not old or t.key in self.in_place:
+                continue
+            usable = self._comparable(old, cur)
             points = self._fault_points(t) if usable is not None else []
-            if not points:
+            if usable is None or not points:
                 continue
             same = set(usable) - self.changed_inputs.get(t.key, set())
             rows = sorted((i for i in same if (cur["outcomes"][i] or {}).get("k") == "ok"),
@@ -1910,6 +1925,7 @@ class _Run:
             if test_file not in renewed and (whole is None or test_file in whole or stale):
                 entry = tests[test_file] = {"hash": _file_hash(self.root / test_file), "tests": {}}
                 renewed.add(test_file)
+            assert isinstance(entry, dict)  # renewed just now, or one that wasn't stale
             entry["tests"][nodeid] = sorted(f[len(root):] for f in files if f.startswith(root))
             seconds = ((data.get("tests") or {}).get(nodeid) or {}).get("seconds")
             if isinstance(seconds, (int, float)):  # for splitting the next run across workers
@@ -1926,10 +1942,11 @@ class _Run:
         reach = self._reached_before() if select is None and files is None else None
         args = list(files or self.o.tests)
         reused: set = set()
+        turn = None
         if select is None and files is None:  # a full baseline: results the last check left that still hold
-            self.turn = self._turn_cache()  # need no run (TurnCache), and this run's are kept for the next
+            turn = self.turn = self._turn_cache()  # need no run (TurnCache), and this run's are kept for the next
             conftests = [r for r in seeds_mod.test_files(self.root, "conftest.py") if r.endswith("conftest.py")]
-            holds = self.turn.reusable(seeds_mod.test_files(self.root), conftests)
+            holds = turn.reusable(seeds_mod.test_files(self.root), conftests)
             if reach is not None:
                 reused = holds & {r for r in reach if "::" in r}
                 reach = [r for r in reach if r not in reused]
@@ -1947,8 +1964,8 @@ class _Run:
         else:
             run, data = self._traced(args, env, {"files": lines, "root": os.path.abspath(self.root)},
                                      select if select is not None else reach)
-        if reused and run.code in (0, 1, 5):
-            fresh, data = data, self.turn.merged(data, reused)  # as one run of all of them would give
+        if turn is not None and reused and run.code in (0, 1, 5):
+            fresh, data = data, turn.merged(data, reused)  # as one run of all of them would give
             run = sandbox.Run(run.code if run.code != 5 else 0, run.output, run.seconds)
         if run.timed_out:
             related = self._related_tests() if select is None and files is None and not self.o.tests else []
@@ -1977,9 +1994,9 @@ class _Run:
             return None
         if select is None:
             self._remember_reach(data, reach if files is None else files)
-        if self.turn is not None and files is None and select is None:
-            self.turn.record(fresh if reused else data, reused)
-            self.turn.save()
+        if turn is not None:
+            turn.record(fresh if reused else data, reused)
+            turn.save()
             self.reused = reused
         passed = {nodeid for nodeid, t in data["tests"].items() if t["outcome"] == "passed"}
         failing = sum(1 for t in data["tests"].values() if t["outcome"] == "failed")
@@ -2199,8 +2216,9 @@ class _Run:
         statuses = self._run_mutants(observable, suite)
         owner = {(t.rel, t.qualname): t.key for t in self.targets}
         for m in mutants:
-            if replays[m.id] == "unchecked" or statuses.get(m.id, ("",))[0] == "unchecked":
-                self.incomplete.add(owner.get((m.rel, m.qualname)))
+            key = owner.get((m.rel, m.qualname))
+            if key is not None and (replays[m.id] == "unchecked" or statuses.get(m.id, ("",))[0] == "unchecked"):
+                self.incomplete.add(key)
         verdicts = {m.id: ("unchecked", 0) if replays[m.id] == "unchecked" else ("changes nothing", 0) for m in mutants}
         for m in observable:
             status, covering = statuses.get(m.id, ("error", 0))
@@ -2325,7 +2343,8 @@ class _Run:
         # does one they haven't caught within its share of time (_session_budget).
         verdict: dict[str, str] = self._switch_sessions(work, suite, likeliest_first)
         workers = self._workers()
-        pending, running = collections.deque((m, t) for m, t in work if m.id not in verdict), {}  # future -> id
+        pending = collections.deque((m, t) for m, t in work if m.id not in verdict)
+        running: dict = {}  # future -> the planted bug it runs
         parts_left: dict[str, int] = {}
         survived = 0  # with --budget, enough proofs stop the search
         with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -2399,7 +2418,7 @@ class _Run:
             swaps = [{"module": next(m.module for m, _ in group if m.rel == rel), "file": str(self.root / rel),
                       "replacement": str(self.switchable[rel][0])} for rel in rels]
             progress = self.ws.file("progress")
-            job = {"progress": str(progress), "runs": [{"id": m.id, "module": m.module, "tests": order(m, tests),
+            job: dict[str, Any] = {"progress": str(progress), "runs": [{"id": m.id, "module": m.module, "tests": order(m, tests),
                                                        "limit": cost[m.id], "budget": _session_budget(tests, suite["seconds"])}
                                                       for m, tests in group]}
             if self.deadline is not None:
@@ -2463,7 +2482,8 @@ class _Run:
         by_rel: dict[str, list] = {}
         for m in mutants:
             by_rel.setdefault(m.rel, []).append(m)
-        work, switched = [], []
+        work: list[tuple[Path | None, list]] = []
+        switched: list[tuple[Path | None, list]] = []
         for rel, group in by_rel.items():
             path, ids = self._switched(rel, group)
             if ids:
@@ -2721,8 +2741,8 @@ class _Run:
             module, import_root = self._base_module(t)
             return module, tuple(self._paths(self.base_dir, import_root)), None, None
         if c.kind in ("weak-tests", "untested"):
-            return (t.module, tuple(self._paths(self.root, t.import_root)), str(self._mutant_file(c.mutant)),
-                    str(self.root / c.mutant.rel))
+            return (t.module, tuple(self._paths(self.root, t.import_root)), str(self._mutant_file(c.bug)),
+                    str(self.root / c.bug.rel))
         return None
 
     def _still_breaks(self, c: _Candidate, row: list, cur: dict | None, ref: dict | None):
@@ -2804,7 +2824,7 @@ class _Run:
             if c.extra.get("import") or c.extra.get("sequence") or c.extra.get("fault"):
                 continue  # its suspect is the line the import failed on; a sequence has no one call to trace
             if c.kind in ("weak-tests", "untested"):
-                c.suspect = self._line(c.mutant.rel, c.mutant.line)
+                c.suspect = self._line(c.bug.rel, c.bug.line)
             elif c.kind == "crash" and c.expect.get("at") and oc.in_project(c.expect["at"][0], self.root):
                 rel = Path(c.expect["at"][0]).resolve().relative_to(self.root.resolve()).as_posix()
                 c.suspect = self._line(rel, c.expect["at"][1])
@@ -2912,7 +2932,7 @@ class _Run:
             if got["where"] != "result":
                 returned += f" (an item of type {got['got']})"
             return [("input", call), ("declared", f"-> {c.extra.get('declared', '')}"), ("returned", returned)]
-        m, covering = c.mutant, c.extra.get("covering", 0)
+        m, covering = c.bug, c.extra.get("covering", 0)
         if c.kind == "untested":  # a test outside the ones that ran may run it: then say which ran
             tests = "no test runs this line" if self.tests_run is None else f"none of {self.tests_run} runs this line"
         else:
@@ -3010,13 +3030,13 @@ class _Run:
                    f"It is annotated -> {declared}, but {call_text} returned {render.text(c.expect['r'])}."]
         else:
             lines, call_text = render.body(c.meta, c.row, c.expect, imp, c.check_args)
-            m = c.mutant
+            m = c.bug
             heading = "your tests miss a bug in" if c.kind == "weak-tests" else "no test covers"
             change = ([f"If line {m.line} of {m.rel} changed from", f"    {m.before}", "to", f"    {m.after}"] if m.after
                       else [f"If line {m.line} of {m.rel} were deleted:", f"    {m.before}"])
-            where = f"on {SYSTEM}, " if self._system(t) else ""
+            on_system = f"on {SYSTEM}, " if self._system(t) else ""
             doc = [f"llmproof: {heading} {t.name}", "", *change,
-                   f"{where}your tests would not notice: {dict(self._facts(c))['your tests']}.",
+                   f"{on_system}your tests would not notice: {dict(self._facts(c))['your tests']}.",
                    "This test catches that bug: it passes on your code and fails on the changed one.",
                    "Add it to your tests."]
             for other in c.also:

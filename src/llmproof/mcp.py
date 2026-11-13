@@ -37,7 +37,7 @@ INSTRUCTIONS = (
     "llmproof_check again until the verdict is HELD."
 )
 
-CHECK_TOOL = {
+CHECK_TOOL: dict = {
     "name": "llmproof_check",
     "description": "Check the Python functions changed since the base commit. Finds behaviour changes, crashes, "
                    "wrong return types and weak tests, and returns each as a failing pytest file with the command "

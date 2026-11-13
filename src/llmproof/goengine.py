@@ -85,6 +85,11 @@ def code_constants(lines: list[str], start: int, end: int) -> dict:
             "strings": list(dict.fromkeys(strings))[:8]}
 
 
+def _known(found: list[str] | None) -> list[str]:
+    assert found is not None  # finding the functions left out any with a parameter llmproof can't make values for
+    return found
+
+
 def candidates(kind: str, consts: dict, depth: int = 0) -> list[str] | None:
     """Go literals for a parameter of type ``kind`` (as written in the source); None if llmproof can't
     make values for it yet."""
@@ -307,7 +312,7 @@ class _GoRun:
             self.note(f"{len(found)} Go functions changed; only the first {limit} were checked")
             found = found[:limit]
         old_paths = {c.path: c.old_path for c in self.changes}
-        if found and self._export_base():
+        if found and self._export_base() and self.base_dir is not None:
             olds = sorted({old_paths[t.rel] for t in found if old_paths.get(t.rel)})
             parsed_old = self.parse(self.base_dir, olds)
             for t in found:
@@ -330,7 +335,7 @@ class _GoRun:
 
     def plan(self, t: Target) -> list[list[str]]:
         consts = {k: [*t.consts.get(k, []), *self.intent_consts.get(k, [])] for k in ("ints", "floats", "strings")}
-        values = [candidates(p["type"], consts) for p in t.params]
+        values = [_known(candidates(p["type"], consts)) for p in t.params]
         return plan_rows(values, [], self.o.examples, self.rng)
 
     # -------------------------------------------------------------- running both versions
@@ -600,7 +605,8 @@ class _GoRun:
         self.result.stats.functions += len(ran)
         olds = [t for t in ran if t.in_base]
         old = self.run(self.base_dir, [(t, plans[t.key]) for t in olds], repeat=0) if olds and self.base_dir else {}
-        candidates, intended = [], []
+        candidates: list[_Candidate] = []
+        intended: list[tuple[_Candidate, str]] = []
         for t in ran:
             cur = current[t.key]["outcomes"]
             if t.in_base and old.get(t.key, {}).get("status") == "ran":
@@ -608,7 +614,10 @@ class _GoRun:
                 if found is None:
                     continue
                 phrase = self.intent.mentions(t.name) if self.intent and not self.o.strict else None
-                (intended if phrase else candidates).append((found, phrase) if phrase else found)
+                if phrase:
+                    intended.append((found, phrase))
+                else:
+                    candidates.append(found)
             elif not t.in_base:
                 found = self.crash(t, plans[t.key], cur)
                 if found:

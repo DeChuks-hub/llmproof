@@ -57,6 +57,18 @@ target-version = "py39"
 [tool.mypy]
 python_version = "3.9"
 
+# The pytest plugin imports pytest, which runs only inside your test runs: CI's lint job doesn't install it, and
+# where it is installed, its own source uses syntax newer than 3.9. Read as untyped either way.
+[[tool.mypy.overrides]]
+module = ["pytest", "_pytest.*"]
+follow_imports = "skip"
+ignore_missing_imports = true
+
+# The plugin imports the harness by the name llmproof copies it to next to the plugin at run time (sandbox.Workspace).
+[[tool.mypy.overrides]]
+module = ["llmproof_harness"]
+ignore_missing_imports = true
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]

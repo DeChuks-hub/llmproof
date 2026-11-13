@@ -71,8 +71,8 @@ def value(recipe: dict, imp: Imports) -> str:
     if key == "nt":
         return f"{imp.name(val[0], val[1])}(" + ", ".join(value(x, imp) for x in val[2]) + ")"
     if key == "newp":  # a call to the class, as your tests make one
-        args = [value(a, imp) for a in val[2]] + [f"{k}={value(v, imp)}" for k, v in val[3].items()]
-        return f"{imp.name(val[0], val[1])}({', '.join(args)})"
+        given = [value(a, imp) for a in val[2]] + [f"{k}={value(v, imp)}" for k, v in val[3].items()]
+        return f"{imp.name(val[0], val[1])}({', '.join(given)})"
     if key == "call":  # a factory of yours that takes nothing
         return f"{imp.name(val[0], val[1])}()"
     if key == "dec":
@@ -227,7 +227,8 @@ def sequence(self_recipe, steps: list, expect: dict, imp: Imports) -> tuple[list
     return lines, "; ".join([lines[0], *exprs])
 
 
-def module_text(doc: list[str], name: str, lines: list[str], imp: Imports, decorators: list[str] = ()) -> str:
+def module_text(doc: list[str], name: str, lines: list[str], imp: Imports,
+                decorators: tuple[str, ...] | list[str] = ()) -> str:
     """A complete test file. Raises NotRenderable if the result would not be valid Python."""
     doc_text = "\n".join(doc).replace('"""', "'''").rstrip("\\")
     parts = ['r"""' + doc_text, '"""', ""]

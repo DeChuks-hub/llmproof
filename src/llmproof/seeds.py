@@ -183,8 +183,8 @@ def makers(root: Path, targets: list[Target]) -> dict[str, list]:
             if isinstance(node, ast.Call):
                 name = node.func.id if isinstance(node.func, ast.Name) else \
                     node.func.attr if isinstance(node.func, ast.Attribute) else None
-                seed = _seed(node) if name in wanted else None
-                if seed is not None:
+                seed = _seed(node) if name is not None and name in wanted else None
+                if name is not None and seed is not None:
                     add(name, seed)
     try:
         listed = gitdiff.git(root, "ls-files", "--cached", "--others", "--exclude-standard", "--", "*.py").splitlines()

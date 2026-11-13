@@ -48,9 +48,9 @@ class Target:
         return f"{self.rel}::{self.qualname}"
 
 
-def functions_in(tree: ast.Module) -> list[tuple[str, ast.AST]]:
+def functions_in(tree: ast.Module) -> list[tuple[str, ast.FunctionDef | ast.AsyncFunctionDef]]:
     """Module-level functions and methods of module-level classes, as (qualname, node)."""
-    out = []
+    out: list[tuple[str, ast.FunctionDef | ast.AsyncFunctionDef]] = []
     for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             out.append((node.name, node))
@@ -206,7 +206,8 @@ def changed_tests(root: Path, changes: list[gitdiff.ChangedFile]) -> list[str]:
 def top_level_names(tree: ast.Module) -> dict[str, str]:
     """Functions and classes defined at module level: {name: 'def' | 'async def' | 'class'}."""
     kinds = {ast.FunctionDef: "def", ast.AsyncFunctionDef: "async def", ast.ClassDef: "class"}
-    return {node.name: kinds[type(node)] for node in tree.body if type(node) in kinds}
+    return {node.name: kinds[type(node)] for node in tree.body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))}
 
 
 def find_targets(root: Path, changes: list[gitdiff.ChangedFile], base_sha: str) -> tuple[list[Target], list[str]]:

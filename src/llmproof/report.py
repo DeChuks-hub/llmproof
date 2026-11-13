@@ -164,6 +164,10 @@ def _text(value, limit: int) -> str:
     return "" if value is None else str(value)[:limit]
 
 
+def _object(value) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
 def _number(value) -> float:
     return value if isinstance(value, (int, float)) and not isinstance(value, bool) else 0
 
@@ -183,17 +187,18 @@ def from_json(data) -> Result:
     for item in list(data.get("intended") or [])[:20]:
         if isinstance(item, dict):
             result.intended.append({k: _text(item.get(k), 500) for k in ("function", "call", "before", "now", "matched")})
-    stats = data.get("stats") if isinstance(data.get("stats"), dict) else {}
+    stats = _object(data.get("stats"))
     for name in asdict(result.stats):
         if name != "phases":
             setattr(result.stats, name, _number(stats.get(name)))
-    phases = stats.get("phases") if isinstance(stats.get("phases"), dict) else {}
+    phases = _object(stats.get("phases"))
     result.stats.phases = {_text(name, 20): _number(seconds) for name, seconds in list(phases.items())[:12]}
     for f in list(data.get("findings") or [])[:20]:
         if not isinstance(f, dict):
             continue
-        test = f.get("test") if isinstance(f.get("test"), dict) else {}
-        suspect = f.get("suspect") if isinstance(f.get("suspect"), dict) else None
+        test = _object(f.get("test"))
+        raw = f.get("suspect")
+        suspect = raw if isinstance(raw, dict) else None
         facts = [(_text(x.get("label"), 40), _text(x.get("text"), 2000))
                  for x in list(f.get("facts") or [])[:12] if isinstance(x, dict)]
         result.findings.append(Finding(
