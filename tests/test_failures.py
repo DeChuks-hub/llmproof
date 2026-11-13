@@ -40,6 +40,25 @@ def test_a_python_that_isnt_there_stops_the_check_with_a_reason(make_repo, capsy
     _stopped_cleanly(capsys, code, "no-such-python")
 
 
+def test_a_python_without_pytest_says_so_and_how_to_fix_it(make_repo, tmp_path, capsys):
+    # The note said "pytest exit code 1" though pytest never ran, and not what to do. The behaviour of the changed
+    # code is still compared (the harness needs no pytest), so the verdict stands, with what was left out.
+    import subprocess
+    import venv
+
+    bare = tmp_path / "bare"
+    venv.create(bare, with_pip=False)  # a Python with no pytest, and nothing downloaded
+    python = bare / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+    assert subprocess.run([str(python), "--version"], capture_output=True).returncode == 0
+    tests = "from calc import double\n\n\ndef test_double():\n    assert double(2) == 4\n"
+    repo = make_repo({"calc.py": CALC, "test_calc.py": tests}, {"calc.py": CALC_CHANGED})
+    code = cli.main(["check", str(repo), "--python", str(python), "--examples", "5"])
+    said = capsys.readouterr()
+    text = said.out + said.err
+    assert code in (0, 1) and "Traceback" not in text and "exit code" not in text, text
+    assert "pytest isn't installed in" in text and "pip install pytest" in text, text
+
+
 def test_a_shallow_clone_without_the_base_stops_the_check_with_a_reason(tmp_path, capsys):
     origin = _two_commits(tmp_path / "origin")
     clone = tmp_path / "clone"

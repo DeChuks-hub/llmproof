@@ -1989,6 +1989,10 @@ class _Run:
                           "catch some")
             return {"passed": set(), "hits": {}, "seconds": {}, "by_test": {}}
         if run.code not in (0, 1) or data is None:
+            if "No module named pytest" in run.output:  # pytest never ran: its "exit code" would mislead
+                self.note(f"pytest isn't installed in {self.python}, so your tests didn't run and no bugs were planted: "
+                          "install it there (python -m pip install pytest), or name a Python that has it with --python")
+                return None
             self.note(f"could not run your tests (pytest exit code {run.code}): {_why_pytest_stopped(run.output)}"
                       f"{_raised_at(run.output, self.root)}")
             return None
