@@ -212,6 +212,65 @@ def test_a_token_anywhere_in_any_text_is_redacted_and_redacting_twice_changes_no
     assert redact.text(once)[0] == once
 
 
+# ---------------------------------------------------------------- planted bugs across Python's syntax
+
+# Functions in the syntax of each Python from 3.9 to 3.14. Only those the running Python reads take part, so the
+# full matrix (full.yml: 3.9 to 3.15) puts each through the Python it was written for.
+SYNTAX = [
+    "def add(a: int, b: int) -> int:\n    total = a + b\n    if total > 10 and a < b:\n        return total - 1\n    return total\n",
+    "def pick(xs: list, n: int) -> list:\n    return [x * 2 for x in xs if x % n == 0]\n",
+    "def walrus(xs: list) -> int:\n    if (n := len(xs)) > 3:\n        return n\n    return -n\n",
+    "def label(n: int) -> str:\n    return f\"{n:>4} items\" if n != 1 else 'one item'\n",
+    "def posonly(a, /, b=2, *, c=3):\n    return a * b - c\n",
+    "def entries() -> dict:\n    return {\n        'a': 1,\n        'b': 2,\n    }\n",
+    "async def later(x: int) -> int:\n    return x + 1\n",
+    "def kind(v):\n    match v:\n        case [x, y]:\n            return x + y\n        case {'k': k}:\n            return k\n        case _:\n            return None\n",  # 3.10
+    "def handle(f):\n    try:\n        return f()\n    except* ValueError:\n        return 1\n",  # 3.11
+    "def first[T](xs: list[T]) -> T | None:\n    return xs[0] if xs else None\n",  # 3.12
+    "def quote(name: str) -> str:\n    return f\"{f'{name!r}'}\" + \"!\"\n",  # 3.12: quotes nest
+    "def typed[T = int](x: T) -> T:\n    return x * 2\n",  # 3.13: a type parameter's default
+    "def bare(f):\n    try:\n        return f()\n    except ValueError, TypeError:\n        return 0\n",  # 3.14
+]
+
+
+def _reads(source: str) -> bool:
+    try:
+        ast.parse(source)
+    except SyntaxError:
+        return False
+    return True
+
+
+READABLE = [s for s in SYNTAX if _reads(s)]
+
+
+@settings(max_examples=40, deadline=None, suppress_health_check=[HealthCheck.too_slow,
+                                                                  HealthCheck.function_scoped_fixture])
+@given(st.lists(st.sampled_from(READABLE), min_size=1, max_size=4, unique=True))
+def test_every_planted_bug_is_python_and_stays_inside_its_function(tmp_path_factory, functions):
+    # C3: a planted bug that isn't Python would be "caught" by every test for the wrong reason, and one outside
+    # its function would test something the change didn't touch. Every mutant, and the switched module holding
+    # them, must parse on the Python that made them, and differ from your code only inside the bug's function.
+    from llmproof import mutate
+    from llmproof.targets import Target
+
+    source = "\n\n".join(functions)
+    folder = tmp_path_factory.mktemp("planted")
+    (folder / "shop.py").write_text(source, encoding="utf-8")
+    spans = {q: (fn.lineno, fn.end_lineno) for q, fn in mutate.functions_in(ast.parse(source))}
+    targets = [Target("shop.py", "shop", "", q, lo, hi, changed=set(range(lo + 1, hi + 1))) for q, (lo, hi) in spans.items()]
+    mutants = mutate.generate(folder, targets, per_function=30, total=200)
+    old = source.splitlines()
+    for m in mutants:
+        ast.parse(m.source)
+        new = m.source.splitlines()
+        moved = [op for op in difflib.SequenceMatcher(None, old, new, autojunk=False).get_opcodes() if op[0] != "equal"]
+        lo, hi = spans[m.qualname]
+        assert moved and all(lo <= i1 + 1 and i2 <= hi for _, i1, i2, _, _ in moved), (m.qualname, m.description)
+    switched, _ = mutate.switch(source, mutants)
+    ast.parse(switched)
+
+
 # ---------------------------------------------------------------- the operators in pyproject.toml
 
 TOML_TEXT = st.text(st.characters(blacklist_categories=("Cs",)), max_size=30)  # TOML holds no lone surrogate
