@@ -210,3 +210,46 @@ def test_a_token_anywhere_in_any_text_is_redacted_and_redacting_twice_changes_no
     once, count = redact.text(f"{before} {token} {after}")
     assert token not in once and count >= 1
     assert redact.text(once)[0] == once
+
+
+# ---------------------------------------------------------------- the operators in pyproject.toml
+
+TOML_TEXT = st.text(st.characters(blacklist_categories=("Cs",)), max_size=30)  # TOML holds no lone surrogate
+FIELD = st.one_of(st.none(), TOML_TEXT, st.integers(-5, 300), st.booleans())
+ENTRY = st.fixed_dictionaries({}, optional={"find": FIELD, "replace": FIELD, "why": FIELD})
+
+
+def _toml(value) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    # JSON's escapes are TOML's, but for characters past U+FFFF, which ensure_ascii would write as surrogate pairs,
+    # and DEL, which JSON leaves as it is and TOML allows only escaped
+    return str(value) if isinstance(value, int) else json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
+
+
+@pytest.mark.skipif(not hasattr(__import__("sys"), "version_info") or __import__("sys").version_info < (3, 11),
+                    reason="Python reads TOML from 3.11 on")
+@FAST
+@given(st.lists(ENTRY, max_size=6), st.sampled_from(["tables", "not a list", "llmproof not a table", "tool not a table"]))
+def test_any_operators_in_pyproject_are_read_or_left_out_with_a_note_never_a_traceback(tmp_path_factory, entries, shape):
+    # C3: pyproject.toml comes with the pull request, so its [tool.llmproof] operators can be anything at all.
+    from llmproof import mutate
+
+    folder = tmp_path_factory.mktemp("operators")
+    if shape == "tables":
+        text = "".join("[[tool.llmproof.operators]]\n" + "".join(f"{k} = {_toml(v)}\n" for k, v in e.items() if v is not None)
+                       for e in entries)
+    elif shape == "not a list":
+        text = '[tool.llmproof]\noperators = "find this"\n'
+    elif shape == "llmproof not a table":
+        text = "# tool.llmproof's operators\n[tool]\nllmproof = 5\n"
+    else:
+        text = "# tool.llmproof's operators\ntool = 3\n"
+    (folder / "pyproject.toml").write_text(text or "# tool.llmproof\n", encoding="utf-8")
+    found, notes = mutate.operators(folder)
+    for op in found:
+        assert 0 < len(op["find"]) <= 200 and len(op["replace"]) <= 200 and op["find"] != op["replace"]
+        assert "\n" not in op["find"] + op["replace"] and isinstance(op["why"], str)
+    if shape == "tables" and len(entries) <= mutate.OPERATOR_LIMIT:
+        left_out = [n for n in notes if n.startswith("left out operator")]
+        assert len(found) + len(left_out) == len(entries)

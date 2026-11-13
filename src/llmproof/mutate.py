@@ -325,11 +325,18 @@ def operators(root: Path) -> tuple[list[dict], list[str]]:
     if sys.version_info < (3, 11):  # no tomllib before 3.11
         return [], ["the operators in pyproject.toml need Python 3.11 or later to read; they were left out"]
     try:
-        entries = _toml(text).get("tool", {}).get("llmproof", {}).get("operators", [])
+        data = _toml(text)
     except ValueError as exc:
         return [], [f"could not read pyproject.toml, so its operators were left out: {exc}"]
+    # pyproject.toml comes with the change: any part of it may be another kind of value than a table or a list
+    tool = data.get("tool")
+    section = tool.get("llmproof") if isinstance(tool, dict) else None
+    entries = section.get("operators", []) if isinstance(section, dict) else []
+    if (section is not None and not isinstance(section, dict)) or not isinstance(entries, list):
+        return [], ["the operators in pyproject.toml were left out: [tool.llmproof] must be a table, and its "
+                    "operators a list of tables ([[tool.llmproof.operators]])"]
     found, notes = [], []
-    for n, entry in enumerate(entries if isinstance(entries, list) else [], 1):
+    for n, entry in enumerate(entries, 1):
         find, replace, why = (entry.get(k) if isinstance(entry, dict) else None for k in ("find", "replace", "why"))
         if not (isinstance(find, str) and isinstance(replace, str) and 0 < len(find) <= 200 and len(replace) <= 200
                 and find != replace and isinstance(why, (str, type(None))) and "\n" not in find + replace):
