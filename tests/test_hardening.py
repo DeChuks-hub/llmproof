@@ -44,6 +44,14 @@ def test_secret_looking_values_are_redacted_and_ordinary_text_is_not():
         assert redact.text(plain) == (plain, 0), plain
 
 
+def test_redacting_twice_changes_nothing_more_and_empty_values_pass_through():
+    # A report is redacted where it is made and again where it is shown: the second pass must neither change it
+    # nor count its placeholders as secrets.
+    once, count = redact.text("{'api_key': '" + "abc123" + "xyz789'}")
+    assert count == 1 and redact.text(once) == (once, 0)
+    assert redact.text("") == ("", 0) and redact.text(None) == (None, 0)  # None: a field a JSON report left empty
+
+
 def test_a_secret_the_code_returns_is_redacted_in_reports_and_kept_in_the_local_test(make_repo):
     # Found by the review: a function that returns its settings would put the token it read into the
     # pull-request comment, the uploaded report, and the agent's context.

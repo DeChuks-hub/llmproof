@@ -52,8 +52,7 @@ def text(value: str) -> tuple[str, int]:
         if "v" not in match.re.groupindex or match.group("v") is None:
             count += 1
             return PLACEHOLDER
-        if match.group("v") == PLACEHOLDER:
-            return match.group(0)
+        # No pattern's value can hold "<" or ">", so a placeholder is never redacted again (see the test of twice)
         count += 1
         start, end = match.start("v") - match.start(), match.end("v") - match.start()
         return match.group(0)[:start] + PLACEHOLDER + match.group(0)[end:]
