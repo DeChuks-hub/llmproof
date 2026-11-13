@@ -193,3 +193,52 @@ def test_stopping_a_check_with_ctrl_c_leaves_no_process_behind(make_repo, tmp_pa
         for pid in started:
             _kill(pid)
     assert not list(temp.glob("llmproof-*"))  # and it cleaned up after itself
+
+
+CHANGED_PRICE = ("def price(cost: int, n: int) -> int:\n    if n >= 10 and cost > 0:\n        return cost * n - n\n"
+                 "    return cost * n\n")
+PRICE_TESTS = "from calc import price\n\n\ndef test_price():\n    assert price(2, 1) == 2\n"
+
+
+@pytest.mark.parametrize("phase", ["inputs", "baseline", "new tests", "replay", "planted bugs", "shrinking", "checks"])
+def test_ctrl_c_in_any_phase_stops_the_check_with_its_exit_code_and_leaves_nothing(make_repo, tmp_path, monkeypatch,
+                                                                                    capsys, phase):
+    # C5: Ctrl+C at any point ends the check at once, says so, exits 130, and leaves no workspace, and the next
+    # check of the project runs as usual. llmproof's handler stops every run and raises KeyboardInterrupt (cli),
+    # here as the check enters each phase in turn, so each phase is hit for sure.
+    import threading
+
+    from llmproof import cli, engine
+
+    repo = make_repo({"calc.py": "def price(cost: int, n: int) -> int:\n    return cost * n\n", "test_calc.py": PRICE_TESTS},
+                     {"calc.py": CHANGED_PRICE, "test_calc.py": PRICE_TESTS + "\n\ndef test_more():\n    assert price(1, 1) == 1\n"})
+    temp = tmp_path / "temp"
+    temp.mkdir()
+    for name in ("TEMP", "TMP", "TMPDIR"):
+        monkeypatch.setenv(name, str(temp))
+    monkeypatch.setattr(sandbox.tempfile, "tempdir", None)  # read again from the variables above
+    monkeypatch.setattr(sandbox, "_stopping", threading.Event())  # stop_all() below stops this test's runs only
+    monkeypatch.setattr(cli, "_stop_runs_on", lambda *signals: None)  # leave pytest's own signal handlers alone
+    entered = []
+    clock = engine._Clock.__call__
+
+    def interrupted(self, name):
+        if name == phase:
+            entered.append(name)
+            sandbox.stop_all()
+            raise KeyboardInterrupt
+        return clock(self, name)
+
+    monkeypatch.setattr(engine._Clock, "__call__", interrupted)
+    monkeypatch.setattr(sys, "argv", ["llmproof", "check", str(repo), "--examples", "10", "--jobs", "1", "--quiet"])
+    with pytest.raises(SystemExit) as stopped:
+        cli.entry()
+    assert entered == [phase] and stopped.value.code == 130
+    assert "llmproof: stopped" in capsys.readouterr().err
+    assert not list(temp.glob("llmproof-*")), [p.name for p in temp.iterdir()]
+    monkeypatch.setattr(engine._Clock, "__call__", clock)
+    monkeypatch.setattr(sandbox, "_stopping", threading.Event())
+    from llmproof.engine import Options, check
+
+    again = check(Options(path=str(repo), python=sys.executable, examples=10, jobs=1))
+    assert again.verdict == "proven" and not again.stopped
