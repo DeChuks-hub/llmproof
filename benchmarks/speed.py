@@ -1,6 +1,6 @@
 """The speed benchmark: llmproof on llmshift at pinned commits, doing the same work every time.
 
-    python benchmarks/speed.py edit|branch|hook [--warm 3] [--label NAME] [--rev REV] [--no-corpus]
+    python benchmarks/speed.py edit|branch|hook|turn [--warm 3] [--label NAME] [--rev REV] [--no-corpus]
 
 It needs a clone of llmshift (https://github.com/DeChuks-hub/llmshift) at $LLMPROOF_BENCH (default:
 ~/Documents/bench/llmshift) checked out at d57d29f, and a worktree of it at 9a36b94 beside it, named
@@ -8,7 +8,11 @@ llmshift-9a36b94. The cases:
 
 - edit: one agent's edit, 9a36b94 against its parent;
 - branch: the whole branch since 8efa417, at d57d29f;
-- hook: the edit with the Claude Code hook's settings (150 inputs, 20 planted bugs, a 60 s budget).
+- hook: the edit with the Claude Code hook's settings (150 inputs, 20 planted bugs, a 60 s budget);
+- turn: the agent's next turn after the hook checked the edit: it adds benchmarks/turn/test_windows_rules.py to
+  llmshift's tests, and the hook checks again. Warm, the check of the first turn runs first and isn't timed; cold,
+  the second turn is checked from nothing. Each run's verdicts are compared with a full check of the same state:
+  from nothing, with no budget.
 
 A measurement is a cold run (no .llmproof folder), then --warm warm runs (only the map of which tests reach which
 code kept, as a second run would see it), then a cold run again. Times are wall-clock seconds; the summary is the
@@ -49,7 +53,10 @@ CASES = {
     "edit": {"repo": EDIT, "head": "9a36b94", "base": "9a36b94~1", "args": []},
     "branch": {"repo": BENCH, "head": "d57d29f", "base": "8efa417", "args": []},
     "hook": {"repo": EDIT, "head": "9a36b94", "base": "9a36b94~1", "args": HOOK},
+    "turn": {"repo": EDIT, "head": "9a36b94", "base": "9a36b94~1", "args": HOOK, "turn": True},
 }
+TURN_TEST = LLMPROOF / "benchmarks" / "turn" / "test_windows_rules.py"  # what the agent adds in its next turn
+ADDED = "tests/test_windows_rules_turn.py"  # where it goes in llmshift, for the turn's check only
 ATTEMPTS = 3  # tries per run when a render starts during it
 
 
@@ -118,32 +125,67 @@ def _work(data: dict) -> dict:
             "left out": sorted(n for n in data.get("notes", []) if "not checked" in n or "checked on" in n)}
 
 
+def _check(case: dict, src: Path, scratch: Path, args: list) -> tuple[float, dict]:
+    """One check of the case's repository, as it stands: its seconds, and its result."""
+    out = scratch / f"result-{time.monotonic_ns()}.json"
+    env = dict(os.environ, PYTHONPATH=str(src), PYTHONUTF8="1")
+    argv = [sys.executable, "-m", "llmproof", "check", str(case["repo"]), "--base", case["base"],
+            "--json-out", str(out), *args]
+    started = time.monotonic()
+    done = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env,
+                          timeout=5400, creationflags=getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0))
+    seconds = round(time.monotonic() - started, 1)
+    if not out.exists():
+        raise SystemExit(f"llmproof wrote no result (exit {done.returncode}):\n{done.stderr[-2000:]}")
+    return seconds, json.loads(out.read_text(encoding="utf-8"))
+
+
+def _turned(case: dict):
+    """The agent's next turn: the test it adds, in llmshift's tests, until the check of it is done."""
+    added = case["repo"] / ADDED
+    shutil.copyfile(TURN_TEST, added)
+    return added
+
+
 def run_once(case: dict, src: Path, warm: bool, scratch: Path) -> dict:
     for attempt in range(1, ATTEMPTS + 1):
         while _busy():
             time.sleep(30)
         _prepare(case["repo"], warm)
-        out = scratch / f"result-{time.monotonic_ns()}.json"
-        env = dict(os.environ, PYTHONPATH=str(src), PYTHONUTF8="1")
-        argv = [sys.executable, "-m", "llmproof", "check", str(case["repo"]), "--base", case["base"],
-                "--json-out", str(out), *case["args"]]
-        watch = _Watch()
-        started = time.monotonic()
-        done = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env,
-                              timeout=5400, creationflags=getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0))
-        seconds = round(time.monotonic() - started, 1)
-        render = watch.stop()
-        if not out.exists():
-            raise SystemExit(f"llmproof wrote no result (exit {done.returncode}):\n{done.stderr[-2000:]}")
+        added = None
+        try:
+            if case.get("turn"):  # a turn: warm, the check of the agent's first turn comes first (not timed)
+                if warm:
+                    _check(case, src, scratch, case["args"])
+                added = _turned(case)
+            watch = _Watch()
+            seconds, data = _check(case, src, scratch, case["args"])
+            render = watch.stop()
+        finally:
+            if added is not None:
+                added.unlink(missing_ok=True)
         if render and attempt < ATTEMPTS:
             print(f"  {render} started during the run: running it again", flush=True)
             continue
-        data = json.loads(out.read_text(encoding="utf-8"))
         planted = data.get("planted", [])
         return {"seconds": seconds, "warm": warm, "disturbed by": render, "phases": data["stats"].get("phases", {}),
                 "planted": len(planted), "with a verdict": sum(1 for p in planted if p["verdict"] != "unchecked"),
                 "work": _work(data)}
     raise AssertionError("unreachable")
+
+
+def reference(case: dict, src: Path, scratch: Path) -> dict:
+    """The turn's work as a full check gives it: from nothing, with no budget, every planted bug decided."""
+    _prepare(case["repo"], warm=False)
+    added = _turned(case)
+    args = list(case["args"])
+    if "--budget" in args:  # the flag and its value
+        del args[args.index("--budget"):args.index("--budget") + 2]
+    try:
+        _, data = _check(case, src, scratch, args)
+    finally:
+        added.unlink(missing_ok=True)
+    return _work(data)
 
 
 def false_alarms(src: Path) -> dict:
@@ -182,9 +224,12 @@ def main(argv: list[str] | None = None) -> int:
         for warm in [False] + [True] * args.warm + [False]:
             runs.append(run_once(case, src, warm, scratch))
             print(f"  {'warm' if warm else 'cold'}: {runs[-1]['seconds']}s", flush=True)
+        full = reference(case, src, scratch) if case.get("turn") else None
         corpus = None if args.no_corpus else false_alarms(src)
     for r in runs:
         r["same work"] = r["work"] == runs[0]["work"]
+        if full is not None:  # a turn's planted bugs, each with the verdict a full check gives it
+            r["same verdicts as a full check"] = r["work"]["planted"] == full["planted"]
     warm_times = [r["seconds"] for r in runs if r["warm"]]
     record = {
         "case": args.case, "label": args.label, "llmproof": llmproof, "llmshift": case["head"],
@@ -195,6 +240,9 @@ def main(argv: list[str] | None = None) -> int:
         "planted bugs with a verdict": [f"{r['with a verdict']}/{r['planted']}" for r in runs],
         "false-alarm corpus": corpus, "runs": runs,
     }
+    if full is not None:
+        record["full check"] = full
+        record["same verdicts as a full check"] = [r["same verdicts as a full check"] for r in runs]
     results = json.loads(RESULTS.read_text(encoding="utf-8")) if RESULTS.exists() else []
     results.append(record)
     RESULTS.write_text(json.dumps(results, indent=1) + "\n", encoding="utf-8")
@@ -204,6 +252,8 @@ def main(argv: list[str] | None = None) -> int:
     print(f"  work: {first['functions']} functions, {first['inputs']} inputs, {runs[0]['planted']} planted bugs "
           f"({', '.join(record['planted bugs with a verdict'])} with a verdict), {len(first['findings'])} findings; "
           f"same in every run: {record['same work in every run']}")
+    if full is not None:
+        print(f"  the same verdicts as a full check, run by run: {record['same verdicts as a full check']}")
     if corpus:
         print(f"  false-alarm corpus: {corpus['false alarms']} false alarms in {corpus['cases']} cases")
     return 0

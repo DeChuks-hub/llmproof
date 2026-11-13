@@ -196,6 +196,7 @@ The cases:
 - **edit:** one agent's edit, 9a36b94 against its parent: 6 changed functions, 34 planted bugs.
 - **branch:** the whole branch since 8efa417, at d57d29f.
 - **hook:** the edit with the Claude Code hook's settings: 150 inputs per function, at most 20 planted bugs, and a 60 s budget. What counts here is how many planted bugs get a verdict in time.
+- **turn:** the agent's next turn after the hook checked the edit. The agent adds `turn/test_windows_rules.py` (the test for the gap llmproof found) to llmshift's tests, and the hook checks again. Warm, the first turn's check runs first and isn't timed; each timed turn's verdicts are compared with a full check of the same state, from nothing and with no budget.
 
 A measurement is a cold run (no `.llmproof` folder), three warm runs (only the map of which tests reach which code kept, as a second run would see it), and a cold run again. Each run records its work: the functions checked, the inputs tried, each planted bug and its verdict, the findings, and anything left out. A faster run that did less work is marked. After the runs, the false-alarm corpus (`tests/false_alarms`) runs with the same llmproof. `--rev REV` times llmproof as committed at REV. Runs wait while a render is going, and run below normal priority. Every measurement is added to `speed-results.json`.
 
