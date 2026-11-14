@@ -27,7 +27,8 @@ attestations, so it can't be rehearsed sooner.
    - `0.1.0rc1` in `pyproject.toml` and `src/llmproof/__init__.py`;
    - `0.1.0-rc.1` (npm's spelling) in `vscode/package.json` and `plugin/.claude-plugin/plugin.json`;
    - the CHANGELOG's heading: `## 0.1.0rc1 (date)`.
-2. Commit, push, and wait for CI to pass.
+2. Commit and push. Then start CI by hand on that commit (Actions, ci, Run workflow, on `main`), so it runs
+   on Windows and macOS as well as Linux, and wait for every job to pass. A push alone tests on Linux only.
 3. Tag the commit and push the tag:
 
    ```text

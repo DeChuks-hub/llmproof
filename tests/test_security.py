@@ -433,6 +433,44 @@ def test_dependabot_opens_one_pull_request_a_month_per_ecosystem_and_never_rebas
         assert re.search(r'^    groups:\n      [\w-]+:\n        patterns: \["\*"\]$', block, re.M), block
 
 
+def _matrix(workflow: str, job: str, event: str = "push") -> set:
+    """The (system, Python) pairs a workflow's job runs for an event, expanded as GitHub does: every pair of the
+    os and python-version lists, plus each include entry (a list, or a choice between two by the event)."""
+    text = (ROOT / ".github" / "workflows" / workflow).read_text(encoding="utf-8")
+    block = re.search(r"^      matrix:\n((?:        .*\n)+)", _jobs(text)[job], re.M)
+    assert block and "exclude:" not in block.group(1), (workflow, job)  # not read here: list what runs instead
+    lists = {key: [item.strip().strip('"') for item in items.split(",")]
+             for key, items in re.findall(r"^        (os|python-version): \[(.*)\]", block.group(1), re.M)}
+    pairs = {(system, python) for system in lists.get("os", []) for python in lists.get("python-version", [])}
+    pairs |= set(re.findall(r'^          - os: (\S+).*\n            python-version: "([^"]+)"', block.group(1), re.M))
+    choice = re.search(r"fromJSON\(github\.event_name == '(\w+)' && '(\[.*?\])' \|\| '(\[.*?\])'\)",
+                       " ".join(block.group(1).split()))
+    if choice:
+        chosen = json.loads(choice.group(2) if event == choice.group(1) else choice.group(3))
+        pairs |= {(entry["os"], entry["python-version"]) for entry in chosen}
+    return pairs
+
+
+LINUX = {("ubuntu-24.04", "3.9"), ("ubuntu-latest", "3.11"), ("ubuntu-latest", "3.13")}  # 26.04 has no 3.9
+
+
+def test_pushes_test_on_linux_and_a_run_started_by_hand_on_every_system():
+    # Until the repository is public, Windows minutes count twice and macOS minutes ten times: in November 2026 a
+    # push that changed code cost about 148 billed minutes, 124 of them for those two jobs. Pushes and pull
+    # requests now test on Linux only; a run started by hand (Actions, ci, Run workflow) adds Windows and macOS,
+    # for a release commit and for changes to code that runs on one system only.
+    path = ROOT / ".github" / "workflows" / "ci.yml"
+    if not path.exists():
+        pytest.skip("the source archive has no workflows")
+    text = path.read_text(encoding="utf-8")
+    assert re.search(r"^  workflow_dispatch:", text.split("\nconcurrency:")[0], re.M)
+    assert _matrix("ci.yml", "test", "push") == _matrix("ci.yml", "test", "pull_request") == LINUX
+    assert _matrix("ci.yml", "test", "workflow_dispatch") == \
+        LINUX | {("windows-latest", "3.13"), ("macos-latest", "3.13")}
+    # A push never stops a run started by hand: each kind of run has a group of its own.
+    assert "  group: ci-${{ github.event_name }}-${{ github.ref }}\n" in text
+
+
 def test_the_test_matrix_skips_pushes_of_documents_no_test_reads():
     path = ROOT / ".github" / "workflows" / "ci.yml"
     if not path.exists():
