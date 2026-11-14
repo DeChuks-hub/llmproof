@@ -5,6 +5,7 @@ on:
     paths:
       - "vscode/**"
       - ".github/workflows/vscode.yml"
+    branches: [main]  # a branch is tested through its pull request, never twice
   pull_request:
     paths:
       - "vscode/**"

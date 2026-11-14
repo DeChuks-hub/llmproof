@@ -387,6 +387,19 @@ def test_a_new_push_cancels_the_run_it_replaces():
     assert "concurrency:" not in (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
 
 
+def test_a_pull_requests_branch_is_tested_once_through_its_pull_request():
+    # Dependabot's pull requests ran every workflow twice: for the push to their branch and for the pull request.
+    # In November 2026 that was about 800 of the month's billed minutes. Pushes now run only on main.
+    folder = ROOT / ".github" / "workflows"
+    if not folder.exists():
+        pytest.skip("the source archive has no workflows")
+    for name in ("ci.yml", "security.yml", "vscode.yml", "codeql.yml"):
+        trigger = re.split(r"\n(?:concurrency|permissions|jobs):", (folder / name).read_text(encoding="utf-8"))[0]
+        assert "\n  pull_request:" in trigger, name
+        push = re.search(r"^  push:\n((?:    .*\n)*)", trigger + "\n", re.M)
+        assert push and re.search(r"^    branches: \[main\](?:  #.*)?$", push.group(1), re.M), name
+
+
 def test_the_test_matrix_skips_pushes_of_documents_no_test_reads():
     path = ROOT / ".github" / "workflows" / "ci.yml"
     if not path.exists():
