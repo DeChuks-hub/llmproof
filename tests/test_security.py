@@ -471,6 +471,21 @@ def test_pushes_test_on_linux_and_a_run_started_by_hand_on_every_system():
     assert "  group: ci-${{ github.event_name }}-${{ github.ref }}\n" in text
 
 
+def test_the_full_run_tests_every_python_on_linux_and_the_oldest_and_newest_elsewhere():
+    # full.yml (G1, G2) is started by hand. With every Python on every system it cost about 1,000 billed minutes
+    # while the repository is private (Windows minutes count twice, macOS minutes ten times), half a month's. It now
+    # runs every supported Python on Linux, the oldest and the newest on Windows, the newest on macOS, and the
+    # suite five times in random order on Linux: about 310.
+    path = ROOT / ".github" / "workflows" / "full.yml"
+    if not path.exists():
+        pytest.skip("the source archive has no workflows")
+    linux = {("ubuntu-24.04", "3.9")} | {("ubuntu-latest", f"3.{minor}") for minor in range(10, 16)}
+    assert _matrix("full.yml", "matrix", "workflow_dispatch") == \
+        linux | {("windows-latest", "3.9"), ("windows-latest", "3.13"), ("macos-latest", "3.13")}
+    random_order = _jobs(path.read_text(encoding="utf-8"))["random-order"]
+    assert "runs-on: ubuntu-latest" in random_order and "        seed: [1, 2, 3, 4, 5]\n" in random_order
+
+
 def test_the_benchmarks_results_are_kept_90_days():
     # The October results lived only in the runs' artifacts, kept 14 days, so they expired before the README's
     # figures could be checked against them (C8). Results now stay for 90 days, the most a repository allows;

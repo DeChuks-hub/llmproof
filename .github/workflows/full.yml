@@ -1,8 +1,9 @@
 name: full
-# The evidence for gates G1 and G2 in HARDENING.md, started by hand, since it is costly: every system with every
-# supported Python (3.15 may fail), and the whole suite five times in random order, with warnings as errors.
-# On GitHub's free plan, a run costs about 1,000 billed minutes (from November 2026's job times: Linux 12 minutes a job,
-# Windows 22, macOS 8): macOS minutes count ten times, Windows twice.
+# The evidence for gates G1 and G2 in HARDENING.md, started by hand, since it is costly: every supported Python on
+# Linux (3.15 may fail), the oldest and the newest on Windows, the newest on macOS, and the whole suite five times in
+# random order, with warnings as errors. While the repository is private, a run costs about 310 billed minutes (from
+# November 2026's job times: Linux 12 minutes a job, Windows 22, macOS 8; macOS minutes count ten times, Windows
+# twice). Every Python on every system would cost about 1,000: half a month's minutes on GitHub's free plan.
 on:
   workflow_dispatch:
 
@@ -17,14 +18,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
-        python-version: ["3.9", "3.10", "3.11", "3.12", "3.13", "3.14", "3.15"]
-        exclude:
-          - os: ubuntu-latest  # Ubuntu 26.04 has no Python 3.9 in setup-python: it runs on 24.04 below
-            python-version: "3.9"
+        os: [ubuntu-latest]
+        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14", "3.15"]
         include:
-          - os: ubuntu-24.04
+          - os: ubuntu-24.04  # setup-python has no 3.9 for Ubuntu 26.04 (ubuntu-latest)
             python-version: "3.9"
+          - os: windows-latest
+            python-version: "3.9"
+          - os: windows-latest
+            python-version: "3.13"
+          - os: macos-latest
+            python-version: "3.13"
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
         with:
