@@ -680,6 +680,15 @@ def test_the_demo_makes_its_project_and_checks_it_against_the_task(tmp_path, mon
     assert f"the demo project and its findings are in {project}" in said.out + said.err
 
 
+def test_the_demo_without_pytest_says_how_to_add_it_however_llmproof_was_installed(monkeypatch, capsys):
+    # L5: uvx and pipx give llmproof an environment of its own, with no pytest, which runs the proofs.
+    monkeypatch.setattr(demo.importlib.util, "find_spec", lambda name: None if name == "pytest" else object())
+    assert cli.main(["demo"]) == 2
+    said = capsys.readouterr().err
+    for way in ("python -m pip install pytest", "uvx --with pytest llmproof demo", "pipx inject llmproof pytest"):
+        assert way in said, said
+
+
 SAME_FEE = "def fee(amount: int) -> int:\n    return amount // 10 if amount else 0\n"  # the same results, rewritten
 FEE_TEST = "from fees import fee\n\n\ndef test_fee():\n    assert fee(100) == 10\n"
 

@@ -121,7 +121,8 @@ def make_project(folder: Path) -> Path:
 
 def run(say) -> Result | None:
     if importlib.util.find_spec("pytest") is None:
-        sys.stderr.write("llmproof demo needs pytest in this Python: python -m pip install pytest\n")
+        sys.stderr.write("llmproof demo needs pytest beside it, to run its proofs: python -m pip install pytest "
+                         "(with uvx: uvx --with pytest llmproof demo; with pipx: pipx inject llmproof pytest)\n")
         return None
     repo = make_project(Path(tempfile.mkdtemp(prefix="llmproof-demo-")))
     say(f"made a demo project with an AI-style change in {repo}")
