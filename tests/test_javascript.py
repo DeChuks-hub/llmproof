@@ -113,6 +113,32 @@ def test_a_string_strict_javascript_rejects_or_computes_is_no_literal(literal):
     assert jsengine.parse_literal(literal) is None
 
 
+@pytest.mark.parametrize("literal, value", [
+    ("[1, /* two */ 2, // three\n 3]", {"a": [{"v": 1}, {"v": 2}, {"v": 3}]}),
+    ("{'quoted': 1, 2: true, plain: null}", {"o": [["quoted", {"v": 1}], ["2", {"v": True}], ["plain", {"v": None}]]}),
+    ("1_000", {"v": 1000}), ("0x1F", {"v": 31}), ("-0x1F", {"v": -31}), ("-0", {"n": "-0"}), ("7n", {"bi": "7"}),
+    (".5", {"v": 0.5}), ("1e3", {"v": 1000.0}), ("NaN", {"n": "NaN"}), ("-Infinity", {"n": "-Infinity"}),
+    ("undefined", {"u": 1})])
+def test_a_javascript_literal_is_read_as_its_value(literal, value):
+    # G4: the literal reader's comments, keys and number forms, which no test's call or default had.
+    assert jsengine.parse_literal(literal) == value
+
+
+@pytest.mark.parametrize("text", ["{ a }", "[1 2]", "f(1)", "1 + 2", "0123", ""])
+def test_what_is_not_a_literal_gives_no_value(text):
+    # A variable ({ a } is shorthand for one), a call, a sum, a legacy octal number: llmproof doesn't guess them.
+    assert jsengine.parse_literal(text) is None
+
+
+def test_a_parameter_with_a_default_is_tried_without_it_and_with_others_of_its_kind():
+    # G4: an untyped parameter's values come from its default: left out (so the default is used) first.
+    assert jsengine._default_candidates("true") == [{"u": 1}, {"v": False}, {"v": True}]
+    assert jsengine._default_candidates("10") == [{"u": 1}] + [{"v": n} for n in jsengine.NUMBERS]
+    assert jsengine._default_candidates("'eur'") == [{"u": 1}] + [{"v": s} for s in jsengine.STRINGS]
+    assert jsengine._default_candidates("[1]") == [{"u": 1}, {"a": [{"v": 1}]}]
+    assert jsengine._default_candidates("rate") is None and jsengine._default_candidates(None) is None
+
+
 NULLS = [{"o": [["a", {"v": None}]]}, {"o": []}, {"o": [["a", {"v": None}], ["b", {"v": None}]]}]
 
 
