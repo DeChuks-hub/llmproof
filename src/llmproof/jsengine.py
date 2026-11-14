@@ -434,9 +434,13 @@ def js_value(recipe: dict) -> str:
         return json.dumps(val)
     if key == "u":
         return "undefined"
-    if key == "n":
+    if key == "n":  # the code under test shares the harness's process: its text is written only if it is a number's
+        if val not in ("NaN", "Infinity", "-Infinity", "-0"):
+            raise NotRenderable(f"{val!r} is not a number")
         return val
     if key == "bi":
+        if not (isinstance(val, str) and re.fullmatch(r"-?\d+", val)):
+            raise NotRenderable(f"{val!r} is not a BigInt")
         return f"{val}n"
     if key == "a":
         return "[" + ", ".join(js_value(v) for v in val) + "]"
