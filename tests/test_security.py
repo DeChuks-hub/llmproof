@@ -173,6 +173,18 @@ def test_no_code_is_passed_to_an_interpreter_as_text():
     assert sorted(set(hits)) == []
 
 
+def test_no_workflow_or_action_passes_code_to_an_interpreter_as_text():
+    # The same rule for the scripts the workflows and actions run: release.yml read the version with
+    # python -c "import ...", and a scanner reading the repository can't tell a constant from code built from input.
+    files = _workflow_files() + [p for p in (ROOT / "action.yml", ROOT / "comment" / "action.yml") if p.exists()]
+    if not files:
+        pytest.skip("the source archive has no workflows")
+    interpreter = re.compile(r"\b(?:python3?|py|node)(?:\.exe)?(?: +-[A-Za-z]+)* +(?:-c|-e|-p|--eval|--print)\b")
+    hits = [f"{path.name}: {line.strip()}" for path in files for script in _scripts(path.read_text(encoding="utf-8"))
+            for line in script.splitlines() if interpreter.search(line)]
+    assert hits == []
+
+
 def test_no_hidden_bidirectional_text():
     # "Trojan Source": direction overrides make code read differently from how it runs.
     bidi = {chr(c) for c in [*range(0x202A, 0x202F), *range(0x2066, 0x206A)]}
