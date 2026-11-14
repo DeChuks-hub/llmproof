@@ -744,6 +744,21 @@ def test_an_input_that_broke_the_code_once_is_tried_first_ever_after(make_repo, 
     assert cli.main(["replay", "nothing_like_this", "--path", str(repo)]) == 2
 
 
+def test_replay_never_trusts_findings_git_tracks_and_says_when_it_has_none_or_cant_read_them(make_repo):
+    # G4, as check does (test_a_session_that_git_tracks_is_never_trusted): a session file a commit brought could hold
+    # any test source, and replay runs what it holds.
+    from llmproof import replay
+
+    repo = make_repo({"calc.py": "def f(n: int) -> int:\n    return n\n"})
+    assert replay.replay(repo)[1].startswith("llmproof remembers no finding to replay here yet")
+    (repo / ".llmproof").mkdir()
+    (repo / ".llmproof" / "session.sqlite").write_bytes(b"not a database, though it has the name")
+    assert replay.replay(repo)[1].startswith("could not read the findings remembered in .llmproof/session.sqlite")
+    git(repo, "add", "-f", ".llmproof/session.sqlite")
+    results, problem = replay.replay(repo)
+    assert results == [] and problem == "git tracks files in .llmproof/, so llmproof does not trust the findings remembered there"
+
+
 REGISTRY = '''class Registry:
     def __init__(self, entries: dict, /):
         self.entries = dict(entries)
