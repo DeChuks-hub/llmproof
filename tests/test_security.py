@@ -418,6 +418,21 @@ def test_a_pull_requests_branch_is_tested_once_through_its_pull_request():
         assert push and re.search(r"^    branches: \[main\](?:  #.*)?$", push.group(1), re.M), name
 
 
+def test_dependabot_opens_one_pull_request_a_month_per_ecosystem_and_never_rebases_it():
+    # In November 2026 Dependabot's weekly pull requests, one per pip package and each rebased again and again,
+    # spent the month's Actions minutes: every update and every rebase ran the whole test matrix. Now each
+    # ecosystem gets one pull request a month for all its updates, brought up to date only by hand.
+    path = ROOT / ".github" / "dependabot.yml"
+    if not path.exists():
+        pytest.skip("the source archive has no workflows")
+    blocks = re.split(r"^  - (?=package-ecosystem:)", path.read_text(encoding="utf-8"), flags=re.M)[1:]
+    assert {re.match(r"package-ecosystem: (\S+)", block).group(1) for block in blocks} >= {"github-actions", "pip"}
+    for block in blocks:
+        assert re.search(r"^    schedule:\n      interval: monthly$", block, re.M), block
+        assert re.search(r"^    rebase-strategy: disabled$", block, re.M), block
+        assert re.search(r'^    groups:\n      [\w-]+:\n        patterns: \["\*"\]$', block, re.M), block
+
+
 def test_the_test_matrix_skips_pushes_of_documents_no_test_reads():
     path = ROOT / ".github" / "workflows" / "ci.yml"
     if not path.exists():

@@ -1,14 +1,24 @@
 version: 2
+# Each update's pull request runs CI. In November 2026, weekly pull requests (one per pip package, each rebased
+# again and again, and each rebase a new run) spent the month's Actions minutes. So: one pull request a month per
+# ecosystem, holding all its updates, and never rebased by Dependabot. The updates go into main in a planned
+# commit, and Dependabot then closes its pull request itself.
 updates:
-  # The actions every workflow uses: security fixes arrive as one weekly pull request.
+  # The actions every workflow uses.
   - package-ecosystem: github-actions
     directory: /
     schedule:
-      interval: weekly
+      interval: monthly
+    rebase-strategy: disabled
     groups:
       actions:
         patterns: ["*"]
+  # The development tools (llmproof itself needs nothing at run time).
   - package-ecosystem: pip
     directory: /
     schedule:
-      interval: weekly
+      interval: monthly
+    rebase-strategy: disabled
+    groups:
+      python:
+        patterns: ["*"]
