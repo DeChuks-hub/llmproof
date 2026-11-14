@@ -101,7 +101,11 @@ class _LineRecorder:
         if self._tool is not None and monitoring is not None:
             monitoring.restart_events()  # each test sees each function start (and line) at least once
 
-    def _relative(self, path) -> str | None:
+    # Coverage can't see the functions marked below run, so they are left out of its measurement: CPython runs an
+    # audit hook with tracing off, and reports nothing that happens inside a sys.monitoring callback. What they record
+    # is tested instead: the files and processes a test used (test_a_turn_reuses_nothing_a_change_could_have_moved),
+    # and which test reached which line (test_the_next_run_starts_with_only_the_tests_that_reached_the_change).
+    def _relative(self, path) -> str | None:  # pragma: no cover - only called from the audit hook
         """``path`` relative to the project, if it is in the project and not in a folder it doesn't depend on."""
         if isinstance(path, bytes):
             path = os.fsdecode(path)
@@ -113,7 +117,7 @@ class _LineRecorder:
         parts = full[len(self.root):].split(os.sep)
         return None if any(p in _NOT_THE_PROJECTS for p in parts) else (os.sep.join(parts) or ".")
 
-    def _audit(self, event: str, args: tuple) -> None:
+    def _audit(self, event: str, args: tuple) -> None:  # pragma: no cover - the audit hook
         deps = self._deps
         if deps is None:
             return
@@ -139,7 +143,7 @@ class _LineRecorder:
             files = {_norm(code.co_filename) for code in seen}
             self.reached[nodeid] = sorted(f for f in files if f.startswith(self.root))
 
-    def _info(self, code):
+    def _info(self, code):  # pragma: no cover - only called from the monitoring callbacks and the trace functions
         try:
             return self._codes[code]
         except KeyError:
@@ -149,7 +153,7 @@ class _LineRecorder:
             self._codes[code] = info
             return info
 
-    def _hit(self, name, line):
+    def _hit(self, name, line):  # pragma: no cover - only called from the monitoring callbacks and the trace functions
         if self.current is not None:
             self.hits.setdefault((name, line), set()).add(self.current)
 
@@ -162,14 +166,14 @@ class _LineRecorder:
                 monitoring.use_tool_id(tool, "llmproof")
                 self._tool = tool
 
-                def on_line(code, line):
+                def on_line(code, line):  # pragma: no cover - a monitoring callback
                     info = self._info(code)
                     if info is None or line not in info[1]:
                         return monitoring.DISABLE
                     self._hit(info[0], line)
                     return None
 
-                def on_start(code, offset):
+                def on_start(code, offset):  # pragma: no cover - a monitoring callback
                     if self.current is not None:
                         self._seen.add(code)
                     return monitoring.DISABLE  # once per function per test: begin() turns it back on
@@ -179,20 +183,21 @@ class _LineRecorder:
                 monitoring.set_events(tool, monitoring.events.LINE | monitoring.events.PY_START)
                 return
 
-        def local(frame, event, arg):
+        # Before Python 3.12 (no sys.monitoring): trace functions, which no tracer sees run either; CI measures 3.13.
+        def local(frame, event, arg):  # pragma: no cover - a trace function
             if event == "line":
                 info = self._info(frame.f_code)
                 if info is not None and frame.f_lineno in info[1]:
                     self._hit(info[0], frame.f_lineno)
             return local
 
-        def global_trace(frame, event, arg):
+        def global_trace(frame, event, arg):  # pragma: no cover - a trace function
             if self.current is not None:
                 self._seen.add(frame.f_code)
             return local if self._info(frame.f_code) is not None else None
 
-        threading.settrace(global_trace)
-        sys.settrace(global_trace)
+        threading.settrace(global_trace)  # pragma: no cover - before Python 3.12 only
+        sys.settrace(global_trace)  # pragma: no cover - before Python 3.12 only
 
     def stop(self) -> None:
         """Stop recording. Left on, the callback would still run while Python shuts down, after this
