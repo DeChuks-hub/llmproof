@@ -2,11 +2,25 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
+import pytest
 from coverage import CoverageData
 
 import coverage_copies
 
+ROOT = Path(__file__).resolve().parents[1]
 MODULES = ("_harness.py", "_plugin.py", "engine.py", "never_run.py")
+
+
+def test_ci_gives_the_processes_the_tests_start_the_coverage_settings():
+    # Found running CI's steps here on b00a80c: with no --cov-config, pytest-cov tells the processes the tests start
+    # to look for settings where they run, in a check's workspace, where there are none. They measured without
+    # patch = ["_exit"], so a harness or pytest run that ends with os._exit lost what it measured.
+    workflow = ROOT / ".github" / "workflows" / "ci.yml"
+    if not workflow.exists():
+        pytest.skip("the source archive has no workflows")
+    assert "extra=(--cov --cov-config=pyproject.toml " in workflow.read_text(encoding="utf-8")
 
 
 def _measured(tmp_path, src):

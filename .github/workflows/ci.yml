@@ -77,7 +77,8 @@ jobs:
         run: |
           extra=()
           if [ "$COVERAGE" = "true" ]; then
-            extra=(--cov --cov-report= --cov-fail-under=0)  # reported, and the floor checked, in the next step
+            # the settings named, so the processes the tests start get them too; reported, and the floor checked, below
+            extra=(--cov --cov-config=pyproject.toml --cov-report= --cov-fail-under=0)
           fi
           python -m pytest -q -rfE "${extra[@]}" 2>&1 | tee pytest.log
       - name: Coverage, with the harness and the plugin counted where they run (each check's workspace)
