@@ -169,6 +169,48 @@ def test_a_recorded_number_whose_text_is_not_a_number_never_reaches_a_proof(reci
         jsengine.js_value(recipe)
 
 
+@pytest.mark.parametrize("recipe, source", [
+    ({"n": "NaN"}, "NaN"), ({"n": "-Infinity"}, "-Infinity"), ({"n": "-0"}, "-0"), ({"bi": "-12"}, "-12n"),
+    ({"d": "Invalid Date"}, "new Date(NaN)"), ({"d": "2024-01-15T10:30:00.000Z"}, 'new Date("2024-01-15T10:30:00.000Z")'),
+    ({"m": [[{"v": "k"}, {"v": 1}]]}, 'new Map([["k", 1]])'), ({"s": [{"v": True}]}, "new Set([true])"),
+    ({"o": [["a b", {"u": 1}]]}, '{"a b": undefined}'), ({"v": 2.5}, "2.5"), ({"v": None}, "null"),
+    ({"v": 'say "hi"'}, '"say \\"hi\\""')])
+def test_each_recorded_value_is_written_as_javascript_source(recipe, source):
+    # G4: the forms no test's proof had, each the JavaScript for the same value.
+    assert jsengine.js_value(recipe) == source
+
+
+def test_a_value_with_no_javascript_source_is_shown_by_what_it_is_and_kept_short():
+    assert jsengine.js_text({"fn": "total"}) == "<function total>"
+    assert jsengine.js_text({"inst": ["Cart", []]}) == "<Cart object>"
+    assert jsengine.js_text({"err": ["TypeError", "x is undefined"]}) == "<TypeError: x is undefined>"
+    assert jsengine.js_text({"sym": "s"}) == "<sym>"
+    assert jsengine.js_text({"v": "x" * 100}, limit=20) == '"' + "x" * 16 + "..."
+    assert [jsengine.present(s) for s in ("returned 81", "threw TypeError", "did not finish")] == [
+        "returns 81", "throws TypeError", "did not finish"]
+
+
+def test_order_javascript_ignores_is_ignored_and_order_it_keeps_is_kept():
+    # deepStrictEqual ignores the order of an object's keys and a Set's or a Map's entries, never an array's.
+    def ok(r):
+        return {"k": "ok", "r": r}
+
+    one, two = {"v": 1}, {"v": 2}
+    assert jsengine.same_outcome(ok({"m": [[one, two], [two, one]]}), ok({"m": [[two, one], [one, two]]}))
+    assert jsengine.same_outcome(ok({"inst": ["Cart", [["a", one], ["b", two]]]}),
+                                 ok({"inst": ["Cart", [["b", two], ["a", one]]]}))
+    assert jsengine.same_outcome(ok({"a": [one, two]}), ok({"a": [two, one]})) is False
+    assert jsengine.same_outcome(ok({"v": 1}), ok({"u": 1})) is False  # a different kind of value
+    assert jsengine.same_outcome({"k": "raise", "x": ["TypeError"]}, ok(one)) is False
+    assert jsengine.same_outcome(None, ok(one)) is None  # not run: no verdict
+
+
+def test_the_values_an_intent_can_name_are_found_anywhere_in_an_input():
+    # An intent like "accept 0 as a quantity" names a value: llmproof looks for it in each input that changed.
+    row = [{"v": 1}, {"a": [{"v": "eur"}, {"v": True}, {"v": None}]}, {"o": [["rate", {"v": 2.5}]]}]
+    assert list(jsengine._scalars(row)) == [1, "eur", 2.5]  # not true or null, which no intent names by value
+
+
 NULLS = [{"o": [["a", {"v": None}]]}, {"o": []}, {"o": [["a", {"v": None}], ["b", {"v": None}]]}]
 
 
