@@ -242,6 +242,13 @@ def _check(options: Options, say: Callable[[str], None]) -> Result:
     python = [c for c in changes if c.path.endswith(".py")]
     scripts = [c for c in changes if jsengine.is_source(c.path) and c.lines]
     gofiles = [c for c in changes if goengine.is_source(c.path) and c.lines]
+    for change in python + scripts + gofiles:  # OneDrive's Files On-Demand: read now, or say which and why not
+        reason = sandbox.unavailable(root / change.path)
+        if reason:
+            result.stopped = (f"{change.path} is kept online only (OneDrive or another cloud service) and couldn't "
+                              f"be downloaded: {reason}. Make it available on this device, or connect, then run "
+                              "llmproof again")
+            return result
     targets, notes = find_targets(root, python, base.sha)
     result.notes += notes
     store = _store(root, options, result) if targets else None  # sessions and remembered findings

@@ -11,10 +11,12 @@ import os
 import re
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import threading
 import time
+import types
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -475,6 +477,103 @@ def test_a_link_committed_inside_llmproofs_folder_is_never_written_through(make_
     result = check(Options(path=str(repo), python=sys.executable, examples=5, jobs=1))
     assert precious.read_text(encoding="utf-8") == "mine\n"
     assert result.verdict == "stopped" and "link" in result.stopped, result.stopped
+
+
+# A cloud file's placeholder (OneDrive's Files On-Demand, and the other sync services built on Windows's cloud
+# files) is a reparse point too, but no link: the file or folder is where it is, and only its contents may be
+# online. Every other kind of reparse point, and every tag Windows may add, is still a link.
+REPARSE = 0x400  # FILE_ATTRIBUTE_REPARSE_POINT
+ONLINE = 0x400000  # FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: the contents download when read
+CLOUD_TAGS = [0x9000001A, 0x9000101A, 0x9000F01A]  # IO_REPARSE_TAG_CLOUD, CLOUD_1 ... CLOUD_F
+NOT_CLOUD = {"a symbolic link": 0xA000000C, "a junction": 0xA0000003, "a WSL symbolic link": 0xA000001D,
+             "an app execution alias": 0x8000001B, "a tag unknown today": 0x9000002A,
+             "a tag that only looks like a cloud one": 0x9001001A, "no tag at all": 0}
+
+
+def _listed(tag, attributes=REPARSE, mode=stat.S_IFDIR):
+    """What a folder listing on Windows says of an entry: its kind, attributes and reparse tag."""
+    return types.SimpleNamespace(st_mode=mode, st_file_attributes=attributes, st_reparse_tag=tag)
+
+
+@pytest.mark.parametrize("tag", CLOUD_TAGS)
+def test_a_cloud_files_placeholder_is_no_link(tag):
+    for mode in (stat.S_IFDIR, stat.S_IFREG):
+        assert not sandbox._is_link(_listed(tag, mode=mode))
+        assert not sandbox._is_link(_listed(tag, REPARSE | ONLINE, mode))
+
+
+@pytest.mark.parametrize("kind", sorted(NOT_CLOUD))
+def test_every_other_reparse_point_is_still_a_link(kind):
+    assert sandbox._is_link(_listed(NOT_CLOUD[kind]))
+    assert sandbox._is_link(_listed(NOT_CLOUD[kind], REPARSE | ONLINE, stat.S_IFREG))
+
+
+class _Folder:
+    """os.scandir of a folder whose listing is made up."""
+
+    def __init__(self, entries):
+        self.entries = entries
+
+    def __enter__(self):
+        return iter(self.entries)
+
+    def __exit__(self, *exc):
+        return False
+
+
+@pytest.mark.parametrize("listing, link", [
+    (CLOUD_TAGS[0], False),  # the listing says it is a cloud file's placeholder
+    (NOT_CLOUD["a junction"], True),
+    ("not listed", True),  # the tag stays unknown, as every unknown tag does: a link
+    ("unreadable", True),
+])
+def test_a_reparse_point_os_lstat_follows_is_judged_by_its_folders_listing(tmp_path, monkeypatch, listing, link):
+    # os.lstat opens a link itself, but follows a reparse point that isn't one (a cloud file's), and then
+    # reports the attribute without its tag. The listing of the folder that holds it has the tag.
+    folder = tmp_path / ".llmproof"
+    folder.mkdir()
+    lstat, scandir = os.lstat, os.scandir
+    monkeypatch.setattr(sandbox.os, "lstat", lambda path: _listed(0) if Path(path) == folder else lstat(path))
+
+    def listing_of(path):
+        if Path(path) != tmp_path:
+            return scandir(path)
+        if listing == "unreadable":
+            raise PermissionError(13, "Access is denied")
+        entries = [] if listing == "not listed" else [types.SimpleNamespace(
+            name=".LLMPROOF", stat=lambda follow_symlinks=True: _listed(listing))]  # Windows ignores letter case
+        return _Folder([types.SimpleNamespace(name="other", stat=lambda follow_symlinks=True: _listed(0, 0)),
+                        *entries])
+    monkeypatch.setattr(sandbox.os, "scandir", listing_of)
+    if os.name != "nt":  # the listing's names are matched as the system matches them
+        monkeypatch.setattr(sandbox.os.path, "normcase", str.lower)
+    assert sandbox.is_link(folder) is link
+
+
+def test_a_file_that_is_not_kept_online_only_is_never_opened_to_see_whether_it_downloads(tmp_path, monkeypatch):
+    plain = tmp_path / "calc.py"
+    plain.write_text(CALC_NEW, encoding="utf-8")
+    monkeypatch.setattr("builtins.open", lambda *a, **k: pytest.fail("opened"))
+    assert sandbox.unavailable(plain) is None and sandbox.unavailable(tmp_path / "gone.py") is None
+
+
+@pytest.mark.parametrize("attributes, tag", [(REPARSE | ONLINE, CLOUD_TAGS[1]), (REPARSE, CLOUD_TAGS[0]),
+                                             (ONLINE, 0)])  # a placeholder, however Windows shows it
+def test_a_file_kept_online_only_says_why_it_did_not_download(tmp_path, monkeypatch, attributes, tag):
+    here, away = tmp_path / "calc.py", tmp_path / "away.py"  # away.py stands for one whose download fails
+    here.write_text(CALC_NEW, encoding="utf-8")
+    monkeypatch.setattr(sandbox, "_listing", lambda path: _listed(tag, attributes, stat.S_IFREG))
+    assert sandbox.unavailable(here) is None  # it downloads: nothing to say
+    assert sandbox.unavailable(away)  # it can't: the reason, as the system gives it
+
+
+def test_a_changed_file_kept_online_only_that_does_not_download_stops_the_check_and_is_named(make_repo, monkeypatch):
+    repo = make_repo({"calc.py": CALC_OLD}, {"calc.py": CALC_NEW})
+    reason = "The cloud operation was unsuccessful"  # what Windows says when OneDrive can't download a file
+    monkeypatch.setattr(sandbox, "unavailable", lambda path: reason if Path(path).name == "calc.py" else None)
+    result = check(Options(path=str(repo), python=sys.executable, examples=5, mutants=False))
+    assert result.verdict == "stopped" and result.stopped.startswith("calc.py is kept online only"), result.stopped
+    assert reason in result.stopped and "connect" in result.stopped
 
 
 def test_the_hook_writes_its_state_only_into_a_real_llmproof_folder(make_repo, tmp_path):

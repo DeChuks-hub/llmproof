@@ -270,11 +270,44 @@ def own_folder(root: Path, out: str) -> Path:
 
 
 def is_link(path) -> bool:
-    """A symbolic link, or on Windows any reparse point, such as a junction (which is_symlink() misses)."""
+    """A symbolic link, or on Windows a reparse point other than a cloud file's placeholder, such as a junction
+    (which is_symlink() misses)."""
+    info = _listing(path)
+    return info is not None and _is_link(info)
+
+
+def _listing(path):
+    """``path``'s own details, never following it, with its reparse tag on Windows. os.lstat opens a link itself,
+    but follows a reparse point that is none (a cloud file's placeholder) and then reports the attribute without
+    its tag; the listing of the folder that holds it has the tag. None when there is nothing there."""
     try:
-        return _is_link(os.lstat(path))
+        info = os.lstat(path)
     except OSError:
-        return False
+        return None
+    if getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT and not info.st_reparse_tag:
+        folder, name = os.path.split(os.path.abspath(path))
+        try:
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    if os.path.normcase(entry.name) == os.path.normcase(name):
+                        return entry.stat(follow_symlinks=False)
+        except OSError:
+            pass
+    return info  # with no tag, a link, as every reparse point with a tag unknown here is
+
+
+def unavailable(path) -> str | None:
+    """Why a file kept online only (a cloud file's placeholder: OneDrive's Files On-Demand) can't be read here,
+    such as no connection; None when it isn't one, or when it downloads."""
+    info = _listing(path)
+    if info is None or not (_cloud(info) or getattr(info, "st_file_attributes", 0) & _ONLINE_ONLY):
+        return None
+    try:
+        with open(path, "rb") as fh:
+            fh.read(1)  # the cloud service downloads it now, or says why it can't
+    except OSError as exc:
+        return exc.strerror or str(exc)
+    return None
 
 
 def _links_in(folder: Path) -> list[Path]:
@@ -397,10 +430,22 @@ def _shown(path: str) -> str:
     return path[len(_EXTENDED):] if path.startswith(_EXTENDED) else path
 
 
-def _is_link(info: os.stat_result) -> bool:
-    """A symbolic link, or on Windows any reparse point, such as a junction: never followed."""
-    reparse = getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
-    return stat.S_ISLNK(info.st_mode) or bool(reparse)
+_CLOUD, _CLOUD_FAMILY = 0x9000001A, 0xFFFF0FFF  # IO_REPARSE_TAG_CLOUD, and CLOUD_1 to CLOUD_F with it
+_ONLINE_ONLY = 0x400000 | 0x40000  # FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, RECALL_ON_OPEN: the contents aren't here
+
+
+def _cloud(info) -> bool:
+    """A cloud file's placeholder (OneDrive's Files On-Demand, or another sync service built on Windows's cloud
+    files): a reparse point, but no link. The file or folder is where it is; only its contents may be online."""
+    return bool(getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT) and \
+        getattr(info, "st_reparse_tag", 0) & _CLOUD_FAMILY == _CLOUD
+
+
+def _is_link(info) -> bool:
+    """A symbolic link, or on Windows any reparse point but a cloud file's placeholder: junctions, WSL's links,
+    app execution aliases and every tag not known here are links, never followed."""
+    reparse = getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    return stat.S_ISLNK(info.st_mode) or bool(reparse) and not _cloud(info)
 
 
 def _retry(remove, path: str, problems: list[str]) -> None:
