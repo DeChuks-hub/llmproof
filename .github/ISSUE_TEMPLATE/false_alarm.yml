@@ -1,0 +1,46 @@
+name: False alarm
+description: llmproof reported a finding whose test fails for a reason that isn't a bug
+title: "False alarm: "
+labels: ["false alarm"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you: a false alarm is the most useful report llmproof can get. Each one becomes a case in
+        tests/false_alarms/ before it is fixed. Leave out anything secret: a finding's test file holds the real
+        values your code returned.
+  - type: input
+    id: version
+    attributes:
+      label: llmproof version
+      description: What `llmproof --version` prints.
+    validations:
+      required: true
+  - type: textarea
+    id: change
+    attributes:
+      label: The change llmproof checked
+      description: The diff against the base commit, or a small project (its files before and after) that shows it.
+      render: diff
+    validations:
+      required: true
+  - type: textarea
+    id: finding
+    attributes:
+      label: The finding and its test
+      description: What llmproof said, and the test file from .llmproof/findings/.
+      render: python
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: Why it isn't a bug
+      description: What the change meant to do, or why that input can't happen.
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: System and Python
+      placeholder: Windows 11, Python 3.13

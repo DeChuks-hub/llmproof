@@ -1,0 +1,35 @@
+name: Something went wrong
+description: A traceback, a check that stopped when it shouldn't have, files or processes left behind
+title: "Bug: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        A finding that isn't a bug has a form of its own: False alarm. A security problem goes through GitHub's
+        private vulnerability reporting (SECURITY.md), not an issue.
+  - type: input
+    id: version
+    attributes:
+      label: llmproof version
+      description: What `llmproof --version` prints.
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: The command you ran, what llmproof printed (with --json if you can), and its exit code.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: System and Python
+      placeholder: Ubuntu 24.04, Python 3.12

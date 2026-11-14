@@ -1,0 +1,11 @@
+name: Idea
+description: Something llmproof could prove, or do better
+title: "Idea: "
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: The idea
+      description: What you checked, what llmproof said, and what you would like it to say or do.
+    validations:
+      required: true
