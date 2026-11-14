@@ -11,8 +11,8 @@ python -m venv .venv
 .venv/bin/python -m pytest
 ```
 
-The whole suite takes about 17 minutes on a laptop (261 tests on 3 November 2026): most tests run llmproof on a small
-project, which starts real processes. The JavaScript and TypeScript tests need Node 22.18 or later, and the Go tests need Go on `PATH`; without
+The whole suite takes about 30 minutes on a laptop (548 tests on 14 November 2026, 9 of them for other systems or
+tools): most tests run llmproof on a small project, which starts real processes. The JavaScript and TypeScript tests need Node 22.18 or later, and the Go tests need Go on `PATH`; without
 them, those tests are skipped and say why. The VS Code extension has tests of its own: `npm test` in `vscode/`.
 
 Each test session gets a temporary folder of its own, so nothing a test makes lands in your machine's temporary
