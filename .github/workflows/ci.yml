@@ -79,11 +79,11 @@ jobs:
             extra=(--cov=llmproof --cov-report=term-missing:skip-covered)
           fi
           python -m pytest -q -rfE "${extra[@]}" 2>&1 | tee pytest.log
-      - name: Every line is tested of the code that keeps secrets out of reports, escapes them, reads your repository, and runs your tests' processes
+      - name: "Every line is tested of the code that keeps llmproof safe: redaction, escaping, the proofs it writes, reading your repository, running your tests"
         if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.13'
         env:
           COVERAGE_ELSEWHERE: windows|macos
-        run: python -m coverage report --include="*/llmproof/redact.py,*/llmproof/report.py,*/llmproof/gitdiff.py,*/llmproof/sandbox.py" --fail-under=100 --show-missing
+        run: python -m coverage report --include="*/llmproof/redact.py,*/llmproof/report.py,*/llmproof/render.py,*/llmproof/gitdiff.py,*/llmproof/sandbox.py" --fail-under=100 --show-missing
       - name: Name the failing tests in annotations (readable without signing in)
         if: failure()
         shell: bash

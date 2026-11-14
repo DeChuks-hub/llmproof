@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import ast
+import importlib
+import subprocess
+import sys
 
 import pytest
 
+from llmproof import _harness as h
 from llmproof import outcomes as oc
 from llmproof import render
 
@@ -131,3 +135,152 @@ def test_long_values_that_start_alike_are_shown_from_where_they_differ():
     assert before.startswith("...") and "old" in before and "new" in now and len(before) <= 86
     assert render.text(old) == render.text(new)  # what a report showed before
     assert render.contrast({"v": 1}, {"v": 2}) == ("1", "2")
+
+
+# Every kind of value the harness records, asserted the way a proof asserts it
+
+SAMPLES = r'''"""Values a recording can hold, and the classes behind some of them."""
+import dataclasses
+import datetime
+import decimal
+import enum
+import fractions
+import pathlib
+from typing import NamedTuple
+
+
+class Tier(enum.Enum):
+    GOLD = 1
+
+
+@dataclasses.dataclass
+class Cart:
+    owner: str
+    items: list
+
+
+class Point(NamedTuple):
+    x: int
+    y: int
+
+
+class Account:
+    def __init__(self, owner, limit=0):
+        self.owner, self.limit = owner, limit
+
+    def __eq__(self, other):
+        return type(other) is Account and vars(self) == vars(other)
+
+    @classmethod
+    def empty(cls):
+        return cls("nobody")
+
+
+TEXT = "quote ' and \" and \\ and" + chr(10) + "a new line"
+RECORDED = [None, True, 3, 2.5, -0.0, float("inf"), float("nan"), bytes([0, 255]), TEXT, [1, (2,)], (1,), (), {1, 2},
+            set(), frozenset({1}), frozenset(), {"a": [1], 2: None}, Tier.GOLD, Cart("ann", [1]), Point(1, 2),
+            decimal.Decimal("1.10"), fractions.Fraction(1, 3), datetime.date(2024, 2, 29),
+            datetime.datetime(2024, 3, 15, 10, 30), datetime.timedelta(minutes=1), pathlib.Path("data", "in.csv"),
+            iter([1, 2]), slice(1, 2), Account("bob", limit=1)]
+MADE = [Account("ann", limit=3), Account("nobody")]
+'''
+
+
+def test_every_kind_of_recorded_value_is_asserted_by_code_that_holds_against_it(tmp_path, monkeypatch):
+    # The harness records a value, render writes the assertion a proof makes about it, and that assertion, run in
+    # a process of its own, holds against the value itself: a proof checks exactly what it says it checks.
+    (tmp_path / "render_samples.py").write_text(SAMPLES, encoding="utf-8")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    imp, lines = render.Imports(), ["from render_samples import MADE, RECORDED", ""]
+    try:
+        samples = importlib.import_module("render_samples")
+        for i, x in enumerate(samples.RECORDED):
+            lines += render.assertion(f"RECORDED[{i}]", {"k": "ok", "r": h.canon(x)}, imp)
+    finally:
+        sys.modules.pop("render_samples", None)
+    made = [{"newp": ["render_samples", "Account", [{"v": "ann"}], {"limit": {"v": 3}}]},  # as your tests make one
+            {"call": ["render_samples", "Account.empty"]}]  # a factory of yours that takes nothing
+    lines += [f"assert MADE[{i}] == {render.value(recipe, imp)}" for i, recipe in enumerate(made)]
+    source = render.module_text(["Every kind of value, asserted as a proof asserts it."], "test_values_hold", lines,
+                                imp)
+    assert source.count("\n    assert ") == len(samples.RECORDED) + len(made)
+    (tmp_path / "test_values_hold.py").write_text(source, encoding="utf-8")
+    run = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "test_values_hold.py"],
+                         cwd=tmp_path, capture_output=True, text=True, timeout=120)
+    assert run.returncode == 0, run.stdout[-3000:] + source
+
+
+def test_what_cannot_be_written_as_code_is_refused_and_still_shown_in_reports():
+    imp = render.Imports()
+    for recipe in ({"e": ["shop", "make.<locals>.Tier", "GOLD"]}, {"call": ["__main__", "make"]}):
+        with pytest.raises(render.NotRenderable):  # no test could import them
+            render.value(recipe, imp)
+    with pytest.raises(render.NotRenderable):  # an object without readable attributes has nothing to compare
+        render.assertion("f()", {"k": "ok", "r": {"o": ["shop", "Cart", None]}}, imp)
+    with pytest.raises(render.NotRenderable):  # a call that never finished asserts nothing
+        render.assertion("f()", {"k": "timeout"}, imp)
+    with pytest.raises(render.NotRenderable):
+        render.module_text(["A test that would not parse."], "test_broken", ["assert f(1 2)"], imp)
+    assert render.text({"o": ["shop", "Cart", None]}) == "<Cart object>"
+    assert render.text({"r": "slice(1, 2, None)"}) == "slice(1, 2, None)"
+    assert render.text({"trunc": "str"}) == "<value>"
+
+
+def test_a_class_is_built_by_calling_it_and_a_crash_proven_by_making_the_call():
+    meta = {"module": "shop.cart", "qualname": "Cart.__init__", "kind": "init",
+            "params": [{"name": "owner", "kind": "POSITIONAL_OR_KEYWORD", "default": None}]}
+    imp = render.Imports()
+    crash = {"k": "raise", "x": ["builtins", "ValueError"], "msg": "owner\n   must not be 'ann'"}
+    lines, expr = render.crash_lines(meta, [{"v": "ann"}], crash, imp)
+    assert lines == ["Cart('ann')  # raises ValueError: owner must not be 'ann'"] and expr == "Cart('ann')"
+    assert imp.lines() == ["from shop.cart import Cart"]
+
+
+def test_a_sequence_of_calls_builds_one_object_and_checks_the_last_call():
+    self_param = {"name": "self", "kind": "SELF", "default": None}
+    add = {"module": "shop.cart", "qualname": "Cart.add",
+           "params": [self_param, {"name": "qty", "kind": "POSITIONAL_OR_KEYWORD", "default": None}]}
+    total = {"module": "shop.cart", "qualname": "Cart.total", "params": [self_param]}
+    lines, shown = render.sequence({"new": ["shop.cart", "Cart", {}]}, [(add, [{"v": 2}]), (total, [])],
+                                   {"k": "ok", "r": {"v": 2}}, render.Imports())
+    assert lines == ["obj = Cart()", "obj.add(2)", "assert obj.total() == 2"]
+    assert shown == "obj = Cart(); obj.add(2); obj.total()"
+
+
+@pytest.mark.parametrize("where, check", [
+    ("result", "isinstance(result, int)"),
+    ("items", "all(isinstance(item, int) for item in result)"),
+    ("keys", "all(isinstance(key, int) for key in result)"),
+    ("values", "all(isinstance(item, int) for item in result.values())"),
+])
+def test_a_result_is_checked_against_the_functions_own_return_annotation(where, check):
+    meta = {"module": "shop.pricing", "qualname": "count", "kind": "function", "params": []}
+    lines, expr = render.contract_lines(meta, [], {"expected": [["builtins", "int"]], "where": where}, "int",
+                                        render.Imports())
+    assert lines == ["result = count()", f"assert {check}, 'declared to return int'"] and expr == "count()"
+
+
+def test_a_result_declared_as_one_of_several_classes_is_checked_against_all_of_them():
+    meta = {"module": "shop.pricing", "qualname": "price", "kind": "function", "params": []}
+    imp = render.Imports()
+    lines, _ = render.contract_lines(meta, [], {"expected": [["builtins", "int"], ["decimal", "Decimal"]],
+                                                "where": "result"}, "int | Decimal", imp)
+    assert lines[1] == "assert isinstance(result, (int, Decimal)), 'declared to return int | Decimal'"
+    assert imp.lines() == ["from decimal import Decimal", "from shop.pricing import price"]
+
+
+def test_test_names_and_the_findings_conftest():
+    assert render.name_for_test("Cart.add-item", "changed") == "test_cart_add_item_changed"
+    text = render.conftest("..\\..", ["src", "src", "."])
+    assert "Path(__file__).resolve().parent / '../..')" in text and "for folder in reversed(['.', 'src']):" in text
+    ast.parse(text)
+
+
+def test_argument_variables_never_take_a_name_already_used_or_a_keyword():
+    meta = {"module": "shop.cart", "qualname": "fill", "kind": "function",
+            "params": [{"name": name, "kind": "POSITIONAL_ONLY", "default": None} for name in ("result", "class", "def")]}
+    lines, expr = render.body(meta, [{"l": []}] * 3, {"k": "ok", "r": {"v": None}}, render.Imports(),
+                              {"0": {"l": []}, "1": {"l": []}, "2": {"l": []}})
+    assert lines == ["result2 = []", "arg = []", "arg2 = []", "result = fill(result2, arg, arg2)", "assert result is None",
+                     "assert result2 == []", "assert arg == []", "assert arg2 == []"]
+    assert expr == "fill(result2, arg, arg2)"
