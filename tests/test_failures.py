@@ -8,6 +8,8 @@ import threading
 import time
 from pathlib import Path
 
+import pytest
+
 from conftest import git, write
 from llmproof import cli
 from llmproof.engine import Options, check
@@ -32,6 +34,21 @@ def _stopped_cleanly(capsys, code: int, words: str) -> None:
     said = capsys.readouterr()
     assert code == EXIT_STOPPED, said.out + said.err
     assert words in said.out + said.err and "Traceback" not in said.out + said.err, said.out + said.err
+
+
+@pytest.mark.parametrize("command", [["check"], ["review"], ["stats"], ["keep"], ["badge", "--stats"], ["browse"],
+                                     ["watch"], ["replay", "--path"]])
+def test_a_folder_that_is_not_there_is_said_in_a_line_by_every_command(tmp_path, capsys, command):
+    # Found while testing the commands (G4): git can't start in a folder that isn't there. On Windows six commands
+    # ended in a traceback and check said "The directory name is invalid"; on Linux, that git wasn't installed.
+    extra = ["--no-mutants"] if command[0] in ("check", "review") else []
+    code = cli.main([*command, str(tmp_path / "no-such-folder"), *extra])
+    _stopped_cleanly(capsys, code, "there is no folder")
+
+
+def test_a_file_given_as_the_project_is_said_to_be_one(tmp_path, capsys):
+    (tmp_path / "calc.py").write_text(CALC, encoding="utf-8")
+    _stopped_cleanly(capsys, cli.main(["stats", str(tmp_path / "calc.py")]), "calc.py is not a folder")
 
 
 def test_a_python_that_isnt_there_stops_the_check_with_a_reason(make_repo, capsys):

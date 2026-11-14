@@ -26,6 +26,8 @@ def git(root: Path, *args: str) -> str:
 
 
 def repo_root(path: Path) -> Path:
+    if not path.is_dir():  # git can't start there: Windows says "The directory name is invalid", Linux "no such file"
+        raise GitError(f"{path} is not a folder" if path.exists() else f"there is no folder {path}")
     try:
         return Path(git(path, "rev-parse", "--show-toplevel").strip())
     except GitError:
