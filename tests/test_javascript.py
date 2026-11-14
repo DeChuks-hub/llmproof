@@ -35,6 +35,26 @@ def test_a_typescript_behaviour_change_is_proven_with_a_node_test(make_repo):
     assert run.returncode == 1, run.stdout[-800:]  # it fails on the new code, as the report says
 
 
+@pytest.mark.parametrize("old, new", [(True, 1), (False, 0), ({"a": [{"v": True}]}, {"a": [{"v": 1}]})])
+def test_true_is_not_1_nor_false_0_as_javascript_compares_them(old, new):
+    # Found while testing jsengine (G4): Python's True == 1 decided, so a function that returned 1 where it had returned
+    # true counted as unchanged. JavaScript's deepStrictEqual, which the proof uses, tells them apart.
+    def ok(value):
+        return {"k": "ok", "r": value if isinstance(value, dict) else {"v": value}}
+
+    assert jsengine.same_outcome(ok(old), ok(new)) is False
+    assert jsengine.same_outcome(ok(old), ok(old)) is True and jsengine.same_outcome(ok({"v": 1}), ok({"v": 1.0})) is True
+
+
+@needs_node
+def test_a_function_that_now_returns_1_where_it_returned_true_is_proven(make_repo):
+    old = "export function isAdult(age: number): boolean | number {\n  return age >= 18;\n}\n"
+    new = "export function isAdult(age: number): boolean | number {\n  return age >= 18 ? 1 : false;\n}\n"
+    result = _check(make_repo({"src/age.ts": old}, {"src/age.ts": new}))
+    assert [(f.kind, f.function) for f in result.findings] == [("changed", "src/age.ts:isAdult")], result.notes
+    assert "true" in result.findings[0].expected and "1" in result.findings[0].actual
+
+
 @needs_node
 def test_a_change_the_intent_names_is_listed_not_counted(make_repo):
     repo = make_repo({"src/price.ts": PRICE}, {"src/price.ts": PRICE.replace("quantity > 10", "quantity >= 10")})

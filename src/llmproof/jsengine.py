@@ -512,7 +512,7 @@ def _same_value(a, b) -> bool:
         return all(_same_value(a[k], b[k]) for k in a)
     if isinstance(a, list) and isinstance(b, list):
         return len(a) == len(b) and all(_same_value(x, y) for x, y in zip(a, b))
-    return a == b
+    return a == b and isinstance(a, bool) == isinstance(b, bool)  # JavaScript's true is not 1, nor false 0
 
 
 def same_outcome(a: dict | None, b: dict | None) -> bool | None:
