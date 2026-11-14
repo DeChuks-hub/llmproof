@@ -167,3 +167,46 @@ def test_install_never_writes_through_a_junction(tmp_path):
     with pytest.raises(InstallError, match="junction"):
         install("claude", project)
     assert not any(elsewhere.iterdir())
+
+
+@pytest.mark.parametrize("content, says", [("[1, 2]", "does not hold a JSON object"),
+                                           ('{"mcpServers": []}', '"mcpServers" in')])
+def test_a_config_not_shaped_as_its_agent_reads_it_is_left_exactly_as_it_was(tmp_path, content, says):
+    # G4: llmproof edits a file it can read as the agent does, or none; it never guesses at someone else's format.
+    path = tmp_path / ".cursor" / "mcp.json"
+    path.parent.mkdir()
+    path.write_text(content)
+    with pytest.raises(InstallError, match=says):
+        install("cursor", tmp_path)
+    assert path.read_text() == content
+
+
+def test_a_claude_stop_hook_list_that_is_not_a_list_is_left_as_it_was(tmp_path):
+    settings = tmp_path / ".claude" / "settings.json"
+    settings.parent.mkdir()
+    settings.write_text('{"hooks": {"Stop": {"mine": 1}}}')
+    with pytest.raises(InstallError, match='"hooks.Stop"'):
+        install("claude", tmp_path)
+    assert settings.read_text() == '{"hooks": {"Stop": {"mine": 1}}}'
+
+
+def test_uninstall_keeps_a_hook_that_shares_llmproofs_group_and_changes_nothing_where_llmproof_never_was(tmp_path):
+    settings = tmp_path / ".claude" / "settings.json"
+    settings.parent.mkdir()
+    lint = {"type": "command", "command": "make lint"}
+    settings.write_text(json.dumps({"hooks": {"Stop": [{"hooks": [lint, {"type": "command", "command": "llmproof hook"}]}]}}))
+    uninstall("claude", tmp_path)
+    assert json.loads(settings.read_text())["hooks"]["Stop"] == [{"hooks": [lint]}]  # yours stays, in its group
+    for content in ('{"model": "opus"}', json.dumps({"hooks": {"Stop": [{"hooks": [lint]}]}})):
+        settings.write_text(content)
+        uninstall("claude", tmp_path)
+        assert settings.read_text() == content
+    (tmp_path / ".cursor").mkdir()
+    (tmp_path / ".cursor" / "mcp.json").write_text('{"mcpServers": {"other": {}}}')
+    uninstall("cursor", tmp_path)
+    assert (tmp_path / ".cursor" / "mcp.json").read_text() == '{"mcpServers": {"other": {}}}'
+    uninstall("aider", tmp_path)
+    assert not (tmp_path / ".aider.conf.yml").exists()
+    assert uninstall("codex", tmp_path)[0] == []  # llmproof never edits Codex's file, so it has nothing to take out
+    with pytest.raises(InstallError, match="unknown agent 'emacs'"):
+        install("emacs", tmp_path)
