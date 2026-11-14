@@ -48,6 +48,7 @@ RECORD_WAIT = 30.0  # seconds the background entry waits for the hook to name th
 WAKE_LIMIT = 570.0  # the background entry's own limit: Claude Code ends an asyncRewake hook after 600 s
 BACKGROUND_BUDGET = 540.0  # a background check reports what it has by then; the next one goes on from there
 KEPT = 10  # background checks remembered in .llmproof/hook/jobs.json
+_YOURS = "LLMPROOF_HOOK_PYTHONPATH"  # the hook's PYTHONPATH, for its background check to put back (JSON)
 _ID = re.compile(r"[0-9a-f]{16}")
 # Options a background check takes from the hook, with their types: what to check and how much, never what it may
 # reveal (keep_env stays out) or run besides (extra_mutants). Its budget is BACKGROUND_BUDGET, not the hook's.
@@ -240,6 +241,8 @@ def _start(job: Job, repo: Path) -> None:
     (Claude Code would otherwise wait for it)."""
     env = dict(os.environ)
     here = str(Path(__file__).resolve().parents[1])  # where this llmproof is imported from
+    # Only to import llmproof: the check puts your PYTHONPATH back before it runs anything of yours (_restore)
+    env[_YOURS] = json.dumps(env.get("PYTHONPATH"))
     env["PYTHONPATH"] = os.pathsep.join(p for p in (here, env.get("PYTHONPATH")) if p)
     argv = [sys.executable, "-m", "llmproof", "hook", "--job", str(job.spec)]
     if sys.platform == "win32":  # only on windows
@@ -322,9 +325,23 @@ def _options(spec: dict) -> Options:
     return options
 
 
+def _restore() -> None:
+    """The PYTHONPATH the hook had, as a check run by hand would see it: the folder added for importing llmproof
+    (a pipx install's site-packages, with its own pytest) must never reach your tests."""
+    try:
+        yours = json.loads(os.environ.pop(_YOURS))
+    except (KeyError, ValueError):
+        return
+    if isinstance(yours, str):
+        os.environ["PYTHONPATH"] = yours
+    elif yours is None:
+        os.environ.pop("PYTHONPATH", None)
+
+
 def background_job(spec_path: str) -> int:
     """``llmproof hook --job SPEC``: the check the hook started, run to the end (or until a newer one replaces it),
     its result written beside the spec."""
+    _restore()
     spec_file = Path(spec_path)
     name = re.fullmatch(r"job-([0-9a-f]{16})\.json", spec_file.name)
     if not name:

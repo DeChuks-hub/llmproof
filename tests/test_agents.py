@@ -250,6 +250,22 @@ def test_the_background_entry_does_nothing_without_a_check_of_its_own_or_when_sw
     assert hook.wake(_stop(repo)) == 0 and time.monotonic() - started < 1
 
 
+def test_the_background_check_runs_your_tests_with_your_pythonpath_not_llmproofs(make_repo, tmp_path, monkeypatch):
+    # The background check is handed the folder llmproof is imported from, so that it can import llmproof. Your
+    # tests must not see it: installed with pipx, that folder holds llmproof's own pytest and whatever else.
+    probe, yours = tmp_path / "pythonpath.txt", tmp_path / "yours"
+    test = ("import os\nimport pathlib\n\nfrom fees import fee\n\n\ndef test_fee():\n"
+            "    pathlib.Path(os.environ['PATH_PROBE_FILE']).write_text(os.environ.get('PYTHONPATH', ''))\n"
+            "    assert fee(10) >= 1\n")
+    repo = make_repo({"fees.py": FEES, "test_fees.py": test}, {"fees.py": FEES_CHANGED})
+    monkeypatch.setenv("PATH_PROBE_FILE", str(probe))
+    monkeypatch.setenv("PYTHONPATH", str(yours))
+    hook.run(_stop(repo), Options(budget=120, examples=5, jobs=1, python=sys.executable))
+    _finished(repo)
+    seen = [Path(p) for p in probe.read_text(encoding="utf-8").split(os.pathsep) if p]
+    assert yours in seen and Path(hook.__file__).resolve().parents[1] not in seen, seen
+
+
 def test_a_background_check_runs_only_a_spec_the_hook_wrote_and_takes_only_its_options(tmp_path):
     folder = tmp_path / "hook"
     folder.mkdir()
