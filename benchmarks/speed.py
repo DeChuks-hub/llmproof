@@ -12,7 +12,10 @@ llmshift-9a36b94. The cases:
 - turn: the agent's next turn after the hook checked the edit: it adds benchmarks/turn/test_windows_rules.py to
   llmshift's tests, and the hook checks again. Warm, the check of the first turn runs first and isn't timed; cold,
   the second turn is checked from nothing. Each run's verdicts are compared with a full check of the same state:
-  from nothing, with no budget.
+  from nothing, with no budget;
+- agent: the turn as the agent lives it, through `llmproof hook` and its 10 s budget (benchmarks/hook_driver.py).
+  A run's time is how long the agent waited; the record adds when the check behind it, which went on in the
+  background, was done.
 
 A measurement is a cold run (no .llmproof folder), then --warm warm runs (only the map of which tests reach which
 code kept, as a second run would see it), then a cold run again. Times are wall-clock seconds; the summary is the
@@ -54,6 +57,8 @@ CASES = {
     "branch": {"repo": BENCH, "head": "d57d29f", "base": "8efa417", "args": []},
     "hook": {"repo": EDIT, "head": "9a36b94", "base": "9a36b94~1", "args": HOOK},
     "turn": {"repo": EDIT, "head": "9a36b94", "base": "9a36b94~1", "args": HOOK, "turn": True},
+    # the turn as the agent lives it: `llmproof hook` with its 10 s budget; the check goes on in the background
+    "agent": {"repo": EDIT, "head": "9a36b94", "base": "9a36b94~1", "args": HOOK, "turn": True, "agent": 10.0},
 }
 TURN_TEST = LLMPROOF / "benchmarks" / "turn" / "test_windows_rules.py"  # what the agent adds in its next turn
 ADDED = "tests/test_windows_rules_turn.py"  # where it goes in llmshift, for the turn's check only
@@ -140,6 +145,22 @@ def _check(case: dict, src: Path, scratch: Path, args: list) -> tuple[float, dic
     return seconds, json.loads(out.read_text(encoding="utf-8"))
 
 
+def _hook(case: dict, src: Path) -> tuple[float, dict, float]:
+    """`llmproof hook` as the agent's stop starts it (benchmarks/hook_driver.py): how long the agent waited, the
+    result of the check behind it, and how long that check took to the end."""
+    env = dict(os.environ, PYTHONPATH=str(src), PYTHONUTF8="1")
+    argv = [sys.executable, str(LLMPROOF / "benchmarks" / "hook_driver.py"), str(case["repo"]), case["base"],
+            str(case["agent"]), "--examples", HOOK[1], "--max-mutants", HOOK[3]]
+    done = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env,
+                          timeout=5400, creationflags=getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0))
+    try:
+        line = json.loads(done.stdout.strip().splitlines()[-1])
+        data = json.loads(Path(line["result"]).read_text(encoding="utf-8"))
+    except (IndexError, ValueError, TypeError, OSError):
+        raise SystemExit(f"the hook wrote no result (exit {done.returncode}):\n{done.stderr[-2000:]}") from None
+    return line["waited"], data, line["done"]
+
+
 def _turned(case: dict):
     """The agent's next turn: the test it adds, in llmshift's tests, until the check of it is done."""
     added = case["repo"] / ADDED
@@ -159,7 +180,10 @@ def run_once(case: dict, src: Path, warm: bool, scratch: Path) -> dict:
                     _check(case, src, scratch, case["args"])
                 added = _turned(case)
             watch = _Watch()
-            seconds, data = _check(case, src, scratch, case["args"])
+            if case.get("agent"):
+                seconds, data, verdicts = _hook(case, src)
+            else:
+                (seconds, data), verdicts = _check(case, src, scratch, case["args"]), None
             render = watch.stop()
         finally:
             if added is not None:
@@ -170,7 +194,7 @@ def run_once(case: dict, src: Path, warm: bool, scratch: Path) -> dict:
         planted = data.get("planted", [])
         return {"seconds": seconds, "warm": warm, "disturbed by": render, "phases": data["stats"].get("phases", {}),
                 "planted": len(planted), "with a verdict": sum(1 for p in planted if p["verdict"] != "unchecked"),
-                "work": _work(data)}
+                "work": _work(data), **({"check done after": verdicts} if verdicts is not None else {})}
     raise AssertionError("unreachable")
 
 
@@ -243,6 +267,10 @@ def main(argv: list[str] | None = None) -> int:
     if full is not None:
         record["full check"] = full
         record["same verdicts as a full check"] = [r["same verdicts as a full check"] for r in runs]
+    if case.get("agent"):  # the agent's wait is "seconds"; the check behind it went on until this
+        done = [r["check done after"] for r in runs if r["warm"]]
+        record["check done: warm median"] = statistics.median(done) if done else None
+        record["check done: cold"] = [runs[0]["check done after"], runs[-1]["check done after"]]
     results = json.loads(RESULTS.read_text(encoding="utf-8")) if RESULTS.exists() else []
     results.append(record)
     RESULTS.write_text(json.dumps(results, indent=1) + "\n", encoding="utf-8")
@@ -254,6 +282,9 @@ def main(argv: list[str] | None = None) -> int:
           f"same in every run: {record['same work in every run']}")
     if full is not None:
         print(f"  the same verdicts as a full check, run by run: {record['same verdicts as a full check']}")
+    if case.get("agent"):
+        print(f"  the agent waited the times above; the check behind them was done after a warm median of "
+              f"{record['check done: warm median']}s, cold {record['check done: cold']}")
     if corpus:
         print(f"  false-alarm corpus: {corpus['false alarms']} false alarms in {corpus['cases']} cases")
     return 0
