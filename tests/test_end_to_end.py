@@ -123,6 +123,26 @@ def test_a_function_that_leaves_its_first_argument_changed_differently_is_proven
     assert "assert items == [" in result.findings[0].test_source and "obj" not in result.findings[0].test_source
 
 
+TOTAL = "def total(prices: list[int], discount: int) -> int:\n    return sum(prices) - discount\n"
+TOTAL_CHANGED = ("def total(prices: list[int], discount: int) -> int:\n    if len(prices) > 5:\n"
+                 "        return sum(prices) - discount + 1\n    return sum(prices) - discount\n")
+
+
+def test_a_breaking_input_is_shrunk_to_a_simpler_one_that_still_breaks(make_repo):
+    # G4: no test ran shrinking's replay of simpler inputs on both versions. Only a list of six or more prices shows
+    # this change, and the first one llmproof finds is longer: shrunk, it is shorter and still shows the change, and
+    # its proof still fails on the new code and passes on the old.
+    found = []
+    for shrink in (False, True):
+        repo = make_repo({"cart.py": TOTAL}, {"cart.py": TOTAL_CHANGED}, name=f"shrink-{shrink}")
+        result = check(Options(path=str(repo), python=sys.executable, examples=40, mutants=False, shrink=shrink))
+        assert [(f.kind, f.function) for f in result.findings] == [("changed", "cart.total")], result.notes
+        found.append(result.findings[0])
+    first, shrunk = found
+    assert 5 < len(shrunk.row[0]["l"]) < len(first.row[0]["l"]), (first.call, shrunk.call)
+    assert shrunk.checked.startswith("fails on your code (2 fresh runs), passes on"), shrunk.checked
+
+
 def test_a_finding_that_depends_on_the_machine_says_so(make_repo):
     code = "import os\n\n\ndef sep() -> str:\n    return '\\\\' if os.name == 'nt' else '/'\n"
     repo = make_repo({"paths.py": "def sep() -> str:\n    return '/'\n"}, {"paths.py": code})
