@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 
 from llmproof import gitdiff
-from llmproof.targets import find_targets, module_name
+from llmproof.targets import changed_tests, find_targets, module_name
 
 DIFF = """diff --git a/shop/pricing.py b/shop/pricing.py
 index 1111111..2222222 100644
@@ -115,3 +115,55 @@ def test_the_base_version_is_exported_whole_and_exactly_as_committed(make_repo, 
     exported = sorted(p.relative_to(dest).as_posix() for p in dest.rglob("*") if p.is_file())
     assert exported == [".gitattributes", "app.py", "docs/sidebar.js", "queries/all.sql", "version.txt"]
     assert (dest / "version.txt").read_text(encoding="utf-8").strip() == "$Format:%h$"  # git archive rewrites this
+
+
+CART = '''import functools
+from abc import abstractmethod
+
+
+class Cart:
+    def __getattr__(self, name):
+        return 0
+
+    @property
+    def size(self) -> int:
+        return 1
+
+    @functools.cached_property
+    def total(self) -> int:
+        return 2
+
+    @abstractmethod
+    def pay(self) -> None:
+        return None
+
+    @functools.lru_cache(maxsize=None)
+    def cached(self, n: int) -> int:
+        return n
+
+    def count(self) -> int:
+        return 3
+'''
+
+
+def test_functions_llmproof_cant_call_as_written_are_not_targets(make_repo):
+    # G4: a name Python calls on its own (__getattr__), a property however it is spelled, and an abstract method are
+    # left out; a decorator that is a call (lru_cache(...)) leaves its function in.
+    changed = CART.replace("return 0", "return -1").replace("return 1", "return 10").replace("return 2", "return 20")
+    changed = changed.replace("return None", "return 0").replace("return n\n", "return n + 1\n").replace("return 3", "return 30")
+    repo = make_repo({"cart.py": CART}, {"cart.py": changed})
+    base = gitdiff.resolve_base(repo)
+    found, _ = find_targets(repo, gitdiff.changed_files(repo, base.sha), base.sha)
+    assert [t.qualname for t in found] == ["Cart.cached", "Cart.count"]
+
+
+TESTS = ("class TestCart:\n    def test_add(self):\n        assert 1\n\n    def test_pay(self):\n        assert 2\n\n\n"
+         "def test_free():\n    assert 3\n")
+
+
+def test_the_tests_a_change_touches_are_named_the_way_pytest_names_them(make_repo):
+    # G4: a changed test in a class is named class and all, and a changed test file that doesn't parse names none.
+    repo = make_repo({"test_cart.py": TESTS, "test_broken.py": "def test_x():\n    pass\n"},
+                     {"test_cart.py": TESTS.replace("assert 2", "assert 2 == 2"), "test_broken.py": "def test_x(:\n"})
+    base = gitdiff.resolve_base(repo)
+    assert changed_tests(repo, gitdiff.changed_files(repo, base.sha)) == ["test_cart.py::TestCart::test_pay"]
