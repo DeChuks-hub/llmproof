@@ -66,6 +66,17 @@ def test_a_proposed_bug_is_applied_to_exactly_one_place(tmp_path):
     assert m is not None and m.after == "return int(total)" and m.origin == "llm"
     assert mutate.from_line_edit(tmp_path, target, 3, "0.9", "0.8", "unchanged line") is None
     assert mutate.from_line_edit(tmp_path, target, 2, "nothing like this", "x", "no match") is None
+    # G4: an edit that leaves the code as it was is no bug, and one that isn't Python can't be planted
+    assert mutate.from_line_edit(tmp_path, target, 4, "round(total, 2)", "round(total,2)", "spacing only") is None
+    assert mutate.from_line_edit(tmp_path, target, 4, "round(total, 2)", "round(total, 2", "unclosed") is None
+
+
+def test_a_not_is_taken_away_to_plant_a_bug(tmp_path):
+    # G4: no test's changed line had a `not` for the negate operator to take away.
+    source = ("def price(total: float, member: bool) -> float:\n    if not member:\n        return total\n"
+              "    return total * 0.9\n")
+    planted = {m.after: m.op for m in _mutants(tmp_path, source, {2}, per_function=30, total=30)}
+    assert planted.get("if member:") == "negate", planted
 
 
 def test_an_entry_added_to_a_table_can_be_deleted(tmp_path):
