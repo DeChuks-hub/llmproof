@@ -155,6 +155,24 @@ def test_no_exec_or_eval_text_in_anything_shipped():
     assert hits == []
 
 
+def test_no_code_is_passed_to_an_interpreter_as_text():
+    # Code llmproof runs is written to a file and the file is run: `python -c CODE` hands the interpreter text, even
+    # when the text is a constant. git's -c (a setting) is not that: its argument list starts with the word "git".
+    # The text rule finds the same in scripts a test writes out and runs.
+    hits = []
+    pattern = re.compile(r"""["']-c["'],\s*f?["'](?:import|from|print)\b""")
+    for path in (p for p in SHIPPED if p.suffix == ".py"):
+        text = path.read_text(encoding="utf-8")
+        for node in ast.walk(ast.parse(text, filename=str(path))):
+            if isinstance(node, (ast.List, ast.Tuple)) and len(node.elts) > 1:
+                first, second = node.elts[:2]
+                if isinstance(second, ast.Constant) and second.value == "-c" and not isinstance(first, ast.Constant):
+                    hits.append(f"{path.relative_to(ROOT).as_posix()}:{node.lineno}")
+        hits += [f"{path.relative_to(ROOT).as_posix()}:{n}" for n, line in enumerate(text.splitlines(), 1)
+                 if pattern.search(line)]
+    assert sorted(set(hits)) == []
+
+
 def test_no_hidden_bidirectional_text():
     # "Trojan Source": direction overrides make code read differently from how it runs.
     bidi = {chr(c) for c in [*range(0x202A, 0x202F), *range(0x2066, 0x206A)]}

@@ -23,8 +23,8 @@ LIMIT = 45.0  # seconds for one function, at most
 
 
 def available(python: str, env: dict, cwd: Path) -> bool:
-    """Whether CrossHair can be imported by the Python that runs your tests."""
-    run = sandbox.run([python, "-c", "import crosshair"], cwd, env, 60)
+    """Whether CrossHair runs in the Python that runs your tests: its command line answers --help."""
+    run = sandbox.run([python, "-m", "crosshair", "--help"], cwd, env, 60)
     return run.code == 0
 
 

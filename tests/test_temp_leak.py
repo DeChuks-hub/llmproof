@@ -32,14 +32,16 @@ def _inside(path: str | Path, folder: Path) -> bool:
     return os.path.normcase(str(Path(path).resolve())).startswith(os.path.normcase(str(folder.resolve())) + os.sep)
 
 
-def test_processes_a_check_starts_keep_their_temporary_files_inside_its_workspace():
+def test_processes_a_check_starts_keep_their_temporary_files_inside_its_workspace(tmp_path):
+    shows = tmp_path / "shows_temp.py"
+    shows.write_text("import tempfile\n\nprint(tempfile.gettempdir())\n", encoding="utf-8")
     ws = sandbox.Workspace()
     try:
         env = ws.env()
         for name in ("TEMP", "TMP", "TMPDIR"):
             assert _inside(env[name], ws.dir), name
-        seen = subprocess.run([sys.executable, "-c", "import tempfile; print(tempfile.gettempdir())"],
-                              env=env, capture_output=True, text=True, check=True).stdout.strip()
+        seen = subprocess.run([sys.executable, str(shows)], env=env, capture_output=True, text=True,
+                              check=True).stdout.strip()
         assert _inside(seen, ws.dir)  # so a nested run's folders go when this one does
     finally:
         assert ws.cleanup() == []

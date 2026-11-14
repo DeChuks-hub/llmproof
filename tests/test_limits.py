@@ -64,11 +64,12 @@ def _kill(pid: int) -> None:
         pass
 
 
+SLEEPER = "import time\n\ntime.sleep(300)\n"  # a server, or anything else a test starts and forgets
 LEAVES_A_CHILD = '''import os, subprocess, sys, time
 flags = {"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" \\
     else {"start_new_session": True}
-child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"], stdin=subprocess.DEVNULL,
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **flags)
+child = subprocess.Popen([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "sleeper.py")],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **flags)
 print(child.pid, flush=True)
 if "--hang" in sys.argv:
     time.sleep(120)
@@ -81,6 +82,7 @@ def test_a_child_that_escapes_its_process_group_never_outlives_the_run(tmp_path,
     # stopped for taking too long while such a child is still running.
     script = tmp_path / "leaves.py"
     script.write_text(LEAVES_A_CHILD, encoding="utf-8")
+    (tmp_path / "sleeper.py").write_text(SLEEPER, encoding="utf-8")
     run = sandbox.run([sys.executable, str(script), how], tmp_path, dict(os.environ), 15)
     pid = int(run.output.split()[0])
     try:
@@ -124,8 +126,10 @@ def test_the_runs_of_your_tests_have_a_memory_cap_too(tmp_path):
 @pytest.mark.skipif(os.name != "nt", reason="the job object is Windows's; POSIX has RLIMIT_NPROC, tested below")
 def test_a_run_on_windows_cannot_start_more_processes_than_its_job_allows(tmp_path):
     script = tmp_path / "many.py"
-    script.write_text("import subprocess, sys\nstarted = []\ntry:\n    for _ in range(sandbox_limit + 20):\n"
-                      "        started.append(subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']))\n"
+    (tmp_path / "sleeper.py").write_text(SLEEPER, encoding="utf-8")
+    script.write_text("import os, subprocess, sys\nsleeper = os.path.join(os.path.dirname(os.path.abspath(__file__)), "
+                      "'sleeper.py')\nstarted = []\ntry:\n    for _ in range(sandbox_limit + 20):\n"
+                      "        started.append(subprocess.Popen([sys.executable, sleeper]))\n"
                       "except OSError as exc:\n    print('refused after', len(started), flush=True)\n"
                       "for p in started:\n    p.kill()\n".replace("sandbox_limit", str(sandbox.PROCESS_LIMIT)),
                       encoding="utf-8")
@@ -156,7 +160,8 @@ from calc import double
 
 def test_double():
     flags = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
-    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"], **flags)
+    child = subprocess.Popen([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "sleeper.py")],
+                             **flags)
     with open(PIDS, "a", encoding="utf-8") as fh:
         fh.write(f"{child.pid}\\n")
     time.sleep(60)
@@ -166,7 +171,7 @@ def test_double():
 
 def test_stopping_a_check_with_ctrl_c_leaves_no_process_behind(make_repo, tmp_path):
     pids = tmp_path / "pids.txt"
-    repo = make_repo({"calc.py": "def double(x: int) -> int:\n    return x * 2\n",
+    repo = make_repo({"calc.py": "def double(x: int) -> int:\n    return x * 2\n", "sleeper.py": SLEEPER,
                       "test_calc.py": TEST_THAT_STARTS_A_SERVER.replace("PIDS", repr(str(pids)))},
                      {"calc.py": "def double(x: int) -> int:\n    return x + x\n"})
     temp = tmp_path / "temp"

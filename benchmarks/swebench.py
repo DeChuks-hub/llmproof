@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import urllib.request
@@ -188,20 +189,21 @@ def inside(task_path: Path, out: Path) -> None:
     task = json.loads(task_path.read_text(encoding="utf-8"))
     wheel = next(Path("/bundle").glob("llmproof-*.whl"))
     subprocess.run([sys.executable, "-m", "pip", "install", "--quiet", "--no-index", "--no-deps", str(wheel)], check=True)
-    version = subprocess.run([TESTBED, "-c", "import sys; print('%d.%d' % sys.version_info[:2])"],
-                             capture_output=True, text=True).stdout.strip()
+    said = subprocess.run([TESTBED, "--version"], capture_output=True, text=True)  # "Python 3.9.18"
+    found = re.search(r"(\d+)\.(\d+)", said.stdout + said.stderr)
+    version = f"{found.group(1)}.{found.group(2)}" if found else "0.0"
     result = {"python": version, "cases": {}}
     if tuple(int(p) for p in version.split(".")) < (3, 9):
         result["stopped"] = f"the task's Python is {version}; llmproof needs 3.9 or later"
         (out / "inside.json").write_text(json.dumps(result), encoding="utf-8")
         return
-    if subprocess.run([TESTBED, "-c", "import pytest"], capture_output=True).returncode != 0:
+    if subprocess.run([TESTBED, "-m", "pytest", "--version"], capture_output=True).returncode != 0:
         # SWE-bench's sympy environments run tests with sympy's own runner; llmproof runs them with pytest.
         # The base Python's pip installs into the task's environment: that environment's own pip can be too
         # old to read the wheels' metadata.
         pip = subprocess.run([sys.executable, "-m", "pip", "--python", TESTBED, "install", "--no-index",
                               "--find-links", "/bundle/wheels", "pytest"], capture_output=True, text=True, timeout=600)
-        ok = subprocess.run([TESTBED, "-c", "import pytest"], capture_output=True).returncode == 0
+        ok = subprocess.run([TESTBED, "-m", "pytest", "--version"], capture_output=True).returncode == 0
         result["installed"] = "pytest" if ok else f"pytest failed: {(pip.stderr or pip.stdout).strip()[-400:]}"
     tools = task.get("tools") or ["llmproof"]
     for tool in tools:
@@ -255,8 +257,8 @@ def _install(tool: str) -> str:
     packages = {"mutmut": ["mutmut", "whatthepatch"], "crosshair": ["crosshair-tool"]}[tool]
     pip = subprocess.run([sys.executable, "-m", "pip", "--python", TESTBED, "install", "--no-index", "--find-links",
                           "/bundle/wheels", *packages], capture_output=True, text=True, timeout=900)
-    module = {"mutmut": "mutmut, whatthepatch", "crosshair": "crosshair"}[tool]
-    ok = subprocess.run([TESTBED, "-c", f"import {module}"], capture_output=True).returncode == 0
+    ok = all(subprocess.run([sys.executable, "-m", "pip", "--python", TESTBED, "show", package],
+                            capture_output=True).returncode == 0 for package in packages)  # pip show: one at a time
     return "ok" if ok else f"failed: {(pip.stderr or pip.stdout).strip()[-300:]}"
 
 
