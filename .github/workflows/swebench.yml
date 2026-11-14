@@ -144,7 +144,7 @@ jobs:
         with:
           name: result-${{ matrix.slot }}
           path: out/
-          retention-days: 14
+          retention-days: 90  # results: kept as long as a repository allows (C8)
 
   summary:
     needs: [package, check]
@@ -173,4 +173,4 @@ jobs:
           path: |
             summary.md
             results/
-          retention-days: 30
+          retention-days: 90  # results: kept as long as a repository allows (C8)

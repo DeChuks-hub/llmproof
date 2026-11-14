@@ -471,6 +471,24 @@ def test_pushes_test_on_linux_and_a_run_started_by_hand_on_every_system():
     assert "  group: ci-${{ github.event_name }}-${{ github.ref }}\n" in text
 
 
+def test_the_benchmarks_results_are_kept_90_days():
+    # The October results lived only in the runs' artifacts, kept 14 days, so they expired before the README's
+    # figures could be checked against them (C8). Results now stay for 90 days, the most a repository allows;
+    # the bundles a run builds for its own jobs still go within days.
+    folder = ROOT / ".github" / "workflows"
+    if not folder.exists():
+        pytest.skip("the source archive has no workflows")
+    kept = {}
+    for name in ("real-repos.yml", "swebench.yml", "mutmut.yml"):
+        for step in re.findall(r"- uses: actions/upload-artifact@.*\n((?:        .*\n)+)", (folder / name).read_text(
+                encoding="utf-8")):
+            artifact = re.search(r"^          name: (\S+)", step, re.M).group(1)
+            days = re.search(r"^          retention-days: (\d+)", step, re.M)
+            kept[f"{name} {artifact}"] = int(days.group(1)) if days else None
+    results = {key: days for key, days in kept.items() if key.split()[1].startswith(("result-", "summary", "mutmut-"))}
+    assert len(results) == 5 and set(results.values()) == {90}, kept
+
+
 def test_the_test_matrix_skips_pushes_of_documents_no_test_reads():
     path = ROOT / ".github" / "workflows" / "ci.yml"
     if not path.exists():

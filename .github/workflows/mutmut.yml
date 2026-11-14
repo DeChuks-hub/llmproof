@@ -67,3 +67,4 @@ jobs:
           name: mutmut-${{ matrix.module }}
           path: mutmut-*
           if-no-files-found: ignore
+          retention-days: 90  # results: kept as long as a repository allows (C8)
