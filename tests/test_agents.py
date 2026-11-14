@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import io
 import json
+import os
+import subprocess
 import sys
+from pathlib import Path
 
 from llmproof import hook, mcp
 from llmproof.engine import Finding, Options, Result
 
+ROOT = Path(__file__).resolve().parents[1]
 FEES = "def fee(amount: int) -> int:\n    return amount // 10\n"
 FEES_CHANGED = "def fee(amount: int) -> int:\n    return amount // 10 + 1\n"
 
@@ -64,6 +68,43 @@ def test_mcp_serve_writes_one_json_line_per_reply(tmp_path):
     replies = [json.loads(line) for line in writer.getvalue().splitlines()]
     assert replies[0] == {"jsonrpc": "2.0", "id": 1, "result": {}}
     assert replies[1]["error"]["code"] == mcp.PARSE_ERROR and len(replies) == 2
+
+
+CARELESS_SESSION = '''import os
+import sys
+
+from llmproof import cli, mcp
+
+handle = mcp.Server.handle
+
+
+def careless(self, message):  # as a debug print, or a library writing to stdout, would
+    print("a stray print")
+    os.write(1, b"stray bytes on file descriptor 1\\n")
+    return handle(self, message)
+
+
+mcp.Server.handle = careless
+sys.exit(cli.main(["mcp", "--root", sys.argv[1]]))
+'''
+
+
+def test_llmproof_mcp_keeps_stdout_for_protocol_messages_even_when_something_prints(tmp_path):
+    # G4: the server as an agent runs it (`llmproof mcp`), over real pipes. The agent reads every line on stdout as a
+    # message, so anything else there would break the session: it goes to stderr, a stray print included.
+    (tmp_path / "session.py").write_text(CARELESS_SESSION, encoding="utf-8")
+    messages = [{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}},
+                {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}]
+    env = dict(os.environ, PYTHONUTF8="1",
+               PYTHONPATH=os.pathsep.join([str(ROOT / "src"), os.environ.get("PYTHONPATH", "")]))
+    run = subprocess.run([sys.executable, str(tmp_path / "session.py"), str(tmp_path)], env=env, capture_output=True,
+                         input="".join(json.dumps(m) + "\n" for m in messages).encode(), timeout=60)
+    assert run.returncode == 0, run.stderr
+    replies = [json.loads(line) for line in run.stdout.splitlines()]
+    assert [r["id"] for r in replies] == [1, 2] and replies[1]["result"]["tools"][0]["name"] == "llmproof_check"
+    assert run.stderr.count(b"a stray print") == 3 and run.stderr.count(b"stray bytes") == 3, run.stderr
+    assert b"MCP server on stdio" in run.stderr
 
 
 def test_the_stop_hook_keeps_the_agent_working_but_never_traps_it(make_repo, capsys):
