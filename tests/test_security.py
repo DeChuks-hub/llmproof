@@ -483,6 +483,22 @@ def test_pushes_test_on_linux_and_a_run_started_by_hand_on_every_system():
     assert "  group: ci-${{ github.event_name }}-${{ github.ref }}\n" in text
 
 
+def test_the_first_minute_is_checked_with_the_built_wheel_alone_on_linux_and_windows():
+    # L5: someone new installs the wheel in a fresh virtual environment and gets a verdict within 60 s, with no
+    # configuration. A run started by hand (a release commit's) builds the wheel, installs it with no dependencies
+    # (it needs none) and pytest beside it (which runs the proofs, as the README's first lines install it), and
+    # times `llmproof demo`, which must prove its planted bug (exit code 1).
+    path = ROOT / ".github" / "workflows" / "ci.yml"
+    if not path.exists():
+        pytest.skip("the source archive has no workflows")
+    job = _jobs(path.read_text(encoding="utf-8"))["first-minute"]
+    assert "if: github.event_name == 'workflow_dispatch'" in job
+    assert re.search(r"^        os: \[ubuntu-latest, windows-latest\]$", job, re.M)
+    assert "python -m build --wheel" in job and "-m venv fresh" in job and "--no-deps dist/*.whl" in job
+    assert re.search(r'install --disable-pip-version-check "pytest==\d+\.\d+\.\d+"', job)
+    assert "llmproof demo" in job and '"$code" -eq 1' in job and "-le 60" in job
+
+
 def test_the_full_run_tests_every_python_on_linux_and_the_oldest_and_newest_elsewhere():
     # full.yml (G1, G2) is started by hand. With every Python on every system it cost about 1,000 billed minutes
     # while the repository is private (Windows minutes count twice, macOS minutes ten times), half a month's. It now

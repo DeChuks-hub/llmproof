@@ -135,3 +135,42 @@ jobs:
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
         run: llmproof review --base "$BASE" --markdown --min-score 80 >> "$GITHUB_STEP_SUMMARY"
+
+  first-minute:
+    # L5: what someone new to llmproof gets, following the README's first lines (llmproof, and pytest, which runs the
+    # proofs). The built wheel, needing nothing else, in a fresh virtual environment with no configuration, gives a
+    # verdict within 60 s: `llmproof demo` makes a small project with a bug in it and must prove it (exit code 1).
+    # Started by hand, as for a release commit: about 8 billed minutes.
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v6.3.0
+        with:
+          python-version: "3.13"
+      - name: Build the wheel, as release.yml does
+        run: |
+          python -m pip install --disable-pip-version-check "build==1.2.2"
+          python -m build --wheel
+      - name: The wheel, in a fresh virtual environment, gives a verdict within 60 s
+        shell: bash
+        run: |
+          python -m venv fresh
+          bin="$GITHUB_WORKSPACE/fresh/bin"
+          if [ -d fresh/Scripts ]; then bin="$GITHUB_WORKSPACE/fresh/Scripts"; fi
+          "$bin/python" -m pip install --disable-pip-version-check --no-deps dist/*.whl  # it needs nothing else
+          "$bin/python" -m pip install --disable-pip-version-check "pytest==8.3.5"  # the README's first lines
+          cd "$RUNNER_TEMP"  # away from this repository and its settings
+          started=$(date +%s)
+          code=0
+          "$bin/llmproof" demo || code=$?
+          took=$(( $(date +%s) - started ))
+          echo "llmproof demo: exit code $code after ${took} s"
+          test "$code" -eq 1 && test "$took" -le 60
