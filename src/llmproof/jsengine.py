@@ -286,6 +286,7 @@ def param_values(param: Param, doc: dict, consts: dict) -> tuple[list[dict], boo
 
 _NUMBER = re.compile(r"-?(?:0[xX][0-9a-fA-F_]+|(?:\d[\d_]*)?\.?\d[\d_]*(?:[eE][+-]?\d+)?)n?")
 _ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "b": "\b", "f": "\f", "v": "\v", "0": "\0"}
+_CODE_ESCAPE = re.compile(r"x([0-9a-fA-F]{2})|u([0-9a-fA-F]{4})|u\{([0-9a-fA-F]{1,6})\}")  # \x41, é, \u{1F600}
 
 
 class _Literal:
@@ -349,9 +350,15 @@ class _Literal:
                 raise ValueError  # a template with a value in it is not a literal
             if c == "\\":
                 nxt = self.text[i + 1:i + 2]
-                if nxt == "u" and re.fullmatch(r"[0-9a-fA-F]{4}", self.text[i + 2:i + 6]):
-                    out.append(chr(int(self.text[i + 2:i + 6], 16)))
-                    i += 6
+                code = _CODE_ESCAPE.match(self.text, i + 1)
+                if code:
+                    out.append(chr(int(code.group(1) or code.group(2) or code.group(3), 16)))  # past U+10FFFF: ValueError
+                    i = code.end()
+                    continue
+                if nxt and nxt in "xu" or nxt.isdigit() and (nxt != "0" or self.text[i + 2:i + 3].isdigit()):
+                    raise ValueError  # malformed, or a legacy octal escape (\101): errors in strict code, not literals
+                if nxt and nxt in "\r\n  ":  # a line continuation: the backslash and the line break both go
+                    i += 3 if self.text.startswith("\r\n", i + 1) else 2
                     continue
                 out.append(_ESCAPES.get(nxt, nxt))
                 i += 2

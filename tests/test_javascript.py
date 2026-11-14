@@ -97,6 +97,22 @@ def test_typescript_types_become_inputs():
     assert jsengine.js_value({"o": [["a", {"a": [{"n": "NaN"}, {"bi": "7"}, {"u": 1}]}]]}) == '{"a": [NaN, 7n, undefined]}'
 
 
+@pytest.mark.parametrize("literal, value", [
+    ('"\\x41"', "A"), ('"\\u{1F600}"', "\U0001F600"), ("'a\\\nb'", "ab"), ("'a\\\r\nb'", "ab"), ('"\\u00e9"', "é"),
+    ("'it\\'s'", "it's"), ('"\\q"', "q"), ("'a\\nb'", "a\nb"), ('"\\0"', "\0"), ("`plain`", "plain")])
+def test_a_javascript_string_is_read_as_javascript_reads_it(literal, value):
+    # Found while testing jsengine (G4): "\x41" was read as "x41", "\u{1F600}" as "u{1F600}", and a line continuation
+    # kept its line break. The project's tests and defaults seed the inputs: a misread one is an input they never had.
+    assert jsengine.parse_literal(literal) == {"v": value}
+
+
+@pytest.mark.parametrize("literal", ['"\\101"', '"\\012"', '"\\8"', '"\\xZZ"', '"\\u12"', '"\\u{110000}"', "`a${b}`",
+                                     "'open"])
+def test_a_string_strict_javascript_rejects_or_computes_is_no_literal(literal):
+    # Legacy octal escapes and malformed ones are errors in strict code; a template with a value in it is computed.
+    assert jsengine.parse_literal(literal) is None
+
+
 NULLS = [{"o": [["a", {"v": None}]]}, {"o": []}, {"o": [["a", {"v": None}], ["b", {"v": None}]]}]
 
 
