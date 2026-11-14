@@ -76,6 +76,26 @@ def test_a_python_without_pytest_says_so_and_how_to_fix_it(make_repo, tmp_path, 
     assert "pytest isn't installed in" in text and "pip install pytest" in text, text
 
 
+def test_a_project_whose_tests_already_fail_is_checked_with_the_others_and_says_so(make_repo):
+    # C5: tests failing on the base. A failing test would "catch" every planted bug; it is left out, and said.
+    tests = ("from calc import double\n\n\ndef test_double():\n    assert double(2) == 4\n\n\n"
+             "def test_wrong():\n    assert double(2) == 5\n")
+    repo = make_repo({"calc.py": "def double(x: int) -> int:\n    return x * 2\n", "test_calc.py": tests},
+                     {"calc.py": "def double(x: int) -> int:\n    return x + x\n"})
+    result = check(Options(path=str(repo), python=sys.executable, examples=5, jobs=1))
+    assert not result.stopped and "1 of your tests already fails; llmproof left it out" in result.notes
+    assert result.stats.mutants and result.stats.killed >= 1  # test_double still catches what it can
+
+
+def test_a_project_with_no_tests_is_checked_and_says_what_that_means(make_repo):
+    # C5: no tests. The check still compares the versions and says why no planted bug was caught.
+    repo = make_repo({"calc.py": "def double(x: int) -> int:\n    return x * 2\n"},
+                     {"calc.py": "def double(x: int) -> int:\n    return x * 2 + 1\n"})
+    result = check(Options(path=str(repo), python=sys.executable, examples=5, jobs=1))
+    assert not result.stopped and any(f.kind == "changed" for f in result.findings)
+    assert any(note.startswith("no tests were found, so every planted bug goes unnoticed") for note in result.notes)
+
+
 def test_a_shallow_clone_without_the_base_stops_the_check_with_a_reason(tmp_path, capsys):
     origin = _two_commits(tmp_path / "origin")
     clone = tmp_path / "clone"
