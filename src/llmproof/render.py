@@ -15,6 +15,19 @@ class NotRenderable(Exception):
     """This value or outcome cannot be written as plain Python in a test."""
 
 
+_FLOAT = re.compile(r"-?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?")
+
+
+def _name(text, dotted: bool = True) -> str:
+    """``text``, if it is a Python name (or, ``dotted``, names joined by dots, as a module's or a nested class's are).
+    The names in a recording come from the code under test, where a class's module and qualname, an enum member's
+    name, a keyword's or a parameter's can be any text: written into a test, text that is still Python would run."""
+    parts = text.split(".") if isinstance(text, str) and dotted else [text]
+    if not all(isinstance(part, str) and part.isidentifier() and not keyword.iskeyword(part) for part in parts):
+        raise NotRenderable(f"{text!r} is not a Python name")
+    return text
+
+
 class Imports:
     """The imports a generated test needs, collected while its code is written."""
 
@@ -24,10 +37,10 @@ class Imports:
 
     def name(self, module: str, qualname: str) -> str:
         if module == "builtins":
-            return "type(None)" if qualname == "NoneType" else qualname
+            return "type(None)" if qualname == "NoneType" else _name(qualname)
         if "<locals>" in qualname or module == "__main__":
             raise NotRenderable(f"{module}.{qualname} cannot be imported by a test")
-        self._names.add((module, qualname.split(".")[0]))
+        self._names.add((_name(module), _name(qualname).split(".")[0]))
         return qualname
 
     def module(self, name: str) -> str:
@@ -48,7 +61,11 @@ def value(recipe: dict, imp: Imports) -> str:
     if key == "v":
         return repr(val)
     if key == "f":
-        return f'float("{val}")' if val in ("nan", "inf", "-inf") else val
+        if val in ("nan", "inf", "-inf"):
+            return f'float("{val}")'
+        if not (isinstance(val, str) and _FLOAT.fullmatch(val)):
+            raise NotRenderable(f"{val!r} is not a number")
+        return val
     if key == "b":
         return repr(bytes.fromhex(val))
     if key in ("l", "it"):
@@ -64,14 +81,15 @@ def value(recipe: dict, imp: Imports) -> str:
     if key == "d":
         return "{" + ", ".join(f"{value(k, imp)}: {value(v, imp)}" for k, v in val) + "}"
     if key == "e":
-        return f"{imp.name(val[0], val[1])}.{val[2]}"
+        return f"{imp.name(val[0], val[1])}.{_name(val[2], dotted=False)}"
     if key in ("new", "dc"):
-        args = ", ".join(f"{k}={value(v, imp)}" for k, v in val[2].items())
+        args = ", ".join(f"{_name(k, dotted=False)}={value(v, imp)}" for k, v in val[2].items())
         return f"{imp.name(val[0], val[1])}({args})"
     if key == "nt":
         return f"{imp.name(val[0], val[1])}(" + ", ".join(value(x, imp) for x in val[2]) + ")"
     if key == "newp":  # a call to the class, as your tests make one
-        given = [value(a, imp) for a in val[2]] + [f"{k}={value(v, imp)}" for k, v in val[3].items()]
+        given = [value(a, imp) for a in val[2]] + [f"{_name(k, dotted=False)}={value(v, imp)}"
+                                                   for k, v in val[3].items()]
         return f"{imp.name(val[0], val[1])}({', '.join(given)})"
     if key == "call":  # a factory of yours that takes nothing
         return f"{imp.name(val[0], val[1])}()"
@@ -139,7 +157,7 @@ def call(meta: dict, row: list, imp: Imports, as_vars=()) -> tuple[list[str], st
     if kind == "method":
         cls, method = qualname.split(".")
         setup.append(f"obj = {value(row[0], imp)}")
-        names[0], callee, start = "obj", f"obj.{method}", 1
+        names[0], callee, start = "obj", f"obj.{_name(method, dotted=False)}", 1
         imp.name(module, cls)
     elif kind == "init":
         callee = imp.name(module, qualname.split(".")[0])
@@ -158,7 +176,7 @@ def call(meta: dict, row: list, imp: Imports, as_vars=()) -> tuple[list[str], st
         else:
             source = value(recipe, imp)
         if param["kind"] == "KEYWORD_ONLY" or (by_name and param["kind"] != "POSITIONAL_ONLY"):
-            args.append(f"{param['name']}={source}")
+            args.append(f"{_name(param['name'], dotted=False)}={source}")
         else:
             args.append(source)
     return setup, f"{callee}({', '.join(args)})", names
@@ -247,7 +265,7 @@ def module_text(doc: list[str], name: str, lines: list[str], imp: Imports,
 def crash_lines(meta: dict, row: list, outcome: dict, imp: Imports) -> tuple[list[str], str]:
     """A test body that just makes the call: on your code it raises, so the test fails."""
     setup, expr, _ = call(meta, row, imp)
-    note = outcome["x"][1] + (f": {' '.join(outcome['msg'].split())[:70]}" if outcome.get("msg") else "")
+    note = _name(outcome["x"][1]) + (f": {' '.join(outcome['msg'].split())[:70]}" if outcome.get("msg") else "")
     return setup + [f"{expr}  # raises {note}"], expr
 
 

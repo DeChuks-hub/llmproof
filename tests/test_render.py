@@ -42,6 +42,43 @@ def test_values_are_written_as_plain_python():
         render.value({"o": ["shop", "Cart", None]}, imp)
 
 
+# The names in a recording come from the code under test: a class's __module__ and __qualname__, an enum member's
+# name (Enum("Tier", {name: 1}) takes any text), a keyword's, a parameter's (through __signature__). Written into a
+# test as they are, text that is still Python would run whenever the test does, hidden in what reads as a proof.
+INJECTED = "x) or open('owned', 'w') or (x"
+
+
+@pytest.mark.parametrize("recipe", [
+    {"e": ["shop.models", "Tier", INJECTED]},
+    {"e": ["shop.models", INJECTED, "GOLD"]},
+    {"e": [INJECTED, "Tier", "GOLD"]},
+    {"e": ["shop.models", "Tier", "GOLD.real"]},  # one name, not a path
+    {"e": ["shop.models", "Tier", "class"]},  # a keyword is not a name either
+    {"dc": ["shop.cart", "Cart", {INJECTED: {"v": 1}}]},
+    {"new": ["shop.cart", "Cart", {INJECTED: {"v": 1}}]},
+    {"newp": ["shop.cart", "Cart", [], {INJECTED: {"v": 1}}]},
+    {"nt": ["shop.geo", INJECTED, [{"v": 1}]]},
+    {"call": ["builtins", INJECTED]},
+    {"f": "1.5 if open('owned', 'w') else 0"},
+])
+def test_a_recorded_name_or_number_that_is_not_one_is_never_written_into_a_test(recipe):
+    with pytest.raises(render.NotRenderable):
+        render.value(recipe, render.Imports())
+
+
+def test_names_in_outcomes_and_signatures_that_are_not_names_are_never_written_into_a_test():
+    imp = render.Imports()
+    hostile = {"k": "raise", "x": ["shop", "Error\nopen('owned', 'w')"], "msg": "boom"}
+    with pytest.raises(render.NotRenderable):
+        render.assertion("f()", hostile, imp)
+    with pytest.raises(render.NotRenderable):  # the exception's name goes into a comment: a line break would end it
+        render.crash_lines(META, [{"f": "9.5"}, {"f": "0.2"}, {"v": "USD"}], hostile, imp)
+    passed_by_name = dict(META, params=[*META["params"][:2], dict(META["params"][2], name=INJECTED)])
+    with pytest.raises(render.NotRenderable):
+        render.call(passed_by_name, [{"f": "9.5"}, {"f": "0.2"}, {"v": "EUR"}], imp)
+    assert imp.lines() and not any("owned" in line for line in imp.lines())  # nothing hostile waits among the imports
+
+
 def test_each_kind_of_outcome_gets_the_right_assertion():
     imp = render.Imports()
     assert render.assertion("f()", {"k": "ok", "r": {"v": None}}, imp) == ["assert f() is None"]
