@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -614,6 +616,69 @@ def test_review_is_advisory_and_writes_markdown(make_repo, tmp_path, capsys):
 def test_outside_a_git_repository_the_check_stops_with_exit_code_2(tmp_path, capsys):
     assert cli.main(["check", str(tmp_path)]) == 2
     assert "not inside a git repository" in capsys.readouterr().out
+
+
+def test_each_command_reaches_its_job_with_what_the_user_typed(make_repo, tmp_path, monkeypatch, capsys):
+    # G4: the jobs behind watch, browse and hook are tested where they are; here, that the command line reaches each
+    # with what the user typed, and that the light commands answer as their help says.
+    repo = make_repo({"fees.py": FEE})
+    assert cli.main([]) == 0 and "usage: llmproof" in capsys.readouterr().out
+    assert cli.main(["badge"]) == 0 and "img.shields.io/badge/proof--checked-llmproof-" in capsys.readouterr().out
+    assert cli.main(["badge", str(repo), "--stats"]) == 0 and "proof-checked" in capsys.readouterr().out
+    assert cli.main(["stats", str(repo)]) == 0 and capsys.readouterr().out.strip()
+    assert cli.main(["keep", str(repo), "--dry-run"]) == 0 and "Nothing to keep" in capsys.readouterr().out
+    assert cli.main(["stats", str(tmp_path)]) == 2 and "is not inside a git repository" in capsys.readouterr().err
+    seen: dict = {}
+
+    def watching(options):
+        seen["watch"] = options
+        raise KeyboardInterrupt  # how watching ends
+
+    monkeypatch.setattr("llmproof.watch.watch", watching)
+    assert cli.main(["watch", str(repo), "--examples", "7", "--intent", "round up"]) == 0
+    assert (seen["watch"].examples, seen["watch"].intent, seen["watch"].mutants) == (7, "round up", False)
+    monkeypatch.setattr("llmproof.browse.browse", lambda root, python=None: seen.update(browse=(root, python)) or 3)
+    assert cli.main(["browse", str(repo), "--python", "py"]) == 3
+    assert Path(seen["browse"][0]).samefile(repo) and seen["browse"][1] == "py"
+    monkeypatch.setattr("llmproof.hook.run", lambda event, options: seen.update(hook=(event, options)) or 2)
+    monkeypatch.setattr(sys, "stdin", io.StringIO('{"stop_hook_active": false}'))
+    assert cli.main(["hook", "--no-mutants", "--examples", "9"]) == 2
+    event, options = seen["hook"]
+    assert event == '{"stop_hook_active": false}' and (options.mutants, options.examples, options.budget) == (False, 9, 60)
+
+
+def test_the_demo_makes_its_project_and_checks_it_against_the_task(tmp_path, monkeypatch, capsys):
+    # G4: the check of the demo's project is the demo_run fixture's; here, the demo's own steps: it makes the
+    # project where temporary files go, checks it with the task as the intent, and says where the project is.
+    monkeypatch.setattr(demo.tempfile, "tempdir", str(tmp_path))
+    asked = []
+
+    def checked(options, say):
+        asked.append(options)
+        return engine.Result(base="HEAD (demo)", changed=["shop.total"])
+
+    monkeypatch.setattr(demo, "check", checked)
+    assert cli.main(["demo"]) == 0
+    options, = asked
+    project = Path(options.path)
+    assert options.intent == demo.TASK and tmp_path in project.parents and (project / ".git").is_dir()
+    said = capsys.readouterr()
+    assert f"the demo project and its findings are in {project}" in said.out + said.err
+
+
+SAME_FEE = "def fee(amount: int) -> int:\n    return amount // 10 if amount else 0\n"  # the same results, rewritten
+FEE_TEST = "from fees import fee\n\n\ndef test_fee():\n    assert fee(100) == 10\n"
+
+
+def test_a_score_gate_fails_even_a_review_and_says_why(make_repo, capsys):
+    # G4: --min-score fails a check whose tests catch too few of the planted bugs, a review included, which nothing
+    # else fails; --markdown prints the result as a pull-request comment.
+    repo = make_repo({"fees.py": FEE, "test_fees.py": FEE_TEST}, {"fees.py": SAME_FEE})
+    code = cli.main(["review", str(repo), "--examples", "20", "--max-mutants", "8", "--min-score", "100", "--markdown",
+                     "--python", sys.executable])
+    text = capsys.readouterr().out
+    assert code == 1 and text.startswith("### llmproof:"), text
+    assert "is below --min-score 100%: your tests caught" in text
 
 
 def test_a_big_branch_is_checked_over_several_runs_and_each_reports_all_found_so_far(make_repo):
