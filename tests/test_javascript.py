@@ -95,3 +95,32 @@ def test_typescript_types_become_inputs():
     assert jsengine.candidates("Customer", {}) is None  # an interface defined elsewhere: llmproof can't build one
     assert jsengine.candidates("{ id: number; name?: string }", {})[0] == {"o": [["id", {"v": 1}], ["name", {"v": "hello"}]]}
     assert jsengine.js_value({"o": [["a", {"a": [{"n": "NaN"}, {"bi": "7"}, {"u": 1}]}]]}) == '{"a": [NaN, 7n, undefined]}'
+
+
+NULLS = [{"o": [["a", {"v": None}]]}, {"o": []}, {"o": [["a", {"v": None}], ["b", {"v": None}]]}]
+
+
+@pytest.mark.parametrize("kind, values", [
+    ("boolean", [{"v": True}, {"v": False}]), ("(boolean)", [{"v": True}, {"v": False}]), ("true", [{"v": True}]),
+    ("false", [{"v": False}]), ("null", [{"v": None}]), ("undefined", [{"u": 1}]), ("void", [{"u": 1}]),
+    ("42", [{"v": 42}]), ("-2.5", [{"v": -2.5}]), ('"vip"', [{"v": "vip"}]),
+    ("bigint", [{"bi": "1"}, {"bi": "0"}, {"bi": "-1"}, {"bi": "9007199254740993"}]),  # one past exact Numbers
+    ("Date", [{"d": "2024-01-15T10:30:00.000Z"}, {"d": "1970-01-01T00:00:00.000Z"}, {"d": "2000-02-29T23:59:59.000Z"}]),
+    ("readonly boolean[]", [{"a": [{"v": True}]}, {"a": []}, {"a": [{"v": True}, {"v": False}]},
+                            {"a": [{"v": False}, {"v": True}, {"v": False}]}]),
+    ("ReadonlyArray<null>", [{"a": [{"v": None}]}, {"a": []}, {"a": [{"v": None}] * 2}, {"a": [{"v": None}] * 3}]),
+    ("ReadonlySet<'a' | 'b'>", [{"s": [{"v": "a"}]}, {"s": []}, {"s": [{"v": "a"}, {"v": "b"}]}]),
+    ("Record<string, null>", NULLS), ("{ [key: string]: null }", NULLS),
+    ("[boolean, null]", [{"a": [{"v": True}, {"v": None}]}, {"a": [{"v": False}, {"v": None}]}]),
+])
+def test_each_typescript_type_gets_values_of_that_type(kind, values):
+    # G4: the types no test gave a parameter. Each value is one the type allows, the typical one first.
+    assert jsengine.candidates(kind, {}) == values
+
+
+@pytest.mark.parametrize("kind", ["Customer | null", "Customer[]", "Set<Customer>", "Record<string, Customer>",
+                                  "[number, Customer]", "boolean[][][][][]", " "])
+def test_a_type_llmproof_cant_build_all_of_gets_no_values_never_a_guess(kind):
+    # A part defined elsewhere (an interface, a class), or nested past what llmproof builds: the function is left
+    # out with a note, never called with values its type doesn't allow.
+    assert jsengine.candidates(kind, {}) is None
