@@ -79,9 +79,9 @@ def run(cmd: list[str], cwd: Path, env: dict, timeout: float) -> Run:
         return Run(None, "llmproof was stopped", 0.0)
     token = secrets.token_hex(8)  # in every process the run starts, so ones that left its process group are found
     kwargs: dict = {}
-    if sys.platform == "win32":
+    if sys.platform == "win32":  # only on windows
         kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
-    else:
+    else:  # only on posix
         kwargs["start_new_session"] = True
     env = dict(env, LLMPROOF_RUN=token)
     scratch = None
@@ -125,12 +125,12 @@ def stop_all() -> None:
         _stop(proc, job, token)
 
 
-def _windows_job(pid: int, memory_mb: int = 0):
+def _windows_job(pid: int, memory_mb: int = 0):  # only on windows
     """Windows: a job object holding the run's process and everything it starts. Closing it kills every
     process still in it, and it caps how many run at once and each one's memory. None elsewhere, or when
     Windows refuses one."""
     if sys.platform != "win32":
-        return None
+        return None  # only on posix
     import ctypes
 
     from ._harness import windows_job
@@ -155,7 +155,7 @@ def _windows_job(pid: int, memory_mb: int = 0):
 
 def _stop(proc: subprocess.Popen, job, token: str) -> None:
     """End a run: its process if it still runs, and anything it started that is still running."""
-    if sys.platform == "win32" and job is not None:  # a job object is only ever made on Windows
+    if sys.platform == "win32" and job is not None:  # only on windows, where a job object is made
         import ctypes
 
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -163,10 +163,10 @@ def _stop(proc: subprocess.Popen, job, token: str) -> None:
         kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
         kernel32.TerminateJobObject(job, 1)
         kernel32.CloseHandle(job)
-    elif sys.platform == "win32":
+    elif sys.platform == "win32":  # only on windows
         if proc.poll() is None:  # never for a process that has ended: its number may be someone else's by now
             subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True)
-    else:
+    else:  # only on posix
         try:
             os.killpg(proc.pid, signal.SIGKILL)  # the run's process group, even after its first process ended
         except (ProcessLookupError, PermissionError):
@@ -187,11 +187,11 @@ def _stop(proc: subprocess.Popen, job, token: str) -> None:
         pass
 
 
-def _marked(token: str) -> list[int]:
+def _marked(token: str) -> list[int]:  # only on posix
     """This user's processes that carry a run's token in their environment (Linux and macOS)."""
     mark = f"LLMPROOF_RUN={token}".encode()
     found: list[int] = []
-    if sys.platform.startswith("linux"):
+    if sys.platform.startswith("linux"):  # only on linux
         try:
             entries = [e.name for e in os.scandir("/proc") if e.name.isdigit()]
         except OSError:
@@ -203,7 +203,7 @@ def _marked(token: str) -> list[int]:
                         found.append(int(name))
             except OSError:
                 continue
-    elif sys.platform == "darwin":
+    elif sys.platform == "darwin":  # only on macos
         try:
             # -E adds each process's environment; on macOS -e means "every process", not that
             out = subprocess.run(["ps", "-axwwE", "-o", "pid=,command="], capture_output=True, timeout=30).stdout
@@ -324,12 +324,12 @@ _KEPT = ".kept"  # a workspace you asked to keep (--keep): the sweep leaves it t
 
 def _lock(handle) -> bool:
     try:
-        if sys.platform == "win32":
+        if sys.platform == "win32":  # only on windows
             import msvcrt
 
             handle.seek(0)
             msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-        else:
+        else:  # only on posix
             import fcntl
 
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -364,7 +364,7 @@ def _in_use(folder: Path) -> bool:
     try:
         if not _lock(handle):
             return True
-        if sys.platform == "win32":
+        if sys.platform == "win32":  # only on windows
             import msvcrt
 
             msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
@@ -389,7 +389,7 @@ def _long(path: str) -> str:
     """A path Windows can reach past 260 characters (its extended-length form), and so can every path joined
     under it; unchanged elsewhere."""
     if os.name == "nt" and not path.startswith(_EXTENDED):
-        return _EXTENDED + os.path.abspath(path)
+        return _EXTENDED + os.path.abspath(path)  # only on windows
     return path
 
 
@@ -497,10 +497,10 @@ def _remove_workspace(folder: Path) -> list[str]:
 def _sweepable(folder: Path) -> bool:
     """Whose folders a sweep may judge. POSIX checks each folder's owner. On Windows, owners are costly to
     read, so only a temporary folder inside the user's own profile (the default) is swept."""
-    if os.name != "nt":
+    if os.name != "nt":  # only on posix
         return True
-    profile = os.environ.get("USERPROFILE") or os.path.expanduser("~")
-    return os.path.normcase(str(folder.resolve())).startswith(os.path.normcase(os.path.abspath(profile)) + os.sep)
+    profile = os.path.abspath(os.environ.get("USERPROFILE") or os.path.expanduser("~"))  # only on windows
+    return os.path.normcase(str(folder.resolve())).startswith(os.path.normcase(profile) + os.sep)  # only on windows
 
 
 def sweep(folder: Path | None = None, older_than: float = 24 * 3600, limit: int | None = None) -> list[Path]:
@@ -525,9 +525,9 @@ def sweep(folder: Path | None = None, older_than: float = 24 * 3600, limit: int 
             info = entry.stat(follow_symlinks=False)
         except OSError:
             continue
-        if sys.platform == "win32":
+        if sys.platform == "win32":  # only on windows
             mine = True  # Windows: _sweepable already kept the sweep to this user's own temporary folder
-        else:
+        else:  # only on posix
             mine = info.st_uid == os.getuid()
         if _is_link(info) or not stat.S_ISDIR(info.st_mode) or now - info.st_mtime < older_than or not mine:
             continue
@@ -665,10 +665,10 @@ class Workspace:
                 continue
             link.parent.mkdir(parents=True, exist_ok=True)
             try:
-                if sys.platform == "win32":
+                if sys.platform == "win32":  # only on windows
                     import _winapi  # a directory junction: needs no special permission on Windows
                     _winapi.CreateJunction(str(found), str(link))
-                else:
+                else:  # only on posix
                     os.symlink(found, link, target_is_directory=True)
             except (OSError, ImportError, AttributeError):
                 continue
@@ -712,7 +712,7 @@ class Workspace:
         for link in self.links:  # first, so removing the folder can never reach into your node_modules
             try:
                 if os.path.islink(link):
-                    os.unlink(link)
+                    os.unlink(link)  # only on posix: on Windows, llmproof's links are junctions, not symbolic links
                 else:
                     os.rmdir(link)  # a junction is removed like an empty folder, its target untouched
             except OSError:

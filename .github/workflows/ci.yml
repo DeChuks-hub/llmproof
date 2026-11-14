@@ -72,15 +72,18 @@ jobs:
         shell: bash  # runs with -eo pipefail: the step fails when pytest does
         env:
           COVERAGE: ${{ matrix.os == 'ubuntu-latest' && matrix.python-version == '3.13' }}
+          COVERAGE_ELSEWHERE: windows|macos  # only Linux measures: lines that run only there are left out (pyproject.toml)
         run: |
           extra=()
           if [ "$COVERAGE" = "true" ]; then
             extra=(--cov=llmproof --cov-report=term-missing:skip-covered)
           fi
           python -m pytest -q -rfE "${extra[@]}" 2>&1 | tee pytest.log
-      - name: Every line is tested of the code that keeps secrets out of reports, escapes them, and reads your repository
+      - name: Every line is tested of the code that keeps secrets out of reports, escapes them, reads your repository, and runs your tests' processes
         if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.13'
-        run: python -m coverage report --include="*/llmproof/redact.py,*/llmproof/report.py,*/llmproof/gitdiff.py" --fail-under=100 --show-missing
+        env:
+          COVERAGE_ELSEWHERE: windows|macos
+        run: python -m coverage report --include="*/llmproof/redact.py,*/llmproof/report.py,*/llmproof/gitdiff.py,*/llmproof/sandbox.py" --fail-under=100 --show-missing
       - name: Name the failing tests in annotations (readable without signing in)
         if: failure()
         shell: bash
