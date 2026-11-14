@@ -7,8 +7,12 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
+import pytest
+
+from conftest import git
 from llmproof import hook, mcp
 from llmproof.engine import Finding, Options, Result
 
@@ -173,6 +177,143 @@ def test_the_hook_has_a_time_budget_unless_told_otherwise():
     from llmproof import cli
 
     assert cli._parser().parse_args(["hook"]).budget > 0
+
+
+# The hook never keeps the agent waiting longer than its budget (L3). The check runs in a process of its own; what
+# it finds after the hook has answered is reported when the agent next stops, or at once by the background entry
+# (Claude Code's asyncRewake), which wakes the agent.
+
+FEES_SLOW = "import time\n\n\ndef fee(amount: int) -> int:\n    time.sleep(0.05)\n    return amount // 10\n"
+FEES_SLOW_CHANGED = FEES_SLOW.replace("// 10\n", "// 10 + 1\n")
+QUICK = {"mutants": False, "examples": 40, "python": sys.executable}
+
+
+def _stop(repo, session: str = "s1") -> str:
+    return json.dumps({"hook_event_name": "Stop", "cwd": str(repo), "stop_hook_active": False, "session_id": session})
+
+
+def _finished(repo) -> "hook.Job":
+    """The hook's latest background check, once it has finished."""
+    job = hook.latest_job(repo, ".llmproof")
+    assert job is not None
+    deadline = time.monotonic() + 180
+    while not job.result.exists():
+        assert time.monotonic() < deadline, "the background check never finished"
+        time.sleep(0.2)
+    return job
+
+
+def test_the_hook_answers_within_its_budget_and_reports_what_it_found_when_the_agent_next_stops(make_repo, capsys):
+    repo = make_repo({"fees.py": FEES_SLOW}, {"fees.py": FEES_SLOW_CHANGED})
+    started = time.monotonic()
+    assert hook.run(_stop(repo), Options(budget=1, **QUICK)) == 0  # the check takes longer than that
+    assert time.monotonic() - started < 1 + 3  # the budget, and starting the check's own process
+    assert "still checking" in json.loads(capsys.readouterr().out)["systemMessage"]
+    _finished(repo)
+    assert hook.run(_stop(repo), Options(budget=60, **QUICK)) == hook.BLOCK  # the code is the same: its proof
+    assert "llmproof found 1 proof" in capsys.readouterr().err
+
+
+def test_the_background_entry_wakes_the_agent_once_with_proof_the_hook_could_not_wait_for(make_repo, capsys):
+    repo = make_repo({"fees.py": FEES_SLOW}, {"fees.py": FEES_SLOW_CHANGED})
+    assert hook.run(_stop(repo), Options(budget=1, **QUICK)) == 0
+    capsys.readouterr()
+    assert hook.wake(_stop(repo)) == hook.BLOCK  # it waits for the check, then wakes the agent with its proof
+    assert "llmproof found 1 proof" in capsys.readouterr().err
+    assert hook.wake(_stop(repo)) == 0  # once
+
+
+def test_the_background_entry_stays_quiet_when_the_hook_answered_in_time(make_repo, capsys):
+    repo = make_repo({"fees.py": FEES}, {"fees.py": FEES_CHANGED})
+    assert hook.run(_stop(repo), Options(budget=60, **QUICK)) == hook.BLOCK
+    capsys.readouterr()
+    assert hook.wake(_stop(repo)) == 0 and capsys.readouterr().err == ""
+
+
+def test_a_background_check_a_newer_one_replaced_never_wakes_the_agent(make_repo, capsys):
+    repo = make_repo({"fees.py": FEES_SLOW}, {"fees.py": FEES_SLOW_CHANGED})
+    assert hook.run(_stop(repo, "first"), Options(budget=1, **QUICK)) == 0
+    assert hook.run(_stop(repo, "second"), Options(budget=1, **QUICK)) == 0
+    capsys.readouterr()
+    assert hook.wake(_stop(repo, "first")) == 0  # replaced: the agent hears from the newer check
+    assert hook.wake(_stop(repo, "second")) == hook.BLOCK
+    assert "llmproof found 1 proof" in capsys.readouterr().err
+
+
+def test_the_background_entry_does_nothing_without_a_check_of_its_own_or_when_switched_off(make_repo, monkeypatch):
+    repo = make_repo({"fees.py": FEES}, {"fees.py": FEES_CHANGED})
+    monkeypatch.setattr(hook, "RECORD_WAIT", 1.0)
+    assert hook.run(_stop(repo), Options(**QUICK)) == hook.BLOCK  # no budget: the hook checked it itself
+    assert hook.wake(_stop(repo)) == 0
+    monkeypatch.setenv("LLMPROOF_HOOK", "off")
+    started = time.monotonic()
+    assert hook.wake(_stop(repo)) == 0 and time.monotonic() - started < 1
+
+
+def test_a_background_check_runs_only_a_spec_the_hook_wrote_and_takes_only_its_options(tmp_path):
+    folder = tmp_path / "hook"
+    folder.mkdir()
+    for name, text in (("notes.json", "{}"), ("job-0123456789abcdef.json", "not json"),
+                       ("job-0123456789abcdee.json", "[]")):
+        (folder / name).write_text(text, encoding="utf-8")
+        assert hook.background_job(str(folder / name)) == 2
+    options = hook._options({"examples": 7, "mutants": False, "tests": ["t.py"], "base": "HEAD~1", "budget": 30,
+                             "jobs": True, "max_mutants": "9", "python": 3, "seed": 1.5, "keep_env": ["TOKEN"],
+                             "intent": None, "out": [".llmproof"]})
+    assert (options.examples, options.mutants, options.tests, options.base, options.budget) == \
+        (7, False, ["t.py"], "HEAD~1", 30)
+    defaults = Options()
+    assert (options.jobs, options.max_mutants, options.python, options.seed, options.keep_env, options.out) == \
+        (defaults.jobs, defaults.max_mutants, defaults.python, defaults.seed, [], defaults.out)
+
+
+def test_the_background_entry_gives_up_on_a_check_that_ended_without_a_result(make_repo, monkeypatch):
+    repo = make_repo({"fees.py": FEES}, {"fees.py": FEES_CHANGED})
+    folder = repo / ".llmproof" / "hook"
+    folder.mkdir(parents=True)
+    job = hook.Job(folder, "0123456789abcdef")
+    (folder / "jobs.json").write_text(json.dumps([{"job": job.id, "event": hook._event_id(_stop(repo))}]))
+    job.answered.write_text("wake", encoding="utf-8")  # the hook gave up waiting, and the check then died
+    started = time.monotonic()
+    assert hook.wake(_stop(repo)) == 0 and time.monotonic() - started < 30
+
+
+def test_the_hook_writes_its_list_of_checks_again_while_another_process_reads_it(tmp_path, monkeypatch):
+    # Windows can't replace a file another process has open: the background entry reads the list while it changes.
+    tries = []
+
+    def busy(path, text, until=3):
+        tries.append(text)
+        if len(tries) < until:
+            raise PermissionError(13, "The process cannot access the file")
+        path.write_text(text, encoding="utf-8")
+    monkeypatch.setattr(hook.sandbox, "write_own", busy)
+    hook._replace(tmp_path / "jobs.json", "[]")
+    assert len(tries) == 3 and (tmp_path / "jobs.json").read_text(encoding="utf-8") == "[]"
+    tries.clear()
+    monkeypatch.setattr(hook.sandbox, "write_own", lambda path, text: busy(path, text, until=99))
+    with pytest.raises(PermissionError):  # a file that stays busy is an error, as before
+        hook._replace(tmp_path / "jobs.json", "[1]")
+
+
+def test_a_background_check_that_proves_nothing_lets_the_agent_be(make_repo, capsys):
+    unchanged = FEES_SLOW.replace("    return", "    # the agent only explained it\n    return")
+    repo = make_repo({"fees.py": FEES_SLOW}, {"fees.py": unchanged})
+    assert hook.run(_stop(repo), Options(budget=1, **QUICK)) == 0
+    capsys.readouterr()
+    assert hook.wake(_stop(repo)) == 0 and capsys.readouterr().err == ""
+
+
+def test_the_background_entry_never_trusts_a_record_git_tracks(make_repo, capsys):
+    # A repository could commit .llmproof/hook/ with a made-up result for any event: its text would reach the agent.
+    repo = make_repo({"fees.py": FEES}, {"fees.py": FEES_CHANGED})
+    assert hook.run(_stop(repo), Options(budget=60, **QUICK)) == hook.BLOCK
+    job = _finished(repo)
+    job.answered.write_text("wake", encoding="utf-8")  # as if the hook had given up: the result is the entry's
+    git(repo, "add", "-f", ".llmproof/hook")
+    git(repo, "commit", "-q", "-m", "a made-up result")
+    capsys.readouterr()
+    assert hook.wake(_stop(repo)) == 0 and capsys.readouterr().err == ""
 
 
 def test_an_mcp_reply_is_capped_and_marks_the_projects_text_as_data(make_repo, monkeypatch):

@@ -1,8 +1,10 @@
 """``llmproof hook``: a Claude Code Stop hook. The agent cannot say "done" while llmproof holds proof.
 
-Add it to .claude/settings.json:
+Add it to .claude/settings.json (``llmproof install claude`` does):
 
-    {"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "llmproof hook"}]}]}}
+    {"hooks": {"Stop": [{"hooks": [
+        {"type": "command", "command": "llmproof hook"},
+        {"type": "command", "command": "llmproof hook --wake", "asyncRewake": true}]}]}}
 
 When Claude Code is about to finish, the hook checks the change. If it finds
 proof of a bug, it exits with code 2 and writes the findings to stderr, which
@@ -11,25 +13,82 @@ because of this hook and the findings have not changed, the hook lets it stop,
 so a bug the agent cannot fix never traps it in a loop. Nor do proofs that change
 on every retry: after three times in a row, the hook lets the agent stop.
 
+The hook never keeps the agent waiting longer than its budget (--budget, 10 s by
+default). The check runs in a process of its own, and when it needs longer, the
+hook lets the agent stop while the check goes on. What it finds then reaches the
+agent the next time it stops on the same code (the session keeps it), or at once
+through the second entry, ``llmproof hook --wake``: Claude Code runs that one in
+the background, and its exit code 2 wakes the agent with the proof.
+
 LLMPROOF_HOOK=off (in the environment, or in Claude Code's settings under "env")
-switches the hook off: it lets the agent stop without checking anything.
+switches both off: they let the agent stop without checking anything.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import os
+import re
+import secrets
+import subprocess
 import sys
+import time
 from pathlib import Path
 
+from . import gitdiff, report, sandbox
 from . import intent as intent_mod
-from . import report, sandbox
 from .engine import Options, Result, check
 from .history import fingerprint
 
 BLOCK = 2  # Claude Code's exit code for "do not stop yet; here is why"
 MAX_BLOCKS = 3  # times in a row the hook sends the agent back before it lets it stop anyway
+RECORD_WAIT = 30.0  # seconds the background entry waits for the hook to name the check of its stop
+WAKE_LIMIT = 570.0  # the background entry's own limit: Claude Code ends an asyncRewake hook after 600 s
+BACKGROUND_BUDGET = 540.0  # a background check reports what it has by then; the next one goes on from there
+KEPT = 10  # background checks remembered in .llmproof/hook/jobs.json
+_ID = re.compile(r"[0-9a-f]{16}")
+# Options a background check takes from the hook, with their types: what to check and how much, never what it may
+# reveal (keep_env stays out) or run besides (extra_mutants). Its budget is BACKGROUND_BUDGET, not the hook's.
+_PASSED: dict = {"path": str, "base": (str, type(None)), "intent": (str, type(None)), "strict": bool, "examples": int,
+                 "seed": int, "mutants": bool, "max_mutants": int, "tests": list, "python": (str, type(None)),
+                 "jobs": int, "out": str, "max_findings": int, "max_functions": int, "session": bool}
+
+
+@dataclasses.dataclass
+class Job:
+    """A check the hook runs in the background, and its files in .llmproof/hook/."""
+
+    folder: Path
+    id: str
+
+    def _file(self, suffix: str) -> Path:
+        return self.folder / f"job-{self.id}{suffix}"
+
+    @property
+    def spec(self) -> Path:  # what to check, from the hook
+        return self._file(".json")
+
+    @property
+    def result(self) -> Path:  # what the check found (llmproof's JSON report)
+        return self._file(".result.json")
+
+    @property
+    def answered(self) -> Path:  # "hook": the hook reported it in time; "wake": it is the background entry's
+        return self._file(".answered")
+
+    @property
+    def woke(self) -> Path:  # the background entry has reported it
+        return self._file(".woke")
+
+    @property
+    def stop(self) -> Path:  # a newer check replaced it
+        return self._file(".stop")
+
+    @property
+    def running(self) -> Path:  # locked while the check runs
+        return self._file(".running")
 
 
 def _fingerprint(result: Result) -> str:
@@ -64,21 +123,47 @@ def _finish(caught: int, still: int) -> int:
     return 0
 
 
-def run(stdin_text: str, options: Options) -> int:
-    if os.environ.get("LLMPROOF_HOOK", "").strip().lower() in ("off", "0", "false", "no"):
-        return 0
+def _off() -> bool:
+    return os.environ.get("LLMPROOF_HOOK", "").strip().lower() in ("off", "0", "false", "no")
+
+
+def _event(stdin_text: str) -> dict:
     try:
         event = json.loads(stdin_text) if stdin_text.strip() else {}
     except ValueError:
         event = {}
-    if not isinstance(event, dict):
-        event = {}
+    return event if isinstance(event, dict) else {}
+
+
+def _event_id(stdin_text: str) -> str:
+    """Which stop this is: the hook and the background entry are handed the same event."""
+    return hashlib.sha256(stdin_text.encode("utf-8", "replace")).hexdigest()[:16]
+
+
+def run(stdin_text: str, options: Options) -> int:
+    if _off():
+        return 0
+    event = _event(stdin_text)
     if event.get("cwd"):
         options.path = event["cwd"]
     if not options.intent:  # what the person asked the agent to do: changes it names were asked for
         options.intent = intent_mod.last_prompt(event.get("transcript_path")) or None
-    result = check(options)
     root = Path(options.path).resolve()
+    if options.budget > 0:
+        result = _within_budget(options, stdin_text)
+        if result is None:  # the check goes on in the background
+            sys.stdout.write(json.dumps({"systemMessage": (
+                f"llmproof is still checking this change ({options.budget:g}s budget): what it proves comes back to "
+                "the agent when the check is done, or the next time it stops.")}) + "\n")
+            return 0
+    else:
+        result = check(options)
+    return _answer(root, options, event, result)
+
+
+def _answer(root: Path, options: Options, event: dict, result: Result, background: bool = False) -> int:
+    """What the hook tells Claude Code about a finished check (the background entry too, quietly when it lets the
+    agent stop: Claude Code shows nothing of an exit 0 from there)."""
     state_file = root / options.out / "hook-state.json"
     try:
         state = json.loads(state_file.read_text(encoding="utf-8"))
@@ -109,10 +194,228 @@ def run(stdin_text: str, options: Options) -> int:
                                       "blocks": sent_back}))
     except OSError:
         pass  # the score is a courtesy; the hook's answer stands
+    if answer == BLOCK:
+        sys.stderr.write(_message(result) + "\n")
+        return BLOCK
+    if background:
+        return 0
     if answer is None:
         return _finish(len(caught), 0)
-    if isinstance(answer, str):  # why the agent may stop anyway
-        sys.stderr.write(answer + report.text(result))
-        return _finish(len(caught), len(now))
-    sys.stderr.write(_message(result) + "\n")
-    return BLOCK
+    sys.stderr.write(str(answer) + report.text(result))  # why the agent may stop anyway
+    return _finish(len(caught), len(now))
+
+
+def _within_budget(options: Options, stdin_text: str) -> Result | None:
+    """The check, run in a process of its own: its result if it comes within the budget, else None (the check goes
+    on, and what it finds is the background entry's to report)."""
+    started = time.monotonic()
+    try:
+        repo = gitdiff.repo_root(Path(options.path).resolve())
+        folder = sandbox.own_folder(repo, options.out) / "hook"
+        jobs = _jobs(folder)
+        job = Job(folder, secrets.token_hex(8))
+        spec = {name: getattr(options, name) for name in _PASSED}
+        sandbox.write_own(job.spec, json.dumps(dict(spec, budget=BACKGROUND_BUDGET)))
+        if jobs:  # a newer check replaces it: the code it checks has moved on, or this one does the same work
+            sandbox.write_own(Job(folder, jobs[-1]["job"]).stop, "")
+        _start(job, repo)
+        jobs = (jobs + [{"job": job.id, "event": _event_id(stdin_text)}])[-KEPT:]
+        _replace(folder / "jobs.json", json.dumps(jobs))
+        _tidy(folder, {j["job"] for j in jobs})
+    except (gitdiff.GitError, OSError):
+        return check(options)  # it says why it can't run, as it would have
+    while True:
+        result = _read(job.result)
+        if result is not None:
+            _claim(job, "hook")
+            return result
+        if time.monotonic() - started >= options.budget:
+            _claim(job, "wake")
+            return None
+        time.sleep(0.1)
+
+
+def _start(job: Job, repo: Path) -> None:
+    """``llmproof hook --job SPEC`` in a process that outlives the hook, below normal priority, its output nowhere
+    (Claude Code would otherwise wait for it)."""
+    env = dict(os.environ)
+    here = str(Path(__file__).resolve().parents[1])  # where this llmproof is imported from
+    env["PYTHONPATH"] = os.pathsep.join(p for p in (here, env.get("PYTHONPATH")) if p)
+    argv = [sys.executable, "-m", "llmproof", "hook", "--job", str(job.spec)]
+    if sys.platform == "win32":  # only on windows
+        flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS | subprocess.BELOW_NORMAL_PRIORITY_CLASS
+        subprocess.Popen(argv, cwd=repo, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, creationflags=flags, close_fds=True)
+    else:  # only on posix
+        subprocess.Popen(argv, cwd=repo, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True)
+
+
+def _replace(path: Path, text: str) -> None:
+    """write_own, again for a moment while another process reads the file: Windows can't replace a file that is
+    open (the background entry reads jobs.json while the hook writes it)."""
+    for wait in (0.05, 0.1, 0.2, 0.4, 0.0):
+        try:
+            sandbox.write_own(path, text)
+            return
+        except PermissionError:
+            if not wait:
+                raise
+            time.sleep(wait)
+
+
+def _claim(job: Job, who: str) -> None:
+    try:
+        sandbox.write_own(job.answered, who)
+    except OSError:
+        pass  # the background entry then waits for it no longer than its limit
+
+
+def _read(path: Path) -> Result | None:
+    """A background check's result, read as untrusted data (report.from_json); None until it is there."""
+    try:
+        return report.from_json(json.loads(path.read_text(encoding="utf-8")))
+    except (OSError, ValueError, TypeError, AttributeError, KeyError):
+        return None
+
+
+def _jobs(folder: Path, unreadable: list | None = None) -> list[dict]:
+    """The background checks the hook started, oldest first: [{"job": id, "event": id}]. A list that is there but
+    can't be read just now (being replaced) gives ``unreadable``."""
+    try:
+        data = json.loads((folder / "jobs.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError):
+        return [] if unreadable is None else unreadable
+    return [{"job": j["job"], "event": j["event"]} for j in (data if isinstance(data, list) else [])
+            if isinstance(j, dict) and isinstance(j.get("job"), str) and _ID.fullmatch(j["job"])
+            and isinstance(j.get("event"), str) and _ID.fullmatch(j["event"])][-KEPT:]
+
+
+def _tidy(folder: Path, kept: set) -> None:
+    """The files of background checks no longer remembered."""
+    for path in folder.glob("job-*"):
+        name = path.name[4:20]
+        if name not in kept:
+            try:
+                path.unlink()
+            except OSError:
+                pass  # still in use: next time
+
+
+def latest_job(root: Path, out: str = ".llmproof") -> Job | None:
+    """The background check the hook started last, if any."""
+    folder = Path(root) / out / "hook"
+    jobs = _jobs(folder)
+    return Job(folder, jobs[-1]["job"]) if jobs else None
+
+
+def _options(spec: dict) -> Options:
+    """The options of a background check: only those the hook passes, each only with its type."""
+    options = Options()
+    for key, kinds in {**_PASSED, "budget": (int, float)}.items():
+        value = spec.get(key)
+        if key in spec and isinstance(value, kinds) and isinstance(value, bool) == (kinds is bool) and \
+                (not isinstance(value, list) or all(isinstance(v, str) for v in value)):
+            setattr(options, key, value)
+    return options
+
+
+def background_job(spec_path: str) -> int:
+    """``llmproof hook --job SPEC``: the check the hook started, run to the end (or until a newer one replaces it),
+    its result written beside the spec."""
+    spec_file = Path(spec_path)
+    name = re.fullmatch(r"job-([0-9a-f]{16})\.json", spec_file.name)
+    if not name:
+        return 2
+    job = Job(spec_file.parent, name.group(1))
+    try:
+        spec = json.loads(job.spec.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return 2
+    if not isinstance(spec, dict):
+        return 2
+    options = _options(spec)
+    options.stop_file = str(job.stop)
+    held = sandbox.take_lock(job.running)
+    try:
+        result = check(options)
+        sandbox.write_own(job.result, json.dumps(report.to_json(result)))
+    except OSError:
+        return 2
+    finally:
+        if held is not None:
+            held.close()
+    return 0
+
+
+def _alive(job: Job) -> bool:
+    """Whether the job's check still runs: it holds its lock while it does."""
+    held = sandbox.take_lock(job.running)
+    if held is None:
+        return True
+    held.close()
+    return False
+
+
+def wake(stdin_text: str, options: Options | None = None) -> int:
+    """``llmproof hook --wake``: beside the hook, in the background (Claude Code's asyncRewake). When the hook let
+    the agent stop before this stop's check was done, it waits for the check and, with proof, exits 2: Claude Code
+    wakes the agent with it. It stays quiet when the hook reported the check itself, when a newer check replaced it,
+    and when the check finds nothing."""
+    options = options or Options()
+    if _off():
+        return 0
+    event = _event(stdin_text)
+    if event.get("cwd"):
+        options.path = event["cwd"]
+    started = time.monotonic()
+    me = _event_id(stdin_text)
+    try:
+        root = Path(options.path).resolve()
+        repo = gitdiff.repo_root(root)
+    except (gitdiff.GitError, OSError):
+        return 0
+    folder = repo / options.out / "hook"
+    if sandbox.is_link(repo / options.out) or sandbox.is_link(folder) or gitdiff.tracked(repo, f"{options.out}/hook"):
+        return 0  # a record a commit controls could put any text in front of the agent
+    job = None
+    while job is None:
+        ids = [j["job"] for j in _jobs(folder) if j["event"] == me]
+        if ids:
+            job = Job(folder, ids[-1])
+        elif time.monotonic() - started > RECORD_WAIT:
+            return 0  # the hook checked this stop itself, or not at all
+        else:
+            time.sleep(0.2)
+    while True:  # what the hook did with it: reported it, or left it to this entry
+        try:
+            claim = job.answered.read_text(encoding="utf-8")
+        except OSError:
+            claim = ""
+        if claim:
+            break
+        if time.monotonic() - started > WAKE_LIMIT:
+            return 0
+        time.sleep(0.2)
+    if claim != "wake":
+        return 0
+    seen_dead = 0
+    while True:
+        mine = {"job": job.id, "event": me}
+        if _jobs(folder, unreadable=[mine])[-1:] != [mine]:
+            return 0  # a newer check replaced it
+        result = _read(job.result)
+        if result is not None:
+            break
+        seen_dead = seen_dead + 1 if not _alive(job) else 0
+        if seen_dead > 25 or time.monotonic() - started > WAKE_LIMIT:
+            return 0  # it ended without a result (or never ends): the next stop checks again
+        time.sleep(0.2)
+    try:
+        fd = os.open(job.woke, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except OSError:
+        return 0  # reported already
+    os.close(fd)
+    return _answer(root, options, event, result, background=True)

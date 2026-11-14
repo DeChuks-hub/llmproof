@@ -176,9 +176,14 @@ def _parser() -> argparse.ArgumentParser:
     h.add_argument("--tests", nargs="+", default=[], metavar="PATH", help="test files or folders to run")
     h.add_argument("--examples", type=int, default=150, help="inputs to try per function (default: 150)")
     h.add_argument("--max-mutants", type=int, default=20, help="most bugs to plant (default: 20)")
-    h.add_argument("--budget", type=float, default=60, metavar="SECONDS",
-                   help="keep searching until SECONDS have passed or --max-findings proofs are found, then report "
-                        "(default: 60, so the agent isn't kept waiting; 0: no limit)")
+    h.add_argument("--budget", type=float, default=10, metavar="SECONDS",
+                   help="let the agent stop after SECONDS at most (default: 10) while the check goes on in the "
+                        "background; what it proves later comes back through --wake, or when the agent next stops. "
+                        "0: the agent waits for the whole check")
+    h.add_argument("--wake", action="store_true",
+                   help="the background entry (Claude Code's asyncRewake): wake the agent with proof the hook could "
+                        "not wait for")
+    h.add_argument("--job", metavar="SPEC", help=argparse.SUPPRESS)  # the check the hook runs in the background
     return parser
 
 
@@ -329,6 +334,10 @@ def main(argv=None) -> int:
         return EXIT_OK
     if args.command == "hook":
         from . import hook
+        if args.job:
+            return hook.background_job(args.job)
+        if args.wake:
+            return hook.wake(sys.stdin.read())
         return hook.run(sys.stdin.read(), Options(mutants=not args.no_mutants, tests=args.tests,
                                                   examples=args.examples, max_mutants=args.max_mutants,
                                                   budget=args.budget))
