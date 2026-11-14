@@ -159,9 +159,10 @@ def _age(path: Path, hours: float) -> Path:
 
 
 def _abandoned(folder: Path, hours: float) -> Path:
-    """What a killed run leaves: its workspace, with the lock gone with the process."""
+    """What a killed run leaves: its workspace, with the lock and the proxy gone with the process."""
     ws = sandbox.Workspace(parent=folder)
     ws._lock.close()
+    ws.proxy.close()  # left open, its listener and thread outlived the test, to the end of the session
     (ws.dir / "run-1").mkdir()
     (ws.dir / "run-1" / "x.json").write_text("{}", encoding="utf-8")
     return _age(ws.dir, hours)
