@@ -1,0 +1,45 @@
+"""G4: coverage counts the harness and the pytest plugin where a check runs them: as copies in its workspace."""
+
+from __future__ import annotations
+
+from coverage import CoverageData
+
+import coverage_copies
+
+MODULES = ("_harness.py", "_plugin.py", "engine.py", "never_run.py")
+
+
+def _measured(tmp_path, src):
+    workspace = tmp_path / "llmproof-ab12cd" / "bin"
+    other = tmp_path / "project" / "src" / "llmproof"  # a project a test checked, with an llmproof of its own
+    data = CoverageData(basename=str(tmp_path / ".coverage"))
+    data.add_lines({str(src / "engine.py"): [1, 2], str(src / "_harness.py"): [3],
+                    str(workspace / "llmproof_harness.py"): [3, 4, 5], str(workspace / "llmproof_plugin.py"): [6],
+                    str(other / "engine.py"): [7]})
+    data.write()
+    return data
+
+
+def _src(tmp_path):
+    src = tmp_path / "src" / "llmproof"
+    src.mkdir(parents=True)
+    for name in MODULES:
+        (src / name).write_text("x = 1\n", encoding="utf-8")
+    return src
+
+
+def test_the_copies_a_check_ran_count_as_their_originals_and_nothing_else_does(tmp_path):
+    src = _src(tmp_path)
+    lines = coverage_copies.fold(_measured(tmp_path, src), src)
+    assert lines == {str(src / "engine.py"): {1, 2}, str(src / "_harness.py"): {3, 4, 5},
+                     str(src / "_plugin.py"): {6}, str(src / "never_run.py"): set()}  # a module nothing ran counts too
+
+
+def test_the_data_file_is_rewritten_in_place_for_the_reports_after_it(tmp_path):
+    src = _src(tmp_path)
+    _measured(tmp_path, src)
+    coverage_copies.main(str(tmp_path / ".coverage"), src)
+    folded = CoverageData(basename=str(tmp_path / ".coverage"))
+    folded.read()
+    assert sorted(folded.measured_files()) == sorted(str(src / name) for name in MODULES)
+    assert sorted(folded.lines(str(src / "_harness.py")) or ()) == [3, 4, 5]

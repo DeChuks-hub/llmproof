@@ -69,9 +69,16 @@ ignore_missing_imports = true
 module = ["llmproof_harness"]
 ignore_missing_imports = true
 
+[tool.coverage.run]
+# llmproof's own code wherever the tests run it: in their process, and in the processes they start, where a check
+# runs the harness and the pytest plugin as copies in its workspace (bin/). tests/coverage_copies.py then counts
+# the copies' lines as their originals' (G4).
+include = ["*/src/llmproof/*", "*/bin/llmproof_harness.py", "*/bin/llmproof_plugin.py"]
+patch = ["_exit"]  # a process that ends with os._exit keeps what it measured
+
 [tool.coverage.report]
-# CI's figure on 13 November 2026 (Linux, Python 3.13, at 904b38a): 79.2%. No change may lower it; raised as tests
-# close the gaps (G4). Most of what's missing runs in processes coverage doesn't follow (the plugin, the harness).
+# CI's figure on 13 November 2026 (Linux, Python 3.13, at 904b38a): 79.2%, before the processes the tests start
+# were measured. No change may lower it; raised as tests close the gaps (G4).
 fail_under = 79
 # Code that runs on one kind of system only says so: "# only on windows", or posix, linux, macos (or two: "# only on
 # windows and macos" is left out where windows is, as on Linux). A measurement

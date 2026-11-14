@@ -77,9 +77,16 @@ jobs:
         run: |
           extra=()
           if [ "$COVERAGE" = "true" ]; then
-            extra=(--cov=llmproof --cov-report=term-missing:skip-covered)
+            extra=(--cov --cov-report= --cov-fail-under=0)  # reported, and the floor checked, in the next step
           fi
           python -m pytest -q -rfE "${extra[@]}" 2>&1 | tee pytest.log
+      - name: Coverage, with the harness and the plugin counted where they run (each check's workspace)
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.13'
+        env:
+          COVERAGE_ELSEWHERE: windows|macos
+        run: |
+          python tests/coverage_copies.py
+          python -m coverage report --skip-covered --show-missing
       - name: "Every line is tested of the code that keeps llmproof safe: redaction, escaping, the proofs it writes, reading your repository, running your tests"
         if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.13'
         env:
