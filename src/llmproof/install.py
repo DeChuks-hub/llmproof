@@ -22,6 +22,8 @@ from . import sandbox
 
 SERVER = {"command": "llmproof", "args": ["mcp"]}
 HOOK = {"type": "command", "command": "llmproof hook"}
+# Beside it, in the background: wakes the agent with proof the hook could not wait for (hook.py).
+WAKE = {"type": "command", "command": "llmproof hook --wake", "asyncRewake": True}
 AGENTS = ("claude", "cursor", "vscode", "copilot", "gemini", "codex", "aider")
 AIDER = ("# llmproof: after each change aider runs llmproof, and fixes what it proves\n"
          "test-cmd: llmproof check --no-mutants --quiet\nauto-test: true\n")
@@ -121,8 +123,12 @@ def _claude(root: Path, dry_run: bool) -> tuple[list[Path], str]:
     stop = settings.setdefault("hooks", {}).setdefault("Stop", [])
     if not isinstance(stop, list):
         raise InstallError(f'"hooks.Stop" in {settings_path} is not a list, so llmproof left the file alone')
-    if not any(_is_ours(h) for group in stop if isinstance(group, dict) for h in group.get("hooks", [])):
-        stop.append({"hooks": [dict(HOOK)]})
+    ours = [g for g in stop if isinstance(g, dict) and isinstance(g.get("hooks"), list)
+            and any(_is_ours(h) for h in g["hooks"])]
+    if not ours:
+        stop.append({"hooks": [dict(HOOK), dict(WAKE)]})
+    elif not any(isinstance(h, dict) and h.get("command") == WAKE["command"] for g in ours for h in g["hooks"]):
+        ours[0]["hooks"].append(dict(WAKE))  # installed before the hook could wake the agent
     files.append(_write(root, settings_path, _json(settings), dry_run))
     return files, ("Restart Claude Code in this project. It asks once before it starts the llmproof server, and from "
                    "then on the agent cannot say it is done while llmproof has proof.")

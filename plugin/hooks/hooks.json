@@ -1,5 +1,5 @@
 {
-  "description": "Before Claude finishes, llmproof checks the change; if it has proof of a bug, Claude keeps working.",
+  "description": "Before Claude finishes, llmproof checks the change; if it has proof of a bug, Claude keeps working. The check never keeps Claude waiting more than 10 s: proof that comes later wakes it.",
   "hooks": {
     "Stop": [
       {
@@ -8,6 +8,11 @@
             "type": "command",
             "command": "llmproof hook",
             "timeout": 600
+          },
+          {
+            "type": "command",
+            "command": "llmproof hook --wake",
+            "asyncRewake": true
           }
         ]
       }

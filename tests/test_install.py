@@ -24,7 +24,7 @@ def test_claude_gets_the_mcp_server_and_the_stop_hook_without_losing_settings(tm
     data = json.loads(settings.read_text())
     assert data["model"] == "opus"
     commands = [h["command"] for group in data["hooks"]["Stop"] for h in group["hooks"]]
-    assert commands == ["make lint", "llmproof hook"]
+    assert commands == ["make lint", "llmproof hook", "llmproof hook --wake"]
     assert json.loads((tmp_path / ".mcp.json").read_text()) == {"mcpServers": {"llmproof": {"command": "llmproof",
                                                                                             "args": ["mcp"]}}}
 
@@ -80,12 +80,29 @@ def test_the_benchmark_summary_counts_catches_and_false_alarms(monkeypatch):
     assert "median 20.0s" in summary and "1 did not finish" in summary
 
 
+def test_claude_gets_a_stop_hook_that_never_keeps_it_waiting_and_one_that_wakes_it_with_later_proof(tmp_path):
+    # The hook answers within its budget; the second entry runs in the background (Claude Code's asyncRewake) and
+    # wakes the agent if the check finds proof after that. A project that has the first only gets the second.
+    settings = tmp_path / ".claude" / "settings.json"
+    settings.parent.mkdir()
+    settings.write_text(json.dumps({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "llmproof hook"}]}]}}))
+    install("claude", tmp_path)
+    install("claude", tmp_path)
+    stop = json.loads(settings.read_text())["hooks"]["Stop"]
+    assert stop == [{"hooks": [{"type": "command", "command": "llmproof hook"},
+                               {"type": "command", "command": "llmproof hook --wake", "asyncRewake": True}]}]
+    uninstall("claude", tmp_path)
+    assert not settings.exists() or "llmproof" not in settings.read_text()
+
+
 def test_the_plugin_ships_the_hook_the_server_and_the_skill():
     plugin = ROOT / "plugin"
     manifest = json.loads((plugin / ".claude-plugin" / "plugin.json").read_text())
     assert manifest["name"] == "llmproof" and manifest["license"] == "MIT"
     hooks = json.loads((plugin / "hooks" / "hooks.json").read_text())
     assert hooks["hooks"]["Stop"][0]["hooks"][0]["command"] == "llmproof hook"
+    wake = hooks["hooks"]["Stop"][0]["hooks"][1]
+    assert wake["command"] == "llmproof hook --wake" and wake["asyncRewake"] is True
     assert json.loads((plugin / ".mcp.json").read_text())["mcpServers"]["llmproof"]["args"] == ["mcp"]
     assert (plugin / "skills" / "proof-gate" / "SKILL.md").read_text().startswith("---\nname: proof-gate")
     market = json.loads((ROOT / ".claude-plugin" / "marketplace.json").read_text())
