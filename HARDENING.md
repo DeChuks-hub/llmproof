@@ -86,6 +86,19 @@ Speed never costs a control: the environment scrub, the network block, the limit
 | G8 | Git history secret scan clean | Output | done: the full history (70 commits) holds no secret; see T14 |
 | G9 | HARDENING.md all ticked; SECURITY.md and TESTING.md updated; final report delivered | This file | doing: SECURITY.md, TESTING.md and this file are up to date; the final report is delivered with this work |
 
+## Launch gates (the owner's, 14 November)
+
+| # | Gate | Status | Evidence |
+|---|---|---|---|
+| L1 | Every row above done, or deferred in writing | not yet | Open: G1, G2 on Linux, G4's figure, C2, C4, G7 (December's CI minutes); C8 (L6); S3 and S5 (the floor is shown; L3 below) |
+| L2 | CI green on Linux, Windows and macOS at the release commit | not yet | Nothing has run in CI since 3406296: November's minutes are spent. Pushed to ee46d2d on 14 November. From 1 December: ci.yml started by hand, on all three systems |
+| L3 | The agent never waits: a warm hook turn at 10 s or less, or the hook answers within its budget and reports the rest later | met, by the budget | The hook waits 10 s at most and the check goes on in the background (3238861, f9bcb99, 8989505). speed.py's `agent` case on llmshift, 14 November (f9bcb99, on battery): the agent waited 10.1 s warm (median of 10.0, 10.1, 10.1), 10.0 s and 10.1 s cold; the check behind it was done in the background after 81.0 s warm, 103.6 s and 152.4 s cold, every planted bug decided as a full check decides it, in every run; 0 false alarms in the corpus. The check itself can't come down to 10 s there without reusing results it can't vouch for: of a warm turn's 63 s, 36 s is 74 tests run again, 56 of which start processes (git, mostly), whose reads llmproof can't see |
+| L4 | Zero false alarms on the corpus; zero counted flags on correct SWE-bench fixes, with the issue as intent | not yet | The corpus: 0 false alarms in 10 cases on every run. SWE-bench (the pilot ran with the issue as intent): 5 of 27 accepted fixes flagged, 4 of them test gaps (true) and 1 a change the fix makes on purpose in a function the issue doesn't name. To be decided: what counts, and the re-run (free once public) |
+| L5 | The built wheel, in a fresh virtual environment, gives a verdict within 60 s on Windows and Linux | ready to run | ci.yml's `first-minute` job, on runs started by hand (4eaa0ec): the wheel with no dependencies and pytest beside it, `llmproof demo` must prove its bug within 60 s. Without pytest, the demo says how to add it for pip, uvx and pipx (39d2bec) |
+| L6 | Every README number regenerated at the release commit, committed as summaries, checked by a test | not yet | Once the repository is public (free runners); results kept 90 days (9e8723e) |
+| L7 | Reproducible build, `twine check`, RELEASING.md checked, trusted-publisher steps, full-history secret scan | partly | RELEASING.md's steps, click by click (3d0a806). The whole history (200 commits) holds no secret, but one personal e-mail address sits in pyproject.toml from the first commit until ce5bee1 removed it: the owner's decision. The build and `twine check` run again at the release commit |
+| L8 | The launch kit ready, nothing published | partly | CONTRIBUTING.md and issue forms (abfa1a9); outside the repository: the demo script, the listings checklist, three upstream drafts. To do: the README's top, the posts with final numbers |
+
 ## The owner's decisions (3 November)
 
 1. **The full CI run (G1, G2):** once, as the round's last step (F), after the speed and mypy work. Before it starts, the owner says how many CI minutes are left this month; under about 1,500, a cheaper matrix is proposed instead.
