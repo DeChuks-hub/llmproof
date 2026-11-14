@@ -224,7 +224,8 @@ def body(meta: dict, row: list, expect: dict, imp: Imports, check_args: dict | N
     for functions whose behaviour is a change to their arguments.
     """
     positions = {int(k): v for k, v in (check_args or {}).items()}
-    setup, expr, names = call(meta, row, imp, as_vars=set(positions) - {0})
+    own = {0} if meta["kind"] == "method" else set()  # a method's first argument is its object, already `obj`
+    setup, expr, names = call(meta, row, imp, as_vars=set(positions) - own)
     if not positions:
         return setup + assertion(expr, expect, imp), expr
     lines = setup + [f"result = {expr}"] + assertion("result", expect, imp)

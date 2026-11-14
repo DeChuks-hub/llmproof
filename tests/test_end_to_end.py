@@ -110,6 +110,19 @@ def test_a_new_parameter_with_a_default_is_compared_on_calls_that_leave_it_out(m
     assert [(f.kind, f.call) for f in changed.findings] == [("changed", "fee(3)")]  # rush left at its default
 
 
+FILL = "def fill(items: list) -> None:\n    items.append(1)\n"
+FILL_CHANGED = "def fill(items: list) -> None:\n    items.append(2)\n"
+
+
+def test_a_function_that_leaves_its_first_argument_changed_differently_is_proven(make_repo):
+    # Found while testing render.py (G4): the proof checked the argument through `obj`, a method's object, which a
+    # plain function's test never makes. It failed on the old code too, so the change went unproven.
+    result = check(Options(path=str(make_repo({"cart.py": FILL}, {"cart.py": FILL_CHANGED})), python=sys.executable,
+                           examples=40, mutants=False))
+    assert [(f.kind, f.function) for f in result.findings] == [("changed", "cart.fill")], result.notes
+    assert "assert items == [" in result.findings[0].test_source and "obj" not in result.findings[0].test_source
+
+
 def test_a_finding_that_depends_on_the_machine_says_so(make_repo):
     code = "import os\n\n\ndef sep() -> str:\n    return '\\\\' if os.name == 'nt' else '/'\n"
     repo = make_repo({"paths.py": "def sep() -> str:\n    return '/'\n"}, {"paths.py": code})

@@ -79,6 +79,17 @@ def test_names_in_outcomes_and_signatures_that_are_not_names_are_never_written_i
     assert imp.lines() and not any("owned" in line for line in imp.lines())  # nothing hostile waits among the imports
 
 
+def test_a_function_that_changes_its_first_argument_is_checked_through_a_variable_of_its_own():
+    # Position 0 was kept for a method's object, `obj`, even in a plain function: its test asserted on an `obj` it
+    # never made, failed on the old code too, and the change went unproven.
+    meta = {"module": "shop.cart", "qualname": "fill", "kind": "function",
+            "params": [{"name": "items", "kind": "POSITIONAL_OR_KEYWORD", "default": None}]}
+    lines, expr = render.body(meta, [{"l": []}], {"k": "ok", "r": {"v": None}}, render.Imports(),
+                              {"0": {"l": [{"v": 1}]}})
+    assert lines == ["items = []", "result = fill(items)", "assert result is None", "assert items == [1]"]
+    assert expr == "fill(items)"
+
+
 def test_each_kind_of_outcome_gets_the_right_assertion():
     imp = render.Imports()
     assert render.assertion("f()", {"k": "ok", "r": {"v": None}}, imp) == ["assert f() is None"]
