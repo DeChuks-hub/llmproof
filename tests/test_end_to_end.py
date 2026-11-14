@@ -736,6 +736,8 @@ def test_an_input_that_broke_the_code_once_is_tried_first_ever_after(make_repo, 
     assert [f.call for f in run(1).findings] == ["f(9876)"]  # one input allowed: the one that broke it before
     assert cli.main(["replay", "--path", str(repo)]) == 1
     assert "still fails" in capsys.readouterr().out
+    assert cli.main(["replay", "--path", str(repo), "--json"]) == 1
+    assert [r["status"] for r in json.loads(capsys.readouterr().out)] == ["still fails"]
     (repo / "calc.py").write_text("def f(n: int) -> int:\n    return n\n", encoding="utf-8")  # the bug, fixed
     assert cli.main(["replay", "f", "--path", str(repo)]) == 0
     assert "1 passes now: what it found is gone." in capsys.readouterr().out
