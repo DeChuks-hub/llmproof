@@ -809,6 +809,19 @@ def test_deep_finds_the_input_a_branch_waits_for(make_repo):
     assert any(note.startswith("--deep: CrossHair proposed") for note in found.notes)
 
 
+def test_deep_keeps_only_the_inputs_crosshair_gives_as_literals_each_once(monkeypatch, tmp_path):
+    # G4: CrossHair prints a line per path it covered. llmproof keeps a line only if it is a dict of named literals
+    # it can write down: an object, a set or keys that aren't names are passed over, and a repeat is kept once.
+    from llmproof import deep, sandbox
+
+    printed = "\n".join(["{'n': 100000}", "{'n': 100000}", "{'n': <object at 0x1>}", "{1: 2}", "{1, 2}",
+                         "{'s': {1, 2}, 'b': b'x'}", "{'o': object()}", "{'f': len}", "not a line of inputs"])
+    monkeypatch.setattr(sandbox, "run", lambda *args, **kwargs: sandbox.Run(0, printed, 0.1))
+    assert deep.inputs(sys.executable, "calc.scale", {}, tmp_path) == [
+        {"args": [], "kwargs": {"n": {"v": 100000}}},
+        {"args": [], "kwargs": {"s": {"s": [{"v": 1}, {"v": 2}]}, "b": {"b": "78"}}}]
+
+
 def test_a_planted_bug_is_replayed_on_its_function_and_the_ones_that_call_it(tmp_path):
     # On llmshift every planted bug was replayed on every changed function of its file, and replay
     # took longer than the planted bugs' test runs. Only callers can see a bug's effect.

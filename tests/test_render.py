@@ -94,6 +94,33 @@ def test_a_function_that_changes_its_first_argument_is_checked_through_a_variabl
     assert expr == "fill(items)"
 
 
+def test_objects_compare_by_their_class_and_fields_as_pythons_eq_sees_them():
+    # G4: the recorded forms no test compared. A field's order isn't behaviour; another class, field or value is.
+    def dc(cls, **fields):
+        return {"dc": ["shop", cls, {k: {"v": v} for k, v in fields.items()}]}
+
+    assert oc.same_value(dc("Item", a=1, b=2), dc("Item", b=2, a=1))
+    assert not oc.same_value(dc("Item", a=1), dc("Item", a=2)) and not oc.same_value(dc("Item", a=1), dc("Bag", a=1))
+    assert not oc.same_value(dc("Item", a=1), dc("Item", a=1, b=2))
+    attrs = {"d": [[{"v": "n"}, {"v": 1}]]}
+    assert oc.same_value({"o": ["shop", "Cart", attrs]}, {"o": ["shop", "Cart", attrs]})
+    assert oc.same_value({"o": ["shop", "Cart", None]}, {"o": ["shop", "Cart", None]})  # only the type known, on both
+    assert not oc.same_value({"o": ["shop", "Cart", None]}, {"o": ["shop", "Cart", attrs]})
+    assert not oc.same_value({"o": ["shop", "Cart", None]}, {"o": ["shop", "Bag", None]})
+    point = [{"v": 1}, {"v": 2}]
+    assert oc.same_value({"nt": ["geo", "Point", point]}, {"nt": ["geo", "Point", point]})
+    assert not oc.same_value({"nt": ["geo", "Point", point]}, {"nt": ["geo", "Point", point[:1]]})
+    assert oc.same_value({"trunc": 1}, {"trunc": 2})  # too big to record on both sides: never counted as a change
+
+
+def test_each_outcome_is_said_in_plain_words_and_a_crash_with_no_place_is_not_blamed(tmp_path):
+    assert oc.describe(None, str) == "was not run"
+    assert oc.describe({"k": "timeout"}, str) == "did not finish within the time limit"
+    assert oc.describe({"k": "skip", "why": "its argument could not be built"}, str) == "its argument could not be built"
+    assert oc.describe({"k": "odd"}, str) == "could not be run"
+    assert not oc.is_crash({"k": "raise", "x": ["builtins", "KeyError"]}, tmp_path)  # raised from nowhere it can show
+
+
 def test_each_kind_of_outcome_gets_the_right_assertion():
     imp = render.Imports()
     assert render.assertion("f()", {"k": "ok", "r": {"v": None}}, imp) == ["assert f() is None"]
