@@ -282,6 +282,14 @@ def test_the_background_check_leaves_the_hooks_job_object_where_that_is_allowed(
     assert not started[1] & subprocess.CREATE_BREAKAWAY_FROM_JOB and started[1] & subprocess.DETACHED_PROCESS
 
 
+def test_a_background_check_runs_below_normal_priority_on_every_system(tmp_path, monkeypatch):
+    # Windows starts it below normal priority; on Linux and macOS it lowers its own (nice), before anything else.
+    asked = []
+    monkeypatch.setattr(hook.os, "nice", asked.append, raising=False)
+    assert hook.background_job(str(tmp_path / "not-a-spec.json")) == 2
+    assert asked == [10]
+
+
 def test_a_background_check_runs_only_a_spec_the_hook_wrote_and_takes_only_its_options(tmp_path):
     folder = tmp_path / "hook"
     folder.mkdir()

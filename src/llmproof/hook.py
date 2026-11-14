@@ -350,6 +350,11 @@ def background_job(spec_path: str) -> int:
     """``llmproof hook --job SPEC``: the check the hook started, run to the end (or until a newer one replaces it),
     its result written beside the spec."""
     _restore()
+    if hasattr(os, "nice"):  # only on posix: Windows started it below normal priority (_start)
+        try:
+            os.nice(10)
+        except OSError:
+            pass  # it runs at the hook's priority
     spec_file = Path(spec_path)
     name = re.fullmatch(r"job-([0-9a-f]{16})\.json", spec_file.name)
     if not name:
