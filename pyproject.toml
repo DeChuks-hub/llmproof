@@ -75,6 +75,9 @@ ignore_missing_imports = true
 # the copies' lines as their originals' (G4).
 include = ["*/src/llmproof/*", "*/bin/llmproof_harness.py", "*/bin/llmproof_plugin.py"]
 patch = ["_exit"]  # a process that ends with os._exit keeps what it measured
+# A run that names its own source (pytest --cov=llmproof.deep) measures just that, as it asks: coverage then sets
+# the include above aside, and says so with a warning, which -W error would make a crash at pytest's start.
+disable_warnings = ["include-ignored"]
 
 [tool.coverage.report]
 # CI's figure on 13 November 2026 (Linux, Python 3.13, at 904b38a): 79.2%, before the processes the tests start
