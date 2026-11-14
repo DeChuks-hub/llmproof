@@ -266,6 +266,22 @@ def test_the_background_check_runs_your_tests_with_your_pythonpath_not_llmproofs
     assert yours in seen and Path(hook.__file__).resolve().parents[1] not in seen, seen
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="job objects are Windows's")
+def test_the_background_check_leaves_the_hooks_job_object_where_that_is_allowed(tmp_path, monkeypatch):
+    # A job that kills its processes when the hook ends would take the background check with it: it asks to leave
+    # the job, and stays in a job that doesn't allow that (llmproof's own runs: nothing a run starts outlives it).
+    started = []
+
+    def popen(argv, **kwargs):
+        started.append(kwargs["creationflags"])
+        if kwargs["creationflags"] & subprocess.CREATE_BREAKAWAY_FROM_JOB and len(started) == 1:
+            raise PermissionError(13, "Access is denied")  # the job doesn't allow breaking away
+    monkeypatch.setattr(hook.subprocess, "Popen", popen)
+    hook._start(hook.Job(tmp_path, "0123456789abcdef"), tmp_path)
+    assert len(started) == 2 and started[0] & subprocess.CREATE_BREAKAWAY_FROM_JOB
+    assert not started[1] & subprocess.CREATE_BREAKAWAY_FROM_JOB and started[1] & subprocess.DETACHED_PROCESS
+
+
 def test_a_background_check_runs_only_a_spec_the_hook_wrote_and_takes_only_its_options(tmp_path):
     folder = tmp_path / "hook"
     folder.mkdir()

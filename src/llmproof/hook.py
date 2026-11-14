@@ -247,8 +247,16 @@ def _start(job: Job, repo: Path) -> None:
     argv = [sys.executable, "-m", "llmproof", "hook", "--job", str(job.spec)]
     if sys.platform == "win32":  # only on windows
         flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS | subprocess.BELOW_NORMAL_PRIORITY_CLASS
-        subprocess.Popen(argv, cwd=repo, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                         stderr=subprocess.DEVNULL, creationflags=flags, close_fds=True)
+        # Out of a job object the hook may run in, which could end it with the hook; a job that doesn't allow
+        # that (llmproof's own runs, where nothing a run starts outlives it) keeps it.
+        for leave in (subprocess.CREATE_BREAKAWAY_FROM_JOB, 0):
+            try:
+                subprocess.Popen(argv, cwd=repo, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, creationflags=flags | leave, close_fds=True)
+                return
+            except PermissionError:
+                if not leave:
+                    raise
     else:  # only on posix
         subprocess.Popen(argv, cwd=repo, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                          stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True)
