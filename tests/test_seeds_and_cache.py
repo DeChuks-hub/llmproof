@@ -26,6 +26,36 @@ def test_literal_calls_in_your_tests_become_inputs(make_repo):
     assert len(found) == 2  # total(make_list()) is not a literal, so it is left out
 
 
+def test_each_literal_value_becomes_its_recipe_and_anything_else_none():
+    # G4: the literals no test's call had. A recipe is how the harness writes a value down.
+    assert seeds.recipe(b"\x00\xff") == {"b": "00ff"}
+    assert seeds.recipe({2, 1}) == {"s": [{"v": 1}, {"v": 2}]}  # a set, in a fixed order
+    assert seeds.recipe((1, "a")) == {"t": [{"v": 1}, {"v": "a"}]}
+    assert seeds.recipe({"k": [1.5]}) == {"d": [[{"v": "k"}, {"l": [{"f": "1.5"}]}]]}
+    assert seeds.recipe("x" * 2001) is None  # too long to be worth writing down
+    assert seeds.recipe([1, object()]) is None and seeds.recipe({"k": object()}) is None
+    assert seeds.recipe(object()) is None
+
+
+CART = ("class Cart:\n    def __init__(self, owner: str):\n        self.owner = owner\n        self.items = []\n\n"
+        "    def add(self, price: float, qty: int = 1) -> None:\n        self.items.append(price * qty)\n")
+CART_TESTS = ("from cart import Cart\n\n\ndef test_cart():\n    cart = Cart('ann')\n    cart.add(2.5, qty=3)\n"
+              "    cart.add(*[1.0])\n    cart.add(**{'price': 1.0})\n")
+
+
+def test_constructor_and_method_calls_become_inputs_and_tests_that_cant_be_read_are_skipped(make_repo):
+    # G4: a class's constructor is called by the class's name, a method on an object; a call that spreads its
+    # arguments (*, **) has no literal ones, and a test file that isn't Python, or isn't UTF-8, is passed over.
+    changed = CART.replace("self.owner = owner", "self.owner = owner.strip()").replace("price * qty", "round(price * qty, 2)")
+    repo = make_repo({"cart.py": CART, "test_cart.py": CART_TESTS, "test_broken.py": "def test_x(:\n    Cart('bob')\n"},
+                     {"cart.py": changed})
+    (repo / "test_latin1.py").write_bytes(b"# caf\xe9\nCart('eve')\n")
+    base = gitdiff.resolve_base(repo)
+    targets, _ = find_targets(repo, gitdiff.changed_files(repo, base.sha), base.sha)
+    assert seeds.from_tests(repo, targets) == {"cart.py::Cart.__init__": [{"args": [{"v": "ann"}], "kwargs": {}}],
+                                               "cart.py::Cart.add": [{"args": [{"f": "2.5"}], "kwargs": {"qty": {"v": 3}}}]}
+
+
 def test_a_seed_that_does_not_fit_the_type_hints_is_dropped():
     def area(width: int, label: str = "") -> int:
         return width * width
