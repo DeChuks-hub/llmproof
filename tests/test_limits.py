@@ -247,3 +247,29 @@ def test_ctrl_c_in_any_phase_stops_the_check_with_its_exit_code_and_leaves_nothi
 
     again = check(Options(path=str(repo), python=sys.executable, examples=10, jobs=1))
     assert again.verdict == "proven" and not again.stopped
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows calls console handlers; POSIX's signals are tested above")
+def test_ctrl_c_in_a_windows_console_stops_every_run_and_leaves_stopping_llmproof_to_python(monkeypatch):
+    # Windows calls the handler on a thread of its own, which coverage doesn't follow: here it is called directly,
+    # and registered with a stand-in, so this test process's own Ctrl+C stays as it was.
+    import ctypes
+
+    from llmproof import cli
+
+    registered = []
+
+    class Kernel32:
+        def SetConsoleCtrlHandler(self, handler, add):
+            registered.append((handler, add))
+            return 1
+
+    monkeypatch.setattr(ctypes, "WinDLL", lambda name: Kernel32())
+    monkeypatch.setattr(cli, "_console_handlers", [])
+    stops = []
+    monkeypatch.setattr(sandbox, "stop_all", lambda: stops.append(1))
+    cli._stop_runs_on_console_events()
+    (handler, added), = registered
+    assert added and cli._console_handlers == [handler]  # kept alive: Windows calls it later
+    assert [handler(event) for event in (0, 1, 2, 5)] == [0, 0, 0, 0]  # always on to Python's handler, which stops llmproof
+    assert len(stops) == 3  # Ctrl+C, Ctrl+Break and the console closing stop every run; logging off doesn't
