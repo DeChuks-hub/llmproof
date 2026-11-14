@@ -5,16 +5,27 @@ working on llmproof pushes a `v*` tag, because a pushed `v*` tag starts `release
 
 ## Once, before the first release
 
-1. Make the repository public.
-2. Switch on private vulnerability reporting in the repository's security settings. SECURITY.md sends every
+1. Make the repository public. Before you do, scan the whole history once more for secrets and personal data
+   (HARDENING.md, G8 and L7): everything in it becomes public.
+2. Switch on private vulnerability reporting: the repository's **Settings**, then **Security** (Advanced
+   Security on some accounts), then **Private vulnerability reporting**, **Enable**. SECURITY.md sends every
    report there.
-3. On PyPI, add a pending trusted publisher for the project `llmproof`:
-   - owner: `DeChuks-hub`
-   - repository: `llmproof`
-   - workflow: `release.yml`
-   - environment: `pypi`
-4. In the repository's settings, make yourself a required reviewer of the `pypi` environment. Nothing then
-   reaches PyPI without your approval.
+3. Make the `pypi` environment that the publish job waits in: **Settings**, **Environments**, **New
+   environment**, name it `pypi` exactly, **Configure environment**. Then:
+   - under **Deployment protection rules**, tick **Required reviewers** and add yourself, then **Save protection
+     rules**. Nothing reaches PyPI until you approve the run;
+   - under **Deployment branches and tags**, choose **Selected branches and tags** and add the tag rule `v*`, so
+     only a version tag can deploy there.
+4. On PyPI, add the pending trusted publisher. It is the only way llmproof's workflow can publish: no token is
+   stored anywhere.
+   - Check that the name is still free: https://pypi.org/project/llmproof/ must say "Not Found". A pending
+     publisher doesn't reserve it, and if someone takes the name first, PyPI drops yours.
+   - Sign in to pypi.org (two-factor authentication on), open your account menu, and choose **Publishing**.
+   - Under adding a new pending publisher, choose **GitHub**, and fill in: PyPI project name `llmproof`, owner
+     `DeChuks-hub`, repository name `llmproof`, workflow name `release.yml`, environment name `pypi`. Each must
+     be exactly that: PyPI checks them against the token GitHub gives the publish job.
+   - Choose **Add**. The publisher shows as pending until the first upload, which makes it the project's own.
+   Do this shortly before the release candidate below, so the name can't be taken in between.
 
 ## A release candidate first
 
