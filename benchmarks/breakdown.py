@@ -1,9 +1,10 @@
 """Where a check's time goes: every process llmproof starts, and its own costs in between.
 
-    python benchmarks/breakdown.py edit|hook [--rev REV] [--cold] [--out FILE]
+    python benchmarks/breakdown.py edit|hook|turn [--rev REV] [--cold] [--out FILE]
 
 It runs one check of a speed.py case (see speed.py for the llmshift clone it needs) in this process, warm by default
-(only the map of which tests reach which code kept), and records every process llmproof starts: the phase it starts
+(only the map of which tests reach which code kept; for a turn, the check of the agent's first turn before it, as
+speed.py's warm turn has it, and not recorded), and records every process llmproof starts: the phase it starts
 in, its kind, its seconds, its exit, and for a pytest run the tests it ran and their seconds as pytest timed them.
 The rest of a process's time is outside the tests: starting, imports, collection, exit, and removing its temporary
 folder. It also times job objects, stopping runs, removing folders, the workspace and the old version's export. The
@@ -13,6 +14,7 @@ table goes to the terminal, and everything it was made from to --out (default: b
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import os
 import shutil
@@ -164,7 +166,7 @@ def table(data: dict) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])
-    parser.add_argument("case", choices=["edit", "hook"])
+    parser.add_argument("case", choices=["edit", "hook", "turn"])
     parser.add_argument("--rev", default="", help="profile llmproof as committed at REV (default: the working tree)")
     parser.add_argument("--cold", action="store_true", help="start without the .llmproof folder")
     parser.add_argument("--out", default="breakdown.json", help="where the measurements go (default: breakdown.json)")
@@ -185,8 +187,19 @@ def main(argv: list[str] | None = None) -> int:
         for flag, value in zip(case["args"][::2], case["args"][1::2]):
             name = flag.lstrip("-").replace("-", "_")
             setattr(options, name, type(getattr(options, name))(value))
-        started = time.monotonic()
-        result = engine.check(options, say=lambda message: None)
+        added = None
+        try:
+            if case.get("turn"):  # the agent's next turn: warm, its first turn's check comes first, unrecorded
+                if not args.cold:
+                    engine.check(dataclasses.replace(options), say=lambda message: None)
+                    processes.clear()
+                    timers.clear()
+                added = speed._turned(case)
+            started = time.monotonic()
+            result = engine.check(options, say=lambda message: None)
+        finally:
+            if added is not None:
+                added.unlink(missing_ok=True)
         data = {"case": args.case, "llmproof": args.rev or "working tree", "cold": args.cold,
                 "seconds": round(time.monotonic() - started, 1), "cpus": os.cpu_count(),
                 "phases": result.stats.phases, "planted": result.planted, "timers": timers, "processes": processes,
