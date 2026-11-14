@@ -169,6 +169,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("case", choices=["edit", "hook", "turn"])
     parser.add_argument("--rev", default="", help="profile llmproof as committed at REV (default: the working tree)")
     parser.add_argument("--cold", action="store_true", help="start without the .llmproof folder")
+    parser.add_argument("--full", action="store_true",
+                        help="no budget: every planted bug decided, as speed.py's full check and the hook's background "
+                             "check have it")
     parser.add_argument("--out", default="breakdown.json", help="where the measurements go (default: breakdown.json)")
     args = parser.parse_args(argv)
     case = speed.CASES[args.case]
@@ -187,6 +190,8 @@ def main(argv: list[str] | None = None) -> int:
         for flag, value in zip(case["args"][::2], case["args"][1::2]):
             name = flag.lstrip("-").replace("-", "_")
             setattr(options, name, type(getattr(options, name))(value))
+        if args.full:
+            options.budget = 0.0
         added = None
         try:
             if case.get("turn"):  # the agent's next turn: warm, its first turn's check comes first, unrecorded
