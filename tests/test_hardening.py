@@ -280,6 +280,14 @@ def test_a_planted_secret_reaches_no_report_comment_log_or_agent(make_repo, tmp_
     shown.update({p.name: p.read_text(encoding="utf-8") for p in out.iterdir()})
     for name in ("last.json", "history.jsonl"):
         shown[name] = (repo / ".llmproof" / name).read_text(encoding="utf-8")
+    # The hook with a budget: its check runs in the background and leaves its result in .llmproof/hook for the
+    # background entry, which hands it to the agent.
+    event = json.dumps({"cwd": str(repo), "stop_hook_active": False, "session_id": "t2"})
+    hook.run(event, Options(examples=10, jobs=1, budget=120))
+    background = capsys.readouterr()
+    shown["hook in the background"] = background.out + background.err
+    shown.update({p.name: p.read_text(encoding="utf-8") for p in (repo / ".llmproof" / "hook").glob("job-*.json")})
+    assert any(name.endswith(".result.json") for name in shown)
     for where, text in shown.items():
         assert FAKE_TOKEN not in text, where
     assert "<redacted>" in shown["r.json"] and "<redacted>" in shown["terminal"]
