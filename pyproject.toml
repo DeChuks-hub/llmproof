@@ -73,7 +73,8 @@ ignore_missing_imports = true
 # CI's figure on 13 November 2026 (Linux, Python 3.13, at 904b38a): 79.2%. No change may lower it; raised as tests
 # close the gaps (G4). Most of what's missing runs in processes coverage doesn't follow (the plugin, the harness).
 fail_under = 79
-# Code that runs on one kind of system only says so: "# only on windows", or posix, linux, macos. A measurement
+# Code that runs on one kind of system only says so: "# only on windows", or posix, linux, macos (or two: "# only on
+# windows and macos" is left out where windows is, as on Linux). A measurement
 # leaves out what never runs where it is taken: COVERAGE_ELSEWHERE names those systems (CI's Linux job sets
 # "windows|macos"; on Windows, "posix|linux|macos"). Unset, nothing is left out.
 exclude_also = ['# only on (?:${COVERAGE_ELSEWHERE-none})\b']

@@ -119,7 +119,7 @@ def block_network() -> None:
 def _physical_memory() -> int:
     """This machine's memory in bytes, or 0 when it can't be told."""
     try:
-        if sys.platform == "win32":
+        if sys.platform == "win32":  # only on windows
             import ctypes
 
             class Status(ctypes.Structure):
@@ -130,7 +130,7 @@ def _physical_memory() -> int:
             status = Status()
             status.length = ctypes.sizeof(Status)
             return status.total if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)) else 0
-        return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+        return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")  # only on posix
     except (AttributeError, OSError, ValueError):
         return 0
 
@@ -139,10 +139,10 @@ PROCESS_LIMIT = 256  # processes one run of llmproof's may have at once: a fork 
 KILL_ON_JOB_CLOSE, ACTIVE_PROCESS, PROCESS_MEMORY = 0x2000, 0x8, 0x100  # Windows job object limit flags
 
 
-def windows_job(flags: int, process_memory: int = 0, active_processes: int = 0):
+def windows_job(flags: int, process_memory: int = 0, active_processes: int = 0):  # only on windows
     """A new Windows job object with these limits (JOBOBJECT_EXTENDED_LIMIT_INFORMATION), or None."""
     if sys.platform != "win32":
-        return None
+        return None  # only on posix
     import ctypes
     from ctypes import wintypes
 
@@ -172,10 +172,10 @@ def windows_job(flags: int, process_memory: int = 0, active_processes: int = 0):
     return None
 
 
-def _windows_memory_limit(limit: int) -> None:
+def _windows_memory_limit(limit: int) -> None:  # only on windows
     """Put this process (and anything it starts) in a Windows job object that caps its memory."""
     if sys.platform != "win32":
-        return
+        return  # only on posix
     import ctypes
     from ctypes import wintypes
 
@@ -198,15 +198,15 @@ def limit_memory(megabytes: int = 0) -> None:
     the machine. Best effort: where the system offers no such limit, nothing changes."""
     limit = memory_limit(megabytes)
     try:
-        if sys.platform == "win32":
+        if sys.platform == "win32":  # only on windows
             _windows_memory_limit(limit)
             return
-        import resource
+        import resource  # only on posix
 
-        soft, hard = resource.getrlimit(resource.RLIMIT_AS)
-        if hard != resource.RLIM_INFINITY:
+        soft, hard = resource.getrlimit(resource.RLIMIT_AS)  # only on posix
+        if hard != resource.RLIM_INFINITY:  # only on posix
             limit = min(limit, hard)
-        if soft == resource.RLIM_INFINITY or soft > limit:
+        if soft == resource.RLIM_INFINITY or soft > limit:  # only on posix
             resource.setrlimit(resource.RLIMIT_AS, (limit, hard))
     except (ImportError, OSError, ValueError, AttributeError):
         pass
@@ -217,8 +217,8 @@ def limit_processes() -> None:
     bomb stops there (RLIMIT_NPROC counts all of this user's processes). On Windows the job object each run
     gets does the same; on macOS nothing changes."""
     if not sys.platform.startswith("linux"):
-        return
-    try:
+        return  # only on windows and macos
+    try:  # only on linux
         import resource
 
         uid = os.getuid()
@@ -233,7 +233,7 @@ def limit_processes() -> None:
         limit = mine + PROCESS_LIMIT if hard == resource.RLIM_INFINITY else min(hard, mine + PROCESS_LIMIT)
         if soft == resource.RLIM_INFINITY or soft > limit:
             resource.setrlimit(resource.RLIMIT_NPROC, (limit, hard))
-    except (ImportError, OSError, ValueError, AttributeError):
+    except (ImportError, OSError, ValueError, AttributeError):  # only on linux
         pass
 
 

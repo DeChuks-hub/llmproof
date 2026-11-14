@@ -367,19 +367,19 @@ def _stop_runs_on(*signals) -> None:
     for sig in signals:
         if sig is not None:
             signal.signal(sig, stop)
-    if os.name == "nt":
+    if os.name == "nt":  # only on windows
         _stop_runs_on_console_events()
 
 
 _console_handlers: list = []  # kept alive, since Windows calls them
 
 
-def _stop_runs_on_console_events() -> None:
+def _stop_runs_on_console_events() -> None:  # only on windows
     """Windows calls a console's Ctrl+C and Ctrl+Break handlers at once, on a thread of their own. Python's
     handler waits for the main thread, which may be waiting on a run that won't end for minutes: so stop
     every run there and then, and let Python's handler stop llmproof once the wait is over."""
     if sys.platform != "win32":
-        return
+        return  # only on posix
     import ctypes
     from ctypes import wintypes
 
