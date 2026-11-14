@@ -103,6 +103,29 @@ def test_no_process_starts_once_llmproof_is_being_stopped(tmp_path, monkeypatch)
     assert run.timed_out and run.output == "llmproof was stopped"
 
 
+def test_ctrl_c_ends_a_run_that_is_going_there_and_then(tmp_path, monkeypatch):
+    # cli's Ctrl+C handler calls stop_all() while a run waits on its process (on Windows, from a thread the console
+    # starts, which coverage doesn't follow): the run ends at once, not at its time limit, and its process with it.
+    monkeypatch.setattr(sandbox, "_stopping", threading.Event())  # stop_all() sets it: for this test only
+    pid_file = tmp_path / "pid.txt"
+    (tmp_path / "sleeper.py").write_text("import os\nimport sys\nimport time\n\nwith open(sys.argv[1], 'w') as fh:\n"
+                                         "    fh.write(str(os.getpid()))\ntime.sleep(300)\n", encoding="utf-8")
+    ended: list = []
+    going = threading.Thread(target=lambda: ended.append(
+        sandbox.run([sys.executable, "sleeper.py", str(pid_file)], tmp_path, dict(os.environ), 120)), daemon=True)
+    going.start()
+    deadline = time.monotonic() + 60
+    while not (sandbox._live and pid_file.exists() and pid_file.read_text(encoding="utf-8")):
+        assert time.monotonic() < deadline, "the run never started"
+        time.sleep(0.1)
+    pid = int(pid_file.read_text(encoding="utf-8"))
+    asked = time.monotonic()
+    sandbox.stop_all()
+    going.join(timeout=60)
+    assert not going.is_alive() and time.monotonic() - asked < 30, "the run went on to its time limit"
+    assert ended[0].code not in (0, None) and _gone(pid) and not sandbox._live
+
+
 class _Gone:
     """A run's process that ends between llmproof's looks: still running when asked, gone when killed, and never
     reaped in time."""
