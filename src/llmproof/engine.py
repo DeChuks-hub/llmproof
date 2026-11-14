@@ -78,6 +78,7 @@ class Options:
     session: bool = True  # pick up where the last run on this same code stopped (.llmproof/session.sqlite)
     fresh: bool = False  # start a new session: check every changed function again
     deep: bool = False  # CrossHair proposes inputs for each path of the changed functions (see deep.py)
+    stop_file: str | None = None  # once it exists, stop as --budget would: a newer check replaced this one (hook.py)
 
 
 KIND_ORDER = ("changed", "crash", "contract", "cant-fail", "weak-tests", "untested")
@@ -1111,7 +1112,7 @@ class _Run:
         self.old_import_errors: dict[str, str] = {}  # module -> why its old version doesn't import either
         self.lifts: dict[tuple, tuple] = {}  # (module, import root) -> the higher root the project imports from
         self.deadline: float | None = None  # when --budget runs out (time.monotonic)
-        self.stopped_by: str | None = None  # "time" or "proofs", when --budget stopped the search early
+        self.stopped_by: str | None = None  # "time" or "proofs" (--budget), or "replaced": what stopped it early
         self.clock = _Clock(result.stats.phases)
         self.switchable: dict[str, tuple] = {}  # file -> (its switched module, the planted bugs it holds)
         self.incomplete: set[str] = set()  # functions left part-checked: the next run of the session redoes them
@@ -1138,7 +1139,11 @@ class _Run:
         self.result.notes.append(text)
 
     def _out_of_time(self) -> bool:
-        """Whether --budget has run out, keeping a little of it to check and write what was found."""
+        """Whether --budget has run out, keeping a little of it to check and write what was found; or whether a
+        newer check of the project replaced this one (the hook's, in the background), which ends it the same way."""
+        if self.o.stop_file and os.path.exists(self.o.stop_file):
+            self.stopped_by = "replaced"
+            return True
         if self.deadline is None:
             return False
         reserve = min(10.0, 0.2 * self.o.budget)
@@ -2250,9 +2255,10 @@ class _Run:
                     survivors.append(found)
         self._cover(survivors)
         if self.result.stats.unchecked:
-            why = (f"llmproof already had {self.o.max_findings} proofs to show" if self.stopped_by == "proofs"
-                   else f"the {self.o.budget:g}s budget ran out")
-            self.note(f"{plural(self.result.stats.unchecked, 'planted bug')} left unchecked: {why} (--budget)")
+            why = {"proofs": f"llmproof already had {self.o.max_findings} proofs to show (--budget)",
+                   "replaced": "a newer check of this project replaced this one"}.get(
+                       self.stopped_by or "", f"the {self.o.budget:g}s budget ran out (--budget)")
+            self.note(f"{plural(self.result.stats.unchecked, 'planted bug')} left unchecked: {why}")
         if self.result.stats.cached:
             self.note(f"reused {plural(self.result.stats.cached, 'planted-bug result')} from the cache "
                       f"({self.o.out}/cache): nothing they depend on has changed")

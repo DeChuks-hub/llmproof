@@ -335,6 +335,20 @@ def test_a_budget_stops_the_search_and_says_what_was_left(make_repo):
     assert "left unchecked" in report.summary(result)
 
 
+def test_a_check_a_newer_one_replaced_stops_planting_bugs_and_says_why(make_repo, tmp_path):
+    # The hook's background check: when the agent stops again, a newer check replaces it, and the old one gives the
+    # project back as a budget that ran out would, instead of checking code that has moved on.
+    test = "from calc import double\n\n\ndef test_double():\n    assert double(2) == 4\n"
+    repo = make_repo({"calc.py": "def double(x: int) -> int:\n    return x * 2\n", "test_calc.py": test},
+                     {"calc.py": "def double(x: int) -> int:\n    return x + x\n"})
+    stop = tmp_path / "replaced"
+    stop.write_text("", encoding="utf-8")
+    result = check(Options(path=str(repo), python=sys.executable, examples=5, jobs=1, stop_file=str(stop)))
+    assert result.stats.mutants and result.stats.unchecked == result.stats.mutants
+    assert any(note.endswith("left unchecked: a newer check of this project replaced this one")
+               for note in result.notes), result.notes
+
+
 def test_the_report_says_where_the_time_went(make_repo):
     test = "from calc import double\n\n\ndef test_double():\n    assert double(2) == 4\n"
     repo = make_repo({"calc.py": "def double(x: int) -> int:\n    return x * 2\n", "test_calc.py": test},
