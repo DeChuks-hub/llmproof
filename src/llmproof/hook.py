@@ -103,8 +103,9 @@ def _message(result: Result) -> str:
     for f in result.findings:
         facts = "; ".join(f"{label}: {value}" for label, value in f.facts[:4])
         lines += [f"- {f.title} in {f.function} ({f.file}:{f.line}). {facts}", f"  run: {f.command}"]
-    lines += ["", "Fix the code until these tests pass (for 'Behaviour changed' you meant, delete that test instead), "
-                  "add the 'catches the bug' tests to the test suite, then finish again."]
+    lines += ["", "Fix the code until these tests pass (for 'Behaviour changed' you meant, delete that test instead; "
+                  "for one of the project's tests that a change you meant breaks, update that test), add the "
+                  "'catches the bug' tests to the test suite, then finish again."]
     return "\n".join(lines)
 
 

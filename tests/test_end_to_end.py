@@ -335,6 +335,58 @@ def test_a_budget_stops_the_search_and_says_what_was_left(make_repo):
     assert "left unchecked" in report.summary(result)
 
 
+# Recall, idea 1 (the owner's step 3, 15 November): a test of yours that passes on the old code and fails on the
+# change is proof in itself. It is checked as every proof is: twice in fresh processes on each side, and only for
+# tests the change didn't write or edit.
+
+DOUBLE = "def double(x: int) -> int:\n    return x * 2\n"
+DOUBLE_BROKEN = "def double(x: int) -> int:\n    return x * 2 + 1\n"
+DOUBLE_TEST = "from calc import double\n\n\ndef test_double():\n    assert double(3) == 6\n"
+
+
+def test_a_change_that_breaks_one_of_your_tests_is_proven_by_that_test(make_repo):
+    repo = make_repo({"calc.py": DOUBLE, "test_calc.py": DOUBLE_TEST}, {"calc.py": DOUBLE_BROKEN})
+    result = check(Options(path=str(repo), python=sys.executable, examples=5, jobs=1))
+    broken = [f for f in result.findings if f.kind == "breaks"]
+    assert len(broken) == 1, [(f.kind, f.call) for f in result.findings]
+    f = broken[0]
+    assert (f.call, f.function, f.title) == ("test_calc.py::test_double", "calc.double",
+                                             "Your change breaks one of your tests")
+    assert f.command == "python -m pytest test_calc.py::test_double" and f.test_file == "test_calc.py"
+    assert f.checked.startswith("fails on your code (2 fresh runs), passes on ") and "(2 fresh runs)" in f.checked
+    assert "assert 7 == 6" in f.actual and f.expected.startswith("passes, as on ")
+    assert not any("already fail" in note for note in result.notes)  # it didn't fail before the change
+    assert result.findings[0].kind == "breaks"  # the strongest proof comes first
+
+
+def test_a_test_that_fails_before_the_change_too_proves_nothing(make_repo):
+    tests = DOUBLE_TEST + "\n\ndef test_wrong():\n    assert double(2) == 99\n"  # wrong on both versions
+    repo = make_repo({"calc.py": DOUBLE, "test_calc.py": tests}, {"calc.py": DOUBLE_BROKEN})
+    result = check(Options(path=str(repo), python=sys.executable, examples=5, jobs=1))
+    assert [f.call for f in result.findings if f.kind == "breaks"] == ["test_calc.py::test_double"]
+    assert "1 of your tests already fails; llmproof left it out" in result.notes
+
+
+def test_a_test_the_change_edits_is_never_called_broken(make_repo):
+    # The change's own tests are the change's: one that fails is the agent's to fix, not a test it broke.
+    edited = DOUBLE_TEST.replace("def test_double():\n", "def test_double():\n    # the agent touched this test\n")
+    repo = make_repo({"calc.py": DOUBLE, "test_calc.py": DOUBLE_TEST}, {"calc.py": DOUBLE_BROKEN,
+                                                                       "test_calc.py": edited})
+    result = check(Options(path=str(repo), python=sys.executable, examples=5, jobs=1))
+    assert not [f for f in result.findings if f.kind == "breaks"]
+
+
+def test_a_flaky_test_proves_nothing(make_repo, tmp_path, monkeypatch):
+    # It fails the first time it runs (the baseline, on the change) and passes ever after.
+    flaky = ("import os\nfrom pathlib import Path\n\nfrom calc import double\n\n\ndef test_double():\n"
+             "    marker = Path(os.environ['FLAKY_MARKER'])\n    first = not marker.exists()\n"
+             "    marker.write_text('ran', encoding='utf-8')\n    assert not first and double(3) in (6, 7)\n")
+    repo = make_repo({"calc.py": DOUBLE, "test_calc.py": flaky}, {"calc.py": DOUBLE_BROKEN})
+    monkeypatch.setenv("FLAKY_MARKER", str(tmp_path / "ran-once"))
+    result = check(Options(path=str(repo), python=sys.executable, examples=5, jobs=1))
+    assert (tmp_path / "ran-once").exists() and not [f for f in result.findings if f.kind == "breaks"]
+
+
 def test_a_check_a_newer_one_replaced_stops_planting_bugs_and_says_why(make_repo, tmp_path):
     # The hook's background check: when the agent stops again, a newer check replaces it, and the old one gives the
     # project back as a budget that ran out would, instead of checking code that has moved on.

@@ -78,6 +78,8 @@ def text(result: Result) -> str:
         lines += [plain(f"   {i['function']}: {i['call']} {i['before']} before; now it {present(i['now'])}")
                   for i in result.intended]
     lines += ["", summary(result)]
+    if any(f.kind == "breaks" for f in result.findings):
+        lines.append("If a change that breaks one of your tests is what you wanted, update that test.")
     if any(f.kind == "changed" for f in result.findings):
         lines.append("If a behaviour change is what you wanted, delete its test or say so with --intent. "
                      "Every other proof is a bug or a gap in your tests.")
@@ -141,7 +143,7 @@ def markdown(result: Result, with_tests: bool = True) -> str:
         if f.suspect:
             out.append(f"| suspect | {_code(_suspect(f))} |")
         out += [f"| checked | {_code(f.checked)} |", ""]
-        if with_tests:
+        if with_tests and f.test_source:  # a test of yours (breaks) is run by its id: no test of llmproof's
             # an HTML block, up to the blank line after it: backticks make no code span there, so the name is
             # escaped as HTML, on one line
             out += [f"<details><summary>The test, <code>{html.escape(' '.join(str(f.test_file).split()))}</code>"
@@ -214,6 +216,8 @@ def from_json(data) -> Result:
 
 
 SARIF_RULES = {  # kind -> (level in code scanning, what it means)
+    "breaks": ("error", "One of your tests passes on the base version and fails on the change. If the change is "
+                        "what you wanted, update the test; otherwise it is a regression."),
     "changed": ("warning", "The changed code gives a different result than the base version on this input. If "
                            "that is what you wanted, say so with --intent; otherwise it is a regression."),
     "crash": ("error", "The changed code raises an exception on an input its type hints allow."),

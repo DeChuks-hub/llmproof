@@ -73,6 +73,7 @@ def test_bulk_price_changed():
 
 | Finding | What happened | The test it writes |
 |---|---|---|
+| **Your change breaks one of your tests** | One of your tests passes on the base commit and fails on the change, twice each way in fresh processes. Tests the change itself wrote or edited don't count, nor do tests that fail on the base commit too. | None: your own test is the proof, run by its id. If the change is what you wanted, update the test. |
 | **Behaviour changed** | The old and new versions of a function give different results for the same input, and the intent doesn't ask for that. This includes a changed module that no longer imports, such as a package whose `__init__` imports a helper the change deleted. | Pins the old result, or imports the module. It fails on your code and passes on the base commit. |
 | **Crashes on a valid input** | A new function raises an accidental error, such as `IndexError`, `KeyError`, `ZeroDivisionError` or `TypeError`. The input matches every type hint. A deliberate `raise` doesn't count, nor does an argument error from a function that passes on `*args` or `**kwargs`, which llmproof leaves empty. | Makes the call. It fails on your code. |
 | **Returns a type it does not declare** | A new function is annotated `-> int` but returns `None`, or returns a `list[str]` that holds an `int`. | Checks the type of the result. It fails on your code. |

@@ -81,13 +81,15 @@ class Options:
     stop_file: str | None = None  # once it exists, stop as --budget would: a newer check replaced this one (hook.py)
 
 
-KIND_ORDER = ("changed", "crash", "contract", "cant-fail", "weak-tests", "untested")
+KIND_ORDER = ("breaks", "changed", "crash", "contract", "cant-fail", "weak-tests", "untested")
 # The end of each test's name says what it shows: test_bulk_price_changed, test_average_order_crash, ...
 SUFFIXES = {"changed": "changed", "crash": "crash", "contract": "returns_declared_type",
             "cant-fail": "new_behaviour", "weak-tests": "catches_bug", "untested": "covers_change"}
-TITLES = {"changed": "Behaviour changed", "crash": "Crashes on a valid input",
-          "contract": "Returns a type it does not declare", "cant-fail": "Your new test can't fail",
-          "weak-tests": "Your tests miss a bug", "untested": "No test covers this change"}
+TITLES = {"breaks": "Your change breaks one of your tests", "changed": "Behaviour changed",
+          "crash": "Crashes on a valid input", "contract": "Returns a type it does not declare",
+          "cant-fail": "Your new test can't fail", "weak-tests": "Your tests miss a bug",
+          "untested": "No test covers this change"}
+BROKEN_LIMIT = 10  # of your failing tests, the most checked against the old code: each runs four times
 
 
 @dataclass
@@ -696,6 +698,13 @@ def _last_line(text: str) -> str:
     return lines[-1][:200] if lines else "no details"
 
 
+def _failure_line(text: str) -> str:
+    """A failed test's message, from pytest's report of it: its first E line (assert 7 == 6), else its last line."""
+    lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
+    errors = [line[1:].strip() for line in lines if line.startswith("E ")]
+    return (errors[0] if errors else lines[-1] if lines else "it fails")[:300]
+
+
 def _why_pytest_stopped(output: str) -> str:
     """The line that says why a pytest run failed to start. Its last line is often noise from the
     interpreter shutting down, so pytest's own summary of the first error comes first."""
@@ -1126,6 +1135,8 @@ class _Run:
         self.turn: TurnCache | None = None  # what the last check found that still holds (made with the baseline)
         self.reused: set[str] = set()  # the tests whose baseline results came from it
         self.killers: dict[str, str] = {}  # planted bug -> the test that failed with it (unknown after a hang)
+        self.failing: list[str] = []  # your tests that failed on the change, in the baseline
+        self.broken: list[Finding] = []  # those that pass on the old code: proof in themselves (_broken)
         # The tests behind "no test runs this line", when they are not all of yours.
         self.tests_run = "the tests you named (--tests)" if options.tests else None
         self.findings_dir = root / options.out / "findings"
@@ -1855,6 +1866,13 @@ class _Run:
             suite = self._baseline(lines, None if mutants else self.new_tests)
         if suite is None:
             return
+        if self.failing:
+            with self.clock("broken tests"):
+                self._broken(suite)
+            left = len(self.failing) - len(self.broken)
+            if left:
+                self.note(f"{left} of your tests already fail{'s' if left == 1 else ''}; llmproof left "
+                          f"{'it' if left == 1 else 'them'} out")
         if self.new_tests:
             with self.clock("new tests"):
                 self._discriminate(suite)
@@ -2015,10 +2033,8 @@ class _Run:
             turn.save()
             self.reused = reused
         passed = {nodeid for nodeid, t in data["tests"].items() if t["outcome"] == "passed"}
-        failing = sum(1 for t in data["tests"].values() if t["outcome"] == "failed")
-        if failing and select is None:
-            self.note(f"{failing} of your tests already fail{'s' if failing == 1 else ''}; llmproof left "
-                      f"{'it' if failing == 1 else 'them'} out")
+        if select is None:  # said after _broken, which proves some of them broken by the change
+            self.failing = sorted(nodeid for nodeid, t in data["tests"].items() if t["outcome"] == "failed")
         broken = data.get("broken") or {}
         if broken and select is None:
             first, why = next(iter(broken.items()))
@@ -2199,6 +2215,46 @@ class _Run:
         now, before = pairs[pick]
         self.candidates.append(_Candidate("cant-fail", t, meta, rows[pick], now, before, _arg_changes(now, before),
                                           line=t.lineno, extra={"tests": [test_id], "phrase": phrase}))
+
+    def _broken(self, suite: dict) -> None:
+        """Your tests that pass on the old code and fail on the change: each is proof in itself, checked as every
+        proof is, twice in fresh processes on each side. Tests the change wrote or edited are its own, not yours."""
+        candidates = [n for n in self.failing if n.split("[", 1)[0] not in self.new_tests][:BROKEN_LIMIT]
+        swaps = self._old_source_swaps() if candidates and self.base_dir is not None else []
+        if not swaps or self._out_of_time():
+            return
+        selection, job = self.ws.file("select", candidates), str(self.ws.file("old-source", swaps))
+        files = sorted({nodeid.split("::")[0] for nodeid in candidates})
+        now, before = [], []
+        for _ in range(2):  # fresh processes each time: a flaky test proves nothing either way
+            now.append(self._outcomes(files, selection, {}))
+            before.append(self._outcomes(files, selection, {"LLMPROOF_MUTANT": job}))
+        short = self.base.sha[:7]
+        for nodeid in candidates:
+            if not (all(run.get(nodeid, {}).get("outcome") == "failed" for run in now)
+                    and all(run.get(nodeid, {}).get("outcome") == "passed" for run in before)):
+                continue
+            ran = self._functions_at(suite["by_test"].get(nodeid, set()))
+            t = ran[0] if ran else next((t for t in self.targets if t.changed), self.targets[0])
+            failure = _failure_line(str(now[0][nodeid].get("failure") or ""))
+            test_file, _, test_name = nodeid.partition("::")
+            command = "python -m pytest " + (f'"{nodeid}"' if re.search(r"[\s\[\]]", nodeid) else nodeid)
+            self.broken.append(Finding(
+                "breaks", t.name, t.rel, t.lineno, TITLES["breaks"], nodeid,
+                [("your test", nodeid), ("on the old code", f"it passes ({short})"), ("on your code", failure)],
+                f"passes, as on {short}", failure, None, test_file, test_name, "", command,
+                f"fails on your code (2 fresh runs), passes on {short} (2 fresh runs)"))
+
+    def _outcomes(self, files: list[str], selection: Path, extra: dict) -> dict:
+        """The selected tests of yours, run once in a fresh process: {test id: {"outcome", "failure", ...}}."""
+        record = self.ws.file("outcomes")
+        sandbox.run(self._pytest(files), self.root,
+                    self._suite_env(dict(extra, LLMPROOF_SELECT=str(selection), LLMPROOF_OUTCOMES=str(record))),
+                    self.o.suite_timeout)
+        try:
+            return json.loads(record.read_text(encoding="utf-8"))["tests"]
+        except (OSError, ValueError, KeyError, TypeError):
+            return {}
 
     # ---------------------------------------------------------------- mutation testing
 
@@ -3080,6 +3136,7 @@ class _Run:
             self.result.intended.append({"function": c.target.name, "call": self._call_text(c), "before": before,
                                          "now": now, "matched": phrase})
         _clear(self.findings_dir)
+        self.result.findings += self.broken  # your own tests, already proven: they come first (KIND_ORDER)
         ordered = sorted(self.candidates, key=lambda c: (KIND_ORDER.index(c.kind), c.target.rel, c.line))
         self.incomplete.update(c.target.key for c in ordered[self.o.max_findings:])  # their proofs weren't written
         if not ordered:

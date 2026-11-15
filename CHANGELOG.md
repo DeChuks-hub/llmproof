@@ -8,6 +8,9 @@ First version, for Python projects.
   - **PROVEN:** failing tests.
   - **HELD:** no proof, and exactly how much was tried.
   - **STOPPED:** the check could not run, and why.
+- **A test of yours that the change breaks is proof in itself:** one that passes on the base commit and fails on
+  the change, twice each way in fresh processes, and that the change didn't write or edit. It is reported first,
+  with the command that runs it; tests that fail on the base commit too are left out, as before.
 - It finds these, each with a pytest file that llmproof has run twice in fresh processes:
   - behaviour changes against the base commit;
   - crashes and wrong return types in new functions;

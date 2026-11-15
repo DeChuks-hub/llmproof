@@ -82,6 +82,25 @@ def test_findings_become_sarif_for_code_scanning(tmp_path, capsys):
     assert json.loads(capsys.readouterr().out) == data
 
 
+def test_a_finding_whose_proof_is_one_of_your_tests_shows_no_test_of_llmproofs(tmp_path):
+    # "Your change breaks one of your tests": the proof is your own test, run by its id, so the comment folds no
+    # test file underneath, and code scanning has a rule for it.
+    broken = Finding("breaks", "calc.double", "calc.py", 1, "Your change breaks one of your tests",
+                     "test_calc.py::test_double", [("your test", "test_calc.py::test_double"),
+                                                   ("on the old code", "it passes (3380df7)"),
+                                                   ("on your code", "assert 7 == 6")],
+                     "passes, as on 3380df7", "assert 7 == 6", None, "test_calc.py", "test_double", "",
+                     "python -m pytest test_calc.py::test_double",
+                     "fails on your code (2 fresh runs), passes on 3380df7 (2 fresh runs)")
+    result = Result(base="HEAD (3380df7)", changed=["calc.double"], findings=[broken])
+    comment = report.markdown(result)
+    assert "Your change breaks one of your tests" in comment and "<details><summary>The test" not in comment
+    assert "Run it: `python -m pytest test_calc.py::test_double`" in comment
+    assert "If a change that breaks one of your tests is what you wanted, update that test." in report.text(result)
+    [found] = report.sarif(result)["runs"][0]["results"]
+    assert found["ruleId"] == "breaks" and found["level"] == "error" and "breaks" in report.SARIF_RULES
+
+
 def test_the_score_gate_fails_only_below_the_minimum_and_says_by_how_much():
     # llmproof's check of its own --min-score change found this path untested.
     from llmproof.engine import Result
