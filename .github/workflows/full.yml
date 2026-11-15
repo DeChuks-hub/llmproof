@@ -1,9 +1,10 @@
 name: full
 # The evidence for gates G1 and G2 in HARDENING.md, started by hand, since it is costly: every supported Python on
 # Linux (3.15 may fail), the oldest and the newest on Windows, the newest on macOS, and the whole suite five times in
-# random order, with warnings as errors. While the repository is private, a run costs about 310 billed minutes (from
-# November 2026's job times: Linux 12 minutes a job, Windows 22, macOS 8; macOS minutes count ten times, Windows
-# twice). Every Python on every system would cost about 1,000: half a month's minutes on GitHub's free plan.
+# random order, with warnings as errors. While the repository is private, a run costs about 300 Linux minutes' worth
+# (November 2026's job times: Linux 12 minutes a job, Windows 22, macOS 8; a minute costs $0.006 on Linux, $0.010 on
+# Windows, $0.062 on macOS). Every Python on every system would cost about 900, most of a month's allowance. Once the
+# repository is public, its minutes are free: then every Python on every system.
 on:
   workflow_dispatch:
 

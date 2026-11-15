@@ -52,8 +52,9 @@ jobs:
         # Pushes and pull requests: Linux, with the oldest, a middle and the newest supported Python (3.9 on
         # ubuntu-24.04: setup-python has none for Ubuntu 26.04, ubuntu-latest since November 2026). A run started by
         # hand, for a release commit or a change to code that runs on one system only, adds Windows and macOS with
-        # the newest. While the repository is private, Windows minutes count twice and macOS minutes ten times: a
-        # push costs about 45 billed minutes, a run started by hand about 170 (a push was 148 in November 2026).
+        # the newest. While the repository is private its minutes are paid for ($0.006 a minute on Linux, $0.010 on
+        # Windows, $0.062 on macOS): a push costs about 45 Linux minutes' worth, a run started by hand about 170 with
+        # the first-minute job (a push was 148 in November 2026).
         os: [ubuntu-latest]
         python-version: ["3.11", "3.13"]
         include: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '[{"os":"ubuntu-24.04","python-version":"3.9"},{"os":"windows-latest","python-version":"3.13"},{"os":"macos-latest","python-version":"3.13"}]' || '[{"os":"ubuntu-24.04","python-version":"3.9"}]') }}

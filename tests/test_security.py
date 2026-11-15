@@ -467,8 +467,8 @@ LINUX = {("ubuntu-24.04", "3.9"), ("ubuntu-latest", "3.11"), ("ubuntu-latest", "
 
 
 def test_pushes_test_on_linux_and_a_run_started_by_hand_on_every_system():
-    # Until the repository is public, Windows minutes count twice and macOS minutes ten times: in November 2026 a
-    # push that changed code cost about 148 billed minutes, 124 of them for those two jobs. Pushes and pull
+    # Until the repository is public, a Windows minute costs about 1.7 Linux minutes and a macOS minute about 10: in
+    # November 2026 a push that changed code cost about 148 billed minutes, 124 of them for those two jobs. Pushes and pull
     # requests now test on Linux only; a run started by hand (Actions, ci, Run workflow) adds Windows and macOS,
     # for a release commit and for changes to code that runs on one system only.
     path = ROOT / ".github" / "workflows" / "ci.yml"
@@ -500,10 +500,10 @@ def test_the_first_minute_is_checked_with_the_built_wheel_alone_on_linux_and_win
 
 
 def test_the_full_run_tests_every_python_on_linux_and_the_oldest_and_newest_elsewhere():
-    # full.yml (G1, G2) is started by hand. With every Python on every system it cost about 1,000 billed minutes
-    # while the repository is private (Windows minutes count twice, macOS minutes ten times), half a month's. It now
-    # runs every supported Python on Linux, the oldest and the newest on Windows, the newest on macOS, and the
-    # suite five times in random order on Linux: about 310.
+    # full.yml (G1, G2) is started by hand. With every Python on every system it would cost about 900 Linux minutes'
+    # worth while the repository is private (a Windows minute costs about 1.7 Linux minutes, a macOS minute about
+    # 10), most of a month's allowance. It now runs every supported Python on Linux, the oldest and the newest on
+    # Windows, the newest on macOS, and the suite five times in random order on Linux: about 300.
     path = ROOT / ".github" / "workflows" / "full.yml"
     if not path.exists():
         pytest.skip("the source archive has no workflows")
