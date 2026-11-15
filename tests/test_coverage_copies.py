@@ -14,7 +14,7 @@ MODULES = ("_harness.py", "_plugin.py", "engine.py", "never_run.py")
 
 
 def test_ci_gives_the_processes_the_tests_start_the_coverage_settings():
-    # Found running CI's steps here on b00a80c: with no --cov-config, pytest-cov tells the processes the tests start
+    # Found running CI's steps here on 4265330: with no --cov-config, pytest-cov tells the processes the tests start
     # to look for settings where they run, in a check's workspace, where there are none. They measured without
     # patch = ["_exit"], so a harness or pytest run that ends with os._exit lost what it measured.
     workflow = ROOT / ".github" / "workflows" / "ci.yml"

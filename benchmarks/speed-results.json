@@ -2,7 +2,7 @@
  {
   "case": "edit",
   "label": "before (S1 baseline)",
-  "llmproof": "378aa90",
+  "llmproof": "ac26bc1",
   "llmshift": "9a36b94",
   "when": "2026-11-03 23:48",
   "cpus": 12,
@@ -1229,7 +1229,7 @@
  {
   "case": "hook",
   "label": "before (S1 baseline)",
-  "llmproof": "378aa90",
+  "llmproof": "ac26bc1",
   "llmshift": "9a36b94",
   "when": "2026-11-04 00:00",
   "cpus": 12,
@@ -1992,7 +1992,7 @@
  {
   "case": "edit",
   "label": "S3: read-only files removed at once",
-  "llmproof": "a78269d",
+  "llmproof": "4982305",
   "llmshift": "9a36b94",
   "when": "2026-11-04 00:46",
   "cpus": 12,
@@ -3218,7 +3218,7 @@
  {
   "case": "edit",
   "label": "S3: sessions leave late bugs to their own runs",
-  "llmproof": "cee8f91",
+  "llmproof": "acf66d6",
   "llmshift": "9a36b94",
   "when": "2026-11-04 01:14",
   "cpus": 12,
@@ -4444,7 +4444,7 @@
  {
   "case": "edit",
   "label": "S4: the run's own proxy",
-  "llmproof": "78ba649",
+  "llmproof": "111e305",
   "llmshift": "9a36b94",
   "when": "2026-11-04 01:30",
   "cpus": 12,
@@ -5670,7 +5670,7 @@
  {
   "case": "hook",
   "label": "S4: the run's own proxy",
-  "llmproof": "78ba649",
+  "llmproof": "111e305",
   "llmshift": "9a36b94",
   "when": "2026-11-04 01:37",
   "cpus": 12,
@@ -6439,7 +6439,7 @@
  {
   "case": "edit",
   "label": "S3: shares take turns",
-  "llmproof": "f165663",
+  "llmproof": "f88e424",
   "llmshift": "9a36b94",
   "when": "2026-11-12 15:08",
   "cpus": 12,
@@ -7665,7 +7665,7 @@
  {
   "case": "edit",
   "label": "S3: a baseline run ends with its session",
-  "llmproof": "61b74a9",
+  "llmproof": "5c3a5ae",
   "llmshift": "9a36b94",
   "when": "2026-11-12 15:29",
   "cpus": 12,
@@ -8890,8 +8890,8 @@
  },
  {
   "case": "edit",
-  "label": "78ba649 again, same day as f165663 and 61b74a9 (VS Code and Chrome busy)",
-  "llmproof": "78ba649",
+  "label": "111e305 again, same day as f88e424 and 5c3a5ae (VS Code and Chrome busy)",
+  "llmproof": "111e305",
   "llmshift": "9a36b94",
   "when": "2026-11-12 15:49",
   "cpus": 12,
@@ -10117,7 +10117,7 @@
  {
   "case": "turn",
   "label": "S5: a hook turn reuses the results that still hold",
-  "llmproof": "2ba9fd9",
+  "llmproof": "66a7f86",
   "llmshift": "9a36b94",
   "when": "2026-11-13 12:42",
   "cpus": 12,
@@ -11029,7 +11029,7 @@
  {
   "case": "agent",
   "label": "non-blocking hook (10 s budget)",
-  "llmproof": "f9bcb99",
+  "llmproof": "a575bf9",
   "llmshift": "9a36b94",
   "when": "2026-11-14 23:52",
   "cpus": 12,

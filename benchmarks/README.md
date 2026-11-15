@@ -49,7 +49,7 @@ Each check uses the settings of llmproof's Claude Code hook: 150 inputs per func
 
 ### Results, 29 October 2026
 
-All 20 ran on llmproof at commit `59c8596`. The five repositories that later fixes changed were re-checked at `e0ba707` and `6607c41`, and the table shows those later results.
+All 20 ran on llmproof at commit `fa79847`. The five repositories that later fixes changed were re-checked at `098ac3c` and `704221f`, and the table shows those later results.
 
 | | |
 |---|---|
@@ -118,7 +118,7 @@ All 20 ran on llmproof at commit `59c8596`. The five repositories that later fix
 
 ### Pilot, 29 October 2026
 
-30 wrong patches from three agents (OpenHands, CodeStory, LearnByInteract), taking turns between projects. llmproof was at commit `e469e70`. 27 of the 30 ran; the other 3 need a Python older than 3.9.
+30 wrong patches from three agents (OpenHands, CodeStory, LearnByInteract), taking turns between projects. llmproof was at commit `2aea0c5`. 27 of the 30 ran; the other 3 need a Python older than 3.9.
 
 | | |
 |---|---|
@@ -148,7 +148,7 @@ All 20 ran on llmproof at commit `59c8596`. The five repositories that later fix
 
 ### Compared with mutmut and CrossHair, 29 October 2026
 
-The same 27 patches and their fixes, in the same containers, with each tool given the same test files (the task's existing ones) and the same 240 seconds per case. llmproof was at `aea14f5`.
+The same 27 patches and their fixes, in the same containers, with each tool given the same test files (the task's existing ones) and the same 240 seconds per case. llmproof was at `a1959bd`.
 - **mutmut 2.4.5** plants bugs in the changed lines only (`--use-patch-file`) and runs those tests against each one. As anyone setting it up would, the benchmark deselects the tests that already fail, since mutmut only starts from a clean run. llmproof sets them aside by itself.
 - **CrossHair 0.0.111** runs `diffbehavior` on up to six of the changed functions: it searches for an input on which the old and new versions differ.
 
@@ -207,11 +207,11 @@ A measurement is a cold run (no `.llmproof` folder), three warm runs (only the m
 
 | llmproof | case | warm (median of 3) | cold (first, last) | notes |
 |---|---|---|---|---|
-| 378aa90, before this round's speed work | edit | 321.1 s | 458.9 s, 441.2 s | |
-| 78ba649 (4 November) | edit | 109.3 s | 192.4 s, 191.7 s | |
-| 61b74a9 (12 November, laptop busier) | edit | 173.3 s | 224.2 s, 370.2 s | 78ba649 the same day: 169.0 s warm |
-| 378aa90 | hook | 56.9 s | 125.2 s, 120.7 s | none of the 20 planted bugs decided in the 60 s budget |
-| 2ba9fd9 (13 November, laptop busy) | turn | 56.4 s | 98.7 s, 105.9 s | warm: all 20 decided, as a full check decides them, in two of three turns |
-| f9bcb99 (14 November, on battery) | agent | 10.1 s | 10.0 s, 10.1 s | how long the agent waited; the check behind it, in the background, was done after 81.0 s warm (median), 103.6 s and 152.4 s cold, with all 20 decided as a full check decides them, in every run |
+| ac26bc1, before this round's speed work | edit | 321.1 s | 458.9 s, 441.2 s | |
+| 111e305 (4 November) | edit | 109.3 s | 192.4 s, 191.7 s | |
+| 5c3a5ae (12 November, laptop busier) | edit | 173.3 s | 224.2 s, 370.2 s | 111e305 the same day: 169.0 s warm |
+| ac26bc1 | hook | 56.9 s | 125.2 s, 120.7 s | none of the 20 planted bugs decided in the 60 s budget |
+| 66a7f86 (13 November, laptop busy) | turn | 56.4 s | 98.7 s, 105.9 s | warm: all 20 decided, as a full check decides them, in two of three turns |
+| a575bf9 (14 November, on battery) | agent | 10.1 s | 10.0 s, 10.1 s | how long the agent waited; the check behind it, in the background, was done after 81.0 s warm (median), 103.6 s and 152.4 s cold, with all 20 decided as a full check decides them, in every run |
 
 Every run did the same work as the others of its case (the turn's: the same verdicts as a full check whenever all were decided), and the false-alarm corpus found no false alarm with any of these versions. On the edit, the floor with the default four workers is about 75 to 80 s: the two planted bugs llmshift's tests let through must each pass all 170 tests that run their line, in fresh processes, after the run that maps which test runs which line.

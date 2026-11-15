@@ -162,7 +162,7 @@ def test_a_parameter_with_a_default_is_tried_without_it_and_with_others_of_its_k
 @pytest.mark.parametrize("recipe", [{"n": "0; globalThis.owned = 1; 0"}, {"n": "nan"}, {"bi": "1; globalThis.owned = 1; 1"},
                                     {"bi": "1n"}, {"bi": ""}, {"a": [{"bi": "1 + owned"}]}])
 def test_a_recorded_number_whose_text_is_not_a_number_never_reaches_a_proof(recipe):
-    # T7, as 7eb4c63 did for Python: the code under test runs in the Node process that records its results, so it
+    # T7, as aa23ae9 did for Python: the code under test runs in the Node process that records its results, so it
     # can make a number's or a BigInt's text say anything. A proof writes one only if it is what it says; otherwise
     # the finding is left out.
     with pytest.raises(jsengine.NotRenderable):

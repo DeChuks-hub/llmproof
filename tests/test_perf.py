@@ -22,7 +22,7 @@ PRICE_TEST = "from calc import price\n\n\ndef test_price():\n    assert price(2,
 PRICE_OLD = "def price(cost: int, n: int) -> int:\n    return cost * n\n"
 PRICE_NEW = ("def price(cost: int, n: int) -> int:\n    if n >= 10 and cost > 0:\n        return cost * n - n\n"
              "    return cost * n\n")
-# Recorded on 13 November 2026, with llmproof at 904b38a, on Windows with Python 3.13.
+# Recorded on 13 November 2026, with llmproof at 35811e3, on Windows with Python 3.13.
 WORK = {"verdict": "proven", "findings": [["changed", "price(3, 10)"], ["weak-tests", "price(3, 9)"]],
         "planted": {"caught": 2, "changes nothing": 3, "survived": 6}}
 RECORDED = {"processes": 14, "pytest runs": 9, "tests run": 11, "harness runs": 4, "workspaces": 1,
