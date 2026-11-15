@@ -249,11 +249,17 @@ On that sample (three patches that all pass their tests) llmproof proves both bu
 
 llmproof has also been run on 20 real repositories, each at a commit an AI tool wrote: Claude, Copilot's coding agent, Cursor's agent and Devin. The runs were on GitHub's throwaway machines, with no token and no secrets. In the AI-changed lines, the projects' own tests caught 34 of the 158 bugs llmproof planted. llmproof proved 4 behaviour changes (all intended by their commits) and 24 changes no test covers. The run also turned up four false alarms in llmproof, now fixed. The full table, and what each repository taught, is in [benchmarks/README.md](benchmarks/README.md#results-29-october-2026).
 
-**SWE-bench.** llmproof also ran on 30 SWE-bench Verified patches that pass the official tests but that PatchDiff (2025) found wrong, each next to its accepted fix, in SWE-bench's own containers. 27 ran:
+**SWE-bench.** llmproof also ran on 30 SWE-bench Verified patches that pass the official tests but that PatchDiff (2025) found wrong, each next to its accepted fix, in SWE-bench's own containers, with the issue as the intent. 27 ran.
+
+| | 27 wrong patches | their 27 accepted fixes |
+|---|---|---|
+| Flags: proof that the change does something wrong (a behaviour change, a crash, a test of yours it breaks) | 3 | 1 |
+| Notes: a changed line no test covers, with a test that covers it | 3 | 4 |
+
+The notes are counted apart from the flags because they say something true about a project's tests whichever patch is right, so they are shown here rather than hidden or added to the flags.
 - **One clear regression, proven.** sphinx-8593: `extract_metadata(':meta ')` returned `{}` and now returns `{'': ''}`. That is the function whose developer test the patch fails.
 - **Two differences from the accepted fix** (sympy-15017, two agents). Both patches also change the mutable array, which the fix leaves alone. That is probably what their failing developer test checks.
-- **Three changes no test covers.**
-- **On the accepted fixes:** four test gaps, and one change the issue asked for in functions it doesn't name.
+- **The flag on an accepted fix** is a change the issue asked for, in functions the issue doesn't name: llmproof lists it for a person to confirm.
 
 Most of these patches are wrong in the way the issue defines, and llmproof can't know what the issue expects. It proves what changed and what is untested.
 

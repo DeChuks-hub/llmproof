@@ -152,13 +152,15 @@ The same 27 patches and their fixes, in the same containers, with each tool give
 - **mutmut 2.4.5** plants bugs in the changed lines only (`--use-patch-file`) and runs those tests against each one. As anyone setting it up would, the benchmark deselects the tests that already fail, since mutmut only starts from a clean run. llmproof sets them aside by itself.
 - **CrossHair 0.0.111** runs `diffbehavior` on up to six of the changed functions: it searches for an input on which the old and new versions differ.
 
+llmproof's flags are its proofs that a change does something wrong (a behaviour change, a crash, a test of yours it breaks). Its notes of a change no test covers are counted apart, beside the flags: they say something true about the project's tests whichever patch is right. Until 15 November this table counted them as flags (6 and 5).
+
 To run it: Actions → swebench → Run workflow, with stage `run`. The `tools` input names the tools, and runs all three by default. mutmut is built from source in a job that can read nothing, so the job that can read this repository runs only llmproof's code.
 
 | | llmproof | mutmut | CrossHair |
 |---|---|---|---|
-| Wrong patches flagged | 6 of 27 | 21 of 27 | 2 of 27 |
+| Wrong patches flagged | 3 of 27, and 3 notes of a change no test covers | 21 of 27 | 2 of 27 |
 | – flags that show what is wrong | 3 | none | none |
-| Accepted fixes flagged | 5 of 27 | 14 of 27 | 2 of 27 |
+| Accepted fixes flagged | 1 of 27, and 4 notes of a change no test covers | 14 of 27 | 2 of 27 |
 | – flags that are not true problems | 1: a change the fix makes on purpose | not separated: mutmut doesn't tell a test gap from a bug that changes nothing | 2: both on inputs the function never gets |
 | What a flag comes with | a test, run twice, and the input that breaks the code | how many planted bugs survived, per file | an input where the versions differ |
 | Median time per case | 8 s | 11 s | 1 s |
