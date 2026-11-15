@@ -710,7 +710,8 @@ def test_each_command_reaches_its_job_with_what_the_user_typed(make_repo, tmp_pa
     monkeypatch.setattr(sys, "stdin", io.StringIO('{"stop_hook_active": false}'))
     assert cli.main(["hook", "--no-mutants", "--examples", "9"]) == 2
     event, options = seen["hook"]
-    assert event == '{"stop_hook_active": false}' and (options.mutants, options.examples, options.budget) == (False, 9, 60)
+    # the hook's budget is how long the agent may wait, 10 s by default since the hook stopped blocking (L3)
+    assert event == '{"stop_hook_active": false}' and (options.mutants, options.examples, options.budget) == (False, 9, 10)
 
 
 def test_the_demo_makes_its_project_and_checks_it_against_the_task(tmp_path, monkeypatch, capsys):
