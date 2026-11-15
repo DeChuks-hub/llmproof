@@ -214,6 +214,23 @@ def test_the_hook_answers_within_its_budget_and_reports_what_it_found_when_the_a
     assert "llmproof found 1 proof" in capsys.readouterr().err
 
 
+def test_the_hook_keeps_hold_of_a_background_check_that_still_runs(make_repo, monkeypatch):
+    # Python warns (ResourceWarning) when it lets go of a process that still runs. The hook's background check
+    # outlives the hook's call, and with every warning an error (G2) that broke each test that started one.
+    import gc
+    import warnings
+
+    repo = make_repo({"fees.py": FEES_SLOW}, {"fees.py": FEES_SLOW_CHANGED})
+    unraisable = []
+    monkeypatch.setattr(sys, "unraisablehook", unraisable.append)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", ResourceWarning)
+        assert hook.run(_stop(repo), Options(budget=1, **QUICK)) == 0
+        gc.collect()
+    _finished(repo)
+    assert not [u for u in unraisable if isinstance(u.exc_value, ResourceWarning)], unraisable
+
+
 def test_the_background_entry_wakes_the_agent_once_with_proof_the_hook_could_not_wait_for(make_repo, capsys):
     repo = make_repo({"fees.py": FEES_SLOW}, {"fees.py": FEES_SLOW_CHANGED})
     assert hook.run(_stop(repo), Options(budget=1, **QUICK)) == 0

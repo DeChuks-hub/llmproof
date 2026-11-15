@@ -26,6 +26,7 @@ switches both off: they let the agent stop without checking anything.
 
 from __future__ import annotations
 
+import atexit
 import dataclasses
 import hashlib
 import json
@@ -252,15 +253,29 @@ def _start(job: Job, repo: Path) -> None:
         # that (llmproof's own runs, where nothing a run starts outlives it) keeps it.
         for leave in (subprocess.CREATE_BREAKAWAY_FROM_JOB, 0):
             try:
-                subprocess.Popen(argv, cwd=repo, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                 stderr=subprocess.DEVNULL, creationflags=flags | leave, close_fds=True)
+                _keep(subprocess.Popen(argv, cwd=repo, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                       stderr=subprocess.DEVNULL, creationflags=flags | leave, close_fds=True))
                 return
             except PermissionError:
                 if not leave:
                     raise
     else:  # only on posix
-        subprocess.Popen(argv, cwd=repo, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                         stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True)
+        _keep(subprocess.Popen(argv, cwd=repo, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True))
+
+
+_STARTED: list = []  # the background checks this process started and may not have seen end
+
+
+def _keep(process) -> None:
+    """Hold on to a background check while it runs: Python warns (ResourceWarning) when it lets go of a process
+    that still runs, and the check outlives the hook's call. The ones that have ended are let go."""
+    _STARTED[:] = [p for p in _STARTED if p.poll() is None]
+    if process is not None:
+        _STARTED.append(process)
+
+
+atexit.register(lambda: [p.poll() for p in _STARTED])  # those that ended by then are let go quietly
 
 
 def _replace(path: Path, text: str) -> None:
