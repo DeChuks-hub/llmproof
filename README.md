@@ -254,12 +254,12 @@ llmproof has also been run on 20 real repositories, each at a commit an AI tool 
 | | 27 wrong patches | their 27 accepted fixes |
 |---|---|---|
 | Flags: proof that the change does something wrong (a behaviour change, a crash, a test of yours it breaks) | 3 | 1 |
-| Notes: a changed line no test covers, with a test that covers it | 3 | 4 |
+| Notes: a gap in the tests (a changed line no test runs, or a planted bug they miss), each with a test that closes it | 3 | 4 |
 
 The notes are counted apart from the flags because they say something true about a project's tests whichever patch is right, so they are shown here rather than hidden or added to the flags.
 - **One clear regression, proven.** sphinx-8593: `extract_metadata(':meta ')` returned `{}` and now returns `{'': ''}`. That is the function whose developer test the patch fails.
 - **Two differences from the accepted fix** (sympy-15017, two agents). Both patches also change the mutable array, which the fix leaves alone. That is probably what their failing developer test checks.
-- **The flag on an accepted fix** is a change the issue asked for, in functions the issue doesn't name: llmproof lists it for a person to confirm.
+- **The flag on an accepted fix is a side effect, and true** (sympy-13031). The issue is about `hstack` and `vstack` on empty matrices. The fix makes an empty sparse matrix's `col_join` and `row_join` read the other argument's shape, so given a list (`[]`) instead of a matrix they now raise `AttributeError`, where they used to return a matrix. A caller that passes a list would break. sympy only promises to take matrices there, but it has no type hints to say so, so llmproof tried a list.
 
 Most of these patches are wrong in the way the issue defines, and llmproof can't know what the issue expects. It proves what changed and what is untested.
 

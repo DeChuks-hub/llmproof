@@ -125,7 +125,7 @@ All 20 ran on llmproof at commit `fa79847`. The five repositories that later fix
 | Wrong patches with proof | 6 of 27 |
 | – a behaviour change the accepted fix doesn't make | 3 |
 | – a change no test covers | 3 (one is flagged on its accepted fix too) |
-| Accepted fixes with proof | 5 of 27: 1 behaviour change the fix makes on purpose, in functions the issue doesn't name; 4 test gaps |
+| Accepted fixes with proof | 5 of 27: 1 behaviour change, a side effect of the fix (sympy-13031, below); 4 test gaps (2 changed lines no test runs, 2 planted bugs the tests miss) |
 | Time per check | median 11 s, slowest 109 s |
 | Cloud time | about 250 job-minutes, over four runs |
 
@@ -140,7 +140,7 @@ All 20 ran on llmproof at commit `fa79847`. The five repositories that later fix
   - a change the tests don't run, or a planted bug they miss.
 - Most of these patches are wrong in the way the issue itself defines: a test that encodes the issue's expected answer catches them. llmproof doesn't know that answer, and it never sees the hidden tests.
 - Where a patch also changes behaviour the issue didn't ask about, as sphinx-8593 did, llmproof shows it, with a test.
-- The flags on accepted fixes are, with one exception, true statements about the projects' tests. The exception is a change the issue asked for in functions it doesn't name. llmproof lists such a change for a person to confirm.
+- The flags on accepted fixes are, with one exception, true statements about the projects' tests. The exception, sympy-13031, is true too, but about the fix itself: the issue is about `hstack` and `vstack` on empty matrices, and the fix makes an empty sparse matrix's `col_join` and `row_join` read the other argument's shape. Given a list (`[]`) instead of a matrix, they now raise `AttributeError` where they used to return a matrix. sympy only promises to take matrices there, but has no type hints to say so, so llmproof tried a list. (Read again on 16 November from the run's results: until then this said the change was one the issue asked for.)
 
 **What the runs fixed in llmproof:**
 - **Compiled packages.** The old version of a package with compiled parts (scikit-learn, matplotlib) couldn't be imported from a copy of the base commit, because git doesn't keep built files. It now runs where the package is installed, with each changed file swapped back to its old text.
@@ -152,16 +152,16 @@ The same 27 patches and their fixes, in the same containers, with each tool give
 - **mutmut 2.4.5** plants bugs in the changed lines only (`--use-patch-file`) and runs those tests against each one. As anyone setting it up would, the benchmark deselects the tests that already fail, since mutmut only starts from a clean run. llmproof sets them aside by itself.
 - **CrossHair 0.0.111** runs `diffbehavior` on up to six of the changed functions: it searches for an input on which the old and new versions differ.
 
-llmproof's flags are its proofs that a change does something wrong (a behaviour change, a crash, a test of yours it breaks). Its notes of a change no test covers are counted apart, beside the flags: they say something true about the project's tests whichever patch is right. Until 15 November this table counted them as flags (6 and 5).
+llmproof's flags are its proofs that a change does something wrong (a behaviour change, a crash, a test of yours it breaks). Its notes of a gap in the tests (a changed line no test runs, or a planted bug they miss) are counted apart, beside the flags: they say something true about the project's tests whichever patch is right. Until 15 November this table counted them as flags (6 and 5).
 
 To run it: Actions → swebench → Run workflow, with stage `run`. The `tools` input names the tools, and runs all three by default. mutmut is built from source in a job that can read nothing, so the job that can read this repository runs only llmproof's code.
 
 | | llmproof | mutmut | CrossHair |
 |---|---|---|---|
-| Wrong patches flagged | 3 of 27, and 3 notes of a change no test covers | 21 of 27 | 2 of 27 |
+| Wrong patches flagged | 3 of 27, and 3 notes of a gap in the tests | 21 of 27 | 2 of 27 |
 | – flags that show what is wrong | 3 | none | none |
-| Accepted fixes flagged | 1 of 27, and 4 notes of a change no test covers | 14 of 27 | 2 of 27 |
-| – flags that are not true problems | 1: a change the fix makes on purpose | not separated: mutmut doesn't tell a test gap from a bug that changes nothing | 2: both on inputs the function never gets |
+| Accepted fixes flagged | 1 of 27, and 4 notes of a gap in the tests | 14 of 27 | 2 of 27 |
+| – flags that are not true problems | 1: a side effect of the fix, on a list where sympy takes a matrix | not separated: mutmut doesn't tell a test gap from a bug that changes nothing | 2: both on inputs the function never gets |
 | What a flag comes with | a test, run twice, and the input that breaks the code | how many planted bugs survived, per file | an input where the versions differ |
 | Median time per case | 8 s | 11 s | 1 s |
 | Slowest case | 98 s | 96 s | 18 s |
