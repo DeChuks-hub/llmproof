@@ -1,10 +1,13 @@
 # llmproof
 
-**Proof, not opinions, for AI-written code.**
+**Proof, not opinions, for AI-written code.** llmproof checks what an AI agent changed, and reports a problem only when it has a failing test that proves it.
 
 [![ci](https://github.com/DeChuks-hub/llmproof/actions/workflows/ci.yml/badge.svg)](https://github.com/DeChuks-hub/llmproof/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 ![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue)
+
+<!-- The 25-second demo of the loop goes here once it is recorded: an agent's change with a quiet bug, llmproof's
+failing test before the agent can say "done", the fix, the test passing. -->
 
 AI coding agents write code, and tests, that look right but aren't. Review bots answer with opinions you still have to check.
 
@@ -18,12 +21,12 @@ llmproof answers with tests, for Python, and as a preview for JavaScript, TypeSc
 
 ## Try it in a minute
 
-llmproof is not on PyPI yet. Install it from GitHub, together with pytest:
-
 ```text
-pip install "git+https://github.com/DeChuks-hub/llmproof" pytest
+pip install llmproof pytest
 llmproof demo
 ```
+
+With uv there is nothing to install first: `uvx --with pytest llmproof demo`. llmproof itself needs nothing beyond Python 3.9; pytest runs its proofs. Until 0.1.0 is on PyPI, install it from GitHub instead: `pip install "git+https://github.com/DeChuks-hub/llmproof" pytest`.
 
 The demo builds a small shop project and hands an AI agent's change to llmproof. The task was "apply_discount: accept discounts given as percentages". The change does that. It also quietly moves the bulk-order boundary, and adds a helper that crashes on an empty list. The agent's own new test passes, but it can't fail. The demo needs no API key and no network.
 
@@ -69,19 +72,13 @@ def test_bulk_price_changed():
     assert bulk_price(2.5, 10) == 22.5
 ```
 
-## What it finds
+## In the agent loop
 
-| Finding | What happened | The test it writes |
-|---|---|---|
-| **Your change breaks one of your tests** | One of your tests passes on the base commit and fails on the change, twice each way in fresh processes. Tests the change itself wrote or edited don't count, nor do tests that fail on the base commit too. | None: your own test is the proof, run by its id. If the change is what you wanted, update the test. |
-| **Behaviour changed** | The old and new versions of a function give different results for the same input, and the intent doesn't ask for that. This includes a changed module that no longer imports, such as a package whose `__init__` imports a helper the change deleted. | Pins the old result, or imports the module. It fails on your code and passes on the base commit. |
-| **Crashes on a valid input** | A new function raises an accidental error, such as `IndexError`, `KeyError`, `ZeroDivisionError` or `TypeError`. The input matches every type hint. A deliberate `raise` doesn't count, nor does an argument error from a function that passes on `*args` or `**kwargs`, which llmproof leaves empty. | Makes the call. It fails on your code. |
-| **Returns a type it does not declare** | A new function is annotated `-> int` but returns `None`, or returns a `list[str]` that holds an `int`. | Checks the type of the result. It fails on your code. |
-| **Your new test can't fail** | A test the change added passes on the old code too, so it cannot catch the change it was written for. | A test that can. It pins the new behaviour, so it passes on your code and fails on the base commit. |
-| **Your tests miss a bug** | llmproof planted a small bug in a changed line, and your tests still passed. Examples: a moved boundary, a flipped condition, a swapped operator, a deleted table entry. | Passes on your code and fails with the bug. Add it to your tests. |
-| **No test covers this change** | No test runs the changed line at all. | A test that catches a bug in that line. |
+`llmproof install claude` gives Claude Code a Stop hook. Before the agent says "done", llmproof checks its change, and if it has proof, the agent gets the failing test and the input that breaks the code, and keeps working. The agent never waits more than 10 seconds: a slower check goes on in the background, and its proof wakes the agent when it is ready. Other agents call llmproof through its MCP server, and CI runs it as a GitHub Action. [Use it](#use-it) has the details.
 
-## A real catch
+## Real catches
+
+### A Windows-only switch no test could see
 
 [llmshift](https://github.com/DeChuks-hub/llmshift), an earlier tool by the same author, reads a config file that can name programs to run. So on Windows it searches a folder outside your home directory only up to that folder's git root. One line switches the rule on:
 
@@ -95,6 +92,34 @@ llmproof planted bugs in that line. On Windows, all 173 tests that run it still 
 - Every other test runs inside the home folder, where the rule never applies.
 
 Linux and macOS CI would catch a flipped switch. A switch that is always off, such as `return None` or a typo like `sys.platform == "nt"`, would pass every job, and quietly drop the protection on Windows. llmproof's report came with a test that catches the bug, and llmshift fixed it in [5d2cd5b](https://github.com/DeChuks-hub/llmshift/commit/5d2cd5b) with a test that keeps the real switch.
+
+### AI-written commits in public projects
+
+llmproof checked recent commits that AI tools wrote in 30 public repositories, on GitHub's throwaway machines with no token. In 10 of the newest, it found 10 real gaps in the projects' tests, in 2 of them, each with a test that closes it, and 2 behaviour changes that the commits made on purpose. No AI-written bug had slipped through those 10. The first 20, and what each taught llmproof, are in [the benchmarks](benchmarks/README.md#results-29-october-2026). These are October's figures; the release regenerates every number here.
+
+## How it compares
+
+On 27 SWE-bench Verified patches that pass the official tests but are wrong (PatchDiff, 2025), each next to its accepted fix, in SWE-bench's own containers, with the same tests and 240 seconds per case:
+
+| | llmproof | mutmut | CrossHair |
+|---|---|---|---|
+| Wrong patches flagged | 3 of 27, and 3 notes of a gap in the tests | 21 of 27 | 2 of 27 |
+| Accepted fixes flagged | 1 of 27, and 4 notes of a gap in the tests | 14 of 27 | 2 of 27 |
+| What a flag comes with | a test, run twice, and the input that breaks the code | how many planted bugs survived | an input where the versions differ |
+
+The limits: one benchmark, of 27 cases, most of them sympy. Most of these patches are wrong in a way only the issue defines, and no tool here knows what the issue expects: llmproof proves what changed and what is untested. mutmut's flags say the tests are weak, which is true of right and wrong patches alike. [Benchmarks](#benchmarks) has the method, each case, and how to run all three.
+
+## What it finds
+
+| Finding | What happened | The test it writes |
+|---|---|---|
+| **Your change breaks one of your tests** | One of your tests passes on the base commit and fails on the change, twice each way in fresh processes. Tests the change itself wrote or edited don't count, nor do tests that fail on the base commit too. | None: your own test is the proof, run by its id. If the change is what you wanted, update the test. |
+| **Behaviour changed** | The old and new versions of a function give different results for the same input, and the intent doesn't ask for that. This includes a changed module that no longer imports, such as a package whose `__init__` imports a helper the change deleted. | Pins the old result, or imports the module. It fails on your code and passes on the base commit. |
+| **Crashes on a valid input** | A new function raises an accidental error, such as `IndexError`, `KeyError`, `ZeroDivisionError` or `TypeError`. The input matches every type hint. A deliberate `raise` doesn't count, nor does an argument error from a function that passes on `*args` or `**kwargs`, which llmproof leaves empty. | Makes the call. It fails on your code. |
+| **Returns a type it does not declare** | A new function is annotated `-> int` but returns `None`, or returns a `list[str]` that holds an `int`. | Checks the type of the result. It fails on your code. |
+| **Your new test can't fail** | A test the change added passes on the old code too, so it cannot catch the change it was written for. | A test that can. It pins the new behaviour, so it passes on your code and fails on the base commit. |
+| **Your tests miss a bug** | llmproof planted a small bug in a changed line, and your tests still passed. Examples: a moved boundary, a flipped condition, a swapped operator, a deleted table entry. | Passes on your code and fails with the bug. Add it to your tests. |
+| **No test covers this change** | No test runs the changed line at all. | A test that catches a bug in that line. |
 
 ## How it works
 
