@@ -8,7 +8,7 @@
 
 AI coding agents write code, and tests, that look right but aren't. Review bots answer with opinions you still have to check.
 
-llmproof answers with tests, for Python, JavaScript, TypeScript and Go. Every finding is a small test file (pytest, `node:test` or `go test`), and llmproof has run it twice before you see it. It comes with the input that breaks the code, the line the input runs, and the command that runs the test. If llmproof cannot write such a test, it reports nothing. The verdict is one word:
+llmproof answers with tests, for Python, and as a preview for JavaScript, TypeScript and Go. Every finding is a small test file (pytest, `node:test` or `go test`), and llmproof has run it twice before you see it. It comes with the input that breaks the code, the line the input runs, and the command that runs the test. If llmproof cannot write such a test, it reports nothing. The verdict is one word:
 
 - **PROVEN:** at least one finding, with the tests that show it.
 - **HELD:** no proof was found. llmproof says exactly how much it tried. This is a measured absence, never a guarantee.
@@ -276,7 +276,9 @@ llmproof looks only at what you changed. Its expected values come from running c
 
 ## Languages
 
-| | Python | JavaScript and TypeScript | Go |
+JavaScript, TypeScript and Go are a preview: they have not yet been run on enough real projects to promise no false alarms, and a check of them says so. Each leaves preview once a run on real projects shows it with none.
+
+| | Python | JavaScript and TypeScript (preview) | Go (preview) |
 |---|---|---|---|
 | Runs in | your project's Python | your project's Node, 22.18 or later (it runs TypeScript as-is) | your Go toolchain, offline |
 | Behaviour changed (old against new) | yes | yes: exported functions, classes, methods and static methods; ES modules and CommonJS | yes: functions whose parameters are built-in types, and slices and string-keyed maps of them |
@@ -294,7 +296,7 @@ Java, C#, Rust and the rest are not supported yet; each needs its own harness an
 
 ## Limits
 
-- **Python, JavaScript, TypeScript and Go for now.** See the table above for what each language gets.
+- **Python for now, and JavaScript, TypeScript and Go as a preview.** See the table above for what each language gets.
 - **Some functions are skipped,** with a note saying why. These are properties, methods of nested classes, functions that need a callback or an open file, and methods of classes llmproof can't build.
 - **Intent is matched by name.** A behaviour change counts as asked for only when a sentence of the intent names its function, for example `apply_discount` or "apply discount", and doesn't say the behaviour stays the same. Words like "refactor", "tidy up", "rename" or "speed up" say it should. `--strict` turns intent off.
 - **Sequences of calls are compared between versions, but planted bugs are judged one call at a time.** A planted bug that shows only after other calls on the same object is not found yet.

@@ -90,6 +90,9 @@ TITLES = {"breaks": "Your change breaks one of your tests", "changed": "Behaviou
           "cant-fail": "Your new test can't fail", "weak-tests": "Your tests miss a bug",
           "untested": "No test covers this change"}
 BROKEN_LIMIT = 10  # of your failing tests, the most checked against the old code: each runs four times
+# Until a run on real projects shows each with no false alarm, these languages are a preview (README: What it finds).
+PREVIEW = ("{} checks are a preview: they have not yet been run on enough real projects to promise no false "
+           "alarms. Tell us about any finding that isn't a bug")
 
 
 @dataclass
@@ -286,10 +289,12 @@ def _check(options: Options, say: Callable[[str], None]) -> Result:
                 run.go()
                 completed = [t.name for t in todo if t.key not in run.incomplete]
             if scripts and not result.stopped:
+                result.notes.append(PREVIEW.format("JavaScript and TypeScript"))
                 with _Clock(result.stats.phases)("javascript"):
                     jsengine.check(root, base, scripts, intent, options, workspace, say, result,
                                    limit=max(0, options.max_functions - len(todo)))
             if gofiles and not result.stopped:
+                result.notes.append(PREVIEW.format("Go"))
                 with _Clock(result.stats.phases)("go"):
                     goengine.check(root, base, gofiles, intent, options, workspace, say, result,
                                    limit=max(0, options.max_functions - len(todo) - len(scripts)))

@@ -21,6 +21,20 @@ def _check(repo, **extra):
     return check(Options(path=str(repo), python=sys.executable, examples=40, mutants=False, **extra))
 
 
+@pytest.mark.parametrize("path, language", [("src/price.ts", "JavaScript and TypeScript"), ("price.go", "Go")])
+def test_a_check_of_javascript_typescript_or_go_says_it_is_a_preview(make_repo, path, language):
+    # The owner's rule (16 November): until the public real-repositories run shows each with no false alarm,
+    # JavaScript, TypeScript and Go are a preview, in the README and in what a check says.
+    source = PRICE if path.endswith(".ts") else ("package price\n\nfunc Bulk(q int) int {\n\tif q > 10 {\n"
+                                                  "\t\treturn q * 9\n\t}\n\treturn q * 10\n}\n")
+    repo = make_repo({path: source}, {path: source.replace("> 10", ">= 10")})
+    notes = _check(repo).notes
+    assert any(n.startswith(f"{language} checks are a preview") for n in notes), notes
+    python = make_repo({"calc.py": "def f(x: int) -> int:\n    return x\n"},
+                       {"calc.py": "def f(x: int) -> int:\n    return x + 1\n"}, name="python")
+    assert not any("preview" in n for n in _check(python).notes)
+
+
 @needs_node
 def test_a_typescript_behaviour_change_is_proven_with_a_node_test(make_repo):
     repo = make_repo({"src/price.ts": PRICE}, {"src/price.ts": PRICE.replace("quantity > 10", "quantity >= 10")})
