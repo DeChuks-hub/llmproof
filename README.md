@@ -22,11 +22,11 @@ llmproof answers with tests, for Python, and as a preview for JavaScript, TypeSc
 ## Try it in a minute
 
 ```text
-pip install llmproof pytest
+pip install "git+https://github.com/DeChuks-hub/llmproof" pytest
 llmproof demo
 ```
 
-With uv there is nothing to install first: `uvx --with pytest llmproof demo`. llmproof itself needs nothing beyond Python 3.9; pytest runs its proofs. Until 0.1.0 is on PyPI, install it from GitHub instead: `pip install "git+https://github.com/DeChuks-hub/llmproof" pytest`.
+llmproof isn't on PyPI yet, so this installs it from GitHub. With uv there is nothing to install first: `uvx --from "git+https://github.com/DeChuks-hub/llmproof" --with pytest llmproof demo`. llmproof itself needs nothing beyond Python 3.9; pytest runs its proofs.
 
 The demo builds a small shop project and hands an AI agent's change to llmproof. The task was "apply_discount: accept discounts given as percentages". The change does that. It also quietly moves the bulk-order boundary, and adds a helper that crashes on an empty list. The agent's own new test passes, but it can't fail. The demo needs no API key and no network.
 

@@ -63,3 +63,8 @@ attestations, so it can't be rehearsed sooner.
 
 The same steps, with the version `0.1.0` everywhere (npm's spelling is the same) and the tag `v0.1.0`. Then
 tick T13 in HARDENING.md with the release run's link.
+
+In the release commit, before the tag, point the README's install back at PyPI: `pip install llmproof pytest`
+and `uvx --with pytest llmproof demo` in "Try it in a minute", without the sentence that says llmproof isn't on
+PyPI yet. PyPI shows the README as the project's page. Until the release candidate's upload makes the name
+yours, the README installs from GitHub, so no one following it gets a package someone else uploaded as llmproof.
