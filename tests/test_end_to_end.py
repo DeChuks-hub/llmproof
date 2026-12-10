@@ -746,9 +746,12 @@ SAME_FEE = "def fee(amount: int) -> int:\n    return amount // 10 if amount else
 FEE_TEST = "from fees import fee\n\n\ndef test_fee():\n    assert fee(100) == 10\n"
 
 
-def test_a_score_gate_fails_even_a_review_and_says_why(make_repo, capsys):
+def test_a_score_gate_fails_even_a_review_and_says_why(make_repo, capsys, monkeypatch):
     # G4: --min-score fails a check whose tests catch too few of the planted bugs, a review included, which nothing
     # else fails; --markdown prints the result as a pull-request comment.
+    # The report as a terminal shows it. In GitHub Actions' log, captured output counts as the log and comes fenced
+    # by ::stop-commands:: (tests/test_comments.py checks that), which once failed this test there.
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
     repo = make_repo({"fees.py": FEE, "test_fees.py": FEE_TEST}, {"fees.py": SAME_FEE})
     code = cli.main(["review", str(repo), "--examples", "20", "--max-mutants", "8", "--min-score", "100", "--markdown",
                      "--python", sys.executable])
