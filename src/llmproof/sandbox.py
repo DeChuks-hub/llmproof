@@ -284,7 +284,7 @@ def _listing(path):
         info = os.lstat(path)
     except OSError:
         return None
-    if getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT and not info.st_reparse_tag:
+    if getattr(info, "st_file_attributes", 0) & _REPARSE_POINT and not info.st_reparse_tag:
         folder, name = os.path.split(os.path.abspath(path))
         try:
             with os.scandir(folder) as entries:
@@ -430,6 +430,7 @@ def _shown(path: str) -> str:
     return path[len(_EXTENDED):] if path.startswith(_EXTENDED) else path
 
 
+_REPARSE_POINT = 0x400  # stat.FILE_ATTRIBUTE_REPARSE_POINT: Python has it everywhere, its type stubs on Windows only
 _CLOUD, _CLOUD_FAMILY = 0x9000001A, 0xFFFF0FFF  # IO_REPARSE_TAG_CLOUD, and CLOUD_1 to CLOUD_F with it
 _ONLINE_ONLY = 0x400000 | 0x40000  # FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, RECALL_ON_OPEN: the contents aren't here
 
@@ -437,14 +438,14 @@ _ONLINE_ONLY = 0x400000 | 0x40000  # FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, RECAL
 def _cloud(info) -> bool:
     """A cloud file's placeholder (OneDrive's Files On-Demand, or another sync service built on Windows's cloud
     files): a reparse point, but no link. The file or folder is where it is; only its contents may be online."""
-    return bool(getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT) and \
+    return bool(getattr(info, "st_file_attributes", 0) & _REPARSE_POINT) and \
         getattr(info, "st_reparse_tag", 0) & _CLOUD_FAMILY == _CLOUD
 
 
 def _is_link(info) -> bool:
     """A symbolic link, or on Windows any reparse point but a cloud file's placeholder: junctions, WSL's links,
     app execution aliases and every tag not known here are links, never followed."""
-    reparse = getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    reparse = getattr(info, "st_file_attributes", 0) & _REPARSE_POINT
     return stat.S_ISLNK(info.st_mode) or bool(reparse) and not _cloud(info)
 
 

@@ -516,6 +516,12 @@ def test_every_other_reparse_point_is_still_a_link(kind):
     assert sandbox._is_link(_listed(NOT_CLOUD[kind], REPARSE | ONLINE, stat.S_IFREG))
 
 
+def test_the_reparse_point_flag_is_the_one_windows_sets():
+    # mypy on Linux and macOS rejects stat.FILE_ATTRIBUTE_REPARSE_POINT, which its stubs declare on Windows only, so
+    # sandbox keeps the value itself. Python's stat module defines it on every system, and the two must agree.
+    assert sandbox._REPARSE_POINT == stat.FILE_ATTRIBUTE_REPARSE_POINT == REPARSE
+
+
 class _Folder:
     """os.scandir of a folder whose listing is made up."""
 
