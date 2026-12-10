@@ -1,5 +1,5 @@
 [build-system]
-requires = ["hatchling==1.27.0"]  # pinned: the same files from the same commit, whenever they are built
+requires = ["hatchling==1.33.0"]  # pinned: the same files from the same commit, whenever they are built
 build-backend = "hatchling.build"
 
 [project]
@@ -38,7 +38,7 @@ Issues = "https://github.com/DeChuks-hub/llmproof/issues"
 Changelog = "https://github.com/DeChuks-hub/llmproof/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
-dev = ["pytest>=7", "hypothesis>=6.100", "crosshair-tool>=0.0.100; python_version >= '3.10'", "pytest-cov==6.2.1"]
+dev = ["pytest>=7", "hypothesis>=6.100", "crosshair-tool>=0.0.100; python_version >= '3.10'", "pytest-cov==7.1.0"]
 deep = ["crosshair-tool>=0.0.100"]  # llmproof check --deep: install it where your tests run
 
 [project.scripts]
