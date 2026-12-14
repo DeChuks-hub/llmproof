@@ -340,7 +340,7 @@ def test_actions_pass_inputs_through_the_environment_never_into_scripts():
 def test_the_vscode_extension_starts_llmproof_without_a_shell_and_only_in_trusted_workspaces():
     # The extension runs llmproof, which runs the project's code: it must never be steered by a repository.
     folder = ROOT / "vscode"
-    if not folder.exists():
+    if not (folder / "src" / "extension.ts").exists():  # the source archive holds only its README
         pytest.skip("the source archive has no VS Code extension")
     sources = {p.name: p.read_text(encoding="utf-8") for p in sorted((folder / "src").rglob("*.ts"))}
     code = "\n".join(sources.values())
