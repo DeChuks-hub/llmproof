@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.0rc3 (14 December 2026)
+## 0.1.0 (14 December 2026)
 
 First version, for Python projects.
 
