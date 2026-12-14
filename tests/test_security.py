@@ -514,6 +514,23 @@ def test_the_full_run_tests_every_python_on_linux_and_the_oldest_and_newest_else
     assert "runs-on: ubuntu-latest" in random_order and "        seed: [1, 2, 3, 4, 5]\n" in random_order
 
 
+def test_the_release_tests_where_setup_python_has_each_python_and_every_push_tests_the_source_archive():
+    # The first release candidate (v0.1.0rc1, 14 December 2026) stopped before PyPI, on two things no run before it
+    # had tried. release.yml asked for Python 3.9 on ubuntu-latest, Ubuntu 26.04 since November 2026, which
+    # setup-python has none for: its Linux 3.9 job runs on Ubuntu 24.04, as ci.yml's and full.yml's do. And the
+    # source archive's own tests, run as packagers run them (pytest alone beside it), stopped at a test that needed
+    # coverage, a dev tool: security.yml's release-files job, which every push and every release runs, runs them too.
+    folder = ROOT / ".github" / "workflows"
+    if not folder.exists():
+        pytest.skip("the source archive has no workflows")
+    assert _matrix("release.yml", "test") == {("ubuntu-24.04", "3.9"), ("ubuntu-latest", "3.13"),
+                                               ("windows-latest", "3.9"), ("windows-latest", "3.13")}
+    job = _jobs((folder / "security.yml").read_text(encoding="utf-8"))["release-files"]
+    assert "- name: Install the source archive and run its tests, as packagers do\n" in job
+    assert 'sdist-venv/bin/python -m pip install --quiet dist-1/*.tar.gz "pytest>=7"' in job
+    assert "cd sdist-check/llmproof-* && ../../sdist-venv/bin/python -m pytest -q -p no:cacheprovider" in job
+
+
 def test_the_benchmarks_results_are_kept_90_days():
     # The October results lived only in the runs' artifacts, kept 14 days, so they expired before the README's
     # figures could be checked against them (C8). Results now stay for 90 days, the most a repository allows;

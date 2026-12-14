@@ -66,6 +66,8 @@ def test_dry_run_and_codex_change_nothing(tmp_path, capsys):
 
 
 def test_the_benchmark_summary_counts_catches_and_false_alarms(monkeypatch):
+    if not (ROOT / "benchmarks" / "bench.py").exists():
+        pytest.skip("the source archive has no benchmarks")
     monkeypatch.syspath_prepend(str(ROOT / "benchmarks"))
     import bench
 
@@ -97,6 +99,8 @@ def test_claude_gets_a_stop_hook_that_never_keeps_it_waiting_and_one_that_wakes_
 
 def test_the_plugin_ships_the_hook_the_server_and_the_skill():
     plugin = ROOT / "plugin"
+    if not plugin.exists():
+        pytest.skip("the source archive has no plugin")
     manifest = json.loads((plugin / ".claude-plugin" / "plugin.json").read_text())
     assert manifest["name"] == "llmproof" and manifest["license"] == "MIT"
     hooks = json.loads((plugin / "hooks" / "hooks.json").read_text())

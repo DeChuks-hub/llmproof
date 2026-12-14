@@ -49,6 +49,11 @@ attestations, so it can't be rehearsed sooner.
 
    `release.yml` runs the tests and the security scans, builds the files, attests them, and waits for your
    approval on the `pypi` environment.
+
+   If the run fails before PyPI, nothing was published, but the tag stays: a pushed tag is never moved. Fix
+   the cause, then give the next candidate its own number (`0.1.0rc2`, `-rc.2` in npm's spelling) and its own
+   tag. That is what happened on 14 December 2026: v0.1.0rc1's run stopped at two jobs no run before it had
+   tried, and 0.1.0rc2 followed.
 4. Approve the deployment. Then, in a new virtual environment:
 
    ```text

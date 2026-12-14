@@ -66,6 +66,14 @@ jobs:
         env:
           LLMPROOF_DIST: dist-1
         run: python -m pytest -q tests/test_release_files.py
+      - name: Install the source archive and run its tests, as packagers do
+        # As release.yml's build job does before anything is published, but on every push: the first release
+        # candidate (v0.1.0rc1) found there that a test needed a dev tool the archive's users may not have.
+        run: |
+          mkdir sdist-check && tar -xzf dist-1/*.tar.gz -C sdist-check
+          python -m venv sdist-venv
+          sdist-venv/bin/python -m pip install --quiet dist-1/*.tar.gz "pytest>=7"
+          cd sdist-check/llmproof-* && ../../sdist-venv/bin/python -m pytest -q -p no:cacheprovider
 
   go:
     # llmproof's own Go code: the small reader it builds (_goparse.go), with Go's own vet and vulnerability check.

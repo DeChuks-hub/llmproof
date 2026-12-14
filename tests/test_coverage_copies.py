@@ -5,9 +5,11 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from coverage import CoverageData
 
-import coverage_copies
+coverage = pytest.importorskip("coverage")  # a dev dependency: the source archive's own run may lack it
+from coverage import CoverageData  # noqa: E402
+
+import coverage_copies  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 MODULES = ("_harness.py", "_plugin.py", "engine.py", "never_run.py")

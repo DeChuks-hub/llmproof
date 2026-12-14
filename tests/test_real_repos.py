@@ -14,6 +14,8 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 @pytest.fixture
 def realrepos(monkeypatch):
+    if not (ROOT / "benchmarks" / "realrepos.py").exists():
+        pytest.skip("the source archive has no benchmarks")
     monkeypatch.syspath_prepend(str(ROOT / "benchmarks"))
     import realrepos
     return realrepos

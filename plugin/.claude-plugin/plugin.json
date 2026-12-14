@@ -1,7 +1,7 @@
 {
   "name": "llmproof",
   "displayName": "llmproof",
-  "version": "0.1.0-rc.1",
+  "version": "0.1.0-rc.2",
   "description": "Proof, not opinions, for AI-written code: Claude cannot say it is done while llmproof has a failing test that proves a bug.",
   "author": {
     "name": "Chukwu Nzubechi",
