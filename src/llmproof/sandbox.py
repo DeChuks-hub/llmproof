@@ -265,7 +265,13 @@ def own_folder(root: Path, out: str) -> Path:
     folder.mkdir(parents=True, exist_ok=True)
     ignore = folder / ".gitignore"
     if not ignore.exists():
-        write_own(ignore, "# Written by llmproof: nothing in this folder belongs in a commit.\n*\n")
+        try:
+            write_own(ignore, "# Written by llmproof: nothing in this folder belongs in a commit.\n*\n")
+        except OSError:
+            # Another check, started at the same moment, wrote it first: Windows can refuse this replace
+            # (Access is denied) while that file is still open. Its file is as good as this one.
+            if not ignore.exists():
+                raise
     return folder
 
 

@@ -171,3 +171,38 @@ def test_two_checks_of_one_project_at_once_both_finish_and_agree(make_repo):
         t.join(timeout=600)
     assert not errors and len(results) == 2, errors
     assert [(f.kind, f.call) for f in results[0].findings] == [(f.kind, f.call) for f in results[1].findings]
+
+
+def test_a_check_that_loses_the_race_to_make_llmproofs_folder_still_takes_the_projects_lock(make_repo, monkeypatch):
+    # Two checks started at the same moment both make .llmproof/.gitignore. On Windows the second replace can be
+    # refused (Access is denied) while the first one's file is still open, by its writer or by a virus scanner,
+    # and that check went on without the project's lock, at the same time as the other: the test above failed so
+    # on Windows in CI on 14 December 2026 (d173762). The file the other check wrote is as good as its own.
+    from llmproof import engine, sandbox
+
+    repo = make_repo({"calc.py": CALC}, {"calc.py": CALC_CHANGED})
+    real = sandbox.write_own
+
+    def loses_the_race(path, data):
+        real(path, data)  # the other check's file, written first
+        raise PermissionError(13, "Access is denied")
+
+    monkeypatch.setattr(sandbox, "write_own", loses_the_race)
+    lock = engine._project_lock(Options(path=str(repo)), lambda _msg: None)
+    assert lock is not None
+    lock.close()
+    assert (repo / ".llmproof" / ".gitignore").read_text(encoding="utf-8").endswith("*\n")
+
+
+def test_a_gitignore_llmproof_cannot_write_stops_the_check_and_says_why(make_repo, monkeypatch):
+    # The other side of the race above: when no other check wrote the file either, the refusal stands.
+    from llmproof import sandbox
+
+    repo = make_repo({"calc.py": CALC}, {"calc.py": CALC_CHANGED})
+
+    def refused(path, data):
+        raise PermissionError(13, "Access is denied")
+
+    monkeypatch.setattr(sandbox, "write_own", refused)
+    result = check(Options(path=str(repo), python=sys.executable, examples=20, jobs=1, mutants=False))
+    assert result.stopped and "Access is denied" in result.stopped and not result.findings
