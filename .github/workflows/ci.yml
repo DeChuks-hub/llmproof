@@ -9,8 +9,10 @@ on:
       - "plugin/**"
       - "tests/**"
       - "!benchmarks/**"
-      - "benchmarks/README.md"  # its speed table is checked against the results
+      - "benchmarks/README.md"  # its figures are checked against the results
       - "benchmarks/speed-results.json"
+      - "benchmarks/results/**"  # the README figures are checked against these
+      - "benchmarks/swebench.py"  # the README quotes its time limit
       - "!.github/workflows/swebench.yml"
       - "!.github/workflows/real-repos.yml"
       - "!vscode/**"
@@ -25,8 +27,10 @@ on:
       - "plugin/**"
       - "tests/**"
       - "!benchmarks/**"
-      - "benchmarks/README.md"  # its speed table is checked against the results
+      - "benchmarks/README.md"  # its figures are checked against the results
       - "benchmarks/speed-results.json"
+      - "benchmarks/results/**"  # the README figures are checked against these
+      - "benchmarks/swebench.py"  # the README quotes its time limit
       - "!.github/workflows/swebench.yml"
       - "!.github/workflows/real-repos.yml"
       - "!vscode/**"

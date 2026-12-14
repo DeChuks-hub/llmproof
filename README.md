@@ -95,7 +95,7 @@ Linux and macOS CI would catch a flipped switch. A switch that is always off, su
 
 ### AI-written commits in public projects
 
-llmproof checked recent commits that AI tools wrote in 30 public repositories, on GitHub's throwaway machines with no token. In 10 of the newest, it found 10 real gaps in the projects' tests, in 2 of them, each with a test that closes it, and 2 behaviour changes that the commits made on purpose. No AI-written bug had slipped through those 10. The first 20, and what each taught llmproof, are in [the benchmarks](benchmarks/README.md#results-29-october-2026). These are October's figures; the release regenerates every number here.
+llmproof checked recent commits that AI tools wrote in 30 public repositories, on GitHub's throwaway machines with no token. In the 10 newest, at the release candidate (14 December 2026), it found 10 real gaps in the projects' tests, in 2 of them, each with a test that closes it, and 2 behaviour changes for a person to weigh against what each commit meant to do. One of those commits could no longer be checked. Every repository, and what the first run taught llmproof, is in [the benchmarks](benchmarks/README.md#results-14-december-2026).
 
 ## How it compares
 
@@ -104,10 +104,10 @@ On 27 SWE-bench Verified patches that pass the official tests but are wrong (Pat
 | | llmproof | mutmut | CrossHair |
 |---|---|---|---|
 | Wrong patches flagged | 3 of 27, and 3 notes of a gap in the tests | 21 of 27 | 2 of 27 |
-| Accepted fixes flagged | 1 of 27, and 4 notes of a gap in the tests | 14 of 27 | 2 of 27 |
+| Accepted fixes flagged | 3 of 27, and 4 notes of a gap in the tests | 14 of 27 | 2 of 27 |
 | What a flag comes with | a test, run twice, and the input that breaks the code | how many planted bugs survived | an input where the versions differ |
 
-The limits: one benchmark, of 27 cases, most of them sympy. Most of these patches are wrong in a way only the issue defines, and no tool here knows what the issue expects: llmproof proves what changed and what is untested. mutmut's flags say the tests are weak, which is true of right and wrong patches alike. [Benchmarks](#benchmarks) has the method, each case, and how to run all three.
+The limits: one benchmark, of 27 cases, most of them sympy. Two of llmproof's three flags on accepted fixes are one fix, in two agents' tasks, failing the project's own test of the behaviour its issue asks to change. Most of these patches are wrong in a way only the issue defines, and no tool here knows what the issue expects: llmproof proves what changed and what is untested. mutmut's flags say the tests are weak, which is true of right and wrong patches alike. [Benchmarks](#benchmarks) has the method, each case, and how to run all three.
 
 ## What it finds
 
@@ -272,19 +272,20 @@ python benchmarks/bench.py benchmarks/sample/build/cases.jsonl
 
 On that sample (three patches that all pass their tests) llmproof proves both buggy patches wrong and raises no false alarm on the correct refactor. Three patches show the harness works. They say nothing about catch rates on real projects. See [benchmarks/README.md](benchmarks/README.md) for running it on published sets of plausible-but-wrong patches.
 
-llmproof has also been run on 20 real repositories, each at a commit an AI tool wrote: Claude, Copilot's coding agent, Cursor's agent and Devin. The runs were on GitHub's throwaway machines, with no token and no secrets. In the AI-changed lines, the projects' own tests caught 34 of the 158 bugs llmproof planted. llmproof proved 4 behaviour changes (all intended by their commits) and 24 changes no test covers. The run also turned up four false alarms in llmproof, now fixed. The full table, and what each repository taught, is in [benchmarks/README.md](benchmarks/README.md#results-29-october-2026).
+llmproof has also been run on 20 real repositories, each at a commit an AI tool wrote: Claude, Copilot's coding agent, Cursor's agent and Devin. The runs were on GitHub's throwaway machines, with no token and no secrets. At the release candidate (14 December 2026), 19 of them could still be checked: one repository has been deleted. In the AI-changed lines, the projects' own tests caught 30 of the 158 bugs llmproof planted. llmproof proved 4 behaviour changes and 18 changes no test covers. The behaviour changes are in the same four repositories as in October's run, where all four were changes their commits made on purpose. October's run also turned up four false alarms in llmproof, all fixed since. The full table is in [benchmarks/README.md](benchmarks/README.md#results-14-december-2026), and what each repository taught llmproof is in [October's results](benchmarks/README.md#results-29-october-2026).
 
-**SWE-bench.** llmproof also ran on 30 SWE-bench Verified patches that pass the official tests but that PatchDiff (2025) found wrong, each next to its accepted fix, in SWE-bench's own containers, with the issue as the intent. 27 ran.
+**SWE-bench.** llmproof also ran on 30 SWE-bench Verified patches that pass the official tests but that PatchDiff (2025) found wrong, each next to its accepted fix, in SWE-bench's own containers, with the issue as the intent. 27 ran. These figures are from the release candidate, 14 December 2026.
 
 | | 27 wrong patches | their 27 accepted fixes |
 |---|---|---|
-| Flags: proof that the change does something wrong (a behaviour change, a crash, a test of yours it breaks) | 3 | 1 |
+| Flags: proof that the change does something wrong (a behaviour change, a crash, a test of yours it breaks) | 3 | 3 |
 | Notes: a gap in the tests (a changed line no test runs, or a planted bug they miss), each with a test that closes it | 3 | 4 |
 
 The notes are counted apart from the flags because they say something true about a project's tests whichever patch is right, so they are shown here rather than hidden or added to the flags.
 - **One clear regression, proven.** sphinx-8593: `extract_metadata(':meta ')` returned `{}` and now returns `{'': ''}`. That is the function whose developer test the patch fails.
 - **Two differences from the accepted fix** (sympy-15017, two agents). Both patches also change the mutable array, which the fix leaves alone. That is probably what their failing developer test checks.
-- **The flag on an accepted fix is a side effect, and true** (sympy-13031). The issue is about `hstack` and `vstack` on empty matrices. The fix makes an empty sparse matrix's `col_join` and `row_join` read the other argument's shape, so given a list (`[]`) instead of a matrix they now raise `AttributeError`, where they used to return a matrix. A caller that passes a list would break. sympy only promises to take matrices there, but it has no type hints to say so, so llmproof tried a list.
+- **Two of the flags on accepted fixes are a change the fix means to make** (sympy-15017, both agents' tasks). sympy's own `test_ndim_array_initiation` asserts that a rank-0 array has length 0. The issue asks for length 1, so the fix fails that test, and the project updated the test in the same fix. The flag is true, but llmproof can't yet tell a test the intent asks to change from one it doesn't.
+- **The third flag on an accepted fix is a side effect, and true** (sympy-13031). The issue is about `hstack` and `vstack` on empty matrices. The fix makes an empty sparse matrix's `col_join` and `row_join` read the other argument's shape, so given a list (`[]`) instead of a matrix they now raise `AttributeError`, where they used to return a matrix. A caller that passes a list would break. sympy only promises to take matrices there, but it has no type hints to say so, so llmproof tried a list.
 
 Most of these patches are wrong in the way the issue defines, and llmproof can't know what the issue expects. It proves what changed and what is untested.
 

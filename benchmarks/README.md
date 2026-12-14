@@ -47,7 +47,70 @@ How they were picked on 2026-10-28, by rules applied in order, so the set isn't 
 
 Each check uses the settings of llmproof's Claude Code hook: 150 inputs per function, at most 20 planted bugs, and five minutes for the test suite.
 
+### Results, 14 December 2026
+
+The same 20 commits, checked again by the release candidate, 0.1.0rc1 (commit `26340ba`), in batches 1 to 4. The figures are copied into `results/real-repos.json`, and a test checks the ones quoted here and in the main README against that file.
+
+| | |
+|---|---|
+| Verdicts | 6 PROVEN, 9 HELD, 4 STOPPED; 1 repository could not be checked |
+| Findings | 22: 4 behaviour changes, and 18 changes no test covers |
+| Planted bugs | 158 in the AI-changed lines; the projects' own tests caught 30 of them (19%) |
+| Time per check | median 30 s, slowest 464 s |
+
+| Repository | AI tool | Verdict | What llmproof reported |
+|---|---|---|---|
+| enuno/unifi-mcp-server | Copilot | HELD | Nothing was checked: the changed function takes a `ControllerRegistry`, which llmproof can't build yet. |
+| microsoft/semantic-link-labs | Copilot coding agent | STOPPED | The package doesn't import: `update_item_logical_id` is gone, as in October. |
+| shangyankeji/super-dev | Claude | PROVEN | 9 changes no test covers; its tests caught 1 of 20 planted bugs. The commit changes 52 functions, and llmproof checked 40. |
+| SonySemiconductorSolutions/mct-model-optimization | Copilot coding agent | HELD | Its tests caught the 1 bug planted. 304 of its test files can't be imported here, so their tests were left out. |
+| usestrix/strix | Devin | HELD | 8 functions, 510 inputs; its tests caught 6 of 12 planted bugs. llmproof gave up on one function after 4 of its 92 inputs. |
+| ericmjl/llamabot | Cursor agent | PROVEN | 1 behaviour change; its tests caught 3 of 3. |
+| mjcumming/wiim | Claude | STOPPED | Its Home Assistant dependencies don't import together (`pycares`), as in October. |
+| o19s/hello-ltr | Claude | HELD | 15 functions, 1,356 inputs; its tests caught 2 of 2. |
+| resilient-tech/india-compliance | Claude | STOPPED | STOPPED in October too, when it needed `frappe`, which a pip install doesn't provide. |
+| stefanbschneider/mobile-env | Claude | HELD | 7 functions, 654 inputs; its tests caught 0 of 20, and llmproof could write no test that shows any of them. |
+| aixplain/aiXplain | Claude | PROVEN | 1 behaviour change; its tests caught 0 of 2 planted bugs. |
+| idoforgod/Sermon-Assistant-AgenticWorkflow | Claude | PROVEN | 1 behaviour change and 7 changes no test covers. The commit changes 252 functions, and llmproof checked 40. |
+| KalarisLabs/research-agent-skills | Claude | HELD | 3 functions, 400 inputs; its tests caught 0 of 20. |
+| LeMyst/WikibaseIntegrator | Copilot coding agent | HELD | 2 functions, 240 inputs; its tests caught 5 of 6. The one they miss can't be shown by an input written as plain Python. |
+| littlebearapps/untether | Claude | PROVEN | 1 change no test covers; its tests caught 9 of 20. The commit changes 1,097 functions, and llmproof checked 40. |
+| grapeot/web_agentic_ai | Claude | HELD | 11 functions, 1,477 inputs; its tests caught 1 of 20. |
+| johanzander/bess-manager | Claude | STOPPED | `requests` isn't declared anywhere pip reads, as in October. |
+| Shilo/pixellab-pip | Claude | HELD | 1 function, 150 inputs; its tests caught 0 of 7. |
+| thomasnormal/codex-auto-continue | Claude | PROVEN | 1 behaviour change and 1 change no test covers; its tests caught 2 of 5. |
+| URML-MARS/URML | Claude | not checked | The repository is gone: GitHub answers 404, and the clone asks for a password. |
+
+**Against October:**
+- **The same six commits are PROVEN,** and the behaviour changes are in the same four repositories: llamabot, aiXplain, Sermon-Assistant and codex-auto-continue.
+- **Fewer changes no test covers: 18, where October had 24.** The difference is in the two largest commits: untether has 1 where it had 6, and Sermon-Assistant 7 where it had 8. Both change far more functions than one check takes (llmproof checks 40), and could take more planted bugs than the 20 it plants, so which ones a version picks is the likely cause; this run doesn't show it.
+- **The projects' tests caught 30 of the 158 planted bugs, where October counted 34.** strix's tests caught 6 of 12 (10 in October) and web_agentic_ai's 1 of 20 (5), while untether's caught 9 of 20 (4).
+- **One STOPPED is now a repository that is gone** (URML). The other four were STOPPED in October too.
+
+**The 10 newer repositories** (batches 5 and 6, picked on 29 October by the same rules, with at least 5 stars), in the same run:
+
+| | |
+|---|---|
+| Verdicts | 3 PROVEN, 6 HELD; 1 commit could not be checked |
+| Findings | 12: 2 behaviour changes, and 10 changes no test covers |
+| Planted bugs | 124 in the AI-changed lines; the projects' own tests caught 33 of them |
+
+| Repository | AI tool | Verdict | What llmproof reported |
+|---|---|---|---|
+| abhichandra21/Promptheus | Claude | HELD | 22 functions, 943 inputs; no bug was planted. |
+| f18m/viessmann-optolink2mqtt | Copilot coding agent | not checked | The clone no longer holds the commit: GitHub still shows it, but no branch the clone fetches leads to it. |
+| JordanCoin/openfoia | Claude | HELD | 2 functions, 300 inputs; its tests caught 6 of 12 planted bugs. |
+| openSUSE/mcp-bugzilla | Copilot | HELD | 27 functions, 3,596 inputs; its tests caught 12 of 20. |
+| smallbunnies/Solverz | Claude | HELD | 11 functions, 949 inputs; its tests caught 3 of 20. |
+| bernierllc/agents-environment-config | Claude | PROVEN | 1 behaviour change; its tests caught 8 of 12. |
+| dancing-bear-show/dancing-bear | Claude | PROVEN | 1 behaviour change and 5 changes no test covers; its tests caught 3 of 20. |
+| FuZhiyu/superRA | Claude | PROVEN | 5 changes no test covers; its tests caught 0 of 20. |
+| lesleslie/jinja2-async-environment | Claude | HELD | 12 functions, 1,582 inputs; its tests caught 1 of 20. |
+| tabato/viral-ops | Claude | HELD | Nothing was checked: the changed function takes an `Exception`, which llmproof can't build yet. |
+
 ### Results, 29 October 2026
+
+The first run, kept for what it taught llmproof. The December figures above replace its numbers.
 
 All 20 ran on llmproof at commit `fa79847`. The five repositories that later fixes changed were re-checked at `098ac3c` and `704221f`, and the table shows those later results.
 
@@ -116,6 +179,21 @@ All 20 ran on llmproof at commit `fa79847`. The five repositories that later fix
 - Scripts an agent left at the repository's root (`reproduce.py`) are taken out of its patch.
 - The workflow follows `real-repos.yml`: the jobs that run the patched projects have a token with no permissions and no secrets.
 
+### At the release candidate, 14 December 2026
+
+The same 30 wrong patches and their accepted fixes, in one run of all three tools: llmproof 0.1.0rc1 (`26340ba`), mutmut 2.4.5 and CrossHair 0.0.111, with 240 seconds per case. 27 ran. Of the other 3, two need a Python older than 3.9 and one wrong patch no longer applies. Every case is in `results/swebench.json`, and a test checks the figures quoted here and in the main README against it.
+
+| | llmproof | mutmut | CrossHair |
+|---|---|---|---|
+| Wrong patches flagged | 3 of 27, and 3 notes of a gap in the tests | 21 of 27 | 2 of 27 |
+| Accepted fixes flagged | 3 of 27, and 4 notes of a gap in the tests | 14 of 27 | 2 of 27 |
+| Median time per case | 12 s | 10 s | 1 s |
+
+**Against October:**
+- **Two more flags on accepted fixes, both on sympy-15017.** Since 16 November, a test of yours that passes on the base and fails on the change is a proof of its own. sympy's `test_ndim_array_initiation` asserts that a rank-0 array has length 0. The issue asks for length 1, the accepted fix gives 1, and so the fix fails that test; the project updated the test in the same fix. The flag is true, but it is about a change the fix makes on purpose. llmproof can't yet tell a test that the intent asks to change from one it doesn't. The task's two wrong patches fail the same test, besides the difference October found.
+- **Everything else is as it was:** the same 3 wrong patches flagged (sphinx-8593, and sympy-15017 for both agents), the same notes, sympy-13031's side effect on its fix, and mutmut's and CrossHair's counts.
+- HARDENING.md's L4 asks for no counted flag on a correct fix. This run has 3, so L4 is still open.
+
 ### Pilot, 29 October 2026
 
 30 wrong patches from three agents (OpenHands, CodeStory, LearnByInteract), taking turns between projects. llmproof was at commit `2aea0c5`. 27 of the 30 ran; the other 3 need a Python older than 3.9.
@@ -179,7 +257,7 @@ To run it: Actions → swebench → Run workflow, with stage `run`. The `tools` 
 **Getting mutmut to run took three of the four runs.** mutmut 2 stops unless it finds the tests in `./tests` or `./test`, while most of these projects keep theirs inside the package (pass `--tests-dir`). `--use-patch-file` needs the optional `whatthepatch` package. And it needs every test to pass before it plants anything. The four runs used 260 job-minutes.
 
 **Still to do:**
-- Report an existing test that fails on the change and passes on the base, as a proof of its own.
+- Report an existing test that fails on the change and passes on the base, as a proof of its own (done on 16 November; see the December run above).
 - Inputs for objects like sympy's expressions, which untyped scientific code takes.
 - Show what differs between two objects whose text is the same, such as `<MutableDenseNDimArray object>` before and after.
 

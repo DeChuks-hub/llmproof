@@ -76,3 +76,113 @@ def test_the_speed_figures_in_the_benchmark_readme_are_the_recorded_ones():
         cold_first, cold_last = (float(c.strip().removesuffix(" s")) for c in cold.split(","))
         assert any(r["llmproof"].startswith(rev) and r["case"] == case and r["warm median"] == float(warm.removesuffix(" s"))
                    and (r["cold first"], r["cold last"]) == (cold_first, cold_last) for r in records), (version, case)
+
+
+def _results(name: str) -> dict:
+    import json
+
+    path = README.parent / "benchmarks" / "results" / name
+    if not path.exists() or not (README.parent / "benchmarks" / "README.md").exists():
+        pytest.skip("the source archive has no benchmarks")
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _section(text: str, heading: str) -> str:
+    """The text under a heading, up to the next heading of its level or higher."""
+    return text.split(heading + "\n", 1)[1].split("\n### ", 1)[0].split("\n## ", 1)[0]
+
+
+def test_the_swe_bench_figures_in_both_readmes_are_counted_from_the_recorded_results():
+    # L6: every SWE-bench figure the READMEs quote is counted again from benchmarks/results/swebench.json. A flag is
+    # any kind of proof but a note of a gap in the tests (HARDENING.md, L4: the owner's rule of 15 November).
+    data = _results("swebench.json")
+    ran = [case for case in data["cases"] if "not_run" not in case]
+    notes = set(data["note_kinds"])
+
+    def llmproof(side):
+        kinds = [set(case["llmproof"][side] or ()) for case in ran]
+        return sum(1 for k in kinds if k - notes), sum(1 for k in kinds if k and not k - notes)
+
+    def other(tool, side):
+        return sum(1 for case in ran if case[tool][side])
+
+    n = len(ran)
+    (wrong, wrong_notes), (fix, fix_notes) = llmproof("wrong"), llmproof("fix")
+    rows = (f"| Wrong patches flagged | {wrong} of {n}, and {wrong_notes} notes of a gap in the tests | "
+            f"{other('mutmut', 'wrong')} of {n} | {other('crosshair', 'wrong')} of {n} |",
+            f"| Accepted fixes flagged | {fix} of {n}, and {fix_notes} notes of a gap in the tests | "
+            f"{other('mutmut', 'fix')} of {n} | {other('crosshair', 'fix')} of {n} |")
+    readme = README.read_text(encoding="utf-8")
+    december = _section((README.parent / "benchmarks" / "README.md").read_text(encoding="utf-8"),
+                        "### At the release candidate, 14 December 2026")
+    for row in rows:
+        assert row in readme and row in december, row
+    seconds = data["median_seconds"]
+    assert (f"| Median time per case | {seconds['llmproof']} s | {seconds['mutmut']} s | {seconds['crosshair']} s |"
+            in december)
+    assert re.search(rf"^\| Flags: [^|]+\| {wrong} \| {fix} \|$", readme, re.M)
+    assert re.search(rf"^\| Notes: [^|]+\| {wrong_notes} \| {fix_notes} \|$", readme, re.M)
+    assert f"llmproof also ran on {len(data['cases'])} SWE-bench Verified patches" in readme
+    assert f"{n} ran." in readme and f"{n} ran." in december
+    # The prose around the comparison table quotes the same counts, and the time each tool had for a case.
+    limit = re.search(r"^LIMIT = (\d+) ", (README.parent / "benchmarks" / "swebench.py").read_text(encoding="utf-8"),
+                      re.M)
+    assert limit, "benchmarks/swebench.py no longer sets LIMIT"
+    assert (f"On {n} SWE-bench Verified patches that pass the official tests but are wrong (PatchDiff, 2025), each next "
+            f"to its accepted fix, in SWE-bench's own containers, with the same tests and {limit[1]} seconds per case"
+            in readme)
+    words = ("no", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten")
+    assert f"The limits: one benchmark, of {n} cases" in readme
+    assert f"of llmproof's {words[fix]} flags on accepted fixes" in readme
+    assert (f"mutmut flagged {other('mutmut', 'wrong')} of the {n} wrong patches and {other('mutmut', 'fix')} of the "
+            f"{n} fixes" in readme)
+    assert f"CrossHair flagged {other('crosshair', 'wrong')} and {other('crosshair', 'fix')}," in readme
+    assert f"Only llmproof's flags showed what was wrong, in {wrong} patches." in readme
+
+
+def test_the_real_repository_figures_in_both_readmes_are_counted_from_the_recorded_results():
+    # L6: the same for the real repositories: benchmarks/results/real-repos.json. Batches 1 to 4 are the first 20
+    # repositories, 5 and 6 the ten newer ones; a repository that could not be set up has no verdict to count.
+    import statistics
+    from collections import Counter
+
+    data = _results("real-repos.json")
+    readme = " ".join(README.read_text(encoding="utf-8").split())
+    december = _section((README.parent / "benchmarks" / "README.md").read_text(encoding="utf-8"),
+                        "### Results, 14 December 2026")
+    for group, label in (([1, 2, 3, 4], "repository"), ([5, 6], "commit")):
+        repos = [r for r in data["repos"] if r["batch"] in group]
+        checked = [r for r in repos if r["verdict"] in ("proven", "held", "stopped")]
+        verdicts, kinds = Counter(r["verdict"] for r in checked), Counter()
+        for r in repos:
+            kinds.update(r["findings"])
+        assert set(kinds) <= {"changed", "untested"}, kinds  # the READMEs name only these two kinds
+        planted, caught = sum(r["planted"] or 0 for r in repos), sum(r["caught"] or 0 for r in repos)
+        counted = ", ".join(f"{verdicts[v]} {v.upper()}" for v in ("proven", "held", "stopped") if verdicts[v])
+        assert f"| Verdicts | {counted}; {len(repos) - len(checked)} {label} could not be checked |" in december
+        assert (f"| Findings | {sum(kinds.values())}: {kinds['changed']} behaviour changes, and {kinds['untested']} "
+                f"changes no test covers |") in december
+        assert f"| Planted bugs | {planted} in the AI-changed lines; the projects' own tests caught {caught} of them" \
+            in december
+        for r in repos:  # each repository's row: its verdict, and no number its record doesn't hold
+            verdict = r["verdict"].upper() if r in checked else "not checked"
+            row = re.search(rf"^\| {re.escape(r['repo'])} \| [^|]+ \| {verdict} \| (.+) \|$", december, re.M)
+            assert row, r["repo"]
+            counts = (r["planted"], r["caught"], r["functions"], r["inputs"], r["seconds"], *r["findings"].values())
+            recorded = {str(count) for count in counts if count is not None}
+            recorded.update(re.findall(r"\d+", f"{r.get('note') or ''} {r.get('why') or ''}"))
+            for number in re.findall(r"\d[\d,]*\d|\d", row[1]):
+                assert number.replace(",", "") in recorded, (r["repo"], number)
+        if group == [1, 2, 3, 4]:
+            seconds = sorted(r["seconds"] for r in checked)
+            assert f"({round(100 * caught / planted)}%)" in december
+            assert f"| Time per check | median {statistics.median(seconds):g} s, slowest {seconds[-1]} s |" in december
+            assert f"{len(checked)} of them could still be checked" in readme
+            assert f"the projects' own tests caught {caught} of the {planted} bugs llmproof planted" in readme
+            assert f"llmproof proved {kinds['changed']} behaviour changes and {kinds['untested']} changes no test covers" \
+                in readme
+        else:
+            gaps = [r for r in repos if r["findings"].get("untested")]
+            assert (f"In the {len(repos)} newest, at the release candidate (14 December 2026), it found "
+                    f"{kinds['untested']} real gaps in the projects' tests, in {len(gaps)} of them") in readme
+            assert f"and {kinds['changed']} behaviour changes for a person to weigh" in readme

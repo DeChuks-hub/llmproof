@@ -545,7 +545,8 @@ def test_the_test_matrix_skips_pushes_of_documents_no_test_reads():
         for doc, runs in (("HARDENING.md", False), ("docs/x.md", False), ("README.md", True), ("CHANGELOG.md", True),
                           ("plugin/skills/proof-gate/SKILL.md", True), ("tests/false_alarms/README.md", True),
                           ("src/llmproof/engine.py", True), ("benchmarks/bench.py", False),
-                          ("benchmarks/README.md", True), ("benchmarks/speed-results.json", True)):
+                          ("benchmarks/README.md", True), ("benchmarks/speed-results.json", True),
+                          ("benchmarks/results/swebench.json", True), ("benchmarks/swebench.py", True)):
             verdict = None
             for pattern in patterns:
                 negated, glob = pattern.startswith("!"), pattern.lstrip("!")
