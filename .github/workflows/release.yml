@@ -66,11 +66,13 @@ jobs:
           sdist-venv/bin/python -m pip install --quiet dist/*.tar.gz "pytest>=7"
           cd sdist-check/llmproof-* && ../../sdist-venv/bin/python -m pytest -q -p no:cacheprovider
       - name: A bill of materials for the release (CycloneDX), from a clean install of the wheel
+        # Not in cyclonedx-py's reproducible mode: it leaves out the serial number, without which actions/attest
+        # refuses a CycloneDX file (v0.1.0rc2's run). The release files are what is built reproducibly.
         run: |
           python -m venv --without-pip sbom-venv
           python -m pip --python sbom-venv/bin/python install --quiet dist/*.whl
           python -m pip install --quiet "cyclonedx-bom==7.5.0"
-          cyclonedx-py environment --pyproject pyproject.toml --mc-type library --output-reproducible \
+          cyclonedx-py environment --pyproject pyproject.toml --mc-type library \
             --of JSON -o llmproof.cdx.json sbom-venv/bin/python
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f  # v6.0.0
         with:

@@ -215,6 +215,10 @@ def test_release_files_are_attested_and_carry_a_bill_of_materials():
     assert "uses: actions/attest-build-provenance@" in release and "uses: actions/attest-sbom@" in release
     assert "attestations: true" in release  # PEP 740, on PyPI
     assert re.search(r'"cyclonedx-bom==\d+\.\d+\.\d+"', release)  # the SBOM tool, at one exact version
+    # actions/attest takes a CycloneDX file only with its bomFormat, specVersion and serialNumber, and
+    # --output-reproducible leaves the serial number out (it is random): v0.1.0rc2's run stopped there, before PyPI.
+    # The release files themselves are still built reproducibly (security.yml builds them twice).
+    assert "--output-reproducible" not in release
 
 
 def _workflow_files():

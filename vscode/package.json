@@ -2,7 +2,7 @@
   "name": "llmproof",
   "displayName": "llmproof",
   "description": "Proof, not opinions, for AI-written code: every finding is a failing test llmproof has run.",
-  "version": "0.1.0-rc.2",
+  "version": "0.1.0-rc.3",
   "publisher": "dechuks-hub",
   "license": "MIT",
   "private": true,
