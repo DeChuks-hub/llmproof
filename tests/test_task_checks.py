@@ -114,6 +114,9 @@ def test_only_functions_and_classes_your_module_defines_can_be_imported():
     ([("failed", "E   TypeError: total() got an unexpected keyword argument 'discount'")] * 2, [], "unfit"),
     ([("failed", "E   AttributeError: 'Cart' object has no attribute 'discount'")] * 2, [], "unfit"),
     ([("failed", "E   AssertionError: assert 'a' == 'b'")] * 2, [("timeout", "")] * 2, "unsteady"),
+    ([("timeout", "")] * 2, [("passed", "")] * 2, "fails"),  # it hangs on your change, and finished before
+    ([("timeout", "")] * 2, [("timeout", "")] * 2, "unsteady"),
+    ([("timeout", "")] * 2, [], "unsteady"),  # with no old version, a hang may be the check's own
     ([("passed", "")] * 2, [("skipped", "")] * 2, "unsteady"),
     ([("missing", "")] * 2, [("passed", "")] * 2, "unfit"),
     ([("failed", "E   PermissionError: blocked by llmproof: starting a process in a task check")] * 2, [], "blocked"),
@@ -329,3 +332,18 @@ def test_a_check_reads_only_your_project_and_a_cache_git_tracks_is_never_used(ma
     again = check(options).task_checks
     assert counter.read_text(encoding="utf-8") == "2" and not again["cached"]
     assert again["confirmed"] == ["test_total_adds_tax"]
+
+
+def test_a_check_that_hangs_on_your_change_fails_alone_and_the_others_still_count(make_repo, tmp_path, monkeypatch):
+    old = "def total(prices: list) -> float:\n    return sum(prices)\n"
+    new = "def total(prices: list) -> float:\n    while not prices:\n        pass\n    return round(sum(prices) * 1.1, 2)\n"
+    repo = make_repo({"shop.py": old}, {"shop.py": new})
+    checks = ("```python\nfrom shop import total\n\n\ndef test_an_empty_cart_totals_zero():\n    assert total([]) == 0\n"
+              "\n\ndef test_total_adds_tax():\n    assert total([10.0]) == 11.0\n```\n")
+    agent, _, _ = _agent(tmp_path, checks)
+    monkeypatch.setattr(taskchecks, "SECONDS", 20.0)  # how long a check's file may run before it counts as hung
+    found = check(Options(path=str(repo), python=sys.executable, examples=5, mutants=False, task_checks=agent,
+                          intent="total adds 10% tax. An empty cart totals 0.", session=False)).task_checks
+    assert found["confirmed"] == ["test_total_adds_tax"], found  # in a process of its own: the hang didn't spoil it
+    assert [(f["test"], f["old"], f["failure"]) for f in found["failing"]] == [
+        ("test_an_empty_cart_totals_zero", "passed", "it didn't finish in 20 s, twice")]

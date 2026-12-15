@@ -3293,7 +3293,7 @@ class _Run:
             return {rel: ("timeout", "") for rel in rels}
         return {nodeid.split("::")[0]: (t["outcome"], t.get("failure", "")) for nodeid, t in tests.items()}
 
-    def _pytest_outcomes(self, rels: list[str], extra: dict, folder: Path) -> dict | None:
+    def _pytest_outcomes(self, rels: list[str], extra: dict, folder: Path, timeout: float | None = None) -> dict | None:
         """Run test files of llmproof's folder ``folder`` (no conftest.py above it applies) in a temporary folder:
         {test id: {"outcome", "failure"}}, or None when the run took too long."""
         record = self.ws.file("outcomes")
@@ -3301,7 +3301,7 @@ class _Run:
                "-p", "no:cacheprovider", "-c", str(self.ws.dir / "pytest.ini"), "--rootdir", str(self.root),
                "--confcutdir", str(folder), *[str(self.root / rel) for rel in rels]]
         run = sandbox.run(cmd, self.ws.scratch(), self.ws.env(dict(extra, LLMPROOF_OUTCOMES=str(record))),
-                          60 + 15 * len(rels))
+                          timeout or 60 + 15 * len(rels))
         if run.timed_out:
             return None
         if not record.exists():
@@ -3374,19 +3374,29 @@ class _Run:
 
     def _judge_task_checks(self, rels: dict, folder: Path, found: dict) -> None:
         guard = {"LLMPROOF_GUARD": "1"}
-        files = sorted(rels.values())
-        new = [self._pytest_outcomes(files, guard, folder) for _ in range(2)]
         before = self._old_env()
-        old = [self._pytest_outcomes(files, dict(guard, **before), folder) for _ in range(2)] \
-            if before is not None else []
-        if not any(old):  # no check loaded on the old code: nothing to tell the versions apart with
-            old = []
+        sides = {"new": guard, **({"old": dict(guard, **before)} if before is not None else {})}
+        files = sorted(rels.values())
+        # Two runs on each version, side by side, each of every check in one process; a run that hangs is made
+        # again a check at a time, so one check that hangs costs only its own result.
+        jobs = [(side, n) for side in sides for n in range(2)]
+        with ThreadPoolExecutor(max_workers=self._workers()) as pool:
+            whole = dict(zip(jobs, pool.map(lambda job: self._pytest_outcomes(
+                files, sides[job[0]], folder, taskchecks.SECONDS + 2 * len(files)), jobs)))
+            hung = [(rel, side, n) for (side, n), out in whole.items() if out is None for rel in files]
+            alone = dict(zip(hung, pool.map(lambda job: self._pytest_outcomes(
+                [job[0]], sides[job[1]], folder, taskchecks.SECONDS), hung)))
+        runs = {(rel, side, n): whole[side, n] if whole[side, n] is not None else alone[rel, side, n]
+                for rel in files for side, n in jobs}
+        loaded = any(runs[rel, "old", n] for rel in files for n in range(2) if "old" in sides)
 
         def states(runs: list, nodeid: str) -> list:  # a run that ran out of time says so for every test in it
             return [("timeout", "") if run is None else (run[nodeid]["outcome"], run[nodeid].get("failure", ""))
                     if nodeid in run else ("missing", "") for run in runs]
 
         for test, rel in sorted(rels.items()):  # one check, however many cases its parametrize list gives
+            new = [runs[rel, "new", n] for n in range(2)]
+            old = [runs[rel, "old", n] for n in range(2)] if "old" in sides and loaded else []
             ids = sorted({nodeid for run in new + old if run for nodeid in run if nodeid.split("::")[0] == rel})
             cases: dict = {}
             for nodeid in ids or [f"{rel}::{test}"]:
@@ -3399,7 +3409,9 @@ class _Run:
             if verdict == "confirms" and old:
                 found["confirmed"].append(test)
             elif verdict == "fails":
-                found["failing"].append({"test": shown, "failure": taskchecks.short_failure(outcome.new[0][1]),
+                failure = f"it didn't finish in {taskchecks.SECONDS:.0f} s, twice" \
+                    if outcome.new[0][0] == "timeout" else taskchecks.short_failure(outcome.new[0][1])
+                found["failing"].append({"test": shown, "failure": failure,
                                          "old": outcome.old[0][0] if old else "", "file": rel,
                                          "command": f"python -m pytest {rel}"})
             elif verdict == "blocked":

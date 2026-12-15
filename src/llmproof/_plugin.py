@@ -121,7 +121,8 @@ def _real(path) -> str:
 def _reading_roots(item) -> list:
     """Where a task check may read: your project, the old version's copy, Python's own folders and every folder it
     imports from, and the run's temporary and working folders. Never your home folder itself, or a folder above it."""
-    roots = [str(item.config.rootpath), os.environ.get("LLMPROOF_PROJECT_ROOT"), os.environ.get("LLMPROOF_TMP"),
+    project = getattr(item.config, "rootpath", None) or item.config.rootdir  # rootpath: pytest 6.1 and later
+    roots = [str(project), os.environ.get("LLMPROOF_PROJECT_ROOT"), os.environ.get("LLMPROOF_TMP"),
              os.getcwd(), sys.prefix, sys.base_prefix, sys.exec_prefix, getattr(sys, "base_exec_prefix", ""),
              *sys.path, *(os.path.dirname(path) for path in _swapped)]
     home = _real(os.path.expanduser("~"))

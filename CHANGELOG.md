@@ -6,7 +6,8 @@
   the old code, without seeing the change. Each check is read against an allowlist before any of it runs, and runs
   twice on each version with a guard on: no processes, network or native code, no writes outside the run's
   temporary folder, and no reads outside your project and Python's own folders. Each one is reported as failing
-  on your change, confirming the task, not fitting your code, blocked or left out. Task checks are kept apart from
+  on your change, confirming the task, not fitting your code, blocked or left out. A check that hangs on your
+  change, where the old code finished, fails, and costs no other check its result. Task checks are kept apart from
   the proofs and don't change the verdict unless you add `--count-task-checks`. `claude` runs with no tools and no
   settings files. `--task-checks-timeout` sets how long the agent has to answer.
 - `llmproof check` exits with 1 whenever the verdict is PROVEN, counted task checks included.

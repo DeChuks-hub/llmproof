@@ -69,6 +69,7 @@ _UNFIT = re.compile(r"^E\s+(?:ImportError|ModuleNotFoundError|NameError)\b"
                     r"|positional )?argument)"
                     r"|^E\s+AttributeError: (?:module |type object )?'[^']*'(?: object)? has no attribute", re.M)
 GUARDED = "blocked by llmproof"  # in what the plugin's guard raises: the check needed what a check may not do
+SECONDS = 45.0  # how long one check's file may run (pytest's start included) before it counts as hung
 _STEP = re.compile(r"blocked by llmproof: (.{1,60}?) in a task check")
 
 
@@ -470,6 +471,8 @@ def judge(outcome: Outcome) -> str:
     failures = [failure for state, failure in outcome.new + outcome.old if state == "failed"]
     if any(GUARDED in failure for failure in failures):
         return "blocked"
+    if new == {"timeout"} and old == {"passed"}:
+        return "fails"  # it hangs on your change, twice, and finished on the old code both times
     if len(new) != 1 or len(old) > 1 or not new | old <= {"passed", "failed", "missing"}:
         return "unsteady"  # it ran differently twice, or was skipped, or ran out of time
     if new == {"passed"}:
