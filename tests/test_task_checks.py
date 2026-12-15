@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from conftest import git
-from llmproof import report, taskchecks
+from llmproof import cli, report, taskchecks
 from llmproof.engine import PHASES, Options, check
 
 PRICES = {"prices": {"total", "save_receipt", "tool_version", "Cart"}}
@@ -271,6 +271,14 @@ def test_task_checks_run_on_both_versions_and_each_lands_where_it_belongs(make_r
     assert list(again.stats.phases) == sorted(again.stats.phases, key=order.index), again.stats.phases
     assert counter.read_text(encoding="utf-8") == "1" and again.task_checks["cached"]
     assert again.verdict == "proven" and report.summary(again).startswith("PROVEN: 1 task check that fails")
+    options.fresh = True  # starts over: the agent is asked again
+    assert not check(options).task_checks["cached"] and counter.read_text(encoding="utf-8") == "2"
+
+
+def test_counting_task_checks_needs_task_checks(capsys):
+    with pytest.raises(SystemExit) as stopped:
+        cli.main(["check", "--count-task-checks"])
+    assert stopped.value.code == 2 and "--count-task-checks needs --task-checks AGENT" in capsys.readouterr().err
 
 
 def test_a_file_with_one_thing_a_check_may_not_do_runs_nothing(make_repo, tmp_path):

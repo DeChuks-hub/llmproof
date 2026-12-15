@@ -219,7 +219,7 @@ llmproof check --task-checks claude --intent "total adds 10% tax to the sum of t
    - **blocked:** it tried something a check may not do.
    - **left out:** it passes on both versions, or didn't do the same thing twice.
 
-A check that fails on your change is not proof on its own, since a model's reading of a task can be wrong. So it doesn't change the verdict unless you add `--count-task-checks`. The checks are kept in `.llmproof/task-checks/` to read and run. The agent's answer is kept in `.llmproof/task-checks-cache/`, so the same task on the same old code doesn't ask it again (unless git tracks that folder). `--task-checks-timeout SECONDS` (default 300) is how long the agent has to answer. llmproof itself still needs no API key: the agent runs as you, with its own sign-in.
+A check that fails on your change is not proof on its own, since a model's reading of a task can be wrong. So it doesn't change the verdict unless you add `--count-task-checks`. The checks are kept in `.llmproof/task-checks/` to read and run. The agent's answer is kept in `.llmproof/task-checks-cache/`, so the same task on the same old code doesn't ask it again (unless git tracks that folder, or you add `--fresh`). `--task-checks-timeout SECONDS` (default 300) is how long the agent has to answer. llmproof itself still needs no API key: the agent runs as you, with its own sign-in.
 
 ### In Claude Code
 

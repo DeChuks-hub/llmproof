@@ -254,6 +254,8 @@ def _options(args) -> Options:
 def main(argv=None) -> int:
     parser = _parser()
     args = parser.parse_args(argv)
+    if getattr(args, "count_task_checks", False) and not getattr(args, "task_checks", None):
+        parser.error("--count-task-checks needs --task-checks AGENT: there are no task checks to count")
     if args.command is None:
         parser.print_help()
         return EXIT_OK

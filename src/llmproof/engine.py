@@ -3333,7 +3333,7 @@ class _Run:
         # when git tracks llmproof's folder.
         cache = None if gitdiff.tracked(self.root, self.o.out) else \
             self.root / self.o.out / "task-checks-cache" / f"{taskchecks.key(argv, text)}.txt"
-        if cache is not None and cache.is_file():  # the same task and the same old code: answered already
+        if cache is not None and cache.is_file() and not self.o.fresh:  # the same task and old code: answered
             reply, found["cached"] = cache.read_text(encoding="utf-8"), True
         else:
             self.say(f"Asking {name} to write checks from the intent, without the change")
