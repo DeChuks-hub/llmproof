@@ -141,10 +141,10 @@ def tool_version() -> str:
 '''
 
 
-def _shown(tmp_path: Path, text: str) -> list[str]:
+def _shown(tmp_path: Path, text: str, packages: tuple = ("prices",)) -> list[str]:
     """What each line of an example showed, run as llmproof writes it (here without pytest or the guard)."""
     (tmp_path / "prices.py").write_text(PRICES, encoding="utf-8")
-    session = examples.allowed(examples.transcripts(text), {"prices"})
+    session = examples.allowed(examples.transcripts(text), set(packages))
     (tmp_path / "example_run.py").write_text(examples.render(session), encoding="utf-8")
     (tmp_path / "show.py").write_text("import json\n\nimport example_run\n\nprint(json.dumps(example_run._llmproof_seen))\n",
                                       encoding="utf-8")
@@ -174,6 +174,26 @@ def test_a_builtin_an_example_may_not_use_refuses_however_the_example_reaches_it
     assert shown[3] == "[1, 2]\n" and shown[4] == "<class 'int'>\n"  # a name the example binds is the example's
     assert shown[6] == "Traceback (most recent call last):\nPermissionError: blocked by llmproof: making a class " \
                        "in a task example"
+
+
+def test_a_step_reaches_only_your_packages_the_libraries_and_the_safe_modules_as_it_runs(tmp_path):
+    (tmp_path / "tools.py").write_text("import io\nimport os\nfrom importlib import import_module\n"
+                                       "from os import environ\n\nopener = open\n", encoding="utf-8")
+    text = (">>> import prices, tools\n"
+            ">>> prices.sys.modules['builtins'].getattr\n"  # what the allowlist can't see: prices imports sys
+            ">>> from prices import sys\n>>> sys\n"  # refused, and never bound
+            ">>> tools.opener('prices.py')\n>>> from tools import import_module\n"
+            ">>> tools.io.StringIO('a').read()\n>>> tools.io.FileIO\n"  # io only as task checks may use it
+            ">>> from tools import *\n>>> io.StringIO('b').read()\n>>> os\n>>> opener\n"  # left out of *
+            ">>> prices.total([1.0, 2.0])\n>>> 'a,b'.split(',')\n")
+    blocked = "Traceback (most recent call last):\nPermissionError: blocked by llmproof: reaching {} in a task example"
+    assert _shown(tmp_path, text, ("prices", "tools")) == [
+        "", blocked.format("the module sys"), blocked.format("the module sys"),
+        "Traceback (most recent call last):\nNameError: name 'sys' is not defined",
+        blocked.format("open"), blocked.format("import_module"), "'a'\n", blocked.format("io.FileIO"),
+        "", "'b'\n", "Traceback (most recent call last):\nNameError: name 'os' is not defined",
+        "Traceback (most recent call last):\nNameError: name 'opener' is not defined",
+        "3.0\n", "['a', 'b']\n"]
 
 
 def test_an_example_that_names_its_own_str_or_exception_still_shows_each_line(tmp_path):
@@ -321,6 +341,18 @@ def test_an_example_that_takes_a_blocked_step_or_uses_what_it_may_not_is_not_jud
     plain = check(Options(path=str(repo), python=sys.executable, examples=10, mutants=False, task_examples=True,
                           intent="total adds 10% tax.", session=False))
     assert plain.task_examples["state"] == "none"
+
+
+def test_an_example_cant_turn_the_guard_off_through_a_module_of_yours(make_repo):
+    repo = make_repo({"prices.py": PRICES}, {"prices.py": TAXED})
+    reach = (">>> import prices\n"  # prices imports sys: from there, the guard's own switch (found 15 December)
+             ">>> prices.sys.modules['builtins'].getattr(prices.sys.modules['llmproof_plugin'], '_guarding')[0] = False\n"
+             ">>> prices.tool_version()\n'Python 3'\n")
+    found = check(Options(path=str(repo), python=sys.executable, examples=10, mutants=False, task_examples=True,
+                          intent=reach, session=False))
+    assert found.task_examples["blocked"] == {"line": 2, "where": "--intent", "why": "reaching the module sys"}, \
+        found.task_examples
+    assert "blocked: line 2 tried reaching the module sys, which an example may not do" in report.text(found)
 
 
 def test_task_examples_is_a_flag_of_check_and_review():

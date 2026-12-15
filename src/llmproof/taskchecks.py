@@ -253,7 +253,7 @@ def allowed(source: str, modules: dict[str, set[str]], agent: str = "the agent")
     _check_attributes(tree, imported, safe)
     whole_modules(tree, {local for local, source in imported.items() if source == "pytest" or source in safe})
     _check_loading(tree, imported, safe)
-    checks = _split(tree, imported, missing, HEADER.format(agent=agent))
+    checks = _split(tree, imported, missing, HEADER.format(agent=agent), {m.split(".")[0] for m in modules})
     checks.modules = {a.name for node in tree.body if isinstance(node, ast.Import) for a in node.names} | \
         {node.module for node in tree.body if isinstance(node, ast.ImportFrom) and node.module}
     checks.modules.discard("pytest")
@@ -406,7 +406,7 @@ def _check_names(tree: ast.Module, imported: dict, missing: dict) -> None:
                 node.id not in bound | set(imported) | set(missing) | SAFE_BUILTINS:
             raise Rejected(f"line {node.lineno}: the name {node.id}, which a check may not use")
     for name in bound:
-        if name.startswith("__"):
+        if name.startswith(("__", "_llmproof")):
             raise Rejected(f"the name {name}")
 
 
@@ -482,7 +482,7 @@ def _check_loading(tree: ast.Module, imported: dict, safe: dict) -> None:
                 raise Rejected(f"line {call.lineno}: a call while the file loads; only a test may run your code")
 
 
-def _split(tree: ast.Module, imported: dict, missing: dict, header: str) -> Checks:
+def _split(tree: ast.Module, imported: dict, missing: dict, header: str, packages: set) -> Checks:
     """One file per test, each with the file's constants and helpers, and of its imports the names the test needs: a
     test proves something on its own, and a file that fails to load then names only itself. (A check of a function
     the change adds can't load on the old code; one of a function both versions have still runs there.)"""
@@ -511,8 +511,8 @@ def _split(tree: ast.Module, imported: dict, missing: dict, header: str) -> Chec
                 part = copy.copy(part)
                 part.names = names
             parts.append(part)
-        body = ast.Module(body=[*parts, node], type_ignores=[])
-        found.files[node.name] = header + refusing("check") + "\n\n" + \
+        body = _Reached().visit(copy.deepcopy(ast.Module(body=[*parts, node], type_ignores=[])))
+        found.files[node.name] = header + reaching(packages, "check") + refusing("check") + "\n\n" + \
             ast.unparse(ast.fix_missing_locations(body)) + "\n"
     return found
 
@@ -531,6 +531,115 @@ def refusing(what: str) -> str:
             f"        raise error('{GUARDED}: calling ' + name + ' in a task {what}')\n"
             "    return refused\n\n\n"
             f"globals().update({{name: _llmproof_refuse(name) for name in (\n{names})}})\n")
+
+
+# What a check or an example may reach as it runs. The allowlist reads the text; this checks what each attribute it
+# reads, and each name it imports from a module, turns out to be. A module of yours that imports sys, or a class that
+# keeps one, gives no way to sys (yours.sys.modules), and one that holds Python's open gives no way to open: the step
+# is blocked, and nothing is bound to what it reached. Found 15 December: an example reached the guard's own switch
+# that way, through a module of the project that imports sys.
+def reaching(packages: set, what: str, libraries: tuple = ()) -> str:
+    """Code for the top of a file llmproof writes, which the calls _Reached puts in go to. Modules: your packages
+    (and, for an example, the libraries it may import) whole, and the safe standard modules (and a check's pytest)
+    by the names a check may use of them. Never a builtin a task check or example may not use, nor Python's ways to
+    import a module or read an attribute named by a string."""
+    safe = SAFE_MODULES + (("pytest",) if what == "check" else ())
+    only = {name: tuple(sorted(names)) for name, names in ONLY.items() if name in safe}
+    denied = {name: tuple(sorted(names)) for name, names in DENIED_FUNCTIONS.items()}
+    return (_REACH.replace("@REACH@", repr(tuple(sorted(set(packages) | set(libraries)))))
+            .replace("@SAFE@", repr(safe)).replace("@ONLY@", repr(only)).replace("@DENIED@", repr(denied))
+            .replace("@NEVER@", repr(REFUSED + ("__import__",))).replace("@WHAT@", what))
+
+
+_REACH = """import builtins as _llmproof_builtins
+import importlib as _llmproof_importlib
+import operator as _llmproof_operator
+import types as _llmproof_types
+
+_llmproof_type, _llmproof_str, _llmproof_isinstance, _llmproof_issubclass = type, str, isinstance, issubclass
+_llmproof_PermissionError, _llmproof_getattr, _llmproof_id, _llmproof_globals = PermissionError, getattr, id, globals
+_llmproof_dict, _llmproof_list, _llmproof_frozenset = dict, list, frozenset
+_llmproof_Module = _llmproof_types.ModuleType
+_llmproof_reach, _llmproof_safe = _llmproof_frozenset(@REACH@), _llmproof_frozenset(@SAFE@)
+_llmproof_only, _llmproof_denied = @ONLY@, @DENIED@
+_llmproof_never = [_llmproof_getattr(_llmproof_builtins, _llmproof_name, None) for _llmproof_name in @NEVER@] + [
+    _llmproof_importlib.import_module, _llmproof_importlib.reload, _llmproof_operator.attrgetter,
+    _llmproof_operator.methodcaller]
+_llmproof_never = _llmproof_frozenset(_llmproof_id(_llmproof_value) for _llmproof_value in _llmproof_never
+                                      if _llmproof_value is not None)
+
+
+def _llmproof_fence(value, name):
+    if _llmproof_issubclass(_llmproof_type(value), _llmproof_Module):
+        module = value.__name__
+        if not (_llmproof_isinstance(module, _llmproof_str) and
+                (module.partition('.')[0] in _llmproof_reach or module in _llmproof_safe)):
+            raise _llmproof_PermissionError('@GUARDED@: reaching the module ' + _llmproof_str(module)[:40] +
+                                            ' in a task @WHAT@')
+    elif _llmproof_id(value) in _llmproof_never:
+        raise _llmproof_PermissionError('@GUARDED@: reaching ' +
+                                        _llmproof_str(_llmproof_getattr(value, '__name__', name))[:40] +
+                                        ' in a task @WHAT@')
+    return value
+
+
+def _llmproof_attr(value, name):
+    _llmproof_fence(value, name)
+    if _llmproof_issubclass(_llmproof_type(value), _llmproof_Module) and value.__name__ in _llmproof_safe and (
+            name in _llmproof_denied.get(value.__name__, ()) or name not in _llmproof_only.get(value.__name__, (name,))):
+        raise _llmproof_PermissionError('@GUARDED@: reaching ' + value.__name__ + '.' + name[:30] + ' in a task @WHAT@')
+    return _llmproof_fence(_llmproof_getattr(value, name), name)
+
+
+def _llmproof_fence_new(before):
+    now = _llmproof_globals()
+    for name, value in _llmproof_list(now.items()):
+        if name not in before or before[name] is not value:
+            try:
+                _llmproof_fence(value, name)
+            except _llmproof_PermissionError:
+                if name in before:
+                    now[name] = before[name]
+                else:
+                    del now[name]
+
+
+""".replace("@GUARDED@", GUARDED)
+
+
+class _Reached(ast.NodeTransformer):
+    """Code as it runs in a file llmproof writes: each attribute it reads goes through _llmproof_attr, and each name
+    it imports from a module through _llmproof_fence, by way of a name of llmproof's own, so a name refused is never
+    bound. Of what `from MODULE import *` binds, a name that may not be reached is left out once it has run: a module
+    of yours with no __all__ gives every module it imports, and the rest of it is what the example wants."""
+
+    def visit_Attribute(self, node: ast.Attribute) -> ast.expr:
+        self.generic_visit(node)
+        if not isinstance(node.ctx, ast.Load):
+            return node
+        return ast.copy_location(ast.Call(ast.Name("_llmproof_attr", ast.Load()), [node.value, ast.Constant(node.attr)],
+                                          []), node)
+
+    def visit_ImportFrom(self, node: ast.ImportFrom) -> list[ast.stmt]:
+        if any(alias.name == "*" for alias in node.names):
+            return [*ast.parse("_llmproof_before = _llmproof_dict(_llmproof_globals())").body, node,
+                    *ast.parse("_llmproof_fence_new(_llmproof_before)").body]
+        bound = [(alias.asname or alias.name, alias.name, f"_llmproof_import_{n}") for n, alias in enumerate(node.names)]
+        hidden = ast.copy_location(ast.ImportFrom(node.module, [ast.alias(name, as_) for _, name, as_ in bound],
+                                                  node.level), node)
+        return [hidden, *(ast.parse(f"{name} = _llmproof_fence({as_}, {real!r})").body[0] for name, real, as_ in bound)]
+
+
+# pytest says how an assertion came out in the code it ran: x.name, as the check wrote it, not _llmproof_attr(x, 'name')
+_FENCED = re.compile(r"_llmproof_attr\(((?:[^()]|\([^()]*\))*?), '(\w+)'\)")
+
+
+def _unfenced(text: str) -> str:
+    while True:
+        plain = _FENCED.sub(r"\1.\2", text)
+        if plain == text:
+            return text
+        text = plain
 
 
 def _names_used(node: ast.AST, helpers: dict, seen: set | None = None) -> set[str]:
@@ -577,7 +686,7 @@ def short_failure(text: str, limit: int = 300) -> str:
     """The lines of a pytest failure that say what went wrong: its E lines, or else its last line."""
     lines = [line[1:].strip() for line in text.splitlines() if line.startswith("E ")]
     found = " ".join(lines) if lines else (text.strip().splitlines() or [""])[-1]
-    return found[:limit]
+    return _unfenced(found)[:limit]
 
 
 def blocked_step(text: str) -> str:

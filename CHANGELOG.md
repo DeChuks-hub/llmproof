@@ -24,6 +24,10 @@
 - The task checks' allowlist is tighter: a module imported whole is used only as `module.name`, and in each file
   llmproof writes, the builtins a check may not use refuse until the check binds the name itself. Before, `m = io`
   then `m.FileIO(...)`, or `open` bound in a comprehension, got past the allowlist (the guard still held).
+- Task checks and task examples check each attribute they read and each name they import as they run, not only
+  as written: a module of yours that imports `sys`, or a class that keeps it, no longer gives them a way to it,
+  and through it to the guard's own state. The guard takes the run's temporary folder as pytest starts, so
+  nothing that runs later can move it by changing the environment.
 - What task checks and task examples say is redacted like the rest of a report.
 - `llmproof check` exits with 1 whenever the verdict is PROVEN, counted task checks included.
 - The note about tests that already fail names the first three. A function that only those tests run is

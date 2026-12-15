@@ -25,7 +25,7 @@ def guarding(monkeypatch, tmp_path):
     temp, project = tmp_path / "temp", tmp_path / "project"
     temp.mkdir()
     project.mkdir()
-    monkeypatch.setenv("LLMPROOF_TMP", str(temp))
+    monkeypatch.setattr(_plugin, "_TMP", str(temp))  # as the plugin took it when pytest started
     monkeypatch.setattr(_plugin, "_guarding", [True])
     monkeypatch.setattr(_plugin, "_readable", [_plugin._real(project)])
     return temp, project
@@ -88,6 +88,15 @@ def test_sqlite_opens_only_a_file_a_check_may_read(guarding, tmp_path):
         _plugin._task_guard("sqlite3.connect", (str(tmp_path / "Cookies"),))  # SQLite opens it with no "open" event
 
 
+def test_the_temporary_folder_is_the_one_the_run_started_with(guarding, monkeypatch):
+    temp, project = guarding
+    monkeypatch.setenv("LLMPROOF_TMP", str(project))  # a check or an example changes the environment
+    for event, args in (("open", (str(project / "x"), "w", 0)), ("os.remove", (str(project / "x"),))):
+        with pytest.raises(PermissionError, match="blocked by llmproof"):
+            _plugin._task_guard(event, args)
+    assert _plugin._task_guard("open", (str(temp / "x"), "w", 0)) is None
+
+
 def test_steps_a_check_may_take_pass(guarding):
     for event, args in (("os.putenv", ("PYTEST_CURRENT_TEST", "x")), ("import", ("json",)), ("os.chdir", (".",)),
                         ("open", ("x",))):  # an event with fewer arguments than "open" has
@@ -96,11 +105,11 @@ def test_steps_a_check_may_take_pass(guarding):
 
 def test_the_runs_temporary_folder_is_only_ever_its_own(monkeypatch, tmp_path):
     temp = tmp_path / "temp"
-    monkeypatch.setenv("LLMPROOF_TMP", str(temp))
+    monkeypatch.setattr(_plugin, "_TMP", str(temp))
     assert _plugin._in_temp(str(temp / "a" / "b.txt")) and _plugin._in_temp(os.fsencode(temp / "c"))
     assert not _plugin._in_temp(str(tmp_path / "temp-sibling" / "x"))  # a folder whose name starts the same
     assert not _plugin._in_temp(str(tmp_path)) and not _plugin._in_temp(3)
-    monkeypatch.delenv("LLMPROOF_TMP")
+    monkeypatch.setattr(_plugin, "_TMP", "")
     assert not _plugin._in_temp(str(temp / "a")) and not _plugin._in_temp("hello")  # no run's folder: nowhere
 
 
@@ -112,7 +121,7 @@ def test_a_check_reads_your_project_python_and_its_own_folders_never_your_home_f
     monkeypatch.setenv("HOME", str(home))  # where ~ is on Linux and macOS
     monkeypatch.setenv("USERPROFILE", str(home))  # and on Windows
     monkeypatch.setenv("LLMPROOF_PROJECT_ROOT", str(base))
-    monkeypatch.setenv("LLMPROOF_TMP", str(temp))
+    monkeypatch.setattr(_plugin, "_TMP", str(temp))
     monkeypatch.setattr(sys, "path", [str(tmp_path), str(home), "", str(tmp_path / "missing"), sys.prefix])
     real = _plugin._real
     roots = _plugin._reading_roots(types.SimpleNamespace(config=types.SimpleNamespace(rootpath=project)))

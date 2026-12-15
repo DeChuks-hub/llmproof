@@ -22,8 +22,8 @@ import re
 from dataclasses import dataclass, field
 
 from .taskchecks import (_EXPRESSIONS, _PARTS, _STATEMENTS, DENIED_ATTRIBUTES, DENIED_PREFIXES, GUARDED,
-                         SAFE_BUILTINS, SAFE_MODULES, Rejected, _safe_modules, _usable, blocked_step, refusing,
-                         whole_modules)
+                         SAFE_BUILTINS, SAFE_MODULES, Rejected, _Reached, _safe_modules, _usable, blocked_step,
+                         reaching, refusing, whole_modules)
 
 LIBRARIES = ("numpy", "pandas", "scipy", "sympy", "mpmath")  # many a project's examples import one of these
 MAX_STEPS = 80
@@ -66,6 +66,7 @@ class Session:
 
     steps: list = field(default_factory=list)
     modules: set = field(default_factory=set)
+    packages: set = field(default_factory=set)  # your project's, which the example may reach as it runs
     left_out: list = field(default_factory=list)  # where each line that isn't Python 3 is: Python 2's print x, say
 
 
@@ -119,7 +120,7 @@ def allowed(steps: list[Step], packages: set[str]) -> Session:
     if sum(len(s.source) for s in steps) > MAX_SOURCE:
         raise Rejected(f"it is longer than {MAX_SOURCE} characters")
     safe = _safe_modules()
-    session = Session()
+    session = Session(packages=set(packages))
     trees = []
     for step in steps:
         try:
@@ -215,9 +216,10 @@ def _check_modules(step: Step, tree: ast.Module, safe: dict, whole: dict) -> Non
 def render(session: Session) -> str:
     """The session as a test file: each step runs where the file loads, as at Python's prompt, and what it shows is
     kept; the one test hands what each step showed to llmproof's record (record_property)."""
-    body: list[ast.stmt] = ast.parse(_START + refusing("example") + _TYPE).body
+    body: list[ast.stmt] = ast.parse(_START + reaching(session.packages, "example", LIBRARIES) +
+                                     refusing("example") + _TYPE).body
     for step in session.steps:
-        body += _wrapped(_Shown().visit(ast.parse(step.source)).body)
+        body += _wrapped(_Shown().visit(_Reached().visit(ast.parse(step.source))).body)
     body += ast.parse(  # an output too long to keep whole is told apart from others by its digest
         "def test_task_example(record_property):\n"
         "    for _llmproof_n, _llmproof_shown in _llmproof_enumerate(_llmproof_seen, 1):\n"
@@ -228,6 +230,7 @@ def render(session: Session) -> str:
     module = ast.fix_missing_locations(ast.Module(body=body, type_ignores=[]))
     return ("# A task example: the transcript in the task, run by llmproof on both versions as Python's prompt\n"
             "# would run it. What each line shows is kept, in order.\n" + ast.unparse(module) + "\n")
+
 
 
 # The builtins llmproof's own lines use, taken before the example's first line: an example may name its own str

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -40,9 +41,15 @@ def test_a_plain_test_file_is_allowed_and_split_into_one_file_per_test():
     assert "def test_a_cart_is_empty_at_first" not in first
     # Of the file's imports, each check's file has what its test uses: a name only one version has costs only the
     # checks that use it
-    assert "import pytest\nfrom prices import total\n" in first and "Cart" not in first and "math" not in first
-    assert "import math\nfrom decimal import Decimal\nimport pytest\nfrom prices import Cart\n" in \
+    # (a name a check imports comes in under a name of llmproof's own, and is checked for what it turns out to be)
+    assert "import pytest\n" + _fenced("prices", "total") in first and "Cart" not in first
+    assert "import math" not in first
+    assert "import math\n" + _fenced("decimal", "Decimal") + "import pytest\n" + _fenced("prices", "Cart") in \
         checks.files["test_a_cart_is_empty_at_first"]
+
+
+def _fenced(module: str, name: str) -> str:
+    return f"from {module} import {name} as _llmproof_import_0\n{name} = _llmproof_fence(_llmproof_import_0, '{name}')\n"
 
 
 @pytest.mark.parametrize("source, said", [
@@ -347,7 +354,7 @@ def test_a_check_of_a_function_the_change_adds_confirms_and_the_others_still_run
     assert not found["failing"] and not found["unfit"] and not found["blocked"] and found["left_out"] == 0
     total_check = (repo / ".llmproof" / "task-checks" / "test_task_total_adds_ten_percent_tax.py").read_text(
         encoding="utf-8")
-    assert "from prices import total\n" in total_check and "pytest" not in total_check.split("def test_")[0][-80:]
+    assert _fenced("prices", "total") in total_check and "pytest" not in total_check.split("def test_")[0][-80:]
 
 
 def test_a_builtin_a_check_may_not_use_refuses_however_the_check_reaches_it(tmp_path):
@@ -364,6 +371,28 @@ def test_a_builtin_a_check_may_not_use_refuses_however_the_check_reaches_it(tmp_
     assert "PermissionError: blocked by llmproof: calling open in a task check" in run.stdout, run.stdout
     assert "1 failed, 1 passed" in run.stdout
     assert taskchecks.blocked_step(run.stdout) == "calling open"
+
+
+def test_a_check_cant_reach_a_module_a_class_of_yours_keeps(tmp_path):
+    # Allowed as written (Settings is yours), the attribute turns out to be sys: the file llmproof writes checks what
+    # each attribute a check reads is, so sys stays out of reach, and with it the guard's own state
+    (tmp_path / "settings.py").write_text("import sys\n\n\nclass Settings:\n    runtime = sys\n    size = 2\n",
+                                          encoding="utf-8")
+    source = ("from settings import Settings\n\n\ndef test_reaches_sys():\n    assert Settings.runtime.modules\n\n\n"
+              "def test_reads_a_size():\n    assert Settings.size == 2\n\n\n"
+              "def test_wrong_size():\n    assert Settings.size == 3\n")
+    checks = taskchecks.allowed(source, {"settings": {"Settings"}})
+    for name, body in checks.files.items():
+        (tmp_path / f"{name}.py").write_text(body, encoding="utf-8")
+    run = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-p", "no:randomly",
+                          *(f"{name}.py" for name in checks.files)], cwd=tmp_path, capture_output=True, text=True,
+                         timeout=120)
+    assert "PermissionError: blocked by llmproof: reaching the module sys in a task check" in run.stdout, run.stdout
+    assert "2 failed, 1 passed" in run.stdout and taskchecks.blocked_step(run.stdout) == "reaching the module sys"
+    # pytest's account of the failing check, in the words the check was written in
+    wrong = re.search(r"_ test_wrong_size _+\n(.*?)(?=\n_+ test_|\n=+ short test summary)", run.stdout, re.S)
+    said = taskchecks.short_failure(wrong.group(1) if wrong else run.stdout)
+    assert said == "AssertionError: assert 2 == 3 +  where 2 = Settings.size", said
 
 
 def test_what_task_checks_say_is_redacted_like_the_rest_of_a_report():

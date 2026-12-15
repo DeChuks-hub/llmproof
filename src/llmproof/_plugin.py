@@ -45,6 +45,9 @@ from llmproof_harness import SWITCH, Watchdog, block_network, install_override, 
 _write_json = json.dump  # taken now: a check that swaps json.dump for something else can't spoil the record
 _TRACE = os.environ.get("LLMPROOF_TRACE")
 _OUTCOMES = os.environ.get("LLMPROOF_OUTCOMES")
+# The run's temporary folder, taken as pytest starts: a guarded run writes only there, and what runs later can't
+# move it by changing the environment (an example given your module's os.environ, say)
+_TMP = os.environ.get("LLMPROOF_TMP") or ""
 _MUTANT = os.environ.get("LLMPROOF_MUTANT")
 _SELECT = os.environ.get("LLMPROOF_SELECT")
 _SWITCH = os.environ.get("LLMPROOF_SWITCH")
@@ -113,7 +116,7 @@ def _in_temp(path) -> bool:  # pragma: no cover - only called from the audit hoo
     """Whether a path is inside the run's own temporary folder, which goes when the run ends."""
     if not isinstance(path, (str, bytes, os.PathLike)):
         return False
-    temp = os.environ.get("LLMPROOF_TMP") or ""
+    temp = _TMP
     full = _norm(os.fsdecode(path) if isinstance(path, bytes) else os.fspath(path))
     return bool(temp) and (full + os.sep).startswith(_norm(temp) + os.sep)
 
@@ -126,7 +129,7 @@ def _reading_roots(item) -> list:
     """Where a task check may read: your project, the old version's copy, Python's own folders and every folder it
     imports from, and the run's temporary and working folders. Never your home folder itself, or a folder above it."""
     project = getattr(item.config, "rootpath", None) or item.config.rootdir  # rootpath: pytest 6.1 and later
-    roots = [str(project), os.environ.get("LLMPROOF_PROJECT_ROOT"), os.environ.get("LLMPROOF_TMP"),
+    roots = [str(project), os.environ.get("LLMPROOF_PROJECT_ROOT"), _TMP,
              os.getcwd(), sys.prefix, sys.base_prefix, sys.exec_prefix, getattr(sys, "base_exec_prefix", ""),
              *sys.path, *(os.path.dirname(path) for path in _swapped)]
     home = _real(os.path.expanduser("~"))
