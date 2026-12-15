@@ -4,7 +4,9 @@ PatchDiff ("Are 'Solved Issues' in SWE-bench Really Solved Correctly?", Wang et 
 three agents' plausible patches, the ones SWE-bench Verified counts as solved, against all of
 their projects' developer tests and against differential tests. Its released results say which of
 those patches are wrong. This script takes a sample of them, each with its accepted fix as the
-correct case, and runs llmproof on both in SWE-bench's own containers.
+correct case, and runs llmproof on both in SWE-bench's own containers. The accepted fix runs as the
+project merged it, with the test changes it made in the same commit; the wrong patch runs as the
+agent submitted it.
 
     python swebench.py fetch DIR                 the published results and the dataset (cloud only)
     python swebench.py explore DIR               print what the results hold
@@ -108,7 +110,8 @@ def _strip_scratch(patch: str) -> str:
 
 def select(folder: Path, count: int) -> list[dict]:
     """``count`` wrong patches, taking turns between projects so no one project dominates, each with
-    everything its check needs: the agent's patch, the accepted fix, the issue and the test files."""
+    everything its check needs: the agent's patch, the accepted fix and its test changes, the issue and the
+    test files."""
     rows = {r["instance_id"]: r for r in json.loads((folder / "verified.json").read_text(encoding="utf-8"))}
     preds = {}
     for tool, name in TOOL_NAMES.items():
@@ -126,8 +129,8 @@ def select(folder: Path, count: int) -> list[dict]:
                         if line.startswith("+++ b/") and line.endswith(".py")})
         by_repo.setdefault(row["repo"], []).append({
             "id": f"{tool}/{instance}", "tool": tool, "instance": instance, "repo": row["repo"], "why": why,
-            "base": row["base_commit"], "version": row["version"], "fix": row["patch"], "wrong": patch,
-            "issue": row["problem_statement"][:4000], "tests": tests})
+            "base": row["base_commit"], "version": row["version"], "fix": row["patch"],
+            "fix_tests": row["test_patch"], "wrong": patch, "issue": row["problem_statement"][:4000], "tests": tests})
     chosen = []
     while len(chosen) < count and any(by_repo.values()):
         for repo in sorted(by_repo):
@@ -185,7 +188,9 @@ def _git(*args: str, stdin: str | None = None) -> subprocess.CompletedProcess:
 
 def inside(task_path: Path, out: Path) -> None:
     """In the container: install llmproof (no network: from the bundle), then for each case reset the
-    repository to the task's base, apply the patch, commit it, and run llmproof against the base."""
+    repository to the task's base, apply the patch, commit it, and run llmproof against the base. The accepted
+    fix is applied with its test changes, as the project merged it: llmproof sets aside the tests a change
+    edits, as it would in a real pull request. The wrong patch is applied as the agent submitted it."""
     task = json.loads(task_path.read_text(encoding="utf-8"))
     wheel = next(Path("/bundle").glob("llmproof-*.whl"))
     subprocess.run([sys.executable, "-m", "pip", "install", "--quiet", "--no-index", "--no-deps", str(wheel)], check=True)
@@ -210,7 +215,6 @@ def inside(task_path: Path, out: Path) -> None:
         if tool in ("mutmut", "crosshair"):
             result.setdefault("installed_tools", {})[tool] = _install(tool)
     base = _git("rev-parse", "HEAD").stdout.strip()
-    tests = [t for t in task["tests"] if (Path("/testbed") / t).exists()]
 
     def save() -> None:  # after every run: a container stopped for time still hands back what it found
         (out / "inside.part").write_text(json.dumps(result), encoding="utf-8")
@@ -219,12 +223,18 @@ def inside(task_path: Path, out: Path) -> None:
     for case in ("fix", "wrong"):
         _git("reset", "-q", "--hard", base)
         _git("clean", "-q", "-f", "-d")
-        applied = _git("apply", "--whitespace=nowarn", "-", stdin=task[case])
-        if applied.returncode != 0:
-            result["cases"][case] = {"stopped": f"the patch does not apply: {applied.stderr.strip()[-300:]}"}
+        failed = None
+        for patch in [task[case]] + ([task["fix_tests"]] if case == "fix" and task.get("fix_tests") else []):
+            applied = _git("apply", "--whitespace=nowarn", "-", stdin=patch)
+            if applied.returncode != 0:
+                failed = applied.stderr.strip()[-300:]
+                break
+        if failed is not None:
+            result["cases"][case] = {"stopped": f"the patch does not apply: {failed}"}
             continue
         _git("add", "-A")
         _git("commit", "-q", "-m", case)
+        tests = [t for t in task["tests"] if (Path("/testbed") / t).exists()]  # with the files the fix's tests add
         result["cases"][case] = runs = {}
         runs["llmproof"] = _llmproof(task, case, base, tests, out)
         save()

@@ -174,7 +174,8 @@ All 20 ran on llmproof at commit `fa79847`. The five repositories that later fix
 **How each one runs:**
 - It runs next to its accepted fix, inside the task's own SWE-bench container, with no network.
 - Both are checked against the task's base commit, with the issue text as the intent.
-- llmproof uses the task's existing test files, never its hidden ones.
+- The wrong patch runs as the agent submitted it, with the task's existing test files. llmproof never sees the tests that show it is wrong.
+- The accepted fix runs as the project merged it, with the test changes it made in the same commit. llmproof sets aside a test that the change edits, as it would in a pull request. Until 15 December the fix ran without its test changes, so a test it had updated looked broken (sympy-15017).
 - Django is left out: its tests don't run under pytest.
 - Scripts an agent left at the repository's root (`reproduce.py`) are taken out of its patch.
 - The workflow follows `real-repos.yml`: the jobs that run the patched projects have a token with no permissions and no secrets.
