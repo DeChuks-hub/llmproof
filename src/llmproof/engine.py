@@ -1970,10 +1970,12 @@ class _Run:
         if self.failing:
             with self.clock("broken tests"):
                 self._broken(suite)
-            left = len(self.failing) - len(self.broken)
-            if left:
-                self.note(f"{left} of your tests already fail{'s' if left == 1 else ''}; llmproof left "
-                          f"{'it' if left == 1 else 'them'} out")
+            proven = {f.call for f in self.broken}
+            left = [nodeid for nodeid in self.failing if nodeid not in proven]
+            if left:  # named: a function only these tests run is otherwise reported as one no test covers
+                names = ", ".join(left[:3]) + (", ..." if len(left) > 3 else "")
+                self.note(f"{len(left)} of your tests already fail{'s' if len(left) == 1 else ''}; llmproof left "
+                          f"{'it' if len(left) == 1 else 'them'} out ({names})")
         if self.new_tests:
             with self.clock("new tests"):
                 self._discriminate(suite)
@@ -3293,20 +3295,24 @@ class _Run:
             return {rel: ("timeout", "") for rel in rels}
         return {nodeid.split("::")[0]: (t["outcome"], t.get("failure", "")) for nodeid, t in tests.items()}
 
-    def _pytest_outcomes(self, rels: list[str], extra: dict, folder: Path, timeout: float | None = None) -> dict | None:
+    def _pytest_outcomes(self, rels: list[str], extra: dict, folder: Path, timeout: float | None = None,
+                         each_file_alone: bool = False) -> dict | None:
         """Run test files of llmproof's folder ``folder`` (no conftest.py above it applies) in a temporary folder:
-        {test id: {"outcome", "failure"}}, or None when the run took too long."""
+        {test id: {"outcome", "failure"}}, or None when the run took too long. ``each_file_alone``: a file that fails
+        to load costs only its own tests; pytest otherwise runs none once one file fails to load."""
         record = self.ws.file("outcomes")
         cmd = [self.python, "-m", "pytest", "-q", "-p", "llmproof_plugin", "-p", "no:randomly",
                "-p", "no:cacheprovider", "-c", str(self.ws.dir / "pytest.ini"), "--rootdir", str(self.root),
-               "--confcutdir", str(folder), *[str(self.root / rel) for rel in rels]]
+               "--confcutdir", str(folder), *(["--continue-on-collection-errors"] if each_file_alone else []),
+               *[str(self.root / rel) for rel in rels]]
         run = sandbox.run(cmd, self.ws.scratch(), self.ws.env(dict(extra, LLMPROOF_OUTCOMES=str(record))),
                           timeout or 60 + 15 * len(rels))
         if run.timed_out:
             return None
-        if not record.exists():
+        try:
+            return dict(json.loads(record.read_text(encoding="utf-8"))["tests"])
+        except (OSError, ValueError, KeyError, TypeError):  # no record, or a broken one: no test said how it went
             return {}
-        return json.loads(record.read_text(encoding="utf-8"))["tests"]
 
     def task_checks(self) -> None:
         """--task-checks: tests your agent writes from the intent without seeing the change, each run twice on the
@@ -3360,8 +3366,10 @@ class _Run:
                      unfit=[{"test": test, "why": why} for test, why in sorted(checks.unfit.items())])
         folder = self.root / self.o.out / "task-checks"
         _clear(folder)
+        # The checks' imports are imported by conftest.py, before the guard goes on (_plugin._guard_from_here)
         sandbox.write_own(folder / "conftest.py", render.conftest(os.path.relpath(self.root, folder),
-                                                                  sorted({t.import_root for t in self.targets})))
+                                                                  sorted({t.import_root for t in self.targets}),
+                                                                  preload=sorted(checks.modules)))
         rels = {}
         for test, body in checks.files.items():
             path = folder / f"test_task_{test[5:] if test.startswith('test_') else test}.py"
@@ -3382,7 +3390,7 @@ class _Run:
         jobs = [(side, n) for side in sides for n in range(2)]
         with ThreadPoolExecutor(max_workers=self._workers()) as pool:
             whole = dict(zip(jobs, pool.map(lambda job: self._pytest_outcomes(
-                files, sides[job[0]], folder, taskchecks.SECONDS + 2 * len(files)), jobs)))
+                files, sides[job[0]], folder, taskchecks.SECONDS + 2 * len(files), each_file_alone=True), jobs)))
             hung = [(rel, side, n) for (side, n), out in whole.items() if out is None for rel in files]
             alone = dict(zip(hung, pool.map(lambda job: self._pytest_outcomes(
                 [job[0]], sides[job[1]], folder, taskchecks.SECONDS), hung)))
@@ -3401,7 +3409,8 @@ class _Run:
             cases: dict = {}
             for nodeid in ids or [f"{rel}::{test}"]:
                 outcome = taskchecks.Outcome(states(new, nodeid), states(old, nodeid))
-                cases.setdefault(taskchecks.judge(outcome), []).append((nodeid.split("::", 1)[1], outcome))
+                # A file that took a blocked step as it loaded is recorded under its own name, with no test's
+                cases.setdefault(taskchecks.judge(outcome), []).append((nodeid.partition("::")[2] or test, outcome))
             # The case that says most: a blocked step, then a failure on your code, then a call that doesn't fit
             verdict = next(v for v in ("blocked", "fails", "unfit", "confirms", "holds", "unsteady") if v in cases)
             shown, outcome = cases[verdict][0]

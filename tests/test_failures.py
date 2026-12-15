@@ -83,7 +83,8 @@ def test_a_project_whose_tests_already_fail_is_checked_with_the_others_and_says_
     repo = make_repo({"calc.py": "def double(x: int) -> int:\n    return x * 2\n", "test_calc.py": tests},
                      {"calc.py": "def double(x: int) -> int:\n    return x + x\n"})
     result = check(Options(path=str(repo), python=sys.executable, examples=5, jobs=1))
-    assert not result.stopped and "1 of your tests already fails; llmproof left it out" in result.notes
+    assert not result.stopped and "1 of your tests already fails; llmproof left it out (test_calc.py::test_wrong)" \
+        in result.notes
     assert result.stats.mutants and result.stats.killed >= 1  # test_double still catches what it can
 
 

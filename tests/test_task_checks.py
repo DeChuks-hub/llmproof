@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from conftest import git
-from llmproof import cli, report, taskchecks
+from llmproof import cli, render, report, taskchecks
 from llmproof.engine import PHASES, Options, check
 
 PRICES = {"prices": {"total", "save_receipt", "tool_version", "Cart"}}
@@ -36,7 +36,12 @@ def test_a_plain_test_file_is_allowed_and_split_into_one_file_per_test():
     assert sorted(checks.files) == ["test_a_cart_is_empty_at_first", "test_total_adds_tax"] and not checks.unfit
     first = checks.files["test_total_adds_tax"]
     assert first.startswith("# A task check: claude wrote it")
-    assert "from prices import Cart, total" in first and "def test_a_cart_is_empty_at_first" not in first
+    assert "def test_a_cart_is_empty_at_first" not in first
+    # Of the file's imports, each check's file has what its test uses: a name only one version has costs only the
+    # checks that use it
+    assert "import pytest\nfrom prices import total\n" in first and "Cart" not in first and "math" not in first
+    assert "import math\nfrom decimal import Decimal\nimport pytest\nfrom prices import Cart\n" in \
+        checks.files["test_a_cart_is_empty_at_first"]
 
 
 @pytest.mark.parametrize("source, said", [
@@ -67,6 +72,23 @@ def test_a_plain_test_file_is_allowed_and_split_into_one_file_per_test():
     ("import pytest\nfrom prices import total\n\n@pytest.mark.parametrize('x', [total([1.0])])\ndef test_x(x):\n"
      "    pass\n", "a call while the file loads"),
     ("import pytest\n\npytest = 1\n", "imported, then bound again"),
+    # Nothing a check could swap one of Python's functions with, for pytest to call once the test is over
+    ("import json\nfrom prices import total\n\ndef test_x():\n    json.dumps = total\n",
+     "setting or deleting an attribute (.dumps)"),
+    ("from prices import Cart\n\ndef test_x():\n    cart = Cart()\n    cart.items = []\n",
+     "setting or deleting an attribute (.items)"),
+    ("from prices import total\n\ndef test_x():\n    del total.cache\n", "setting or deleting an attribute (.cache)"),
+    ("from prices import total\n\ndef test_x():\n    for total.x in [1]:\n        pass\n",
+     "setting or deleting an attribute (.x)"),
+    ("from functools import wraps\n", "functools.wraps"),
+    ("import functools\n\ndef test_x():\n    functools.update_wrapper(1, 2)\n", "functools.update_wrapper"),
+    ("import functools\n\ndef test_x():\n    functools.total_ordering(1)\n", "functools.total_ordering"),
+    ("import enum\n\ndef test_x():\n    enum.global_enum(1)\n", "enum.global_enum"),
+    # Nor run your code as the file loads by a builtin's name, or on the left of an assignment
+    ("from prices import total\n\ndef sorted(prices):\n    return total(prices)\n\nVALUE = sorted([1.0])\n",
+     "a call while the file loads"),
+    ("from prices import total\n\nVALUE = [sorted([1.0]) for sorted in [total]]\n", "a call while the file loads"),
+    ("from prices import total\n\nSEEN = {}\nSEEN[total([1.0])] = 1\n", "a call while the file loads"),
     ("import pytest\n\ndef test_x():\n    with pytest.raises(ValueError) as e:\n        pass\n    e.traceback\n",
      "the attribute .traceback"),
     ("import pytest\n\ndef test_x():\n    with pytest.raises(ValueError) as e:\n        pass\n    e.errisinstance\n",
@@ -80,6 +102,21 @@ def test_a_file_that_uses_anything_a_check_may_not_is_rejected_whole(source, sai
     with pytest.raises(taskchecks.Rejected) as caught:
         taskchecks.allowed(source, PRICES)
     assert said in str(caught.value)
+
+
+def test_annotations_go_and_what_a_check_imports_is_named_for_conftest_to_import_first():
+    # Python works out a function's annotations as the file loads (and a top-level variable's): a check needs none
+    source = ("import math\nfrom decimal import Decimal\n\nimport pytest\nfrom prices import total\n\n"
+              "RATE: float = 0.1\nNAMES: list\n\n\ndef helper(prices: total([1.0]) = None) -> total([2.0]):\n"
+              "    if prices:\n        kept: list\n    result: float = total(prices)\n    return result\n\n\n"
+              "def test_total() -> None:\n    assert helper([1.0]) == pytest.approx(1.1)\n")
+    checks = taskchecks.allowed(source, PRICES)
+    body = checks.files["test_total"]
+    assert "total([1.0])" not in body and "total([2.0])" not in body and "->" not in body and ":" not in \
+        body.split("def helper")[1].split("\n")[0][:-1], body
+    assert "RATE = 0.1" in body and "NAMES" not in body and "result = total(prices)" in body
+    assert "if prices:\n        pass" in body and "kept" not in body
+    assert checks.modules == {"math", "decimal", "prices"}  # pytest is imported already
 
 
 def test_a_test_that_imports_a_name_your_code_doesnt_define_is_left_out_and_the_rest_still_run():
@@ -273,6 +310,51 @@ def test_task_checks_run_on_both_versions_and_each_lands_where_it_belongs(make_r
     assert again.verdict == "proven" and report.summary(again).startswith("PROVEN: 1 task check that fails")
     options.fresh = True  # starts over: the agent is asked again
     assert not check(options).task_checks["cached"] and counter.read_text(encoding="utf-8") == "2"
+
+
+ADDED = """Checks for the task.
+
+```python
+import pytest
+from prices import subtotal, total
+
+
+def test_total_adds_ten_percent_tax():
+    assert total([10.0]) == 11.0
+
+
+def test_subtotal_is_the_plain_sum():
+    assert subtotal([1.0, 2.0]) == pytest.approx(3.0)
+```
+"""
+
+
+def test_a_check_of_a_function_the_change_adds_confirms_and_the_others_still_run_on_the_old_code(make_repo, tmp_path):
+    # The old code has no subtotal, so that check's file can't load there: it costs that check alone. The total
+    # check's file imports only total, so it still runs on the old code, and both confirm the task.
+    new = OLD.replace("return sum(prices)", "return round(sum(prices) * 1.1, 2)") + \
+        "\n\ndef subtotal(prices: list) -> float:\n    return sum(prices)\n"
+    repo = make_repo({"prices.py": OLD}, {"prices.py": new})
+    agent, _, _ = _agent(tmp_path, ADDED)
+    result = check(Options(path=str(repo), python=sys.executable, examples=10, mutants=False, task_checks=agent,
+                           intent="total adds 10% tax to the sum of the prices; subtotal is their plain sum.",
+                           session=False))
+    found = result.task_checks
+    assert sorted(found["confirmed"]) == ["test_subtotal_is_the_plain_sum", "test_total_adds_ten_percent_tax"], found
+    assert not found["failing"] and not found["unfit"] and not found["blocked"] and found["left_out"] == 0
+    total_check = (repo / ".llmproof" / "task-checks" / "test_task_total_adds_ten_percent_tax.py").read_text(
+        encoding="utf-8")
+    assert "from prices import total\n" in total_check and "pytest" not in total_check.split("def test_")[0][-80:]
+
+
+def test_conftest_imports_what_the_checks_import_before_they_load_and_only_plain_dotted_names():
+    text = render.conftest("../..", ["src"], preload=["shop.pricing", "decimal", "shop.pricing", "os; import evil",
+                                                      "class", "a..b", "x-y"])
+    assert text.count("    import shop.pricing  # noqa: F401") == 1 and "    import decimal  # noqa: F401" in text
+    assert "evil" not in text and "import class" not in text and "a..b" not in text and "x-y" not in text
+    import ast
+    ast.parse(text)  # still Python
+    assert "import" not in render.conftest("../..", ["src"]).split("from pathlib import Path")[1]
 
 
 def test_counting_task_checks_needs_task_checks(capsys):

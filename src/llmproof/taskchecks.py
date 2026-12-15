@@ -40,6 +40,10 @@ SAFE_MODULES = ("array", "base64", "bisect", "calendar", "cmath", "collections",
                 "enum", "fractions", "functools", "hashlib", "heapq", "io", "itertools", "json", "math", "numbers",
                 "random", "re", "statistics", "struct", "textwrap", "unicodedata", "zlib")
 ONLY = {"io": frozenset({"StringIO", "BytesIO"}), "pytest": frozenset({"raises", "approx", "mark", "param", "warns"})}
+# Functions that set an attribute named by a string, or put names into a module: with one, a check could put a
+# function of yours in place of one of Python's, for pytest to call once the test is over.
+DENIED_FUNCTIONS = {"functools": frozenset({"update_wrapper", "wraps", "total_ordering"}),
+                    "enum": frozenset({"global_enum"})}
 SAFE_BUILTINS = frozenset((
     "abs", "all", "any", "bin", "bool", "bytearray", "bytes", "callable", "chr", "complex", "dict", "divmod",
     "enumerate", "filter", "float", "frozenset", "hash", "hex", "id", "int", "isinstance", "issubclass", "iter", "len",
@@ -91,6 +95,7 @@ class Checks:
 
     files: dict = field(default_factory=dict)  # {test name: its file}
     unfit: dict = field(default_factory=dict)  # {test name: why it can't run on your code}
+    modules: set = field(default_factory=set)  # what the file imports: llmproof's conftest.py imports it first
 
 
 def command(agent: str) -> list[str]:
@@ -159,7 +164,8 @@ def prompt(task: str, functions: list[Function]) -> str:
         f"  For example: {'; '.join(imports[:3])}.",
         "- Besides that, import only pytest and these standard modules: " + ", ".join(SAFE_MODULES) + ".",
         "- Plain test functions that use assert. pytest.raises, pytest.approx and pytest.mark.parametrize are",
-        "  fine. No classes, fixtures, files, network, environment variables, subprocesses or dunder attributes.",
+        "  fine. No classes, fixtures, files, network, environment variables, subprocesses, dunder attributes or",
+        "  setting an attribute (obj.x = ...). Call your project's code only inside a test function.",
         f"- At most {MAX_TESTS} tests, each checking one thing the task states, named for what it checks.",
         "",
         "Reply with the test file in one ```python block, and nothing else.",
@@ -226,6 +232,7 @@ def allowed(source: str, modules: dict[str, set[str]], agent: str = "the agent")
             raise Rejected(f"line {node.lineno}: only imports, functions and constants may be at a check's top level")
         kept.append(node)
     tree.body = kept
+    _without_annotations(tree)
     tests = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name.startswith("test")]
     if len(tests) > MAX_TESTS:
         raise Rejected(f"it has {len(tests)} tests; at most {MAX_TESTS} are run")
@@ -237,7 +244,29 @@ def allowed(source: str, modules: dict[str, set[str]], agent: str = "the agent")
     _check_names(tree, imported, missing)
     _check_attributes(tree, imported, safe)
     _check_loading(tree, imported, safe)
-    return _split(tree, imported, missing, HEADER.format(agent=agent))
+    checks = _split(tree, imported, missing, HEADER.format(agent=agent))
+    checks.modules = {a.name for node in tree.body if isinstance(node, ast.Import) for a in node.names} | \
+        {node.module for node in tree.body if isinstance(node, ast.ImportFrom) and node.module}
+    checks.modules.discard("pytest")
+    return checks
+
+
+def _without_annotations(tree: ast.Module) -> None:
+    """Every annotation goes: Python works some out as the file loads, and a check needs none. ``x: T = v`` becomes
+    ``x = v``, and a bare ``x: T`` goes (leaving ``pass`` where a block would be empty)."""
+    for node in ast.walk(tree):
+        if isinstance(node, ast.arg):
+            node.annotation = None
+        elif isinstance(node, ast.FunctionDef):
+            node.returns = None
+        for name in ("body", "orelse", "finalbody"):
+            block = getattr(node, name, None)
+            if not (isinstance(block, list) and any(isinstance(s, ast.AnnAssign) for s in block)):
+                continue
+            kept = [ast.copy_location(ast.Assign(targets=[s.target], value=s.value), s)
+                    if isinstance(s, ast.AnnAssign) and s.value is not None else s
+                    for s in block if not (isinstance(s, ast.AnnAssign) and s.value is None)]
+            block[:] = kept or [ast.copy_location(ast.Pass(), block[0])]
 
 
 def _safe_modules() -> dict[str, types.ModuleType]:
@@ -276,7 +305,8 @@ def _safe_modules() -> dict[str, types.ModuleType]:
 
 def _usable(module: types.ModuleType, name: str) -> bool:
     """Whether a check may use this attribute of a standard module: a public one that is not itself a module."""
-    if name.startswith("_") or name not in ONLY.get(module.__name__, {name}):
+    if name.startswith("_") or name not in ONLY.get(module.__name__, {name}) or \
+            name in DENIED_FUNCTIONS.get(module.__name__, ()):
         return False
     return hasattr(module, name) and not isinstance(getattr(module, name), types.ModuleType)
 
@@ -390,6 +420,8 @@ def _check_attributes(tree: ast.Module, imported: dict, safe: dict) -> None:
         attr, owner = node.attr, node.value
         if attr.startswith(DENIED_PREFIXES) or attr in DENIED_ATTRIBUTES:
             raise Rejected(f"line {node.lineno}: the attribute .{attr}")
+        if not isinstance(node.ctx, ast.Load):  # json.dump = ..., del pricing.TAX: a check changes no module or object
+            raise Rejected(f"line {node.lineno}: setting or deleting an attribute (.{attr})")
         if _pytest(owner, imported) == "mark" and attr != "parametrize":  # pytest.mark.X, or mark.X from pytest
             raise Rejected(f"line {node.lineno}: pytest.mark.{attr}")
         if isinstance(owner, ast.Name):
@@ -403,12 +435,21 @@ def _check_attributes(tree: ast.Module, imported: dict, safe: dict) -> None:
 
 
 def _check_loading(tree: ast.Module, imported: dict, safe: dict) -> None:
-    """Nothing of your code runs while the file loads (constants, parametrize lists, default values): only inside
-    a test, where llmproof's guard is on."""
+    """Nothing of your code runs while the file loads (constants, parametrize lists, default values, what an
+    assignment assigns to): only inside a test. llmproof's guard is on as the file loads as well; this is a second
+    wall. A call there is to pytest, a standard module or a builtin, and to no builtin's name the file binds again."""
+    bound = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name) and not isinstance(n.ctx, ast.Load)}
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.Lambda)):
+            args = node.args
+            bound |= {a.arg for a in args.posonlyargs + args.args + args.kwonlyargs + [args.vararg, args.kwarg] if a}
+            bound |= {node.name} if isinstance(node, ast.FunctionDef) else set()
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            bound.add(node.name)
     loading = []
     for node in tree.body:
-        if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
-            loading.append(node.value)
+        if isinstance(node, ast.Assign):
+            loading += [node.value, *node.targets]
         elif isinstance(node, ast.FunctionDef):
             loading += node.decorator_list + node.args.defaults + [d for d in node.args.kw_defaults if d]
     for part in loading:
@@ -418,17 +459,22 @@ def _check_loading(tree: ast.Module, imported: dict, safe: dict) -> None:
                 root = root.value
             name = root.id if isinstance(root, ast.Name) else ""
             source = imported.get(name, "")
-            if not (name in SAFE_BUILTINS or source.startswith("pytest") or source.split(".")[0] in safe):
+            if name in bound or not (name in SAFE_BUILTINS or source.startswith("pytest") or source.split(".")[0] in safe):
                 raise Rejected(f"line {call.lineno}: a call while the file loads; only a test may run your code")
 
 
 def _split(tree: ast.Module, imported: dict, missing: dict, header: str) -> Checks:
-    """One file per test, each with the file's imports, constants and helpers: a test proves something on its
-    own, and a file that fails to load then names only itself."""
+    """One file per test, each with the file's constants and helpers, and of its imports the names the test needs: a
+    test proves something on its own, and a file that fails to load then names only itself. (A check of a function
+    the change adds can't load on the old code; one of a function both versions have still runs there.)"""
     found = Checks()
     shared = [node for node in tree.body if not (isinstance(node, ast.FunctionDef) and node.name.startswith("test"))
               and not (isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant))]
     helpers = {node.name: node for node in shared if isinstance(node, ast.FunctionDef)}
+    constants: set[str] = set()
+    for node in shared:
+        if not isinstance(node, (ast.Import, ast.ImportFrom, ast.FunctionDef)):
+            constants |= _names_used(node, helpers)
     for node in tree.body:
         if not (isinstance(node, ast.FunctionDef) and node.name.startswith("test")) or node.name in found.files:
             continue
@@ -437,7 +483,16 @@ def _split(tree: ast.Module, imported: dict, missing: dict, header: str) -> Chec
         if lacking:
             found.unfit[node.name] = missing[lacking[0]]
             continue
-        body = ast.Module(body=[*shared, node], type_ignores=[])
+        parts = []
+        for part in shared:
+            if isinstance(part, (ast.Import, ast.ImportFrom)):
+                names = [a for a in part.names if (a.asname or a.name).split(".")[0] in uses | constants]
+                if not names:
+                    continue
+                part = copy.copy(part)
+                part.names = names
+            parts.append(part)
+        body = ast.Module(body=[*parts, node], type_ignores=[])
         found.files[node.name] = header + ast.unparse(ast.fix_missing_locations(body)) + "\n"
     return found
 

@@ -364,7 +364,7 @@ def test_a_test_that_fails_before_the_change_too_proves_nothing(make_repo):
     repo = make_repo({"calc.py": DOUBLE, "test_calc.py": tests}, {"calc.py": DOUBLE_BROKEN})
     result = check(Options(path=str(repo), python=sys.executable, examples=5, jobs=1))
     assert [f.call for f in result.findings if f.kind == "breaks"] == ["test_calc.py::test_double"]
-    assert "1 of your tests already fails; llmproof left it out" in result.notes
+    assert "1 of your tests already fails; llmproof left it out (test_calc.py::test_wrong)" in result.notes
 
 
 def test_a_test_the_change_edits_is_never_called_broken(make_repo):

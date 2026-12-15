@@ -6,13 +6,14 @@ where a bug planted in src/llmproof/_plugin.py never reaches it. These tests cal
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 import types
 
 import pytest
 
-from llmproof import _harness
+from llmproof import _harness, render, sandbox
 
 sys.modules.setdefault("llmproof_harness", _harness)  # the name the plugin imports the harness by, in a check's run
 from llmproof import _plugin  # noqa: E402
@@ -30,8 +31,8 @@ def guarding(monkeypatch, tmp_path):
     return temp, project
 
 
-def test_nothing_is_refused_while_no_check_runs(monkeypatch, tmp_path):
-    monkeypatch.setattr(_plugin, "_guarding", [False])  # pytest's own steps before and after each check
+def test_nothing_is_refused_before_the_guard_goes_on(monkeypatch, tmp_path):
+    monkeypatch.setattr(_plugin, "_guarding", [False])  # pytest's start, and conftest.py importing your modules
     assert _plugin._task_guard("subprocess.Popen", ("git",)) is None
     assert _plugin._task_guard("open", (str(tmp_path / "x"), "w", 0)) is None
 
@@ -121,14 +122,103 @@ def test_a_check_reads_your_project_python_and_its_own_folders_never_your_home_f
     assert real(project) in _plugin._reading_roots(older)
 
 
-def test_only_the_test_itself_runs_guarded_and_only_when_the_guard_is_asked_for(monkeypatch, tmp_path):
-    item = types.SimpleNamespace(config=types.SimpleNamespace(rootpath=tmp_path))
+def test_a_guarded_run_is_guarded_from_its_first_checks_file_to_its_end(monkeypatch, tmp_path):
+    node = types.SimpleNamespace(config=types.SimpleNamespace(rootpath=tmp_path))
+    monkeypatch.setattr(_plugin, "_GUARDED", False)  # your tests, and llmproof's own
     monkeypatch.setattr(_plugin, "_guarding", [False])
     monkeypatch.setattr(_plugin, "_readable", [])
-    for guarded in (False, True):
-        monkeypatch.setattr(_plugin, "_GUARDED", guarded)
-        call = _plugin.pytest_runtest_call(item)
-        next(call)  # the test runs now
-        assert _plugin._guarding == [guarded] and bool(_plugin._readable) is guarded
-        call.close()  # and it has ended, passed or failed
-        assert _plugin._guarding == [False]
+    for hook in (_plugin.pytest_pycollect_makemodule(node), _plugin.pytest_runtest_call(node)):
+        next(hook)
+        hook.close()
+    assert _plugin._guarding == [False] and _plugin._readable == []  # are never guarded
+    monkeypatch.setattr(_plugin, "_GUARDED", True)  # a run of task checks
+    load = _plugin.pytest_pycollect_makemodule(node)
+    next(load)  # the first check's file is about to load
+    assert _plugin._guarding == [True] and _plugin._readable == _plugin._reading_roots(node)
+    load.close()
+    _plugin._readable[:] = ["as set then"]
+    for hook in (_plugin.pytest_pycollect_makemodule(node), _plugin.pytest_runtest_call(node)):
+        next(hook)  # the next file, a test
+        hook.close()  # and after it: pytest's teardown and report, and llmproof's record
+    assert _plugin._guarding == [True] and _plugin._readable == ["as set then"]  # on for good, set once
+    monkeypatch.setattr(_plugin, "_guarding", [False])
+    call = _plugin.pytest_runtest_call(node)  # a test that came from something other than a Python file
+    next(call)
+    assert _plugin._guarding == [True] and _plugin._readable == _plugin._reading_roots(node)
+
+
+def test_a_guarded_run_writes_only_in_its_temporary_folder_and_to_llmproofs_record(guarding, monkeypatch, tmp_path):
+    record = tmp_path / "outcomes-3.json"
+    monkeypatch.setattr(_plugin, "_OUTCOMES", str(record))
+    assert _plugin._task_guard("open", (str(record), "w", 0)) is None
+    assert _plugin._task_guard("open", (os.fsencode(record), "w", 0)) is None
+    for elsewhere in (str(tmp_path / "outcomes-4.json"), 3):
+        with pytest.raises(PermissionError, match="writing a file"):
+            _plugin._task_guard("open", (elsewhere, "w", 0))
+    monkeypatch.setattr(_plugin, "_OUTCOMES", None)  # a run with no record to write
+    with pytest.raises(PermissionError, match="writing a file"):
+        _plugin._task_guard("open", (str(record), "w", 0))
+
+
+def test_a_check_file_that_takes_a_blocked_step_as_it_loads_is_recorded_as_failing(monkeypatch):
+    for name in ("_outcomes", "_failures", "_broken"):
+        monkeypatch.setattr(_plugin, name, {})
+    said = "E   PermissionError: blocked by llmproof: writing a file in a task check"
+    blocked = types.SimpleNamespace(failed=True, nodeid=".llmproof/task-checks/test_task_x.py", longreprtext=said)
+    monkeypatch.setattr(_plugin, "_GUARDED", False)
+    _plugin.pytest_collectreport(blocked)
+    assert _plugin._outcomes == {} and _plugin._broken == {blocked.nodeid: said[1:].strip()}
+    monkeypatch.setattr(_plugin, "_GUARDED", True)
+    _plugin.pytest_collectreport(blocked)
+    _plugin.pytest_collectreport(types.SimpleNamespace(failed=True, nodeid="other.py", longreprtext="E   ImportError"))
+    _plugin.pytest_collectreport(types.SimpleNamespace(failed=True, nodeid="", longreprtext=said))  # the session's
+    _plugin.pytest_collectreport(types.SimpleNamespace(failed=False, nodeid="fine.py", longreprtext=""))
+    assert _plugin._outcomes == {blocked.nodeid: "failed"} and _plugin._failures == {blocked.nodeid: said}
+
+
+PROJECT = """import os
+
+STARTED = os.path.join(os.path.dirname(os.path.abspath(__file__)), "started.txt")
+with open(STARTED, "w") as fh:  # what your code does as it starts: conftest.py imports it before the guard is on
+    fh.write("started")
+
+
+def save(path):
+    with open(path, "w") as fh:
+        fh.write("saved")
+"""
+
+
+def test_a_guarded_run_is_guarded_as_a_check_loads_and_after_it_ends_and_its_record_is_still_written(tmp_path):
+    # Written here, not by an agent: llmproof's rules would refuse each of these files before the guard saw them.
+    project, outside = tmp_path / "project", tmp_path / "outside"
+    checks = project / ".llmproof" / "task-checks"
+    checks.mkdir(parents=True)
+    outside.mkdir()
+    (project / "proj.py").write_text(PROJECT, encoding="utf-8")
+    (checks / "conftest.py").write_text(render.conftest("../..", ["."], preload=["proj"]), encoding="utf-8")
+    (checks / "test_task_load.py").write_text(
+        f"from proj import save\n\nsave({str(outside / 'loading.txt')!r})\n\n\ndef test_loaded():\n    pass\n",
+        encoding="utf-8")
+    (checks / "test_task_after.py").write_text(
+        "import json\n\nimport pytest\nfrom proj import save\n\n\n@pytest.fixture\ndef later():\n    yield\n"
+        f"    save({str(outside / 'after.txt')!r})\n\n\ndef test_after(later):\n    pass\n\n\n"
+        "def test_swaps_json():\n    json.dump = None\n", encoding="utf-8")
+    ws = sandbox.Workspace()
+    record = ws.file("outcomes")
+    try:
+        run = sandbox.run([sys.executable, "-m", "pytest", "-q", "-p", "llmproof_plugin", "-p", "no:cacheprovider",
+                           "-c", str(ws.dir / "pytest.ini"), "--rootdir", str(project), "--confcutdir", str(checks),
+                           "--continue-on-collection-errors", str(checks)], ws.scratch(), ws.env({"LLMPROOF_GUARD": "1", "LLMPROOF_OUTCOMES": str(record)}),
+                          120)
+        assert record.is_file(), run.output[-3000:]
+        tests = json.loads(record.read_text(encoding="utf-8"))["tests"]
+    finally:
+        ws.cleanup()
+    assert (project / "started.txt").read_text(encoding="utf-8") == "started"  # your code's own start-up
+    assert sorted(p.name for p in outside.iterdir()) == []  # nothing the checks did, as they loaded or after
+    loading, after = ".llmproof/task-checks/test_task_load.py", ".llmproof/task-checks/test_task_after.py"
+    said = "blocked by llmproof: writing a file in a task check"
+    assert tests[loading]["outcome"] == "failed" and said in tests[loading]["failure"], tests
+    assert tests[after + "::test_after"]["outcome"] == "failed" and said in tests[after + "::test_after"]["failure"]
+    assert tests[after + "::test_swaps_json"]["outcome"] == "passed"  # and with json.dump gone, the record was written

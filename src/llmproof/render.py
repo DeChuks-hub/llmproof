@@ -288,9 +288,16 @@ def name_for_test(qualname: str, suffix: str) -> str:
     return f"test_{slug}_{suffix}"
 
 
-def conftest(relative_root: str, import_roots: list[str]) -> str:
-    """conftest.py for the findings folder: puts the project on sys.path for these tests."""
+def conftest(relative_root: str, import_roots: list[str], preload: tuple[str, ...] | list[str] = ()) -> str:
+    """conftest.py for the findings folder: puts the project on sys.path for these tests. ``preload`` names modules to
+    import here, before any test file loads: task checks load with llmproof's guard on, and what your code does as it
+    starts (open a log file, make a cache folder) is none of a check's doing. Only plain dotted names are written."""
     roots = sorted(set(import_roots))
+    names = sorted({name for name in preload if all(part.isidentifier() and not keyword.iskeyword(part)
+                                                    for part in name.split("."))})
+    imports = [line for name in names for line in
+               ("try:", f"    import {name}  # noqa: F401", "except Exception:  # the check that imports it says why",
+                "    pass", "")]
     return "\n".join([
         f'"""{MARKER} Lets these tests import your project when you run them on their own.',
         "",
@@ -311,4 +318,5 @@ def conftest(relative_root: str, import_roots: list[str]) -> str:
         "        sys.path.remove(path)",
         "    sys.path.insert(0, path)",
         "",
+        *imports,
     ])

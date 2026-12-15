@@ -42,6 +42,7 @@ import pytest
 
 from llmproof_harness import SWITCH, Watchdog, block_network, install_override, limit_memory, limit_processes, pick_bug
 
+_write_json = json.dump  # taken now: a check that swaps json.dump for something else can't spoil the record
 _TRACE = os.environ.get("LLMPROOF_TRACE")
 _OUTCOMES = os.environ.get("LLMPROOF_OUTCOMES")
 _MUTANT = os.environ.get("LLMPROOF_MUTANT")
@@ -79,10 +80,12 @@ _SPAWNS = frozenset({"subprocess.Popen", "os.system", "os.posix_spawn", "os.spaw
                      "os.fork", "os.forkpty", "_winapi.CreateProcess", "pty.spawn"})
 _NOT_THE_PROJECTS = (".git", ".llmproof", "__pycache__")  # folders a test may touch without depending on them
 
-# LLMPROOF_GUARD=1 is for tests an agent wrote (task checks): while one runs, it may not start a process, load native
-# code, signal a process, change a file outside the run's temporary folder, or read one outside your project (and
-# its .git and .env files), Python's own folders and that temporary folder. Your tests and llmproof's own never run
-# with it. A blocked step raises PermissionError naming it, so the check fails and says what it tried.
+# LLMPROOF_GUARD=1 is for tests an agent wrote (task checks). From the moment the first check's file starts to load
+# until the run ends, nothing may start a process, load native code, signal a process, change a file outside the
+# run's temporary folder (llmproof's own record of the run aside), or read one outside your project (and its .git
+# and .env files), Python's own folders and that temporary folder: not a check, and not what one leaves behind for
+# pytest to call later. Your modules were imported before that, by llmproof's conftest.py. Your tests and llmproof's
+# own never run with it. A blocked step raises PermissionError naming it, so the check fails and says what it tried.
 _GUARDED = os.environ.get("LLMPROOF_GUARD") == "1"
 _PATH_CHANGES = frozenset({"os.remove", "os.rmdir", "os.rename", "os.mkdir", "os.truncate", "os.chmod", "os.chown",
                            "os.chflags", "os.link", "os.symlink", "os.utime", "shutil.rmtree", "shutil.move",
@@ -92,8 +95,9 @@ _PATH_CHANGES = frozenset({"os.remove", "os.rmdir", "os.rename", "os.mkdir", "os
 _REFUSED = frozenset({"os.kill", "os.killpg", "signal.pthread_kill", "socket.connect", "socket.bind", "socket.sendto",
                       "webbrowser.open", "urllib.Request", "sys.addaudithook"})
 _WRITES = os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_TRUNC
-_guarding = [False]
-_readable: list = []  # the folders a guarded check may read from, set as each one starts (_reading_roots)
+_BLOCKED = "blocked by llmproof"  # how each blocked step's PermissionError starts
+_guarding = [False]  # on for good, once a guarded run starts to load its first check
+_readable: list = []  # the folders a guarded run may read from, set as the guard goes on (_reading_roots)
 _SECRET_NAMES = frozenset({".netrc", ".pypirc", ".npmrc", ".git-credentials", "id_rsa", "id_ed25519", "id_ecdsa"})
 # What a blocked step is called in the report, in the same words on every system (on Windows a process starts
 # with _winapi.CreatePipe, elsewhere with subprocess.Popen)
@@ -141,8 +145,16 @@ def _may_read(path) -> bool:  # pragma: no cover - only called from the audit ho
     return any((full + os.sep).startswith(root.rstrip(os.sep) + os.sep) for root in _readable)
 
 
+def _may_write(path) -> bool:
+    """A guarded run writes in its own temporary folder, and to llmproof's record of how its tests came out."""
+    if _in_temp(path):
+        return True
+    return bool(_OUTCOMES) and isinstance(path, (str, bytes, os.PathLike)) and \
+        _norm(os.fsdecode(path) if isinstance(path, bytes) else os.fspath(path)) == _norm(str(_OUTCOMES))
+
+
 def _blocked(what: str) -> PermissionError:  # pragma: no cover - only called from the audit hook
-    return PermissionError(f"blocked by llmproof: {what} in a task check")
+    return PermissionError(f"{_BLOCKED}: {what} in a task check")
 
 
 def _task_guard(event: str, args: tuple) -> None:  # pragma: no cover - the audit hook
@@ -162,7 +174,7 @@ def _task_guard(event: str, args: tuple) -> None:  # pragma: no cover - the audi
         mode, flags = args[1], args[2]
         writes = (isinstance(mode, str) and any(c in mode for c in "wax+")) or \
             (isinstance(flags, int) and bool(flags & _WRITES))
-        if writes and not _in_temp(args[0]):
+        if writes and not _may_write(args[0]):
             raise _blocked("writing a file")
         if not writes and not _may_read(args[0]):
             raise _blocked("reading a file outside your project")
@@ -418,16 +430,27 @@ def _test_guard():
     return _guard[0]
 
 
+def _guard_from_here(node) -> None:
+    """In a guarded run, the guard goes on for good as the first check's file is about to load (or, failing that,
+    as a test is about to run). So what a check does while its file loads runs guarded, and so does what it leaves
+    behind: a function of yours put in place of one of Python's, say, that pytest would call once the test is over."""
+    if _GUARDED and not _guarding[0]:
+        _readable[:] = _reading_roots(node)
+        _guarding[0] = True
+
+
+@pytest.hookimpl(hookwrapper=True, tryfirst=True)
+def pytest_pycollect_makemodule(parent):
+    """A test file is about to become a module. The modules a check imports were imported already, unguarded, by
+    llmproof's conftest.py: your code's own start-up (a log file, a cache folder) is none of a check's doing."""
+    _guard_from_here(parent)
+    yield
+
+
 @pytest.hookimpl(hookwrapper=True)
 def pytest_runtest_call(item):
-    """Only the test itself runs guarded: pytest writes its own files before and after."""
-    if _GUARDED:
-        _readable[:] = _reading_roots(item)
-    _guarding[0] = _GUARDED
-    try:
-        yield
-    finally:
-        _guarding[0] = False
+    _guard_from_here(item)  # a test that came from something other than a Python file
+    yield
 
 
 @pytest.hookimpl(hookwrapper=True)
@@ -542,9 +565,13 @@ def pytest_runtest_logreport(report):
 
 def pytest_collectreport(report):
     if report.failed:
-        lines = [line.strip() for line in (getattr(report, "longreprtext", "") or "").splitlines() if line.strip()]
+        text = getattr(report, "longreprtext", "") or ""
+        lines = [line.strip() for line in text.splitlines() if line.strip()]
         errors = [line[1:].strip() for line in lines if line.startswith("E ")]
         _broken[report.nodeid or "."] = ((errors or lines or ["no details"])[-1])[:200]
+        if _GUARDED and report.nodeid and _BLOCKED in text:  # a check's file took a blocked step as it loaded
+            _outcomes[report.nodeid] = "failed"
+            _failures[report.nodeid] = text[-1500:]
 
 
 def pytest_sessionfinish(session, exitstatus):
@@ -555,7 +582,7 @@ def pytest_sessionfinish(session, exitstatus):
              for nodeid, outcome in _outcomes.items()}
     if _OUTCOMES:
         with open(_OUTCOMES, "w", encoding="utf-8") as fh:
-            json.dump({"tests": tests}, fh)
+            _write_json({"tests": tests}, fh)
     if _TRACE and _recorder is not None:
         hits = [[name, line, sorted(ids)] for (name, line), ids in _recorder.hits.items()]
         with open(_TRACE + ".out", "w", encoding="utf-8") as fh:
