@@ -39,12 +39,17 @@ def summary(result: Result, quote=plain) -> str:
     if not result.changed:
         return f"HELD: nothing to check; no Python functions changed since {quote(result.base)}."
     seconds = f"{result.stats.seconds:.1f}s"
+    counted = result.counted_task_checks
+    failing = (f"{plural(len(counted), 'task check')} that {'fails' if len(counted) == 1 else 'fail'} on your change "
+               "(--count-task-checks)") if counted else ""
+    if counted and not result.findings:
+        return f"PROVEN: {failing}, each run twice on each version. Tried {_tried(result)} in {seconds}."
     if not result.findings and not result.stats.functions and not result.stats.mutants:
         which = "the changed function" if len(result.changed) == 1 else f"any of the {len(result.changed)} changed functions"
         return f"HELD: llmproof could not run {which}, so nothing was checked; the notes say why."
     if result.findings:
-        return (f"PROVEN: {plural(len(result.findings), 'proof')}, each a test llmproof ran. "
-                f"Tried {_tried(result)} in {seconds}.")
+        return (f"PROVEN: {plural(len(result.findings), 'proof')}, each a test llmproof ran"
+                f"{', and ' + failing if failing else ''}. Tried {_tried(result)} in {seconds}.")
     return (f"HELD: no proof of a bug. Tried {_tried(result)} in {seconds}. "
             "That is a measured absence, not a guarantee.")
 
@@ -77,6 +82,7 @@ def text(result: Result) -> str:
         lines += ["", "Asked for, so not counted (the intent names these functions):"]
         lines += [plain(f"   {i['function']}: {i['call']} {i['before']} before; now it {present(i['now'])}{_via(i)}")
                   for i in result.intended]
+    lines += [plain(line) for line in _task_check_lines(result.task_checks)]
     lines += ["", summary(result)]
     if any(f.kind == "breaks" for f in result.findings):
         lines.append("If a change that breaks one of your tests is what you wanted, update that test.")
@@ -87,6 +93,42 @@ def text(result: Result) -> str:
         lines.append(f"time: {spent(result)}")
     lines += [f"note: {plain(note)}" for note in result.notes]
     return "\n".join(lines) + "\n"
+
+
+def _task_check_lines(checks: dict | None, quote=str, bullet: str = "   ") -> list[str]:
+    """What the agent's task checks did (--task-checks), under their own heading: never mixed with the proofs."""
+    if not checks:
+        return []
+    agent = quote(checks.get("agent") or "your agent")
+    if checks.get("state") != "ran":
+        return ["", f"Task checks: {quote(checks.get('why') or 'not run')}"]
+    count = "They count: --count-task-checks." if checks.get("counted") else \
+        "Not proof on their own: a model's reading of a task can be wrong."
+    again = " (the same task as before, so the same checks)" if checks.get("cached") else ""
+    lines = ["", f"Task checks: {agent} wrote {plural(int(checks.get('written') or 0), 'check')} from the intent, "
+                 f"without seeing the change{again}. {count}"]
+    for item in checks.get("failing") or []:
+        before = {"passed": "; it passed on the old code", "failed": "; it fails on the old code too"}.get(
+            item.get("old"), "")
+        lines += [f"{bullet}fails on your change: {quote(item.get('test'))}{before}",  # then what failed, under it
+                  f"{'  ' + bullet if bullet.strip() else bullet + '  '}{quote(item.get('failure'))}"]
+    confirmed = len(checks.get("confirmed") or [])
+    if confirmed:
+        lines.append(f"{bullet}{plural(confirmed, 'check')} {'confirms' if confirmed == 1 else 'confirm'} the task: "
+                     f"{'it fails' if confirmed == 1 else 'they fail'} on the old code and "
+                     f"{'passes' if confirmed == 1 else 'pass'} on yours")
+    for item in checks.get("unfit") or []:
+        lines.append(f"{bullet}doesn't fit your code: {quote(item.get('test'))} ({quote(item.get('why'))})")
+    for item in checks.get("blocked") or []:
+        lines.append(f"{bullet}blocked: {quote(item.get('test'))} tried {quote(item.get('why'))}, which a task check "
+                     "may not do")
+    left = int(checks.get("left_out") or 0)
+    if left:
+        lines.append(f"{bullet}{left} left out: {'it passes' if left == 1 else 'they pass'} on both versions, or "
+                     "didn't do the same thing twice")
+    if checks.get("folder") and (checks.get("failing") or confirmed):
+        lines.append(f"{bullet}run them: {quote('python -m pytest ' + str(checks['folder']))}")
+    return lines
 
 
 def _via(item: dict, quote=str) -> str:
@@ -160,6 +202,7 @@ def markdown(result: Result, with_tests: bool = True) -> str:
         out += ["", "Asked for, so not counted: the intent names these functions.", ""]
         out += [f"- {_code(i['function'])}: {_code(i['call'])} {_code(i['before'])} before, now "
                 f"{_code(present(i['now']))}{_via(i, _code)}" for i in result.intended]
+    out += _task_check_lines(result.task_checks, quote=_code, bullet="- ")
     notes = result.notes + ([f"time: {spent(result)}"] if result.stats.phases else [])
     if notes:
         out += ["", "<details><summary>Notes</summary>", ""] + [f"- {_code(note)}" for note in notes]
@@ -179,6 +222,21 @@ def _number(value) -> float:
     return value if isinstance(value, (int, float)) and not isinstance(value, bool) else 0
 
 
+def _task_checks(data: dict) -> dict:
+    """The task checks' part of a report read back: each field checked and cut to length, as for the rest."""
+    def items(name: str, fields: tuple) -> list:
+        return [{f: _text(item.get(f), 500) for f in fields} for item in list(data.get(name) or [])[:12]
+                if isinstance(item, dict)]
+    return {"agent": _text(data.get("agent"), 40), "state": _text(data.get("state"), 20),
+            "why": _text(data.get("why"), 500), "written": int(_number(data.get("written"))),
+            "confirmed": [_text(c, 200) for c in list(data.get("confirmed") or [])[:12]],
+            "failing": items("failing", ("test", "failure", "old", "file", "command")),
+            "unfit": items("unfit", ("test", "why")), "blocked": items("blocked", ("test", "why")),
+            "left_out": int(_number(data.get("left_out"))),
+            "counted": data.get("counted") is True, "folder": _text(data.get("folder"), 200),
+            "cached": data.get("cached") is True}
+
+
 def from_json(data) -> Result:
     """A result read back from llmproof's JSON, for rendering a comment in a separate, trusted job.
 
@@ -195,6 +253,8 @@ def from_json(data) -> Result:
         if isinstance(item, dict):
             result.intended.append({k: _text(item.get(k), 500)
                                     for k in ("function", "call", "before", "now", "matched", "via")})
+    if isinstance(data.get("task_checks"), dict):
+        result.task_checks = _task_checks(data["task_checks"])
     stats = _object(data.get("stats"))
     for name in asdict(result.stats):
         if name != "phases":
@@ -274,4 +334,5 @@ def to_json(result: Result) -> dict:
             "summary": summary(result), "base": result.base, "stopped": result.stopped,
             "changed": result.changed, "intent_sources": result.intent_sources,
             "findings": [f.to_json() for f in result.findings], "intended": result.intended,
-            "stats": asdict(result.stats), "notes": result.notes, "planted": result.planted}
+            "stats": asdict(result.stats), "notes": result.notes, "planted": result.planted,
+            "task_checks": result.task_checks}

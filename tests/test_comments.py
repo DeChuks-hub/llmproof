@@ -21,6 +21,14 @@ def _result() -> Result:
     result.intended = [{"function": "shop.pricing.apply_discount", "call": "apply_discount(2.5, 2.5)",
                         "before": "raised ValueError", "now": "returned 2.44", "matched": "apply_discount",
                         "via": "shop.cart.checkout"}]
+    result.task_checks = {
+        "agent": "claude", "state": "ran", "why": "", "written": 4, "confirmed": ["test_total_adds_tax"],
+        "failing": [{"test": "test_empty_cart_totals_zero", "failure": "assert None == 0", "old": "passed",
+                     "file": ".llmproof/task-checks/test_task_empty_cart_totals_zero.py",
+                     "command": "python -m pytest .llmproof/task-checks/test_task_empty_cart_totals_zero.py"}],
+        "unfit": [{"test": "test_discount", "why": "TypeError: total() got an unexpected keyword argument"}],
+        "blocked": [{"test": "test_receipt", "why": "writing a file"}], "left_out": 0, "counted": False,
+        "folder": ".llmproof/task-checks", "cached": False}
     result.stats.inputs, result.stats.seconds = 200, 3.2
     result.stats.phases = {"inputs": 1.1, "planted bugs": 1.9, "other": 0.2}
     return result
@@ -167,6 +175,7 @@ def _poisoned(value):
 def test_no_field_of_a_hostile_report_reaches_the_comment_outside_a_code_span():
     data = _poisoned(report.to_json(_result()))
     data["tool"] = "llmproof"
+    data["task_checks"]["state"] = "ran"  # so every line of the task checks renders, each value poisoned
     for stopped, changed in ((None, ["shop.f"]), (None, []), (PAYLOAD, ["shop.f"])):
         # entries of the wrong shape are left out, and the rest still rendered: changes the intent asked for too
         variant = dict(data, stopped=stopped, changed=changed, findings=[42, *data["findings"]],
@@ -175,6 +184,7 @@ def test_no_field_of_a_hostile_report_reaches_the_comment_outside_a_code_span():
         assert (len(back.findings), len(back.intended)) == (1, 1)
         comment = report.comment(back)
         assert ("Asked for, so not counted" in comment) is (stopped is None)  # a stopped check shows only why
+        assert ("blocked: " in comment and "fails on your change: " in comment) is (stopped is None)
         markdown = _rendered_as_markdown(comment)
         assert "evil.example" not in markdown and "@everyone" not in markdown, markdown
 

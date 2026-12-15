@@ -72,6 +72,14 @@ def _check_options(p: argparse.ArgumentParser) -> None:
     p.add_argument("--memory", type=int, default=0, metavar="MB",
                    help="most memory the process calling your functions may use (default: half this machine's, "
                         "at least 2048)")
+    p.add_argument("--task-checks", metavar="AGENT",
+                   help="have your own signed-in agent write tests from the intent, without seeing the change, and "
+                        "run each twice on both versions: claude (Claude Code, run with no tools), or a command that "
+                        "reads a prompt on stdin and prints a Python test file. Reported apart from the proofs")
+    p.add_argument("--count-task-checks", action="store_true",
+                   help="a task check that fails on your change makes the verdict PROVEN")
+    p.add_argument("--task-checks-timeout", type=float, default=300.0, metavar="SECONDS",
+                   help="how long the agent has to answer (default: 300)")
     p.add_argument("--keep", action="store_true", help="keep the temporary working folder, for debugging")
     p.add_argument("--quiet", action="store_true", help="no progress messages")
 
@@ -239,7 +247,8 @@ def _options(args) -> Options:
                    python=args.python, jobs=args.jobs, out=args.out, max_functions=args.max_functions,
                    keep_workspace=args.keep, keep_env=args.keep_env, shrink=not args.no_shrink,
                    memory_mb=args.memory, node=args.node, go=args.go, budget=args.budget, fresh=args.fresh,
-                   deep=args.deep)
+                   deep=args.deep, task_checks=args.task_checks, count_task_checks=args.count_task_checks,
+                   task_checks_timeout=args.task_checks_timeout)
 
 
 def main(argv=None) -> int:
@@ -352,7 +361,7 @@ def main(argv=None) -> int:
         return EXIT_PROOF  # you asked for a gate: it fails even an advisory review
     if args.command == "review":
         return EXIT_OK  # advisory: a reviewer's job is commented on, never failed, by what it finds
-    return EXIT_PROOF if result.findings else EXIT_OK
+    return EXIT_PROOF if result.verdict == "proven" else EXIT_OK
 
 
 def score_gate(result: Result, minimum: float | None) -> str | None:

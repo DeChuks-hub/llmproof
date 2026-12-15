@@ -115,6 +115,53 @@ def run(cmd: list[str], cwd: Path, env: dict, timeout: float) -> Run:
     return Run(code, tail.text()[-20000:], time.monotonic() - started)
 
 
+def ask(cmd: list[str], cwd: Path, env: dict, text: str, timeout: float) -> Run:
+    """Run a command that answers a prompt (an agent's CLI), with ``text`` on its standard input: never on its
+    command line, where a Windows .cmd file would read it as commands. Its output is what it printed; the end of
+    what it wrote to stderr follows a marker line. Stopped after ``timeout`` seconds, with all it started."""
+    if _stopping.is_set():
+        return Run(None, "llmproof was stopped", 0.0)
+    token = secrets.token_hex(8)
+    kwargs: dict = {}
+    if sys.platform == "win32":  # only on windows
+        kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    else:  # only on posix
+        kwargs["start_new_session"] = True
+    started = time.monotonic()
+    proc = subprocess.Popen(cmd, cwd=str(cwd), env=dict(env, LLMPROOF_RUN=token), stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, **kwargs)
+    assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None  # pipes: asked for above
+    with _live_lock:
+        _live[token] = (proc, None)
+    out, err = _Tail(proc.stdout), _Tail(proc.stderr)
+    threading.Thread(target=_feed, args=(proc.stdin, text.encode("utf-8")), daemon=True).start()
+    code: int | None = None
+    try:
+        code = proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        pass
+    finally:
+        with _live_lock:
+            mine = _live.pop(token, None) is not None
+        if mine:
+            _stop(proc, None, token)
+    for tail in (out, err):
+        tail.join(timeout=5)
+    return Run(code, out.text() + ASKED + err.text()[-2000:], time.monotonic() - started)
+
+
+ASKED = "\n--- stderr ---\n"  # between what an agent printed and the end of what it wrote to stderr (ask)
+
+
+def _feed(stream, data: bytes) -> None:
+    """Write a prompt to a process's stdin and close it, so the process knows it has all of it."""
+    try:
+        stream.write(data)
+        stream.close()
+    except OSError:  # it ended, or stopped reading: what it answered says why
+        pass
+
+
 def stop_all() -> None:
     """Stop every run going on now, and refuse new ones: llmproof is being stopped (Ctrl+C)."""
     _stopping.set()

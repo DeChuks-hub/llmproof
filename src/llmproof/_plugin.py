@@ -25,6 +25,8 @@ LLMPROOF_SWITCH       JSON file listing planted bugs held by switched modules (s
                       with a "budget" that no test has caught when it runs out is
                       "unfinished": a run of its own decides it
 LLMPROOF_NO_NETWORK=1 refuse network connections, as the harness does
+LLMPROOF_GUARD=1      tests an agent wrote (task checks): while each one runs, refuse what a
+                      check may not do (see _task_guard)
 LLMPROOF_MEMORY_MB    each test process's memory cap, as the harness has (0: half this machine's)
 """
 
@@ -59,11 +61,13 @@ if "LLMPROOF_MEMORY_MB" in os.environ:  # a run llmproof started: the same limit
     limit_memory(int(os.environ["LLMPROOF_MEMORY_MB"] or 0))
     limit_processes()
 
+_swapped: list = []  # the files loaded in place of your code's: the old version, or a planted bug
 if _MUTANT:
     with open(_MUTANT, encoding="utf-8") as _fh:
         _swaps = json.load(_fh)
     for _swap in _swaps if isinstance(_swaps, list) else [_swaps]:
         install_override(_swap["module"], _swap["file"], _swap["replacement"])
+        _swapped.append(_swap["replacement"])
 
 
 def _norm(path: str) -> str:
@@ -74,6 +78,100 @@ def _norm(path: str) -> str:
 _SPAWNS = frozenset({"subprocess.Popen", "os.system", "os.posix_spawn", "os.spawn", "os.startfile", "os.exec",
                      "os.fork", "os.forkpty", "_winapi.CreateProcess", "pty.spawn"})
 _NOT_THE_PROJECTS = (".git", ".llmproof", "__pycache__")  # folders a test may touch without depending on them
+
+# LLMPROOF_GUARD=1 is for tests an agent wrote (task checks): while one runs, it may not start a process, load native
+# code, signal a process, change a file outside the run's temporary folder, or read one outside your project (and
+# its .git and .env files), Python's own folders and that temporary folder. Your tests and llmproof's own never run
+# with it. A blocked step raises PermissionError naming it, so the check fails and says what it tried.
+_GUARDED = os.environ.get("LLMPROOF_GUARD") == "1"
+_PATH_CHANGES = frozenset({"os.remove", "os.rmdir", "os.rename", "os.mkdir", "os.truncate", "os.chmod", "os.chown",
+                           "os.chflags", "os.link", "os.symlink", "os.utime", "shutil.rmtree", "shutil.move",
+                           "shutil.copyfile", "shutil.copytree", "shutil.chown"})
+# Not the environment: pytest sets PYTEST_CURRENT_TEST as each test starts, and with no process to inherit it, a
+# change there stays in the test's own process.
+_REFUSED = frozenset({"os.kill", "os.killpg", "signal.pthread_kill", "socket.connect", "socket.bind", "socket.sendto",
+                      "webbrowser.open", "urllib.Request", "sys.addaudithook"})
+_WRITES = os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_TRUNC
+_guarding = [False]
+_readable: list = []  # the folders a guarded check may read from, set as each one starts (_reading_roots)
+_SECRET_NAMES = frozenset({".netrc", ".pypirc", ".npmrc", ".git-credentials", "id_rsa", "id_ed25519", "id_ecdsa"})
+# What a blocked step is called in the report, in the same words on every system (on Windows a process starts
+# with _winapi.CreatePipe, elsewhere with subprocess.Popen)
+_SAID = {"os.kill": "signalling a process", "os.killpg": "signalling a process",
+         "signal.pthread_kill": "signalling a process", "_winapi.OpenProcess": "signalling a process",
+         "_winapi.TerminateProcess": "signalling a process", "_winapi.CreatePipe": "starting a process",
+         "_winapi.CreateNamedPipe": "starting a process", "socket.connect": "using the network",
+         "socket.bind": "using the network", "socket.sendto": "using the network", "urllib.Request": "using the network",
+         "webbrowser.open": "opening a web browser", "sys.addaudithook": "adding an audit hook"}
+
+
+def _in_temp(path) -> bool:  # pragma: no cover - only called from the audit hook
+    """Whether a path is inside the run's own temporary folder, which goes when the run ends."""
+    if not isinstance(path, (str, bytes, os.PathLike)):
+        return False
+    temp = os.environ.get("LLMPROOF_TMP") or ""
+    full = _norm(os.fsdecode(path) if isinstance(path, bytes) else os.fspath(path))
+    return bool(temp) and (full + os.sep).startswith(_norm(temp) + os.sep)
+
+
+def _real(path) -> str:
+    return os.path.normcase(os.path.realpath(os.fsdecode(path) if isinstance(path, bytes) else os.fspath(path)))
+
+
+def _reading_roots(item) -> list:
+    """Where a task check may read: your project, the old version's copy, Python's own folders and every folder it
+    imports from, and the run's temporary and working folders. Never your home folder itself, or a folder above it."""
+    roots = [str(item.config.rootpath), os.environ.get("LLMPROOF_PROJECT_ROOT"), os.environ.get("LLMPROOF_TMP"),
+             os.getcwd(), sys.prefix, sys.base_prefix, sys.exec_prefix, getattr(sys, "base_exec_prefix", ""),
+             *sys.path, *(os.path.dirname(path) for path in _swapped)]
+    home = _real(os.path.expanduser("~"))
+    real = {_real(root) for root in roots if root and os.path.isdir(root)}
+    return sorted(root for root in real if not (home + os.sep).startswith(root.rstrip(os.sep) + os.sep))
+
+
+def _may_read(path) -> bool:  # pragma: no cover - only called from the audit hook
+    if not isinstance(path, (str, bytes, os.PathLike)):
+        return True  # a descriptor that is open already
+    full = _real(path)
+    parts = full.split(os.sep)
+    name = parts[-1]
+    if ".git" in parts or name.startswith(".env") or name in _SECRET_NAMES or name.endswith((".pem", ".key")):
+        return False
+    return any((full + os.sep).startswith(root.rstrip(os.sep) + os.sep) for root in _readable)
+
+
+def _blocked(what: str) -> PermissionError:  # pragma: no cover - only called from the audit hook
+    return PermissionError(f"blocked by llmproof: {what} in a task check")
+
+
+def _task_guard(event: str, args: tuple) -> None:  # pragma: no cover - the audit hook
+    if not _guarding[0]:
+        return
+    if event in _SPAWNS:
+        raise _blocked("starting a process")
+    if event in _REFUSED or event.startswith(("ctypes.", "winreg.", "_winapi.")):
+        raise _blocked(_SAID.get(event) or ("loading native code" if event.startswith("ctypes.") else
+                                            "using the Windows registry" if event.startswith("winreg.") else
+                                            "making a Windows system call"))
+    if event in _PATH_CHANGES:
+        paths = [a for a in args[:2] if isinstance(a, (str, bytes, os.PathLike))]
+        if not paths or not all(_in_temp(p) for p in paths):
+            raise _blocked("changing a file")
+    elif event == "open" and len(args) >= 3:
+        mode, flags = args[1], args[2]
+        writes = (isinstance(mode, str) and any(c in mode for c in "wax+")) or \
+            (isinstance(flags, int) and bool(flags & _WRITES))
+        if writes and not _in_temp(args[0]):
+            raise _blocked("writing a file")
+        if not writes and not _may_read(args[0]):
+            raise _blocked("reading a file outside your project")
+    elif event == "sqlite3.connect" and args and args[0] not in (":memory:", b":memory:", "") \
+            and not _may_read(args[0]):  # SQLite opens its files itself, with no "open" event
+        raise _blocked("reading a file outside your project")
+
+
+if _GUARDED:
+    sys.addaudithook(_task_guard)
 
 
 class _LineRecorder:
@@ -317,6 +415,18 @@ def _test_guard():
         _guard.append(Watchdog(lambda: os._exit(1)))
         _guard[0].start()
     return _guard[0]
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_call(item):
+    """Only the test itself runs guarded: pytest writes its own files before and after."""
+    if _GUARDED:
+        _readable[:] = _reading_roots(item)
+    _guarding[0] = _GUARDED
+    try:
+        yield
+    finally:
+        _guarding[0] = False
 
 
 @pytest.hookimpl(hookwrapper=True)

@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Task checks (`--task-checks AGENT`), optional.** Your coding agent writes pytest checks from the intent and
+  the old code, without seeing the change. Each check is read against an allowlist before any of it runs, and runs
+  twice on each version with a guard on: no processes, network or native code, no writes outside the run's
+  temporary folder, and no reads outside your project and Python's own folders. Each one is reported as failing
+  on your change, confirming the task, not fitting your code, blocked or left out. Task checks are kept apart from
+  the proofs and don't change the verdict unless you add `--count-task-checks`. `claude` runs with no tools and no
+  settings files. `--task-checks-timeout` sets how long the agent has to answer.
+- `llmproof check` exits with 1 whenever the verdict is PROVEN, counted task checks included.
 - **A change in a function that a named function calls is asked for too.** When the intent names a function
   that calls the changed one, directly or through one other function, in any file, the change is listed as asked
   for, with the function it came through. Found on SWE-bench (sympy-13031): the issue named `hstack`, the accepted

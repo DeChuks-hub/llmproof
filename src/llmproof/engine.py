@@ -34,7 +34,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Callable
 
-from . import __version__, gitdiff, goengine, history, jsengine, mutate, redact, render, sandbox
+from . import __version__, gitdiff, goengine, history, jsengine, mutate, redact, render, sandbox, taskchecks
 from . import deep as deep_mod
 from . import intent as intent_mod
 from . import outcomes as oc
@@ -79,6 +79,9 @@ class Options:
     fresh: bool = False  # start a new session: check every changed function again
     deep: bool = False  # CrossHair proposes inputs for each path of the changed functions (see deep.py)
     stop_file: str | None = None  # once it exists, stop as --budget would: a newer check replaced this one (hook.py)
+    task_checks: str | None = None  # your agent, to write checks from the intent without the change (taskchecks.py)
+    count_task_checks: bool = False  # a task check that fails on your change makes the verdict PROVEN
+    task_checks_timeout: float = 300.0  # seconds the agent has to answer
 
 
 KIND_ORDER = ("breaks", "changed", "crash", "contract", "cant-fail", "weak-tests", "untested")
@@ -155,11 +158,19 @@ class Result:
     # Each planted bug and what became of it: {"id", "file", "line", "op", "verdict", "tests"}, verdict one of
     # "caught", "survived", "changes nothing" (no input shows it), "unchecked" (--budget) or "error"
     planted: list = field(default_factory=list)
+    # --task-checks: what the agent's checks did, reported apart from the proofs (see _Run.task_checks)
+    task_checks: dict | None = None
+
+    @property
+    def counted_task_checks(self) -> list:
+        """The task checks that fail on the change, when --count-task-checks makes them count."""
+        checks = self.task_checks or {}
+        return list(checks.get("failing") or []) if checks.get("counted") else []
 
     @property
     def verdict(self) -> str:
         """PROVEN (failing tests), HELD (a measured absence of proof, never a guarantee) or STOPPED."""
-        return "stopped" if self.stopped else "proven" if self.findings else "held"
+        return "stopped" if self.stopped else "proven" if self.findings or self.counted_task_checks else "held"
 
 
 @dataclass
@@ -281,6 +292,7 @@ def _check(options: Options, say: Callable[[str], None]) -> Result:
             result.notes.append(f"hid {plural(len(workspace.hidden), 'secret-looking environment variable')} from "
                                 f"your code ({names}); --keep-env NAME lets one through")
         try:
+            run: _Run | None = None
             if todo:
                 run = _Run(root, base, todo, python, intent, options, workspace, say, result)
                 run.deadline = started + options.budget if options.budget > 0 else None
@@ -288,6 +300,16 @@ def _check(options: Options, say: Callable[[str], None]) -> Result:
                 result.stats.phases["setup"] = time.monotonic() - started  # git, the targets, the session, the workspace
                 run.go()
                 completed = [t.name for t in todo if t.key not in run.incomplete]
+            if options.task_checks and targets and not result.stopped:
+                # The change as a whole, on every run, a resumed session's earlier functions too: the agent's answer
+                # is cached, so only the checks run again.
+                tasks = run if run is not None and not earlier else \
+                    _Run(root, base, earlier + todo, python, intent, options, workspace, say, result)
+                if run is not None and tasks is not run:  # the base copy, and how the old code ran, are known
+                    tasks.base_dir, tasks.base_failed = run.base_dir, run.base_failed
+                    tasks.in_place, tasks.old_swaps = set(run.in_place), run.old_swaps
+                with _Clock(result.stats.phases)("task checks"):
+                    tasks.task_checks()
             if scripts and not result.stopped:
                 result.notes.append(PREVIEW.format("JavaScript and TypeScript"))
                 with _Clock(result.stats.phases)("javascript"):
@@ -475,6 +497,14 @@ def _stubs(names: dict) -> str:
         else:
             lines += ["", "", f"{kind} {name}(*args, **kwargs):", f"    raise NotImplementedError({message})"]
     return "\n".join(lines) + "\n"
+
+
+def _parsed(path: Path) -> ast.Module | None:
+    """A Python file's syntax tree, or None when it can't be read or parsed."""
+    try:
+        return ast.parse(path.read_text(encoding="utf-8"))
+    except (OSError, SyntaxError, UnicodeDecodeError, ValueError):
+        return None
 
 
 def _clear(folder: Path) -> None:
@@ -828,7 +858,7 @@ class _Clock:
                 self.open[-1][1] = now
 
 
-PHASES = ("setup", "inputs", "sequences", "faults", "making bugs", "baseline", "new tests", "replay", "planted bugs", "shrinking", "checks",
+PHASES = ("setup", "inputs", "sequences", "faults", "making bugs", "baseline", "new tests", "replay", "planted bugs", "shrinking", "checks", "task checks",
           "javascript", "go", "cleanup")
 OLD_IN_PLACE = "<the old version, in place>"  # a replay against the old code, run where your package is installed
 # Decorators that make a method run without its name being written where it is used.
@@ -946,6 +976,9 @@ def _resume(session, earlier: list, completed: list, root: Path, options: Option
     result.intended = [i for t in earlier for i in session.done[t.name]["intended"]] + result.intended
     for stats in session.runs:
         _add_stats(result.stats, stats)
+    order = PHASES + ("other",)  # the earlier runs' phases, back in the order they run
+    result.stats.phases = {name: result.stats.phases[name] for name in sorted(
+        result.stats.phases, key=lambda name: order.index(name) if name in order else len(order))}
     result.notes.append(f"picked up this check where {plural(len(session.runs), 'earlier run')} stopped "
                         f"({options.out}/session.sqlite): {plural(len(earlier), 'function')} checked there, "
                         f"{plural(len(found), 'finding')} from them listed again; --fresh starts over")
@@ -3255,18 +3288,158 @@ class _Run:
 
     def _run_tests(self, rels: list[str], extra: dict) -> dict:
         """Run llmproof's own test files in a temporary folder: {file: (outcome, failure text)}."""
+        tests = self._pytest_outcomes(rels, extra, self.findings_dir)
+        if tests is None:
+            return {rel: ("timeout", "") for rel in rels}
+        return {nodeid.split("::")[0]: (t["outcome"], t.get("failure", "")) for nodeid, t in tests.items()}
+
+    def _pytest_outcomes(self, rels: list[str], extra: dict, folder: Path) -> dict | None:
+        """Run test files of llmproof's folder ``folder`` (no conftest.py above it applies) in a temporary folder:
+        {test id: {"outcome", "failure"}}, or None when the run took too long."""
         record = self.ws.file("outcomes")
         cmd = [self.python, "-m", "pytest", "-q", "-p", "llmproof_plugin", "-p", "no:randomly",
                "-p", "no:cacheprovider", "-c", str(self.ws.dir / "pytest.ini"), "--rootdir", str(self.root),
-               "--confcutdir", str(self.findings_dir), *[str(self.root / rel) for rel in rels]]
+               "--confcutdir", str(folder), *[str(self.root / rel) for rel in rels]]
         run = sandbox.run(cmd, self.ws.scratch(), self.ws.env(dict(extra, LLMPROOF_OUTCOMES=str(record))),
                           60 + 15 * len(rels))
         if run.timed_out:
-            return {rel: ("timeout", "") for rel in rels}
+            return None
         if not record.exists():
             return {}
-        data = json.loads(record.read_text(encoding="utf-8"))
-        return {nodeid.split("::")[0]: (t["outcome"], t.get("failure", "")) for nodeid, t in data["tests"].items()}
+        return json.loads(record.read_text(encoding="utf-8"))["tests"]
+
+    def task_checks(self) -> None:
+        """--task-checks: tests your agent writes from the intent without seeing the change, each run twice on the
+        change and twice on the old code with llmproof's guard on (taskchecks.py). Reported apart from the proofs,
+        and counted only with --count-task-checks: a model's reading of a task can be wrong."""
+        found = self.result.task_checks = {
+            "agent": "", "state": "skipped", "why": "", "written": 0, "confirmed": [], "failing": [], "unfit": [],
+            "blocked": [], "left_out": 0, "counted": bool(self.o.count_task_checks), "folder": "", "cached": False}
+        if not self.intent:
+            found["why"] = "task checks need an intent: --intent, a commit message or the pull request's text"
+            return
+        try:
+            argv = taskchecks.command(self.o.task_checks or "")
+        except ValueError as exc:
+            found.update(state="failed", why=str(exc))
+            return
+        found["agent"] = name = taskchecks.name(argv)
+        functions, modules = self._task_functions()
+        if not functions:
+            found["why"] = "no changed function to write checks for"
+            return
+        text = taskchecks.prompt(self.intent.text, functions)
+        # Like the other caches (T6): an answer a commit put there would choose the checks, so none is read or kept
+        # when git tracks llmproof's folder.
+        cache = None if gitdiff.tracked(self.root, self.o.out) else \
+            self.root / self.o.out / "task-checks-cache" / f"{taskchecks.key(argv, text)}.txt"
+        if cache is not None and cache.is_file():  # the same task and the same old code: answered already
+            reply, found["cached"] = cache.read_text(encoding="utf-8"), True
+        else:
+            self.say(f"Asking {name} to write checks from the intent, without the change")
+            run = sandbox.ask(argv, self.ws.scratch(), taskchecks.agent_env(dict(os.environ)), text,
+                              self.o.task_checks_timeout)
+            reply, _, errors = run.output.partition(sandbox.ASKED)
+            if run.timed_out or run.code != 0:
+                last = (errors.strip() or reply.strip() or "no output").splitlines()[-1][:300]
+                found.update(state="failed", why=f"{name} gave no answer in {self.o.task_checks_timeout:.0f} s"
+                             if run.timed_out else f"{name} stopped with exit code {run.code}: {last}")
+                return
+            if cache is not None:
+                sandbox.write_own(cache, reply)
+        source = taskchecks.extract(reply)
+        if not source.strip():
+            found.update(state="none", why=f"{name} found nothing in the intent that it could check")
+            return
+        try:
+            checks = taskchecks.allowed(source, modules, agent=name)
+        except taskchecks.Rejected as exc:
+            found.update(state="rejected", why=f"none of {name}'s checks ran: {exc}")
+            return
+        found.update(state="ran", written=len(checks.files) + len(checks.unfit),
+                     unfit=[{"test": test, "why": why} for test, why in sorted(checks.unfit.items())])
+        folder = self.root / self.o.out / "task-checks"
+        _clear(folder)
+        sandbox.write_own(folder / "conftest.py", render.conftest(os.path.relpath(self.root, folder),
+                                                                  sorted({t.import_root for t in self.targets})))
+        rels = {}
+        for test, body in checks.files.items():
+            path = folder / f"test_task_{test[5:] if test.startswith('test_') else test}.py"
+            sandbox.write_own(path, body)
+            rels[test] = path.relative_to(self.root).as_posix()
+        found["folder"] = folder.relative_to(self.root).as_posix()
+        if rels:
+            self.say(f"Running {plural(len(rels), 'task check')} twice on each version")
+            self._judge_task_checks(rels, folder, found)
+
+    def _judge_task_checks(self, rels: dict, folder: Path, found: dict) -> None:
+        guard = {"LLMPROOF_GUARD": "1"}
+        files = sorted(rels.values())
+        new = [self._pytest_outcomes(files, guard, folder) for _ in range(2)]
+        before = self._old_env()
+        old = [self._pytest_outcomes(files, dict(guard, **before), folder) for _ in range(2)] \
+            if before is not None else []
+        if not any(old):  # no check loaded on the old code: nothing to tell the versions apart with
+            old = []
+
+        def states(runs: list, nodeid: str) -> list:  # a run that ran out of time says so for every test in it
+            return [("timeout", "") if run is None else (run[nodeid]["outcome"], run[nodeid].get("failure", ""))
+                    if nodeid in run else ("missing", "") for run in runs]
+
+        for test, rel in sorted(rels.items()):  # one check, however many cases its parametrize list gives
+            ids = sorted({nodeid for run in new + old if run for nodeid in run if nodeid.split("::")[0] == rel})
+            cases: dict = {}
+            for nodeid in ids or [f"{rel}::{test}"]:
+                outcome = taskchecks.Outcome(states(new, nodeid), states(old, nodeid))
+                cases.setdefault(taskchecks.judge(outcome), []).append((nodeid.split("::", 1)[1], outcome))
+            # The case that says most: a blocked step, then a failure on your code, then a call that doesn't fit
+            verdict = next(v for v in ("blocked", "fails", "unfit", "confirms", "holds", "unsteady") if v in cases)
+            shown, outcome = cases[verdict][0]
+            failures = [text for state, text in outcome.new + outcome.old if state == "failed"]
+            if verdict == "confirms" and old:
+                found["confirmed"].append(test)
+            elif verdict == "fails":
+                found["failing"].append({"test": shown, "failure": taskchecks.short_failure(outcome.new[0][1]),
+                                         "old": outcome.old[0][0] if old else "", "file": rel,
+                                         "command": f"python -m pytest {rel}"})
+            elif verdict == "blocked":
+                found["blocked"].append({"test": test, "why": taskchecks.blocked_step(
+                    next(text for text in failures if taskchecks.GUARDED in text))})
+            elif verdict == "unfit":
+                found["unfit"].append({"test": test, "why": taskchecks.short_failure(failures[0]) if failures
+                                       else "its file doesn't load on your code"})
+            else:
+                found["left_out"] += 1
+
+    def _old_env(self) -> dict | None:
+        """How a test runs on the old code: from the base copy, or with your package's changed files swapped back
+        when the old code had to run in place. None when there is no old version to run."""
+        if self.old_swaps and any(t.key in self.in_place for t in self.targets):
+            return {"LLMPROOF_MUTANT": str(self.ws.file("old-swaps", self.old_swaps))}
+        return {"LLMPROOF_PROJECT_ROOT": str(self.base_dir)} if self._export_base() else None
+
+    def _task_functions(self) -> tuple[list, dict]:
+        """The changed functions as the agent sees them (the old code, or a new one's signature), and what a check
+        may import from each changed module: the functions and classes it defines, in either version."""
+        functions: list = []
+        modules: dict[str, set[str]] = {}
+        old_paths = {c.path: c.old_path for c in self.changes}
+        for t in self.targets:
+            new_tree = _parsed(self.root / t.rel)
+            old_path = old_paths.get(t.rel)
+            old_tree = _parsed(self.base_dir / old_path) if old_path and self._export_base() else None
+            modules[t.module] = modules.get(t.module, set()) | taskchecks.defined(new_tree, old_tree)
+            old = dict(mutate.functions_in(old_tree)).get(t.qualname) if old_tree is not None else None
+            if old is not None and self.base_dir is not None and old_path:
+                lines = (self.base_dir / old_path).read_text(encoding="utf-8").splitlines()
+                start = min([d.lineno for d in old.decorator_list] + [old.lineno])
+                functions.append(taskchecks.Function(t.module, t.qualname,
+                                                     "\n".join(lines[start - 1:old.end_lineno]) + "\n"))
+            else:
+                new = dict(mutate.functions_in(new_tree)).get(t.qualname) if new_tree is not None else None
+                if new is not None:
+                    functions.append(taskchecks.Function(t.module, t.qualname, taskchecks.signature(new), new=True))
+        return functions, modules
 
     def _verify(self, written) -> dict[str, str]:
         """Run every test twice in fresh processes, and against the old code or the bug where that matters."""

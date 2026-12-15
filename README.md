@@ -149,12 +149,12 @@ The limits: one benchmark, of 27 cases, most of them sympy. Two of llmproof's th
 
 ### Rules it never breaks
 
-- **The expected value in every test comes from running real code.** It comes from the old version, your current code, or the crash itself, never from a model's guess. So a finding can't be a wrong test that fails for the wrong reason.
+- **The expected value in every test comes from running real code.** It comes from the old version, your current code, or the crash itself, never from a model's guess. So a finding can't be a wrong test that fails for the wrong reason. Task checks, which you turn on, are the one exception: they are reported under their own heading and count only with `--count-task-checks`.
 - **It never edits your files.** Python's own import machinery loads planted bugs and the old version from temporary files. The only thing llmproof writes into your project is `.llmproof/`.
 - **Your secrets stay out of reach.** The code under test runs without tokens, keys, passwords, cloud credentials or `GITHUB_*` variables in its environment.
 - **No flaky findings.** Every input is called twice, which catches randomness, the clock and shared state, and every test is run twice before it is reported.
 - **No leftovers between runs.** Every process, and every function inside it, runs in an empty folder of its own, so a file one run writes can't change what another run sees.
-- **It needs no dependencies, no API key and no network.** The harness runs in your project's own Python, or its own Node.
+- **It needs no dependencies, no API key and no network.** The harness runs in your project's own Python, or its own Node. Only `--task-checks` calls a model, through the agent you name, with that agent's own sign-in.
 
 ## Use it
 
@@ -200,6 +200,26 @@ llmproof clean              # remove temporary folders that killed runs left (ea
 ```
 
 Add `.llmproof/` to your `.gitignore`. It holds the findings, a cache of planted-bug results, the session a big branch is checked in, and the history behind `stats`. llmproof never reads a cache or session that git tracks, since a commit could plant results in it. Mark a line `# pragma: no mutate` to keep planted bugs off it.
+
+### Task checks: tests from the task, by your own agent (optional)
+
+Most wrong patches are wrong in a way only the task defines: the code does something, the same way every time, but not what the issue asked. llmproof's proofs can't see that, because their expected values come from running code. `--task-checks` asks your coding agent for a second opinion that can, and keeps it apart from the proofs:
+
+```text
+llmproof check --task-checks claude --intent "total adds 10% tax to the sum of the prices"
+```
+
+1. **Your agent writes checks without seeing the change.** llmproof sends it, on standard input, the intent and the old code of each changed function (only the signature, for a new function), and asks for pytest checks of what the task says. `claude` runs as `claude -p` with no tools, no MCP servers, no slash commands and no settings files, so your hooks don't load and nothing is saved to its sessions. Any other command that reads a prompt on standard input and prints its answer works too: give it in quotes.
+2. **Each file is read before any of it runs.** A check may import only the changed modules' functions and classes, a few things from pytest (`raises`, `approx`, `warns`, `mark.parametrize`, `param`) and standard modules that reach no files, processes or network, such as `math`, `decimal`, `json` and `re`. It may not use `open`, an attribute that starts with `_` or a name that starts with `__`, or run code of yours while the file loads. One broken rule and none of the file runs. A check that imports a name your code doesn't define is set aside, and the rest still run.
+3. **A guard stays on while each check runs.** It refuses to start a process, signal one, load native code or use the network. It also refuses to write a file outside the run's temporary folder, or to read one outside your project, Python's own folders and that temporary folder. Inside the project, `.git` and `.env` files stay closed too. A check that tries any of these is reported as blocked.
+4. **Each check runs twice on your code and twice on the old code,** and lands in one place:
+   - **fails on your change:** the task says one thing and your code does another, the same way twice. The report shows the assertion, and whether the check passed on the old code.
+   - **confirms the task:** it fails on the old code and passes on yours.
+   - **doesn't fit your code:** it calls a function, or passes an argument, that your code doesn't have.
+   - **blocked:** it tried something a check may not do.
+   - **left out:** it passes on both versions, or didn't do the same thing twice.
+
+A check that fails on your change is not proof on its own, since a model's reading of a task can be wrong. So it doesn't change the verdict unless you add `--count-task-checks`. The checks are kept in `.llmproof/task-checks/` to read and run. The agent's answer is kept in `.llmproof/task-checks-cache/`, so the same task on the same old code doesn't ask it again (unless git tracks that folder). `--task-checks-timeout SECONDS` (default 300) is how long the agent has to answer. llmproof itself still needs no API key: the agent runs as you, with its own sign-in.
 
 ### In Claude Code
 
@@ -298,7 +318,7 @@ On the same patches, with the same tests and time, mutmut flagged 21 of the 27 w
 - **Mutation testers** score your whole suite and list the bugs that survive it. Then you write the tests yourself, and filter out the survivors that change nothing.
 - **LLM edge-case runners** run tests that a model wrote. Each verdict is only as right as the model's idea of the expected value.
 
-llmproof looks only at what you changed. Its expected values come from running code. For every bug your tests miss, and for every new test that can't fail, it gives you the test that catches it.
+llmproof looks only at what you changed. Its expected values come from running code. For every bug your tests miss, and for every new test that can't fail, it gives you the test that catches it. When you want a model's reading of the task as well, [task checks](#task-checks-tests-from-the-task-by-your-own-agent-optional) run its tests on both versions, behind an allowlist and a guard, and keep them out of the verdict unless you say so.
 
 ## Languages
 
@@ -328,6 +348,7 @@ Java, C#, Rust and the rest are not supported yet; each needs its own harness an
 - **Sequences of calls are compared between versions, but planted bugs are judged one call at a time.** A planted bug that shows only after other calls on the same object is not found yet.
 - **Guessed types are handled carefully.** When a parameter has no type hint, llmproof guesses from its default value and its name. On those inputs, behaviour is compared only where the old code accepted the input.
 - **No proof is not a guarantee.** HELD means only that a few hundred inputs and a few dozen planted bugs found nothing.
+- **Task checks are a model's reading of the task.** They can be wrong, so they are reported apart and count only with `--count-task-checks`. They send the intent and the old code of the changed functions to your agent, and through it to whoever runs the model. Their guard sees what Python reports: a C extension of your own code that opens files itself can still read them. Task checks are Python only for now.
 - **It is not a sandbox.** It runs your code with your permissions. See [SECURITY.md](SECURITY.md).
 
 ## Development
