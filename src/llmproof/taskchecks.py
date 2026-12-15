@@ -12,8 +12,10 @@ heading, and counts as proof only with --count-task-checks: a model's reading of
 from __future__ import annotations
 
 import ast
+import builtins
 import copy
 import hashlib
+import keyword
 import os
 import re
 import shlex
@@ -74,7 +76,13 @@ _UNFIT = re.compile(r"^E\s+(?:ImportError|ModuleNotFoundError|NameError)\b"
                     r"|^E\s+AttributeError: (?:module |type object )?'[^']*'(?: object)? has no attribute", re.M)
 GUARDED = "blocked by llmproof"  # in what the plugin's guard raises: the check needed what a check may not do
 SECONDS = 45.0  # how long one check's file may run (pytest's start included) before it counts as hung
-_STEP = re.compile(r"blocked by llmproof: (.{1,60}?) in a task check")
+_STEP = re.compile(r"blocked by llmproof: (.{1,60}?) in a task (?:check|example)")
+# The builtins a check or an example may not use, but for a name it binds itself. In the files llmproof writes, each
+# is a name that refuses until then, so no scope trick reaches the real one ([open for open in x], then open(...)).
+# Exceptions are left as they are: catching one does nothing.
+REFUSED = tuple(sorted(name for name in dir(builtins) if not name.startswith("_") and name not in SAFE_BUILTINS and
+                       not keyword.iskeyword(name) and not (isinstance(getattr(builtins, name), type) and
+                                                            issubclass(getattr(builtins, name), BaseException))))
 
 
 class Rejected(ValueError):
@@ -243,6 +251,7 @@ def allowed(source: str, modules: dict[str, set[str]], agent: str = "the agent")
             _check_function(node, imported, top=node in tree.body)
     _check_names(tree, imported, missing)
     _check_attributes(tree, imported, safe)
+    whole_modules(tree, {local for local, source in imported.items() if source == "pytest" or source in safe})
     _check_loading(tree, imported, safe)
     checks = _split(tree, imported, missing, HEADER.format(agent=agent))
     checks.modules = {a.name for node in tree.body if isinstance(node, ast.Import) for a in node.names} | \
@@ -434,6 +443,16 @@ def _check_attributes(tree: ast.Module, imported: dict, safe: dict) -> None:
                 raise Rejected(f"line {node.lineno}: .{attr} of what pytest.raises caught")
 
 
+def whole_modules(tree: ast.AST, whole: set[str], place: str | None = None) -> None:
+    """A module imported whole is used only as MODULE.NAME, so the rules for its names hold: passed on, or kept under
+    another name (m = io, then m.FileIO), it would reach every one of them."""
+    owners = {id(node.value) for node in ast.walk(tree) if isinstance(node, ast.Attribute)}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id in whole and \
+                id(node) not in owners:
+            raise Rejected(f"{place or f'line {node.lineno}'}: {node.id} used other than as {node.id}.NAME")
+
+
 def _check_loading(tree: ast.Module, imported: dict, safe: dict) -> None:
     """Nothing of your code runs while the file loads (constants, parametrize lists, default values, what an
     assignment assigns to): only inside a test. llmproof's guard is on as the file loads as well; this is a second
@@ -493,8 +512,25 @@ def _split(tree: ast.Module, imported: dict, missing: dict, header: str) -> Chec
                 part.names = names
             parts.append(part)
         body = ast.Module(body=[*parts, node], type_ignores=[])
-        found.files[node.name] = header + ast.unparse(ast.fix_missing_locations(body)) + "\n"
+        found.files[node.name] = header + refusing("check") + "\n\n" + \
+            ast.unparse(ast.fix_missing_locations(body)) + "\n"
     return found
+
+
+def refusing(what: str) -> str:
+    """Code that makes each name in REFUSED, in the file it starts, a function that raises PermissionError."""
+    rows: list[str] = []
+    row = ""
+    for name in REFUSED:
+        if len(row) + len(name) > 100:
+            rows, row = rows + [row.rstrip()], ""
+        row += f"{name!r}, "
+    names = "".join(f"    {r}\n" for r in rows + [row.rstrip()])
+    return (f"def _llmproof_refuse(name, error=PermissionError):  # the builtins a task {what} may not use refuse,\n"
+            "    def refused(*args, **kwargs):  # until it binds the name itself\n"
+            f"        raise error('{GUARDED}: calling ' + name + ' in a task {what}')\n"
+            "    return refused\n\n\n"
+            f"globals().update({{name: _llmproof_refuse(name) for name in (\n{names})}})\n")
 
 
 def _names_used(node: ast.AST, helpers: dict, seen: set | None = None) -> set[str]:
@@ -545,8 +581,10 @@ def short_failure(text: str, limit: int = 300) -> str:
 
 
 def blocked_step(text: str) -> str:
-    """What a blocked check tried to do, in the guard's words: "writing a file", "starting a process", ..."""
-    found = _STEP.search(text)
+    """What a blocked check tried to do, in the guard's words: "writing a file", "starting a process", ... The
+    error's own line (pytest's E line) counts first: the code pytest shows above it can hold the same words."""
+    said = "\n".join(line for line in text.splitlines() if line.startswith("E "))
+    found = _STEP.search(said) or next(reversed(list(_STEP.finditer(text))), None)
     return found.group(1) if found else "a step a task check may not take"
 
 

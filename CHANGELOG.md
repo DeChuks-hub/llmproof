@@ -13,6 +13,10 @@
   the proofs and don't change the verdict unless you add `--count-task-checks`. `claude` runs with no tools and no
   settings files. `--task-checks-timeout` sets how long the agent has to answer. The answer is cached, and
   `--fresh` asks again; `--count-task-checks` without `--task-checks` is an error, not a silent no-op.
+- The task checks' allowlist is tighter: a module imported whole is used only as `module.name`, and in each file
+  llmproof writes, the builtins a check may not use refuse until the check binds the name itself. Before, `m = io`
+  then `m.FileIO(...)`, or `open` bound in a comprehension, got past the allowlist (the guard still held).
+- What task checks say is redacted like the rest of a report.
 - `llmproof check` exits with 1 whenever the verdict is PROVEN, counted task checks included.
 - The note about tests that already fail names the first three. A function that only those tests run is
   reported as one no test covers, and the note now says which tests were left out.

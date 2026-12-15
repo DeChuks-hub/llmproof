@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
+import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 
 from conftest import git
-from llmproof import cli, render, report, taskchecks
-from llmproof.engine import PHASES, Options, check
+from llmproof import cli, redact, render, report, taskchecks
+from llmproof.engine import PHASES, Options, Result, check
 
 PRICES = {"prices": {"total", "save_receipt", "tool_version", "Cart"}}
 GOOD = '''import math
@@ -82,6 +83,8 @@ def test_a_plain_test_file_is_allowed_and_split_into_one_file_per_test():
      "setting or deleting an attribute (.x)"),
     ("from functools import wraps\n", "functools.wraps"),
     ("import functools\n\ndef test_x():\n    functools.update_wrapper(1, 2)\n", "functools.update_wrapper"),
+    ("import io\n\ndef test_x():\n    m = io\n    m.FileIO('x')\n", "line 4: io used other than as io.NAME"),
+    ("import pytest\n\ndef test_x():\n    run = [pytest][0]\n    run.main([])\n", "pytest used other than as"),
     ("import functools\n\ndef test_x():\n    functools.total_ordering(1)\n", "functools.total_ordering"),
     ("import enum\n\ndef test_x():\n    enum.global_enum(1)\n", "enum.global_enum"),
     # Nor run your code as the file loads by a builtin's name, or on the left of an assignment
@@ -345,6 +348,29 @@ def test_a_check_of_a_function_the_change_adds_confirms_and_the_others_still_run
     total_check = (repo / ".llmproof" / "task-checks" / "test_task_total_adds_ten_percent_tax.py").read_text(
         encoding="utf-8")
     assert "from prices import total\n" in total_check and "pytest" not in total_check.split("def test_")[0][-80:]
+
+
+def test_a_builtin_a_check_may_not_use_refuses_however_the_check_reaches_it(tmp_path):
+    # Allowed as written (the check binds open itself, in the comprehension), the call is to Python's open: the
+    # file llmproof writes makes it a name that refuses.
+    source = "def test_reads():\n    assert [open for open in [1]] == [1]\n    open('prices.py').read()\n\n\n" \
+             "def test_binds_its_own():\n    input = [2, 1]\n    assert sorted(input) == [1, 2]\n"
+    checks = taskchecks.allowed(source, {})
+    for name, body in checks.files.items():
+        (tmp_path / f"{name}.py").write_text(body, encoding="utf-8")
+    (tmp_path / "prices.py").write_text("x = 1\n", encoding="utf-8")
+    run = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "test_reads.py",
+                          "test_binds_its_own.py"], cwd=tmp_path, capture_output=True, text=True, timeout=120)
+    assert "PermissionError: blocked by llmproof: calling open in a task check" in run.stdout, run.stdout
+    assert "1 failed, 1 passed" in run.stdout
+    assert taskchecks.blocked_step(run.stdout) == "calling open"
+
+
+def test_what_task_checks_say_is_redacted_like_the_rest_of_a_report():
+    result = Result(base="HEAD")
+    secret = "ghp_" + "b2" * 18  # a failure can quote a value your code read from a local .env file
+    result.task_checks = {"state": "ran", "failing": [{"test": "test_key", "failure": f"assert '{secret}' == 'x'"}]}
+    assert redact.result(result) == 1 and secret not in str(report.to_json(result))
 
 
 def test_conftest_imports_what_the_checks_import_before_they_load_and_only_plain_dotted_names():
