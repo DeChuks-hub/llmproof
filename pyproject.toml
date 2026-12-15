@@ -1,5 +1,6 @@
 [build-system]
-requires = ["hatchling==1.33.0"]  # pinned: the same files from the same commit, whenever they are built
+requires = ["hatchling==1.27.0"]  # pinned: the same files from the same commit, whenever they are built. Not 1.28
+# or later: they need Python 3.10, and llmproof still builds and installs on 3.9 (.github/dependabot.yml skips them)
 build-backend = "hatchling.build"
 
 [project]

@@ -19,6 +19,10 @@ updates:
     schedule:
       interval: monthly
     rebase-strategy: disabled
+    ignore:
+      # 1.28 and later need Python 3.10, and llmproof still builds and installs from source on 3.9
+      - dependency-name: hatchling
+        versions: [">=1.28"]
     groups:
       python:
         patterns: ["*"]
