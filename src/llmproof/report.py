@@ -89,9 +89,9 @@ def text(result: Result) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _via(item: dict) -> str:
+def _via(item: dict, quote=str) -> str:
     """Why a change in a function the intent doesn't name was asked for: a function it names calls it."""
-    return f" (through {item['via']}, which the intent names)" if item.get("via") else ""
+    return f" (through {quote(item['via'])}, which the intent names)" if item.get("via") else ""
 
 
 def _code(text: str) -> str:
@@ -159,7 +159,7 @@ def markdown(result: Result, with_tests: bool = True) -> str:
     if result.intended:
         out += ["", "Asked for, so not counted: the intent names these functions.", ""]
         out += [f"- {_code(i['function'])}: {_code(i['call'])} {_code(i['before'])} before, now "
-                f"{_code(present(i['now']))}{_via(i)}" for i in result.intended]
+                f"{_code(present(i['now']))}{_via(i, _code)}" for i in result.intended]
     notes = result.notes + ([f"time: {spent(result)}"] if result.stats.phases else [])
     if notes:
         out += ["", "<details><summary>Notes</summary>", ""] + [f"- {_code(note)}" for note in notes]
@@ -193,7 +193,8 @@ def from_json(data) -> Result:
                     intent_sources=[_text(s, 40) for s in list(data.get("intent_sources") or [])[:5]])
     for item in list(data.get("intended") or [])[:20]:
         if isinstance(item, dict):
-            result.intended.append({k: _text(item.get(k), 500) for k in ("function", "call", "before", "now", "matched")})
+            result.intended.append({k: _text(item.get(k), 500)
+                                    for k in ("function", "call", "before", "now", "matched", "via")})
     stats = _object(data.get("stats"))
     for name in asdict(result.stats):
         if name != "phases":

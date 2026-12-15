@@ -19,7 +19,8 @@ def _result() -> Result:
                       "python -m pytest .llmproof/findings/test_bulk_price_changed.py", "fails on your code")
     result = Result(base="main (abc1234)", changed=["shop.pricing.bulk_price"], findings=[finding])
     result.intended = [{"function": "shop.pricing.apply_discount", "call": "apply_discount(2.5, 2.5)",
-                        "before": "raised ValueError", "now": "returned 2.44", "matched": "apply_discount"}]
+                        "before": "raised ValueError", "now": "returned 2.44", "matched": "apply_discount",
+                        "via": "shop.cart.checkout"}]
     result.stats.inputs, result.stats.seconds = 200, 3.2
     result.stats.phases = {"inputs": 1.1, "planted bugs": 1.9, "other": 0.2}
     return result
