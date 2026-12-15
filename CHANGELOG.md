@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **A change in a function that a named function calls is asked for too.** When the intent names a function
+  that calls the changed one, directly or through one other function, in any file, the change is listed as asked
+  for, with the function it came through. Found on SWE-bench (sympy-13031): the issue named `hstack`, the accepted
+  fix changed `row_join`, which `hstack` calls, and llmproof counted it.
+
 ## 0.1.0 (14 December 2026)
 
 First version, for Python projects.

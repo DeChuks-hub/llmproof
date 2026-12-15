@@ -833,6 +833,20 @@ PHASES = ("setup", "inputs", "sequences", "faults", "making bugs", "baseline", "
 OLD_IN_PLACE = "<the old version, in place>"  # a replay against the old code, run where your package is installed
 # Decorators that make a method run without its name being written where it is used.
 _IMPLICIT = {"property", "cached_property", "setter", "getter", "deleter"}
+# Method names of the built-in types: a call that writes one (get, join, update) may be a dict's or a string's.
+_BUILTIN_METHODS = frozenset(name for kind in (dict, list, str, bytes, set, frozenset, tuple, int, float)
+                             for name in dir(kind) if not name.startswith("_"))
+_DEF_NAME = re.compile(r"^[ \t]*(?:async[ \t]+)?def[ \t]+(\w+)", re.M)
+_MAX_SCANNED = 20000  # Python files read to find the functions an intent names, at most
+
+
+def _called_as(qualname: str) -> str | None:
+    """The name a call to this function writes: its own, or its class's for __init__ and __new__. None when
+    calls don't write it (other dunder methods), or when it is also a built-in type's method name."""
+    cls, _, name = qualname.rpartition(".")
+    if name in ("__init__", "__new__"):
+        name = cls.rpartition(".")[2]
+    return None if not name or name.startswith("__") or name in _BUILTIN_METHODS else name
 
 
 def _settle(stats: Stats) -> None:
@@ -1131,6 +1145,7 @@ class _Run:
         self.switchable: dict[str, tuple] = {}  # file -> (its switched module, the planted bugs it holds)
         self.incomplete: set[str] = set()  # functions left part-checked: the next run of the session redoes them
         self.mention_cache: dict[str, dict] = {}  # file -> {function: the names it mentions}, for _observers
+        self.named_files: list[str] | None = None  # files that define a function named by a word of the intent
         self.reach: dict[str, dict] = {}  # function -> the changed lines recorded, and {line: the inputs that ran it}
         self.body_starts: dict[str, dict] = {}  # file -> {function: the first line of its body}
         self.old_swaps: list | None = None  # the changed files' old versions, for running the old code in place
@@ -1796,8 +1811,9 @@ class _Run:
                                               extra={"declared": declared}))
 
     def _apply_intent(self) -> None:
-        """Set aside the behaviour changes the task asked for: in a function the intent names, or only
-        on inputs that use values it names (a commit that adds support for version '3.19')."""
+        """Set aside the behaviour changes the task asked for: in a function the intent names, in one that a
+        function it names calls (the task names hstack; the fix is in row_join, which hstack calls), or only on
+        inputs that use values it names (a commit that adds support for version '3.19')."""
         if self.o.strict or not self.intent:
             return
         kept = []
@@ -1805,11 +1821,58 @@ class _Run:
             phrase = None
             if c.kind == "changed" and not c.extra.get("import"):
                 phrase = self.intent.mentions(c.target.qualname) or self._names_every_changed_input(c)
+                if not phrase:
+                    caller = self._named_caller(c.target)
+                    if caller:
+                        c.extra["via"], phrase = caller
             if phrase:
                 self.intended.append((c, phrase))
             else:
                 kept.append(c)
         self.candidates = kept
+
+    def _named_caller(self, t: Target) -> tuple[str, str] | None:
+        """A function the intent names that calls t, directly or through one other function, with the intent's
+        words for it; or None. Found on SWE-bench (sympy-13031): the issue named Matrix.hstack, and the accepted
+        fix changed SparseMatrix.row_join, which hstack calls from another file."""
+        name = _called_as(t.qualname)
+        if name is None:
+            return None
+        said = {(rel, qualname): names for rel in dict.fromkeys([t.rel, *self._files_defining_named()])
+                for qualname, names in self._mentions(rel).items() if names}
+        said.pop((t.rel, t.qualname), None)
+        names, reached = {name}, []
+        for _ in range(2):  # it calls t, or it calls a function that calls t
+            step = sorted(k for k, mentioned in said.items() if k not in reached and mentioned & names)
+            reached += step
+            names |= {n for n in (_called_as(qualname) for _, qualname in step) if n}
+        for _, qualname in reached:  # the closest callers first
+            phrase = self.intent.mentions(qualname)
+            if phrase:
+                return qualname, phrase
+        return None
+
+    def _files_defining_named(self) -> list[str]:
+        """The project's Python files, tests aside, that define a function with a name the intent uses. Found
+        once per run, by reading the files as text: parsing every file of a large project would take too long."""
+        if self.named_files is None:
+            words = set(re.findall(r"[A-Za-z_]\w{2,}", self.intent.text))
+            try:
+                listed = gitdiff.git(self.root, "ls-files", "-z", "--cached", "--others", "--exclude-standard",
+                                     "--", "*.py").split("\0")
+            except gitdiff.GitError:
+                listed = []
+            self.named_files = []
+            for rel in listed[:_MAX_SCANNED]:
+                if not rel or is_test_file(rel) or "site-packages/" in rel:
+                    continue
+                try:
+                    text = (self.root / rel).read_text(encoding="utf-8")
+                except (OSError, UnicodeDecodeError):
+                    continue
+                if words.intersection(_DEF_NAME.findall(text)):
+                    self.named_files.append(rel)
+        return self.named_files
 
     def _names_every_changed_input(self, c: _Candidate) -> str | None:
         """The intent's words for a value in each input whose behaviour changed, if it names one in each."""
@@ -2219,7 +2282,8 @@ class _Run:
             return
         now, before = pairs[pick]
         self.candidates.append(_Candidate("cant-fail", t, meta, rows[pick], now, before, _arg_changes(now, before),
-                                          line=t.lineno, extra={"tests": [test_id], "phrase": phrase}))
+                                          line=t.lineno, extra={"tests": [test_id], "phrase": phrase,
+                                                                "via": changed.extra.get("via", "")}))
 
     def _broken(self, suite: dict) -> None:
         """Your tests that pass on the old code and fail on the change: each is proof in itself, checked as every
@@ -2997,7 +3061,8 @@ class _Run:
             now, before = _describe_pair(c.expect, c.other)
             return [("your test", tests[0] + more), ("old code", "it passes there too, so it cannot catch this change"),
                     ("input", call), ("before", before), ("now", now),
-                    ("asked for", f"the intent names {c.extra['phrase']!r}")]
+                    ("asked for", f"the intent names {c.extra['phrase']!r}"
+                                   + (f" ({c.extra['via']}, which calls this function)" if c.extra.get("via") else ""))]
         if c.kind == "crash":
             where = c.suspect or {}
             return [("input", call), ("now", say(c.expect)),
@@ -3139,7 +3204,7 @@ class _Run:
         for c, phrase in self.intended:
             before, now = _describe_pair(c.expect, c.other)
             self.result.intended.append({"function": c.target.name, "call": self._call_text(c), "before": before,
-                                         "now": now, "matched": phrase})
+                                         "now": now, "matched": phrase, "via": c.extra.get("via", "")})
         _clear(self.findings_dir)
         self.result.findings += self.broken  # your own tests, already proven: they come first (KIND_ORDER)
         ordered = sorted(self.candidates, key=lambda c: (KIND_ORDER.index(c.kind), c.target.rel, c.line))

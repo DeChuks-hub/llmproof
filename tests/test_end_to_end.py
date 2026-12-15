@@ -584,6 +584,52 @@ def test_a_change_only_on_a_value_the_intent_names_is_listed_not_counted(make_re
     assert result.verdict == "held" and not result.findings
 
 
+GLUE = "def glue(left: list, right: list) -> list:\n    return left + right\n"
+GLUE_NOW = GLUE.replace("left + right", "left + right + [None]")
+
+
+def test_a_change_in_a_function_that_a_named_function_calls_is_listed_not_counted(make_repo):
+    # Found on SWE-bench (sympy-13031): the issue named Matrix.hstack, and the accepted fix changed
+    # SparseMatrix.row_join, which hstack calls with reduce from another file.
+    stacking = "from functools import reduce\n\nfrom joins import glue\n\n\ndef stack(*parts: list) -> list:\n" \
+               "    return reduce(glue, parts, [])\n"
+    test = "from stacking import stack\n\n\ndef test_stack_marks_each_part():\n" \
+           "    assert stack([1], [2]) == [1, None, 2, None]\n"
+    repo = make_repo({"joins.py": GLUE, "stacking.py": stacking}, {"joins.py": GLUE_NOW, "test_stacking.py": test})
+    result = check(Options(path=str(repo), python=sys.executable, examples=40, mutants=False,
+                           intent="Make stack end each part with a None marker."))
+    assert [(i["function"], i["via"], i["matched"]) for i in result.intended] == [("joins.glue", "stack", "stack")]
+    assert result.verdict == "held" and not result.findings
+    assert "(through stack, which the intent names)" in report.text(result)
+
+
+def test_a_named_function_that_calls_the_change_through_another_one_still_asks_for_it(make_repo):
+    rows = "from joins import glue\n\n\ndef widen(rows: list) -> list:\n    return [glue(row, []) for row in rows]\n\n\n" \
+           "def table(rows: list) -> list:\n    return widen(rows)\n"
+    repo = make_repo({"joins.py": GLUE, "tables.py": rows}, {"joins.py": GLUE_NOW})
+    result = check(Options(path=str(repo), python=sys.executable, examples=40, mutants=False,
+                           intent="Give every row of a table a trailing None."))
+    assert [(i["function"], i["via"]) for i in result.intended] == [("joins.glue", "table")]
+    assert not [f for f in result.findings if f.kind == "changed"]
+
+
+def test_a_named_function_that_never_calls_the_change_leaves_it_counted(make_repo):
+    other = "def stack(*parts: list) -> list:\n    return [item for part in parts for item in part]\n"
+    repo = make_repo({"joins.py": GLUE, "stacking.py": other}, {"joins.py": GLUE_NOW})
+    result = check(Options(path=str(repo), python=sys.executable, examples=40, mutants=False,
+                           intent="Make stack end each part with a None marker."))
+    assert result.intended == []
+    assert [(f.kind, f.function) for f in result.findings if f.kind == "changed"] == [("changed", "joins.glue")]
+
+
+def test_a_call_is_matched_by_the_name_it_writes():
+    called_as = engine._called_as
+    assert called_as("SparseMatrix.row_join") == "row_join" and called_as("stack") == "stack"
+    assert called_as("Cart.__init__") == "Cart"  # Cart(...) calls it
+    assert called_as("Cart.__eq__") is None  # == calls it, without its name
+    assert called_as("Settings.update") is None and called_as("Path.join") is None  # dict.update, str.join
+
+
 def test_files_one_function_writes_where_it_runs_never_reach_another(make_repo):
     # Found on a real repository: a session file written during one run made another function's
     # result a fresh timestamp, so old and new versions looked different when they were not.

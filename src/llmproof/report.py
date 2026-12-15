@@ -75,7 +75,7 @@ def text(result: Result) -> str:
         lines += [f"   {label.ljust(width)}  {value}" for label, value in rows]
     if result.intended:
         lines += ["", "Asked for, so not counted (the intent names these functions):"]
-        lines += [plain(f"   {i['function']}: {i['call']} {i['before']} before; now it {present(i['now'])}")
+        lines += [plain(f"   {i['function']}: {i['call']} {i['before']} before; now it {present(i['now'])}{_via(i)}")
                   for i in result.intended]
     lines += ["", summary(result)]
     if any(f.kind == "breaks" for f in result.findings):
@@ -87,6 +87,11 @@ def text(result: Result) -> str:
         lines.append(f"time: {spent(result)}")
     lines += [f"note: {plain(note)}" for note in result.notes]
     return "\n".join(lines) + "\n"
+
+
+def _via(item: dict) -> str:
+    """Why a change in a function the intent doesn't name was asked for: a function it names calls it."""
+    return f" (through {item['via']}, which the intent names)" if item.get("via") else ""
 
 
 def _code(text: str) -> str:
@@ -154,7 +159,7 @@ def markdown(result: Result, with_tests: bool = True) -> str:
     if result.intended:
         out += ["", "Asked for, so not counted: the intent names these functions.", ""]
         out += [f"- {_code(i['function'])}: {_code(i['call'])} {_code(i['before'])} before, now "
-                f"{_code(present(i['now']))}" for i in result.intended]
+                f"{_code(present(i['now']))}{_via(i)}" for i in result.intended]
     notes = result.notes + ([f"time: {spent(result)}"] if result.stats.phases else [])
     if notes:
         out += ["", "<details><summary>Notes</summary>", ""] + [f"- {_code(note)}" for note in notes]
