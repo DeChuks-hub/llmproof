@@ -83,6 +83,7 @@ def text(result: Result) -> str:
         lines += [plain(f"   {i['function']}: {i['call']} {i['before']} before; now it {present(i['now'])}{_via(i)}")
                   for i in result.intended]
     lines += [plain(line) for line in _task_check_lines(result.task_checks)]
+    lines += [plain(line) for line in _task_example_lines(result.task_examples)]
     lines += ["", summary(result)]
     if any(f.kind == "breaks" for f in result.findings):
         lines.append("If a change that breaks one of your tests is what you wanted, update that test.")
@@ -129,6 +130,68 @@ def _task_check_lines(checks: dict | None, quote=str, bullet: str = "   ") -> li
     if checks.get("folder") and (checks.get("failing") or confirmed):
         lines.append(f"{bullet}run them: {quote('python -m pytest ' + str(checks['folder']))}")
     return lines
+
+
+def _task_example_lines(found: dict | None, quote=str, bullet: str = "   ") -> list[str]:
+    """What the intent's example gave on each version (--task-examples), under its own heading: never counted."""
+    if not found:
+        return []
+    if found.get("state") != "ran":
+        return ["", f"Task examples: {quote(found.get('why') or 'not run')}"]
+    count, stated = int(found.get("lines") or 0), int(found.get("stated") or 0)
+    sources = [str(s) for s in found.get("sources") or []]
+    named = " and ".join(_PARTS.get(s, "the intent") for s in sources) or "the intent"
+    lines = ["", f"Task examples: llmproof ran the {'examples' if len(sources) > 1 else 'example'} in {named} "
+                 f"({plural(count, 'line')}; {stated} {'shows' if stated == 1 else 'show'} an output) twice on each "
+                 "version. Reported, not counted: an example can show what another version gave."]
+
+    def place(item: dict) -> str:  # which part of the intent a line is in, when there is more than one
+        where = f" of {_PARTS.get(str(item.get('where')), 'the intent')}" if len(sources) > 1 else ""
+        return f"line {int(item.get('line') or 0)}{where}"
+
+    blocked = found.get("blocked")
+    if isinstance(blocked, dict) and blocked:
+        return lines + [f"{bullet}blocked: {place(blocked)} tried {quote(blocked.get('why'))}, which an example may "
+                        "not do, so nothing in it was judged"]
+    lines += [f"{bullet}{quote(said)}" for said in found.get("stopped") or []]
+    left = int(found.get("left_out") or 0)
+    if left:
+        lines.append(f"{bullet}{plural(left, 'line')} {'is' if left == 1 else 'are'} not Python 3, so "
+                     f"{'it was' if left == 1 else 'they were'} left out")
+
+    def line(item: dict, said: str) -> str:
+        source = str(item.get("source") or "").strip().splitlines() or [""]
+        shown = source[0][:60] + (" ..." if len(source) > 1 or len(source[0]) > 60 else "")
+        return f"{bullet}{place(item)}, {quote(shown)}: " + said.format(
+            **{k: quote(_cut(item.get(k))) for k in ("shown", "old", "new")})
+
+    lines += [line(item, "gives {new}, as the intent shows; the old code gave {old}")
+              for item in list(found.get("confirmed") or [])[:5]]
+    lines += [line(item, "still gives {old}; the intent shows {shown}")
+              for item in list(found.get("unchanged") or [])[:5]]
+    lines += [line(item, "gives {new}, not what the intent shows ({shown}); the old code gave {old}")
+              for item in list(found.get("differs") or [])[:5]]
+    for name, one, many in (("as_shown", "shows what the old code gives", "show what the old code gives"),
+                            ("unfit", "uses a name neither version has", "use a name neither version has"),
+                            ("unsteady", "didn't give the same output twice on one version, so it isn't judged",
+                             "didn't give the same output twice on one version, so they aren't judged")):
+        n = int(found.get(name) or 0)
+        if n:
+            lines.append(f"{bullet}{plural(n, 'line')} {one if n == 1 else many}")
+    if found.get("leaves_it"):
+        lines.append(f"{bullet}nothing in the example gives a different output on your code, though it shows one the "
+                     "old code doesn't give: the change may not do what the task asks")
+    elif not found.get("changed") and not found.get("stopped") and int(found.get("unsteady") or 0) < count:
+        lines.append(f"{bullet}nothing in the example gives a different output on your code")
+    return lines
+
+
+_PARTS = {"--intent": "--intent", "commit messages": "the commit messages", "pull request": "the pull request"}
+
+
+def _cut(value, limit: int = 80) -> str:
+    text = " ".join(str(value or "").split())
+    return text if len(text) <= limit else text[:limit] + " ..."
 
 
 def _via(item: dict, quote=str) -> str:
@@ -203,6 +266,7 @@ def markdown(result: Result, with_tests: bool = True) -> str:
         out += [f"- {_code(i['function'])}: {_code(i['call'])} {_code(i['before'])} before, now "
                 f"{_code(present(i['now']))}{_via(i, _code)}" for i in result.intended]
     out += _task_check_lines(result.task_checks, quote=_code, bullet="- ")
+    out += _task_example_lines(result.task_examples, quote=_code, bullet="- ")
     notes = result.notes + ([f"time: {spent(result)}"] if result.stats.phases else [])
     if notes:
         out += ["", "<details><summary>Notes</summary>", ""] + [f"- {_code(note)}" for note in notes]
@@ -237,6 +301,27 @@ def _task_checks(data: dict) -> dict:
             "cached": data.get("cached") is True}
 
 
+def _task_examples(data: dict) -> dict:
+    """The task examples' part of a report read back: each field checked and cut to length, as for the rest."""
+    def items(name: str) -> list:
+        return [{"line": int(_number(item.get("line"))), "where": _text(item.get("where"), 20),
+                 **{f: _text(item.get(f), 300) for f in ("source", "shown", "old", "new")}}
+                for item in list(data.get(name) or [])[:12] if isinstance(item, dict)]
+    blocked = _object(data.get("blocked"))
+    return {"state": _text(data.get("state"), 20), "why": _text(data.get("why"), 500),
+            "lines": int(_number(data.get("lines"))), "stated": int(_number(data.get("stated"))),
+            "confirmed": items("confirmed"), "unchanged": items("unchanged"), "differs": items("differs"),
+            "as_shown": int(_number(data.get("as_shown"))), "unsteady": int(_number(data.get("unsteady"))),
+            "unfit": int(_number(data.get("unfit"))), "left_out": int(_number(data.get("left_out"))),
+            "changed": data.get("changed") is True,
+            "leaves_it": data.get("leaves_it") is True,
+            "blocked": {"line": int(_number(blocked.get("line"))), "where": _text(blocked.get("where"), 20),
+                        "why": _text(blocked.get("why"), 100)} if blocked else None,
+            "stopped": [_text(s, 100) for s in list(data.get("stopped") or [])[:2]],
+            "file": _text(data.get("file"), 200),
+            "sources": [_text(s, 20) for s in list(data.get("sources") or [])[:3]]}
+
+
 def from_json(data) -> Result:
     """A result read back from llmproof's JSON, for rendering a comment in a separate, trusted job.
 
@@ -255,6 +340,8 @@ def from_json(data) -> Result:
                                     for k in ("function", "call", "before", "now", "matched", "via")})
     if isinstance(data.get("task_checks"), dict):
         result.task_checks = _task_checks(data["task_checks"])
+    if isinstance(data.get("task_examples"), dict):
+        result.task_examples = _task_examples(data["task_examples"])
     stats = _object(data.get("stats"))
     for name in asdict(result.stats):
         if name != "phases":
@@ -335,4 +422,4 @@ def to_json(result: Result) -> dict:
             "changed": result.changed, "intent_sources": result.intent_sources,
             "findings": [f.to_json() for f in result.findings], "intended": result.intended,
             "stats": asdict(result.stats), "notes": result.notes, "planted": result.planted,
-            "task_checks": result.task_checks}
+            "task_checks": result.task_checks, "task_examples": result.task_examples}

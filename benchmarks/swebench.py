@@ -278,7 +278,7 @@ def _llmproof(task: dict, case: str, base: str, tests: list, out: Path) -> dict:
     report = out / f"{case}.json"
     argv = [sys.executable, "-m", "llmproof", "check", "/testbed", "--base", base, "--intent", task["issue"],
             "--python", TESTBED, "--json-out", str(report), "--max-functions", "10", "--examples", "100",
-            "--budget", str(LIMIT), "--suite-timeout", str(LIMIT), "--quiet"]
+            "--budget", str(LIMIT), "--suite-timeout", str(LIMIT), "--task-examples", "--quiet"]
     for t in tests:
         argv += ["--tests", t]
     started = time.monotonic()
@@ -290,6 +290,11 @@ def _llmproof(task: dict, case: str, base: str, tests: list, out: Path) -> dict:
                      changed=data.get("changed", []), flagged=bool(data.get("findings")),
                      findings=[{k: f.get(k) for k in ("kind", "function", "input", "expected", "actual")}
                                for f in data.get("findings", [])])
+        shown = data.get("task_examples") or {}  # the issue's own example on both versions: reported, never counted
+        found["examples"] = {"state": shown.get("state"), "why": shown.get("why"), "leaves_it": shown.get("leaves_it"),
+                             "blocked": shown.get("blocked"), "stopped": shown.get("stopped"),
+                             **{k: len(shown.get(k) or []) for k in ("confirmed", "unchanged", "differs")},
+                             **{k: shown.get(k) for k in ("lines", "stated", "as_shown", "unsteady", "unfit")}}
     else:
         found["stopped"] = (run.stderr or run.stdout).strip()[-500:]
     return found
@@ -426,6 +431,24 @@ def _mark(tool: str, c: dict) -> str:
     return f"{len(c.get('differ', []))} differ" if c.get("flagged") else f"- ({c.get('compared', 0)} compared)"
 
 
+def _examples_summary(ran: list) -> list:
+    """What the issue's own example did (--task-examples): reported apart, never counted. On an accepted fix, an
+    example "left as it was" is a false alarm; on a wrong patch, a catch."""
+    pairs = [((r["cases"]["wrong"].get("llmproof") or {}).get("examples") or {},
+              (r["cases"]["fix"].get("llmproof") or {}).get("examples") or {}) for r in ran]
+    if not any(w or f for w, f in pairs):
+        return []
+    def count(side: int, key: str, what: str) -> str:
+        n = sum(1 for pair in pairs if pair[side].get(key))
+        return f"{n} {what}" + ("" if n == 1 else "es" if what.endswith(("patch", "fix")) else "s")
+
+    ran_on = sum(1 for _, f in pairs if f.get("state") == "ran")
+    return ["", f"Task examples (reported, never counted): the issue shows an example llmproof ran on {ran_on} of "
+                f"{len(ran)} tasks. Left as it was: {count(0, 'leaves_it', 'wrong patch')}, "
+                f"{count(1, 'leaves_it', 'accepted fix')}. Gives what the issue shows: "
+                f"{count(1, 'confirmed', 'accepted fix')}, {count(0, 'confirmed', 'wrong patch')}."]
+
+
 def summary(folder: Path) -> str:
     """For each tool: the wrong patches it flags, the accepted fixes it flags (each one a false alarm,
     unless a person reads it as a true statement about the fix), and its time per case."""
@@ -443,6 +466,7 @@ def summary(folder: Path) -> str:
         lines.append(f"| {LABELS[tool]} | {sum(1 for w, _ in pairs if w.get('flagged'))} of {len(ran)} | "
                      f"{sum(1 for _, f in pairs if f.get('flagged'))} of {len(ran)} | "
                      f"{times[len(times) // 2] if times else 0:.0f} s | {stopped} |")
+    lines += _examples_summary(ran)
     lines += ["", "| Task | Why it is wrong | " + " | ".join(f"{LABELS[t]}: wrong / fix" for t in tools) + " |",
               "|---|---|" + "---|" * len(tools)]
     for r in results:

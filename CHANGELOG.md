@@ -13,10 +13,18 @@
   the proofs and don't change the verdict unless you add `--count-task-checks`. `claude` runs with no tools and no
   settings files. `--task-checks-timeout` sets how long the agent has to answer. The answer is cached, and
   `--fresh` asks again; `--count-task-checks` without `--task-checks` is an error, not a silent no-op.
+- **Task examples (`--task-examples`), optional.** Issues and pull requests often show what code should do as a
+  `>>>` or IPython session. llmproof reads it from the intent, checks every line against the task checks' allowlist,
+  and runs it as Python's prompt would, as one session, twice on each version with the task checks' guard on. Each
+  line the task shows an output for gives what the intent shows, still gives what the old code gave, gives
+  something else, or shows what the old code gives. When nothing in the example changed, though it shows an output
+  the old code doesn't give, the report says the change may not do what the task asks. No model is asked, and task
+  examples never change the verdict: an example can show what another version gave. A pull request's text is read
+  as it was written, without its folded release notes.
 - The task checks' allowlist is tighter: a module imported whole is used only as `module.name`, and in each file
   llmproof writes, the builtins a check may not use refuse until the check binds the name itself. Before, `m = io`
   then `m.FileIO(...)`, or `open` bound in a comprehension, got past the allowlist (the guard still held).
-- What task checks say is redacted like the rest of a report.
+- What task checks and task examples say is redacted like the rest of a report.
 - `llmproof check` exits with 1 whenever the verdict is PROVEN, counted task checks included.
 - The note about tests that already fail names the first three. A function that only those tests run is
   reported as one no test covers, and the note now says which tests were left out.

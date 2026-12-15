@@ -330,6 +330,7 @@ _outcomes: dict = {}
 _seconds: dict = {}
 _failures: dict = {}
 _broken: dict = {}  # test files that could not be collected -> why
+_properties: dict = {}  # in a guarded run, what each test recorded with record_property: a task example's outputs
 _failed = [False]  # whether a test has failed since a switched run last cleared it
 
 
@@ -560,6 +561,9 @@ def pytest_runtest_logreport(report):
     elif report.skipped and state == "passed":
         state = "skipped"
     _outcomes[report.nodeid] = state
+    if _GUARDED and report.user_properties:
+        _properties.setdefault(report.nodeid, {}).update(
+            (str(name)[:20], str(value)[-4000:]) for name, value in list(report.user_properties)[:200])
     _seconds[report.nodeid] = _seconds.get(report.nodeid, 0.0) + report.duration
 
 
@@ -578,7 +582,8 @@ def pytest_sessionfinish(session, exitstatus):
     if _recorder is not None:
         _recorder.stop()
     tests = {nodeid: {"outcome": outcome, "seconds": round(_seconds.get(nodeid, 0.0), 4),
-                      "failure": _failures.get(nodeid, "")}
+                      "failure": _failures.get(nodeid, ""),
+                      **({"properties": _properties[nodeid]} if nodeid in _properties else {})}
              for nodeid, outcome in _outcomes.items()}
     if _OUTCOMES:
         with open(_OUTCOMES, "w", encoding="utf-8") as fh:

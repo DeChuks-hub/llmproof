@@ -39,15 +39,19 @@ def _sentences(text: str) -> list[str]:
 class Intent:
     text: str = ""
     sources: list = field(default_factory=list)
+    # Each source's own text, as it came, cut to MAX_CHARS: a task example's lines are counted in it, and nothing
+    # in it is cleaned away (a pull request's <class 'int'> is an output; examples.py)
+    parts: list = field(default_factory=list)
 
     def __bool__(self) -> bool:
         return bool(self.text.strip())
 
-    def add(self, source: str, text: str | None) -> None:
-        text = (text or "").strip()
-        if text and len(self.text) < MAX_CHARS:
+    def add(self, source: str, text: str | None, raw: str | None = None) -> None:
+        cleaned = (text or "").strip()
+        if cleaned and len(self.text) < MAX_CHARS:
             self.sources.append(source)
-            self.text = (self.text + "\n" + text)[:MAX_CHARS]
+            self.text = (self.text + "\n" + cleaned)[:MAX_CHARS]
+            self.parts.append((source, (raw if raw is not None else text or "")[:MAX_CHARS]))
 
     def mentions(self, qualname: str) -> str | None:
         """The words in the intent that ask for a change to this function, or None.
@@ -124,7 +128,10 @@ def gather(root: Path, base_sha: str, explicit: str | None = None) -> Intent:
             event = None
         pull = event.get("pull_request") if isinstance(event, dict) else None
         if isinstance(pull, dict):
-            intent.add("pull request", f"{pull.get('title') or ''}\n{_what_a_person_wrote(pull.get('body') or '')}")
+            title, body = pull.get("title") or "", pull.get("body") or ""
+            unfolded = re.sub(r"<details>.*?</details>", lambda m: "\n" * m.group().count("\n"), str(body),
+                              flags=re.S | re.I)  # folded release notes go, and every line keeps its number
+            intent.add("pull request", f"{title}\n{_what_a_person_wrote(body)}", raw=f"{title}\n{unfolded}")
     return intent
 
 

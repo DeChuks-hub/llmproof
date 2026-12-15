@@ -80,6 +80,10 @@ def _check_options(p: argparse.ArgumentParser) -> None:
                    help="a task check that fails on your change makes the verdict PROVEN")
     p.add_argument("--task-checks-timeout", type=float, default=300.0, metavar="SECONDS",
                    help="how long the agent has to answer (default: 300)")
+    p.add_argument("--task-examples", action="store_true",
+                   help="run the example the intent shows (a >>> or In [1]: transcript) twice on each version, with "
+                        "the guard task checks have, and say which lines give what it shows. Reported apart from the "
+                        "proofs, never counted")
     p.add_argument("--keep", action="store_true", help="keep the temporary working folder, for debugging")
     p.add_argument("--quiet", action="store_true", help="no progress messages")
 
@@ -248,7 +252,7 @@ def _options(args) -> Options:
                    keep_workspace=args.keep, keep_env=args.keep_env, shrink=not args.no_shrink,
                    memory_mb=args.memory, node=args.node, go=args.go, budget=args.budget, fresh=args.fresh,
                    deep=args.deep, task_checks=args.task_checks, count_task_checks=args.count_task_checks,
-                   task_checks_timeout=args.task_checks_timeout)
+                   task_checks_timeout=args.task_checks_timeout, task_examples=args.task_examples)
 
 
 def main(argv=None) -> int:

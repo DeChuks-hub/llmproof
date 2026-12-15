@@ -34,7 +34,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Callable
 
-from . import __version__, gitdiff, goengine, history, jsengine, mutate, redact, render, sandbox, taskchecks
+from . import __version__, examples, gitdiff, goengine, history, jsengine, mutate, redact, render, sandbox, taskchecks
 from . import deep as deep_mod
 from . import intent as intent_mod
 from . import outcomes as oc
@@ -82,6 +82,7 @@ class Options:
     task_checks: str | None = None  # your agent, to write checks from the intent without the change (taskchecks.py)
     count_task_checks: bool = False  # a task check that fails on your change makes the verdict PROVEN
     task_checks_timeout: float = 300.0  # seconds the agent has to answer
+    task_examples: bool = False  # run the example the intent shows on both versions (examples.py)
 
 
 KIND_ORDER = ("breaks", "changed", "crash", "contract", "cant-fail", "weak-tests", "untested")
@@ -160,6 +161,8 @@ class Result:
     planted: list = field(default_factory=list)
     # --task-checks: what the agent's checks did, reported apart from the proofs (see _Run.task_checks)
     task_checks: dict | None = None
+    # --task-examples: what the intent's example gave on each version, reported, never counted (_Run.task_examples)
+    task_examples: dict | None = None
 
     @property
     def counted_task_checks(self) -> list:
@@ -300,7 +303,7 @@ def _check(options: Options, say: Callable[[str], None]) -> Result:
                 result.stats.phases["setup"] = time.monotonic() - started  # git, the targets, the session, the workspace
                 run.go()
                 completed = [t.name for t in todo if t.key not in run.incomplete]
-            if options.task_checks and targets and not result.stopped:
+            if (options.task_checks or options.task_examples) and targets and not result.stopped:
                 # The change as a whole, on every run, a resumed session's earlier functions too: the agent's answer
                 # is cached, so only the checks run again.
                 tasks = run if run is not None and not earlier else \
@@ -308,8 +311,12 @@ def _check(options: Options, say: Callable[[str], None]) -> Result:
                 if run is not None and tasks is not run:  # the base copy, and how the old code ran, are known
                     tasks.base_dir, tasks.base_failed = run.base_dir, run.base_failed
                     tasks.in_place, tasks.old_swaps = set(run.in_place), run.old_swaps
-                with _Clock(result.stats.phases)("task checks"):
-                    tasks.task_checks()
+                if options.task_checks:
+                    with _Clock(result.stats.phases)("task checks"):
+                        tasks.task_checks()
+                if options.task_examples:
+                    with _Clock(result.stats.phases)("task examples"):
+                        tasks.task_examples()
             if scripts and not result.stopped:
                 result.notes.append(PREVIEW.format("JavaScript and TypeScript"))
                 with _Clock(result.stats.phases)("javascript"):
@@ -859,7 +866,7 @@ class _Clock:
 
 
 PHASES = ("setup", "inputs", "sequences", "faults", "making bugs", "baseline", "new tests", "replay", "planted bugs", "shrinking", "checks", "task checks",
-          "javascript", "go", "cleanup")
+          "task examples", "javascript", "go", "cleanup")
 OLD_IN_PLACE = "<the old version, in place>"  # a replay against the old code, run where your package is installed
 # Decorators that make a method run without its name being written where it is used.
 _IMPLICIT = {"property", "cached_property", "setter", "getter", "deleter"}
@@ -3431,6 +3438,68 @@ class _Run:
                                        else "its file doesn't load on your code"})
             else:
                 found["left_out"] += 1
+
+    def task_examples(self) -> None:
+        """--task-examples: the example the intent shows (a >>> or In [1]: transcript), its lines run as one session
+        twice on each version, with the allowlist and the guard task checks have (examples.py). Reported apart from
+        the proofs and never counted: an example can show what another version, or another machine, gave."""
+        found = self.result.task_examples = {
+            "state": "skipped", "why": "", "lines": 0, "stated": 0, "confirmed": [], "unchanged": [], "differs": [],
+            "as_shown": 0, "unsteady": 0, "unfit": 0, "changed": False, "leaves_it": False, "blocked": None,
+            "stopped": [], "file": "", "sources": [], "left_out": 0}
+        if not self.intent:
+            found["why"] = "task examples need an intent: --intent, a commit message or the pull request's text"
+            return
+        steps = [step for where, text in self.intent.parts for step in examples.transcripts(text, where)]
+        found["sources"] = list(dict.fromkeys(step.where for step in steps))
+        if not steps:
+            found.update(state="none", why="the intent shows no example to run (a >>> or In [1]: transcript)")
+            return
+        try:
+            session = examples.allowed(steps, {t.module.split(".")[0] for t in self.targets})
+        except taskchecks.Rejected as exc:
+            found.update(state="rejected", why=f"the intent's example didn't run: {exc}")
+            return
+        found["left_out"] = len(session.left_out)
+        if not session.steps:
+            found.update(state="none", why="the intent's example isn't Python 3")
+            return
+        before = self._old_env()
+        if before is None:
+            found["why"] = "there is no old version to run the intent's example on"
+            return
+        folder = self.root / self.o.out / "task-examples"
+        _clear(folder)
+        # What the example imports is imported by conftest.py, before the guard goes on (_plugin._guard_from_here)
+        sandbox.write_own(folder / "conftest.py", render.conftest(os.path.relpath(self.root, folder),
+                                                                  sorted({t.import_root for t in self.targets}),
+                                                                  preload=sorted(session.modules)))
+        path = folder / "test_task_example.py"
+        sandbox.write_own(path, examples.render(session))
+        rel = path.relative_to(self.root).as_posix()
+        steps = session.steps
+        found.update(state="ran", lines=len(steps), stated=sum(examples.stated(s) is not None for s in steps),
+                     file=rel)
+        self.say(f"Running the intent's example ({plural(len(steps), 'line')}) twice on each version")
+        guard = {"LLMPROOF_GUARD": "1"}
+        sides = {"old": dict(guard, **before), "new": guard}
+        jobs = [(side, n) for side in sides for n in range(2)]
+        with ThreadPoolExecutor(max_workers=self._workers()) as pool:
+            runs = dict(zip(jobs, pool.map(lambda job: self._pytest_outcomes(
+                [rel], sides[job[0]], folder, examples.SECONDS, each_file_alone=True), jobs)))
+
+        def shown(run: dict | None) -> dict | None:  # what each line showed, {"1": ..., ...}, if the run got that far
+            test = (run or {}).get(f"{rel}::test_task_example")
+            said = test.get("properties") if isinstance(test, dict) else None
+            return said if isinstance(said, dict) else None
+
+        for side, label in (("new", "your code"), ("old", "the old code")):
+            if any(runs[side, n] is None for n in range(2)):
+                found["stopped"].append(f"it didn't finish in {examples.SECONDS:.0f} s on {label}")
+            elif any(shown(runs[side, n]) is None for n in range(2)):
+                found["stopped"].append(f"it stopped before its end on {label}")
+        found.update(examples.judge(steps, [shown(runs["old", n]) for n in range(2)],
+                                    [shown(runs["new", n]) for n in range(2)]))
 
     def _old_env(self) -> dict | None:
         """How a test runs on the old code: from the base copy, or with your package's changed files swapped back

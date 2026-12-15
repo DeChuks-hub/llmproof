@@ -71,7 +71,7 @@ def looks_secret(value: str) -> bool:
 def result(res) -> int:
     """Redact every text a result reports, in place: notes, the reason it stopped, each finding's
     input, facts, expected and actual values, suspect line and test source, the intended changes,
-    and what task checks said. Returns how many values were replaced."""
+    and what task checks and task examples said. Returns how many values were replaced."""
     total = 0
 
     def clean(value):
@@ -90,6 +90,7 @@ def result(res) -> int:
     res.stopped = clean(res.stopped)
     res.intended = clean(res.intended)
     res.task_checks = clean(res.task_checks)
+    res.task_examples = clean(res.task_examples)
     for finding in res.findings:
         for name in ("call", "facts", "expected", "actual", "suspect", "test_source", "mutant"):
             setattr(finding, name, clean(getattr(finding, name)))

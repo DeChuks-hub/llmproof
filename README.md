@@ -149,7 +149,7 @@ The limits: one benchmark, of 27 cases, most of them sympy. Two of llmproof's th
 
 ### Rules it never breaks
 
-- **The expected value in every test comes from running real code.** It comes from the old version, your current code, or the crash itself, never from a model's guess. So a finding can't be a wrong test that fails for the wrong reason. Task checks, which you turn on, are the one exception: they are reported under their own heading and count only with `--count-task-checks`.
+- **The expected value in every test comes from running real code.** It comes from the old version, your current code, or the crash itself, never from a model's guess. So a finding can't be a wrong test that fails for the wrong reason. Task checks and task examples, which you turn on, are the exceptions: each is reported under its own heading. Task checks count only with `--count-task-checks`, and task examples never count.
 - **It never edits your files.** Python's own import machinery loads planted bugs and the old version from temporary files. The only thing llmproof writes into your project is `.llmproof/`.
 - **Your secrets stay out of reach.** The code under test runs without tokens, keys, passwords, cloud credentials or `GITHUB_*` variables in its environment.
 - **No flaky findings.** Every input is called twice, which catches randomness, the clock and shared state, and every test is run twice before it is reported.
@@ -220,6 +220,25 @@ llmproof check --task-checks claude --intent "total adds 10% tax to the sum of t
    - **left out:** it passes on both versions, or didn't do the same thing twice.
 
 A check that fails on your change is not proof on its own, since a model's reading of a task can be wrong. So it doesn't change the verdict unless you add `--count-task-checks`. The checks are kept in `.llmproof/task-checks/` to read and run. The agent's answer is kept in `.llmproof/task-checks-cache/`, so the same task on the same old code doesn't ask it again (unless git tracks that folder, or you add `--fresh`). `--task-checks-timeout SECONDS` (default 300) is how long the agent has to answer. llmproof itself still needs no API key: the agent runs as you, with its own sign-in.
+
+### Task examples: the outputs the task shows (optional)
+
+Issues and pull requests often show what code should do as a Python session. `--task-examples` runs that session on both versions and compares what each line gives with what the task shows. It needs no model and no agent:
+
+```text
+llmproof check --task-examples --intent "$(cat issue.md)"
+```
+
+1. **The example is read from the intent.** Each `>>>` line, with its `...` lines, is one step, and so is each IPython `In [1]:` line. The lines under it, up to a blank line or the next prompt, are the output the task shows. Code fences, IPython's `%` and `!` lines and lines marked `# doctest: +SKIP` are skipped, and so is a line that isn't Python 3, such as Python 2's `print x`: the rest still runs. A pull request's text is read as it was written, without its folded release notes.
+2. **It is read before any of it runs.** A step may import from your project's packages, numpy, pandas, scipy, sympy, mpmath and the standard modules a task check may use, and `from your_package import *` is fine. Otherwise it follows the task checks' rules, and may not define a class, use a decorator, or catch an exception under a builtin's name, which Python unbinds when the except block ends. One broken rule and none of it runs.
+3. **It runs as Python's prompt runs it,** as one session, with the guard task checks have. Each step shows what it prints and the value of each expression, or the last line of the error it raises. The session runs twice on your code and twice on the old code.
+4. **Each line the task shows an output for lands in one place:**
+   - **gives what the intent shows:** the old code gave something else, and yours gives what the task shows.
+   - **still gives what it gave:** the task shows another output, and yours gives what the old code gave.
+   - **gives something else:** your code changed the output, but not to what the task shows.
+   - **shows what the old code gives:** often the problem the task describes, or something that stays.
+
+Outputs are compared with their spacing folded, and an error by its last line, without the module before its name. An output with an address in memory (`0x7f...`) or one cut short with `...` isn't compared. A line isn't judged when it gives a different output on a second run, or names something neither version has. When nothing in the example gives a different output on your code, though it shows an output the old code doesn't give, the report says the change may not do what the task asks. Task examples never change the verdict, since an example can show what another version gave. The example is kept in `.llmproof/task-examples/` as llmproof ran it.
 
 ### In Claude Code
 
@@ -318,7 +337,7 @@ On the same patches, with the same tests and time, mutmut flagged 21 of the 27 w
 - **Mutation testers** score your whole suite and list the bugs that survive it. Then you write the tests yourself, and filter out the survivors that change nothing.
 - **LLM edge-case runners** run tests that a model wrote. Each verdict is only as right as the model's idea of the expected value.
 
-llmproof looks only at what you changed. Its expected values come from running code. For every bug your tests miss, and for every new test that can't fail, it gives you the test that catches it. When you want a model's reading of the task as well, [task checks](#task-checks-tests-from-the-task-by-your-own-agent-optional) run its tests on both versions, behind an allowlist and a guard, and keep them out of the verdict unless you say so.
+llmproof looks only at what you changed. Its expected values come from running code. For every bug your tests miss, and for every new test that can't fail, it gives you the test that catches it. When you want a model's reading of the task as well, [task checks](#task-checks-tests-from-the-task-by-your-own-agent-optional) run its tests on both versions, behind an allowlist and a guard, and keep them out of the verdict unless you say so. When the task shows its own example, [task examples](#task-examples-the-outputs-the-task-shows-optional) run it on both versions, with no model at all.
 
 ## Languages
 
@@ -349,6 +368,7 @@ Java, C#, Rust and the rest are not supported yet; each needs its own harness an
 - **Guessed types are handled carefully.** When a parameter has no type hint, llmproof guesses from its default value and its name. On those inputs, behaviour is compared only where the old code accepted the input.
 - **No proof is not a guarantee.** HELD means only that a few hundred inputs and a few dozen planted bugs found nothing.
 - **Task checks are a model's reading of the task.** They can be wrong, so they are reported apart and count only with `--count-task-checks`. They send the intent and the old code of the changed functions to your agent, and through it to whoever runs the model. Their guard sees what Python reports: a C extension of your own code that opens files itself can still read them. Task checks are Python only for now.
+- **A task example is text someone pasted.** It may show what another version gave, so it is reported apart and never counts. Its steps call your code, numpy, pandas, scipy, sympy and mpmath with the guard on, and use those libraries whole: a function that reads a file, as pandas' `read_csv` does, reads what the guard allows (your project's files but `.git` and `.env`, and Python's own), and one that evaluates a string, as sympy's `sympify` does, runs whatever that string says, and the guard sees only what Python reports. So run examples from strangers only where their code could run anyway, such as a CI job with no secrets.
 - **It is not a sandbox.** It runs your code with your permissions. See [SECURITY.md](SECURITY.md).
 
 ## Development
