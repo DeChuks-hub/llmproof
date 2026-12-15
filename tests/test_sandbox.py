@@ -103,6 +103,45 @@ def test_no_process_starts_once_llmproof_is_being_stopped(tmp_path, monkeypatch)
     assert run.timed_out and run.output == "llmproof was stopped"
 
 
+def test_no_agent_is_asked_once_llmproof_is_being_stopped(tmp_path, monkeypatch):
+    stopping = threading.Event()
+    stopping.set()
+    monkeypatch.setattr(sandbox, "_stopping", stopping)  # as stop_all() leaves it after Ctrl+C: for this test only
+
+    def no_process(*args, **kwargs):
+        raise AssertionError("a process was started")
+
+    monkeypatch.setattr(subprocess, "Popen", no_process)
+    run = sandbox.ask([sys.executable, "--version"], tmp_path, dict(os.environ), "write checks", 30)
+    assert run.timed_out and run.output == "llmproof was stopped"
+
+
+def test_an_agent_reads_its_prompt_on_stdin_and_one_that_never_answers_is_stopped(tmp_path):
+    (tmp_path / "agent.py").write_text("import sys\n\nsys.stdout.write(sys.stdin.read().upper())\n"
+                                       "sys.stderr.write('signed in')\n", encoding="utf-8")
+    env = dict(os.environ, PYTHONIOENCODING="utf-8")
+    run = sandbox.ask([sys.executable, "agent.py"], tmp_path, env, "write checks \u2014 for \u20ac5", 60)
+    assert run.code == 0 and run.output == "WRITE CHECKS \u2014 FOR \u20ac5" + sandbox.ASKED + "signed in"
+    pid_file = tmp_path / "pid.txt"
+    (tmp_path / "sleeper.py").write_text("import os\nimport sys\nimport time\n\nwith open(sys.argv[1], 'w') as fh:\n"
+                                         "    fh.write(str(os.getpid()))\ntime.sleep(300)\n", encoding="utf-8")
+    started = time.monotonic()
+    late = sandbox.ask([sys.executable, "sleeper.py", str(pid_file)], tmp_path, env, "write checks", 10)
+    assert late.timed_out and time.monotonic() - started < 60, "it went on past its time limit"
+    assert _gone(int(pid_file.read_text(encoding="utf-8"))) and not sandbox._live
+
+
+def test_a_prompt_an_agent_stops_reading_is_dropped_quietly():
+    class Closed:  # the agent ended, or closed its stdin, before taking the prompt
+        def write(self, data):
+            raise BrokenPipeError(32, "Broken pipe")
+
+        def close(self):
+            raise AssertionError("never reached")
+
+    sandbox._feed(Closed(), b"write checks")  # no error here: what the agent printed, and its exit code, say why
+
+
 def test_ctrl_c_ends_a_run_that_is_going_there_and_then(tmp_path, monkeypatch):
     # cli's Ctrl+C handler calls stop_all() while a run waits on its process (on Windows, from a thread the console
     # starts, which coverage doesn't follow): the run ends at once, not at its time limit, and its process with it.
