@@ -289,6 +289,7 @@ def test_llmproof_clean_removes_what_killed_runs_left_and_nothing_else(tmp_path,
     old = _abandoned(tmp_path, 30)  # left by a killed run
     young = _abandoned(tmp_path, 3)  # from this morning
     monkeypatch.setattr("tempfile.tempdir", str(tmp_path))
+    monkeypatch.setattr("llmproof.isolate.forget", lambda: [])  # never this machine's sandbox rights (Windows)
     assert cli.main(["clean"]) == 0
     assert not old.exists() and young.exists()
     assert "removed 1 folder that earlier runs left behind" in capsys.readouterr().out

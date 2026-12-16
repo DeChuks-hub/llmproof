@@ -201,7 +201,11 @@ class Box:
         drive's root down, and the root's are not the AppContainer's to read."""
         if os.path.basename(cmd[0]).lower() in ("node", "node.exe"):
             cmd = [cmd[0], "--preserve-symlinks", "--preserve-symlinks-main", *cmd[1:]]
-        return _start(cmd, str(cwd), env, self._sid)
+        try:
+            return _start(cmd, str(cwd), env, self._sid)
+        except FileNotFoundError:  # the profile is gone: `llmproof clean` ran meanwhile, from another process
+            self._sid = _profile(again=True)  # made again, under the same name and so the same SID and folder rights
+            return _start(cmd, str(cwd), env, self._sid)
 
 
 # Windows: the AppContainer, the folders granted to it, and its processes.
@@ -305,13 +309,14 @@ def _windows():  # only on windows
         return _api
 
 
-def _profile():  # only on windows
+def _profile(again: bool = False):  # only on windows
     """llmproof's AppContainer SID, its profile made the first time (Windows starts no process in an AppContainer that
-    has none). Looked up once, and kept as long as the process: every run of every check uses it."""
+    has none). Looked up once, and kept as long as the process: every run of every check uses it. ``again``: made
+    again, as a run found it gone."""
     global _sid
     api = _windows()
     with _api_lock:
-        if _sid is not None:
+        if _sid is not None and not again:
             return _sid
         sid = api.ctypes.c_void_p()
         made = api.env.CreateAppContainerProfile(NAME, "llmproof", "Runs code that llmproof checks, with no network",
@@ -403,6 +408,7 @@ def _record(path: str) -> None:
 def forget() -> list[str]:  # only on windows
     """Take back what --isolate gave its AppContainer on this machine (Windows): its entry in the permissions of each
     folder granted to it, and its profile. Returns those folders. Nothing to do elsewhere."""
+    global _sid
     if sys.platform != "win32" or not _ledger().exists():
         return []
     api = _windows()
@@ -429,6 +435,8 @@ def forget() -> list[str]:  # only on windows
     finally:
         api.adv.FreeSid(sid)
     api.env.DeleteAppContainerProfile(NAME)
+    with _api_lock:
+        _sid = None  # a later run in this process makes the profile again
     try:
         _ledger().unlink()
     except OSError:

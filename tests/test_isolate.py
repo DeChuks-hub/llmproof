@@ -261,7 +261,8 @@ def test_a_check_under_isolate_proves_the_same_behaviour_change(make_repo):
     repo = make_repo({"shop.py": price}, {"shop.py": changed})
     result = check(Options(path=str(repo), python=sys.executable, examples=40, mutants=False, isolate=True))
     assert not result.stopped, result.stopped
-    assert result.verdict == "proven" and "changed" in [f.kind for f in result.findings], result.findings
+    assert result.verdict == "proven" and "changed" in [f.kind for f in result.findings], (result.findings,
+                                                                                         result.notes)
     assert any(note.startswith("ran your code in a sandbox") for note in result.notes), result.notes
 
 
@@ -402,6 +403,24 @@ def test_clean_takes_back_every_folder_the_sandbox_was_let_read(tmp_path, monkey
     assert isolate.forget() == [str(folder)]
     assert not isolate._can(str(folder), [sid], isolate._READ)
     assert not (tmp_path / "grants.txt").exists()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="AppContainers are Windows's")
+def test_a_sandbox_whose_profile_was_removed_meanwhile_makes_it_again(tmp_path, monkeypatch):
+    # `llmproof clean` in another process removes the profile while a long-lived one (llmproof mcp --isolate) runs on.
+    monkeypatch.setattr(isolate, "NAME", "llmproof.isolate.tests")  # a profile of the test's, not the real one
+    monkeypatch.setattr(isolate, "_sid", None)
+    monkeypatch.setattr(isolate, "_ledger", lambda: tmp_path / "grants.txt")
+    ws = sandbox.Workspace(isolate_runs=True, project=tmp_path)
+    try:
+        assert sandbox.run([sys.executable, "--version"], tmp_path, ws.env(), 120).code == 0
+        isolate._windows().env.DeleteAppContainerProfile(isolate.NAME)  # as `llmproof clean` does
+        run = sandbox.run([sys.executable, "--version"], tmp_path, ws.env(), 120)
+        assert run.code == 0 and run.output.startswith("Python"), run.output
+    finally:
+        ws.cleanup()
+        isolate.forget()
+    assert isolate._sid is None  # forgotten in this process too: the next run makes the profile again
 
 
 def test_without_a_sandbox_a_run_is_where_it_always_was(tmp_path):
