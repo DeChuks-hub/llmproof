@@ -251,6 +251,10 @@ def test_what_cannot_be_written_as_code_is_refused_and_still_shown_in_reports():
         render.assertion("f()", {"k": "ok", "r": {"o": ["shop", "Cart", None]}}, imp)
     with pytest.raises(render.NotRenderable):  # a call that never finished asserts nothing
         render.assertion("f()", {"k": "timeout"}, imp)
+    with pytest.raises(render.NotRenderable):  # a stream of your own, recorded with neither a mode nor what it holds
+        render.assertion("f()", {"k": "ok", "r": {"io": ["shop", "Pipe", "open"]}}, imp)
+    assert render.text({"io": ["_io", "TextIOWrapper", "w"]}) == "<TextIOWrapper, w>"  # a file, never read
+    assert render.text({"io": ["_io", "StringIO", {"v": "kept"}]}) == "StringIO('kept')"  # what it held
     with pytest.raises(render.NotRenderable):
         render.module_text(["A test that would not parse."], "test_broken", ["assert f(1 2)"], imp)
     assert render.text({"o": ["shop", "Cart", None]}) == "<Cart object>"
