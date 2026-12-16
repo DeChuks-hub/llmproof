@@ -180,9 +180,25 @@ All 20 ran on llmproof at commit `fa79847`. The five repositories that later fix
 - Scripts an agent left at the repository's root (`reproduce.py`) are taken out of its patch.
 - The workflow follows `real-repos.yml`: the jobs that run the patched projects have a token with no permissions and no secrets.
 
+### After 0.1.0, 15 December 2026
+
+The same 30 wrong patches and their accepted fixes, in one run of all three tools: llmproof at `2b3ceeb` (after 0.1.0, not yet released), mutmut 2.4.5 and CrossHair 0.0.111, with 240 seconds per case, and each accepted fix with the test changes its pull request made. 27 ran; the same 3 as before didn't. Every case is in `results/swebench.json`, and a test checks the figures quoted here and in the main README against it.
+
+| | llmproof | mutmut | CrossHair |
+|---|---|---|---|
+| Wrong patches flagged | 3 of 27, and 3 notes of a gap in the tests | 21 of 27 | 2 of 27 |
+| Accepted fixes flagged | 0 of 27, and 2 notes of a gap in the tests | 11 of 27 | 2 of 27 |
+| Median time per case | 12 s | 10 s | 1 s |
+
+**Against the release candidate:**
+- **No flag on an accepted fix** (3 before). sympy-15017's fix, in both agents' tasks, updated the test of the behaviour its issue asks to change; it now runs with that update, and llmproof sets aside a test the change edits. sympy-13031's fix changes `col_join` and `row_join`, which `hstack` and `vstack`, named in the issue, call; since `1f5a68e`, a change in a function that a function the intent names calls counts as asked for.
+- **Two notes fewer on accepted fixes:** sympy-19346's fix, in both agents' tasks, now runs with the tests it added, which cover its change. For the same reason, mutmut's planted bugs survive in 11 fixes, not 14.
+- **The same 3 wrong patches flagged, with fewer kinds of proof.** sympy-15017's two wrong patches still break sympy's old test of a rank-0 array's length, which neither updates. Their change to the mutable array, which the fix leaves alone and the release candidate flagged as a behaviour change, is now a note of an untested change: calls are matched by name, and the mutable array's `_new` shares its name with the immutable array's, which the issue's `Array` reaches. Telling a call through `self` or `cls` from a call to another class's method of the same name would bring the flag back.
+- HARDENING.md's L4 asks for no counted flag on a correct fix. This run has none, so L4 is done.
+
 ### At the release candidate, 14 December 2026
 
-The same 30 wrong patches and their accepted fixes, in one run of all three tools: llmproof 0.1.0rc1 (`26340ba`), mutmut 2.4.5 and CrossHair 0.0.111, with 240 seconds per case. 27 ran. Of the other 3, two need a Python older than 3.9 and one wrong patch no longer applies. Every case is in `results/swebench.json`, and a test checks the figures quoted here and in the main README against it.
+The same 30 wrong patches and their accepted fixes, in one run of all three tools: llmproof 0.1.0rc1 (`26340ba`), mutmut 2.4.5 and CrossHair 0.0.111, with 240 seconds per case. 27 ran. Of the other 3, two need a Python older than 3.9 and one wrong patch no longer applies. Every case is in `results/swebench-0.1.0rc1.json`, and a test checks the figures quoted here against it.
 
 | | llmproof | mutmut | CrossHair |
 |---|---|---|---|
@@ -193,7 +209,7 @@ The same 30 wrong patches and their accepted fixes, in one run of all three tool
 **Against October:**
 - **Two more flags on accepted fixes, both on sympy-15017.** Since 16 November, a test of yours that passes on the base and fails on the change is a proof of its own. sympy's `test_ndim_array_initiation` asserts that a rank-0 array has length 0. The issue asks for length 1, the accepted fix gives 1, and so the fix fails that test; the project updated the test in the same fix. The flag is true, but it is about a change the fix makes on purpose. llmproof can't yet tell a test that the intent asks to change from one it doesn't. The task's two wrong patches fail the same test, besides the difference October found.
 - **Everything else is as it was:** the same 3 wrong patches flagged (sphinx-8593, and sympy-15017 for both agents), the same notes, sympy-13031's side effect on its fix, and mutmut's and CrossHair's counts.
-- HARDENING.md's L4 asks for no counted flag on a correct fix. This run has 3, so L4 is still open.
+- HARDENING.md's L4 asks for no counted flag on a correct fix. This run had 3, so L4 stayed open until the next.
 
 ### Pilot, 29 October 2026
 

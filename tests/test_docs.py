@@ -92,10 +92,9 @@ def _section(text: str, heading: str) -> str:
     return text.split(heading + "\n", 1)[1].split("\n### ", 1)[0].split("\n## ", 1)[0]
 
 
-def test_the_swe_bench_figures_in_both_readmes_are_counted_from_the_recorded_results():
-    # L6: every SWE-bench figure the READMEs quote is counted again from benchmarks/results/swebench.json. A flag is
-    # any kind of proof but a note of a gap in the tests (HARDENING.md, L4: the owner's rule of 15 November).
-    data = _results("swebench.json")
+def _swebench(data: dict) -> dict:
+    """What the READMEs quote of a SWE-bench run's record. A flag is any kind of proof but a note of a gap in the
+    tests (HARDENING.md, L4: the owner's rule of 15 November)."""
     ran = [case for case in data["cases"] if "not_run" not in case]
     notes = set(data["note_kinds"])
 
@@ -112,18 +111,36 @@ def test_the_swe_bench_figures_in_both_readmes_are_counted_from_the_recorded_res
             f"{other('mutmut', 'wrong')} of {n} | {other('crosshair', 'wrong')} of {n} |",
             f"| Accepted fixes flagged | {fix} of {n}, and {fix_notes} notes of a gap in the tests | "
             f"{other('mutmut', 'fix')} of {n} | {other('crosshair', 'fix')} of {n} |")
-    readme = README.read_text(encoding="utf-8")
-    december = _section((README.parent / "benchmarks" / "README.md").read_text(encoding="utf-8"),
-                        "### At the release candidate, 14 December 2026")
-    for row in rows:
-        assert row in readme and row in december, row
     seconds = data["median_seconds"]
-    assert (f"| Median time per case | {seconds['llmproof']} s | {seconds['mutmut']} s | {seconds['crosshair']} s |"
-            in december)
+    return {"ran": ran, "n": n, "wrong": wrong, "wrong_notes": wrong_notes, "fix": fix, "fix_notes": fix_notes,
+            "rows": rows, "mutmut": (other("mutmut", "wrong"), other("mutmut", "fix")),
+            "crosshair": (other("crosshair", "wrong"), other("crosshair", "fix")),
+            "time": f"| Median time per case | {seconds['llmproof']} s | {seconds['mutmut']} s | "
+                    f"{seconds['crosshair']} s |"}
+
+
+def test_the_swe_bench_figures_in_both_readmes_are_counted_from_the_recorded_results():
+    # L6: every SWE-bench figure the READMEs quote is counted again from the record of the run it comes from:
+    # benchmarks/results/swebench.json, the latest, quoted in both READMEs; swebench-0.1.0rc1.json, the release
+    # candidate's, in its own section of benchmarks/README.md.
+    benchmarks = (README.parent / "benchmarks" / "README.md").read_text(encoding="utf-8") \
+        if (README.parent / "benchmarks" / "README.md").exists() else ""
+    for name, heading in (("swebench.json", "### After 0.1.0, 15 December 2026"),
+                          ("swebench-0.1.0rc1.json", "### At the release candidate, 14 December 2026")):
+        run = _swebench(_results(name))
+        section = _section(benchmarks, heading)
+        for line in (*run["rows"], run["time"], f"{run['n']} ran"):
+            assert line in section, (name, line)
+    data = _results("swebench.json")
+    run = _swebench(data)
+    n, wrong, wrong_notes, fix, fix_notes = run["n"], run["wrong"], run["wrong_notes"], run["fix"], run["fix_notes"]
+    readme = README.read_text(encoding="utf-8")
+    for row in run["rows"]:
+        assert row in readme, row
     assert re.search(rf"^\| Flags: [^|]+\| {wrong} \| {fix} \|$", readme, re.M)
     assert re.search(rf"^\| Notes: [^|]+\| {wrong_notes} \| {fix_notes} \|$", readme, re.M)
     assert f"llmproof also ran on {len(data['cases'])} SWE-bench Verified patches" in readme
-    assert f"{n} ran." in readme and f"{n} ran." in december
+    assert f"{n} ran." in readme
     # The prose around the comparison table quotes the same counts, and the time each tool had for a case.
     limit = re.search(r"^LIMIT = (\d+) ", (README.parent / "benchmarks" / "swebench.py").read_text(encoding="utf-8"),
                       re.M)
@@ -133,11 +150,18 @@ def test_the_swe_bench_figures_in_both_readmes_are_counted_from_the_recorded_res
             in readme)
     words = ("no", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten")
     assert f"The limits: one benchmark, of {n} cases" in readme
-    assert f"of llmproof's {words[fix]} flags on accepted fixes" in readme
-    assert (f"mutmut flagged {other('mutmut', 'wrong')} of the {n} wrong patches and {other('mutmut', 'fix')} of the "
-            f"{n} fixes" in readme)
-    assert f"CrossHair flagged {other('crosshair', 'wrong')} and {other('crosshair', 'fix')}," in readme
-    assert f"Only llmproof's flags showed what was wrong, in {wrong} patches." in readme
+    assert f"llmproof raised {words[fix]} flag{'' if fix == 1 else 's'} on the {n} accepted fixes" in readme
+    assert f"mutmut flagged {run['mutmut'][0]} of the {n} wrong patches and {run['mutmut'][1]} of the {n} fixes" in readme
+    assert f"CrossHair flagged {run['crosshair'][0]} and {run['crosshair'][1]}," in readme
+    # The cases the README's bullets name, as the record has them: the one flag that shows what was wrong
+    # (sphinx-8593's behaviour change), and sympy-15017's wrong patches, flagged for the test they break.
+    cases = {case["task"]: case["llmproof"] for case in run["ran"]}
+    shown = [task for task, found in cases.items() if "changed" in (found["wrong"] or ())]
+    assert shown == ["CodeStory/sphinx-doc__sphinx-8593"], shown
+    assert "Only llmproof's flags showed what was wrong, in one patch (sphinx-8593)." in readme
+    for agent in ("CodeStory", "LearnByInteract"):
+        found = cases[f"{agent}/sympy__sympy-15017"]
+        assert set(found["wrong"]) - set(data["note_kinds"]) == {"breaks"} and found["fix"] is None, found
 
 
 def test_the_real_repository_figures_in_both_readmes_are_counted_from_the_recorded_results():
