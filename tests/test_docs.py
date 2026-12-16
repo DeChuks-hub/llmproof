@@ -125,7 +125,7 @@ def test_the_swe_bench_figures_in_both_readmes_are_counted_from_the_recorded_res
     # candidate's, in its own section of benchmarks/README.md.
     benchmarks = (README.parent / "benchmarks" / "README.md").read_text(encoding="utf-8") \
         if (README.parent / "benchmarks" / "README.md").exists() else ""
-    for name, heading in (("swebench.json", "### After 0.1.0, 15 December 2026"),
+    for name, heading in (("swebench.json", "### After 0.1.0, 16 December 2026"),
                           ("swebench-0.1.0rc1.json", "### At the release candidate, 14 December 2026")):
         run = _swebench(_results(name))
         section = _section(benchmarks, heading)
@@ -153,15 +153,21 @@ def test_the_swe_bench_figures_in_both_readmes_are_counted_from_the_recorded_res
     assert f"llmproof raised {words[fix]} flag{'' if fix == 1 else 's'} on the {n} accepted fixes" in readme
     assert f"mutmut flagged {run['mutmut'][0]} of the {n} wrong patches and {run['mutmut'][1]} of the {n} fixes" in readme
     assert f"CrossHair flagged {run['crosshair'][0]} and {run['crosshair'][1]}," in readme
-    # The cases the README's bullets name, as the record has them: the one flag that shows what was wrong
-    # (sphinx-8593's behaviour change), and sympy-15017's wrong patches, flagged for the test they break.
+    # The cases the README's bullets name, as the record has them: the flags that show what was wrong, sphinx-8593's
+    # behaviour change and sympy-15017's change to the mutable array, whose wrong patches also break a test.
     cases = {case["task"]: case["llmproof"] for case in run["ran"]}
     shown = [task for task, found in cases.items() if "changed" in (found["wrong"] or ())]
-    assert shown == ["CodeStory/sphinx-doc__sphinx-8593"], shown
-    assert "Only llmproof's flags showed what was wrong, in one patch (sphinx-8593)." in readme
+    assert shown == ["CodeStory/sympy__sympy-15017", "LearnByInteract/sympy__sympy-15017",
+                     "CodeStory/sphinx-doc__sphinx-8593"], shown
+    assert f"Only llmproof's flags showed what was wrong, in {len(shown)} patches." in readme
     for agent in ("CodeStory", "LearnByInteract"):
         found = cases[f"{agent}/sympy__sympy-15017"]
-        assert set(found["wrong"]) - set(data["note_kinds"]) == {"breaks"} and found["fix"] is None, found
+        assert set(found["wrong"]) - set(data["note_kinds"]) == {"breaks", "changed"} and found["fix"] is None, found
+    # The issue's own examples (--task-examples): reported apart, never counted, and quoted as the record has them.
+    examples, after = data["task_examples"], _section(benchmarks, "### After 0.1.0, 16 December 2026")
+    assert f"llmproof ran an example from the issue on {examples['ran_on']} of the {n} tasks." in after
+    assert "No accepted fix gave what an issue shows, and no wrong patch left an example as it was" in after
+    assert examples["gives_what_the_issue_shows"]["fix"] == examples["left_as_it_was"]["wrong"] == 0, examples
 
 
 def test_the_real_repository_figures_in_both_readmes_are_counted_from_the_recorded_results():

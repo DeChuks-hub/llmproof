@@ -180,21 +180,24 @@ All 20 ran on llmproof at commit `fa79847`. The five repositories that later fix
 - Scripts an agent left at the repository's root (`reproduce.py`) are taken out of its patch.
 - The workflow follows `real-repos.yml`: the jobs that run the patched projects have a token with no permissions and no secrets.
 
-### After 0.1.0, 15 December 2026
+### After 0.1.0, 16 December 2026
 
-The same 30 wrong patches and their accepted fixes, in one run of all three tools: llmproof at `2b3ceeb` (after 0.1.0, not yet released), mutmut 2.4.5 and CrossHair 0.0.111, with 240 seconds per case, and each accepted fix with the test changes its pull request made. 27 ran; the same 3 as before didn't. Every case is in `results/swebench.json`, and a test checks the figures quoted here and in the main README against it.
+The same 30 wrong patches and their accepted fixes, in one run of all three tools: llmproof at `99d1681` (after 0.1.0, not yet released), mutmut 2.4.5 and CrossHair 0.0.111, with 240 seconds per case, and each accepted fix with the test changes its pull request made. 27 ran; the same 3 as before didn't. Every case is in `results/swebench.json`, and a test checks the figures quoted here and in the main README against it.
 
 | | llmproof | mutmut | CrossHair |
 |---|---|---|---|
 | Wrong patches flagged | 3 of 27, and 3 notes of a gap in the tests | 21 of 27 | 2 of 27 |
 | Accepted fixes flagged | 0 of 27, and 2 notes of a gap in the tests | 11 of 27 | 2 of 27 |
-| Median time per case | 12 s | 10 s | 1 s |
+| Median time per case | 16 s | 10 s | 1 s |
 
 **Against the release candidate:**
 - **No flag on an accepted fix** (3 before). sympy-15017's fix, in both agents' tasks, updated the test of the behaviour its issue asks to change; it now runs with that update, and llmproof sets aside a test the change edits. sympy-13031's fix changes `col_join` and `row_join`, which `hstack` and `vstack`, named in the issue, call; since `1f5a68e`, a change in a function that a function the intent names calls counts as asked for.
 - **Two notes fewer on accepted fixes:** sympy-19346's fix, in both agents' tasks, now runs with the tests it added, which cover its change. For the same reason, mutmut's planted bugs survive in 11 fixes, not 14.
-- **The same 3 wrong patches flagged, with fewer kinds of proof.** sympy-15017's two wrong patches still break sympy's old test of a rank-0 array's length, which neither updates. Their change to the mutable array, which the fix leaves alone and the release candidate flagged as a behaviour change, is now a note of an untested change: calls are matched by name, and the mutable array's `_new` shares its name with the immutable array's, which the issue's `Array` reaches. Telling a call through `self` or `cls` from a call to another class's method of the same name would bring the flag back.
+- **The same 3 wrong patches flagged, with the same kinds of proof.** sympy-15017's two wrong patches change the mutable array, which the fix leaves alone, and break sympy's old test of a rank-0 array's length, which neither updates.
 - HARDENING.md's L4 asks for no counted flag on a correct fix. This run has none, so L4 is done.
+- **A median of 16 s a case, where it was 12 s.** Where the 4 s went is not yet measured. This run also ran each issue's own examples (next).
+- **The issue's own examples** (`--task-examples`, new since the release candidate; reported apart, never counted): llmproof ran an example from the issue on 11 of the 27 tasks. No accepted fix gave what an issue shows, and no wrong patch left an example as it was: on these tasks, the examples neither confirmed a fix nor caught a wrong patch.
+- **A run on 15 December**, at `2b3ceeb` (run 49553584917), had the same counts, except that sympy-15017's change to the mutable array was only a note. The issue's "rank-0" named `Matrix.rank`, which keeps a list in a variable named `zeros`; llmproof took the variable for a call of the arrays' `zeros`, which calls the changed `_new`, so the change looked asked for. Since `99d1681` a call is read as it is written, and a variable is never a call.
 
 ### At the release candidate, 14 December 2026
 
