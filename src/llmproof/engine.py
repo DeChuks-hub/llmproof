@@ -886,6 +886,141 @@ def _called_as(qualname: str) -> str | None:
     return None if not name or name.startswith("__") or name in _BUILTIN_METHODS else name
 
 
+def _wanted(qualname: str) -> tuple[str, str, bool] | None:
+    """How a call to this function is written, for _writes_a_call: the name it writes, the class the function is
+    in ("" for none), and whether it makes that class (__init__, __new__). None when calls don't write its name."""
+    name = _called_as(qualname)
+    if name is None:
+        return None
+    owner, _, own = qualname.rpartition(".")
+    return name, owner, own in ("__init__", "__new__")
+
+
+def _runs_unnamed(qualname: str, fn: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    """Whether a function runs without its name being written: a dunder method, or a property."""
+    name = qualname.rsplit(".", 1)[-1]
+    return (name.startswith("__") and name.endswith("__")) or any(
+        (d.attr if isinstance(d, ast.Attribute) else getattr(d, "id", "")) in _IMPLICIT for d in fn.decorator_list)
+
+
+_CLASS_DEF = re.compile(r"^[ \t]*class[ \t]+(\w+)[ \t]*(?:\(([^)]*)\))?[ \t]*:", re.M)
+
+
+def _class_bases(text: str) -> dict[str, set[str]]:
+    """{class: the names of the classes it inherits from} for the classes a file defines, read from its text: a
+    base written module.Name counts as Name, and a keyword (metaclass=...) is no base."""
+    found: dict[str, set[str]] = {}
+    for name, bases in _CLASS_DEF.findall(text):
+        found.setdefault(name, set()).update(word.rpartition(".")[2] for piece in bases.split(",") if "=" not in piece
+                                             for word in re.findall(r"[A-Za-z_][\w.]*", piece))
+    return found
+
+
+def _lineage(cls: str, bases: dict) -> set[str]:
+    """cls and every class it inherits from, by the project's class names."""
+    seen: set[str] = set()
+    todo = [cls]
+    while todo:
+        name = todo.pop()
+        if name not in seen:
+            seen.add(name)
+            todo.extend(bases.get(name, ()))
+    return seen
+
+
+def _dispatch(cls: str, bases: dict) -> set[str]:
+    """The classes whose methods a call through self or cls, in a method of cls, can run: those that cls or a
+    subclass of it inherits from. A mixin's self.x can run the x of a class beside it, in a subclass of both."""
+    below, grew = {cls}, True
+    while grew:
+        grew = False
+        for name, parents in bases.items():
+            if name not in below and parents & below:
+                below.add(name)
+                grew = True
+    return set().union(*(_lineage(name, bases) for name in below))
+
+
+# Scopes of their own: what they bind is theirs, not the function's around them.
+_OWN_SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda, ast.ListComp, ast.SetComp,
+               ast.DictComp, ast.GeneratorExp)
+
+
+def _own_names(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
+    """The names a function binds for itself: its parameters, what it assigns (a nested scope's names aside, but
+    a nested function's own name), and what it catches, but those it declares global or nonlocal. Such a name holds
+    a value of the function's own, never another function it calls: sympy's rank keeps a list in zeros."""
+    a = fn.args
+    names = {p.arg for p in (*a.posonlyargs, *a.args, *a.kwonlyargs, a.vararg, a.kwarg) if p}
+    declared: set[str] = set()
+    todo: list[ast.AST] = list(fn.body)
+    while todo:
+        node = todo.pop()
+        if isinstance(node, (ast.Global, ast.Nonlocal)):
+            declared.update(node.names)
+        elif isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
+            names.add(node.id)
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            names.add(node.name)
+        if isinstance(node, _OWN_SCOPES):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                names.add(node.name)
+            continue
+        todo.extend(ast.iter_child_nodes(node))
+    return names - declared
+
+
+def _calls_written(tree: ast.Module, classes: set[str]) -> dict:
+    """{qualname: (its class, {name: how the function writes it})} for a module's functions, for the rule that a
+    change a named function calls is asked for. How: "self" (through the method's own self or cls), ("class", C)
+    (through C, a class of the project), "attribute" (through anything else: a module, a variable, a call), or
+    "name" (a bare name the function doesn't bind itself). None for a function that runs without its name."""
+    found: dict = {}
+    for qualname, fn in mutate.functions_in(tree):
+        if _runs_unnamed(qualname, fn):
+            found[qualname] = None
+            continue
+        cls = qualname.rpartition(".")[0]
+        static = any(getattr(d, "id", "") == "staticmethod" for d in fn.decorator_list)
+        params = [*fn.args.posonlyargs, *fn.args.args]
+        own = params[0].arg if cls and params and not static else None
+        bound = _own_names(fn)
+        written: dict[str, set] = {}
+        # its body: what its decorators and defaults call runs where it is defined, not when it is called
+        for node in (node for statement in fn.body for node in ast.walk(statement)):
+            if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Load):
+                value = node.value
+                how: str | tuple = "attribute"
+                if isinstance(value, ast.Name) and value.id == own:
+                    how = "self"
+                elif isinstance(value, ast.Name) and value.id in classes and value.id not in bound:
+                    how = ("class", value.id)
+                written.setdefault(node.attr, set()).add(how)
+            elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id not in bound:
+                written.setdefault(node.id, set()).add("name")
+        found[qualname] = (cls, written)
+    return found
+
+
+def _writes_a_call(written: tuple, wanted: set, dispatch: Callable[[str], set], lineage: Callable[[str], set]) -> bool:
+    """Whether a function, as _calls_written read it, calls one of the wanted functions (_wanted). A function, or
+    a class it makes, by its name; a method only as x.name: through self or cls only from a class that can run it
+    (dispatch), through a class of the project only from one that inherits it (lineage), through anything else by
+    its name alone."""
+    cls, how = written
+    for name, owner, makes in wanted:
+        kinds = how.get(name)
+        if not kinds:
+            continue
+        if makes or not owner:
+            if kinds & {"name", "attribute"}:
+                return True
+        elif "attribute" in kinds or ("self" in kinds and owner in dispatch(cls)) or any(
+                isinstance(kind, tuple) and owner in lineage(kind[1]) for kind in kinds):
+            return True
+    return False
+
+
 def _settle(stats: Stats) -> None:
     """Round the phases into the order they run, and name what they leave out of the total (the steps
     between them)."""
@@ -1186,6 +1321,8 @@ class _Run:
         self.incomplete: set[str] = set()  # functions left part-checked: the next run of the session redoes them
         self.mention_cache: dict[str, dict] = {}  # file -> {function: the names it mentions}, for _observers
         self.named_files: list[str] | None = None  # files that define a function named by a word of the intent
+        self.class_bases: dict[str, set[str]] = {}  # class -> the names of its bases, the project's classes all read
+        self.call_cache: dict[str, dict] = {}  # file -> _calls_written, for _named_caller
         self.reach: dict[str, dict] = {}  # function -> the changed lines recorded, and {line: the inputs that ran it}
         self.body_starts: dict[str, dict] = {}  # file -> {function: the first line of its body}
         self.old_swaps: list | None = None  # the changed files' old versions, for running the old code in place
@@ -1874,18 +2011,25 @@ class _Run:
     def _named_caller(self, t: Target) -> tuple[str, str] | None:
         """A function the intent names that calls t, directly or through one other function, with the intent's
         words for it; or None. Found on SWE-bench (sympy-13031): the issue named Matrix.hstack, and the accepted
-        fix changed SparseMatrix.row_join, which hstack calls from another file."""
-        name = _called_as(t.qualname)
-        if name is None:
+        fix changed SparseMatrix.row_join, which hstack calls from another file. Calls are read as they are
+        written (_writes_a_call): in sympy-15017 a variable named zeros, in Matrix.rank, and another class's
+        self._new had made the mutable array's _new asked for."""
+        first = _wanted(t.qualname)
+        if first is None:
             return None
-        said = {(rel, qualname): names for rel in dict.fromkeys([t.rel, *self._files_defining_named()])
-                for qualname, names in self._mentions(rel).items() if names}
-        said.pop((t.rel, t.qualname), None)
-        names, reached = {name}, []
+        named = self._files_defining_named()
+        bases = self.class_bases
+        dispatch = functools.lru_cache(maxsize=None)(lambda cls: _dispatch(cls, bases))
+        lineage = functools.lru_cache(maxsize=None)(lambda cls: _lineage(cls, bases))
+        calls = {(rel, qualname): written for rel in dict.fromkeys([t.rel, *named])
+                 for qualname, written in self._calls(rel).items() if written}
+        calls.pop((t.rel, t.qualname), None)
+        wanted, reached = {first}, []
         for _ in range(2):  # it calls t, or it calls a function that calls t
-            step = sorted(k for k, mentioned in said.items() if k not in reached and mentioned & names)
+            step = sorted(k for k, written in calls.items() if k not in reached and
+                          _writes_a_call(written, wanted, dispatch, lineage))
             reached += step
-            names |= {n for n in (_called_as(qualname) for _, qualname in step) if n}
+            wanted |= {w for w in (_wanted(qualname) for _, qualname in step) if w}
         for _, qualname in reached:  # the closest callers first
             phrase = self.intent.mentions(qualname)
             if phrase:
@@ -1893,8 +2037,9 @@ class _Run:
         return None
 
     def _files_defining_named(self) -> list[str]:
-        """The project's Python files, tests aside, that define a function with a name the intent uses. Found
-        once per run, by reading the files as text: parsing every file of a large project would take too long."""
+        """The project's Python files, tests aside, that define a function with a name the intent uses, and every
+        class's bases (class_bases), for the calls through self or a class. Found once per run, by reading the files
+        as text: parsing every file of a large project would take too long."""
         if self.named_files is None:
             words = set(re.findall(r"[A-Za-z_]\w{2,}", self.intent.text))
             try:
@@ -1912,7 +2057,19 @@ class _Run:
                     continue
                 if words.intersection(_DEF_NAME.findall(text)):
                     self.named_files.append(rel)
+                for name, bases in _class_bases(text).items():
+                    self.class_bases.setdefault(name, set()).update(bases)
         return self.named_files
+
+    def _calls(self, rel: str) -> dict:
+        """_calls_written for a file, read once per run."""
+        if rel not in self.call_cache:
+            try:
+                tree = ast.parse((self.root / rel).read_text(encoding="utf-8"))
+            except (OSError, SyntaxError, UnicodeDecodeError, ValueError):
+                tree = ast.Module(body=[], type_ignores=[])
+            self.call_cache[rel] = _calls_written(tree, set(self.class_bases))
+        return self.call_cache[rel]
 
     def _names_every_changed_input(self, c: _Candidate) -> str | None:
         """The intent's words for a value in each input whose behaviour changed, if it names one in each."""
@@ -2758,11 +2915,7 @@ class _Run:
                 tree = ast.Module(body=[], type_ignores=[])
             found: dict = {}
             for qualname, fn in mutate.functions_in(tree):
-                name = qualname.rsplit(".", 1)[-1]
-                implicit = (name.startswith("__") and name.endswith("__")) or any(
-                    (d.attr if isinstance(d, ast.Attribute) else getattr(d, "id", "")) in _IMPLICIT
-                    for d in fn.decorator_list)
-                found[qualname] = None if implicit else \
+                found[qualname] = None if _runs_unnamed(qualname, fn) else \
                     {n.id for n in ast.walk(fn) if isinstance(n, ast.Name)} | \
                     {n.attr for n in ast.walk(fn) if isinstance(n, ast.Attribute)}
             self.mention_cache[rel] = found

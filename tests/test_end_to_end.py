@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import io
 import json
 import os
@@ -620,6 +621,68 @@ def test_a_named_function_that_never_calls_the_change_leaves_it_counted(make_rep
                            intent="Make stack end each part with a None marker."))
     assert result.intended == []
     assert [(f.kind, f.function) for f in result.findings if f.kind == "changed"] == [("changed", "joins.glue")]
+
+
+GRID = "class Grid(Shape):\n    def cells(self, size: int) -> list:\n        return [0] * size\n"
+GRID_NOW = GRID.replace("[0] * size", "[0] * (size or 1)")
+
+
+def test_a_name_a_function_keeps_a_value_in_is_not_a_call(make_repo):
+    # Found on SWE-bench (sympy-15017): the issue's "rank-0" named Matrix.rank, which keeps a list in a variable
+    # named zeros, and the arrays' zeros calls the changed _new. llmproof took the variable for a call, and the
+    # change for asked for, so the wrong patch's change to the mutable array, which the fix leaves alone, went
+    # unflagged.
+    shapes = "class Shape:\n    def zeros(self, size: int) -> list:\n        return self.cells(size)\n\n\n"
+    matrix = ("class Matrix:\n    def __init__(self) -> None:\n        self.rows = [1, 0]\n\n"
+              "    def rank(self) -> int:\n        zeros = [row for row in self.rows if not row]\n"
+              "        return len(self.rows) - len(zeros)\n")
+    repo = make_repo({"shapes.py": shapes + GRID, "matrix.py": matrix}, {"shapes.py": shapes + GRID_NOW})
+    result = check(Options(path=str(repo), python=sys.executable, examples=40, mutants=False,
+                           intent="A rank-0 grid has one cell."))
+    assert result.intended == []
+    assert [(f.kind, f.function) for f in result.findings if f.kind == "changed"] == [("changed", "shapes.Grid.cells")]
+
+
+def test_a_call_through_self_reaches_only_a_class_that_can_run_it(make_repo):
+    # Report's self.cells runs Report's cells, never Grid's: a class beside it, named by the intent, doesn't ask
+    # for Grid's change.
+    shape = "class Shape:\n    pass\n\n\n"
+    reports = ("class Report:\n    def cells(self, size: int) -> list:\n        return []\n\n"
+               "    def summary(self) -> list:\n        return self.cells(3)\n")
+    repo = make_repo({"grids.py": shape + GRID, "reports.py": reports}, {"grids.py": shape + GRID_NOW})
+    result = check(Options(path=str(repo), python=sys.executable, examples=40, mutants=False,
+                           intent="Make the summary show one row per cell."))
+    assert result.intended == []
+    assert [(f.kind, f.function) for f in result.findings if f.kind == "changed"] == [("changed", "grids.Grid.cells")]
+
+
+def test_a_call_through_self_in_a_base_class_reaches_the_subclass_method(make_repo):
+    shape = "class Shape:\n    def summary(self) -> list:\n        return self.cells(3)\n\n\n"
+    repo = make_repo({"shapes.py": shape + GRID}, {"shapes.py": shape + GRID_NOW})
+    result = check(Options(path=str(repo), python=sys.executable, examples=40, mutants=False,
+                           intent="Make the summary show one row per cell."))
+    assert [(i["function"], i["via"]) for i in result.intended] == [("shapes.Grid.cells", "Shape.summary")]
+    assert not [f for f in result.findings if f.kind == "changed"]
+
+
+def test_calls_are_read_as_they_are_written():
+    source = ("import thing\n\n\nclass A:\n    def run(self, size):\n        zeros = []\n        self.cells(zeros)\n"
+              "        A.make()\n        helper(size)\n        thing.cells(1)\n        self.rows = 1\n\n"
+              "    @staticmethod\n    def plain(self):\n        return self.cells()\n\n"
+              "    @property\n    def shown(self):\n        return helper(1)\n")
+    written = engine._calls_written(ast.parse(source), {"A"})
+    cls, how = written["A.run"]
+    # (a class's or a module's name, read as A.make or thing.cells, counts as written too: A(...) makes an A)
+    assert cls == "A" and how == {"cells": {"self", "attribute"}, "make": {("class", "A")}, "helper": {"name"},
+                                  "thing": {"name"}, "A": {"name"}}
+    assert written["A.plain"] == ("A", {"cells": {"attribute"}})  # a staticmethod has no self
+    assert written["A.shown"] is None  # a property runs without its name
+    bases = engine._class_bases("class A(b.Base, metaclass=M):\n    pass\n\n\nclass C:\n    pass\n")
+    assert bases == {"A": {"Base"}, "C": set()}
+    family = {"Base": set(), "Left": {"Base"}, "Right": {"Base"}, "Both": {"Left", "Right"}, "Other": set()}
+    assert engine._lineage("Both", family) == {"Both", "Left", "Right", "Base"}
+    # self.x in Left can run Right's x, in a subclass of both; never Other's
+    assert engine._dispatch("Left", family) == {"Left", "Base", "Both", "Right"}
 
 
 def test_a_call_is_matched_by_the_name_it_writes():

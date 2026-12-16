@@ -35,7 +35,10 @@
 - **A change in a function that a named function calls is asked for too.** When the intent names a function
   that calls the changed one, directly or through one other function, in any file, the change is listed as asked
   for, with the function it came through. Found on SWE-bench (sympy-13031): the issue named `hstack`, the accepted
-  fix changed `row_join`, which `hstack` calls, and llmproof counted it.
+  fix changed `row_join`, which `hstack` calls, and llmproof counted it. Calls are read as they are written: a
+  variable is never a call, a method is reached only as `x.name`, and through `self` or `cls` only from a class
+  that can run it. Found on sympy-15017, where `Matrix.rank` keeps a list in a variable named `zeros` and the
+  arrays' `zeros` calls the changed `_new`: the change looked asked for, and a wrong patch went unflagged.
 
 ## 0.1.0 (14 December 2026)
 
