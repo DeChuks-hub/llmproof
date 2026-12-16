@@ -8,7 +8,9 @@
 
 The repositories, and the rules they were picked by, are in real-repos.json. Each commit is
 checked against the commit before it, the way `llmproof check` sees a change, with the intent
-taken from the commit message.
+taken from the commit message. A repository's "language" (python unless it says javascript or go)
+decides how its dependencies are installed: pip into a virtualenv, npm, pnpm or yarn by its
+lockfile, or ``go mod download``.
 
 ``setup`` and ``check`` run a stranger's code. .github/workflows/real-repos.yml runs them on
 GitHub's machines, in jobs whose token has no permissions and that see no secrets; don't run
@@ -43,6 +45,7 @@ _ID = re.compile(r"[a-z0-9][a-z0-9_.-]{0,80}")
 _REPO = re.compile(r"[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}")
 _SHA = re.compile(r"[0-9a-f]{40}")
 _PYTHON = re.compile(r"3\.\d{1,2}")
+LANGUAGES = ("python", "javascript", "go")
 
 
 def load(path: Path = CASES) -> list[dict]:
@@ -53,6 +56,8 @@ def load(path: Path = CASES) -> list[dict]:
                if not (isinstance(entry.get(key), str) and pattern.fullmatch(entry[key]))]
         if not isinstance(entry.get("batch"), int):
             bad.append("batch")
+        if entry.get("language", "python") not in LANGUAGES:
+            bad.append("language")
         if bad:
             raise ValueError(f"{entry.get('id')!r} has a bad {', '.join(bad)}")
     ids = [entry["id"] for entry in repos]
@@ -79,7 +84,8 @@ def matrix(batch: int, only: str = "", path: Path = CASES) -> list[dict]:
         chosen = [e for e in entries if e["id"] in wanted]
     else:
         chosen = [e for e in entries if e["batch"] == batch]
-    return [{"id": e["id"], "repo": e["repo"], "python": e["python"]} for e in chosen]
+    return [{"id": e["id"], "repo": e["repo"], "python": e["python"], "language": e.get("language", "python")}
+            for e in chosen]
 
 
 def _pyproject(root: Path) -> dict:
@@ -172,6 +178,68 @@ def _project_plan(root: Path, folder: str, changed) -> list[list[str]]:
     return plan
 
 
+def _nearest(root: Path, changed, marker: str) -> list[str]:
+    """For each changed file, the nearest folder below the root that holds ``marker`` (package.json, go.mod)."""
+    found = []
+    for path in changed:
+        parts = Path(path).parts[:-1]
+        for depth in range(len(parts), 0, -1):
+            folder = "/".join(parts[:depth])
+            if (root / folder / marker).is_file():
+                if folder not in found:
+                    found.append(folder)
+                break
+    return found
+
+
+def _node_installs(here: Path) -> list[list[str]]:
+    """One folder's install, by the lockfile it keeps: the locked install, then a plain one for a lockfile that
+    has fallen behind its package.json."""
+    if (here / "pnpm-lock.yaml").is_file():
+        return [["corepack", "pnpm", "install", "--frozen-lockfile"], ["corepack", "pnpm", "install"]]
+    if (here / "yarn.lock").is_file():  # Yarn 2 and later keep a .yarnrc.yml, and call a frozen install immutable
+        locked = "--immutable" if (here / ".yarnrc.yml").is_file() else "--frozen-lockfile"
+        return [["corepack", "yarn", "install", locked], ["corepack", "yarn", "install"]]
+    if (here / "package-lock.json").is_file() or (here / "npm-shrinkwrap.json").is_file():
+        return [["npm", "ci"], ["npm", "install"]]
+    return [["npm", "install"]]
+
+
+def node_plan(root: Path, changed: list[str] | tuple = ()) -> list[tuple[str, list[list[str]]]]:
+    """(folder, its installs, each tried until one works) for a JavaScript or TypeScript checkout: the root's, and
+    a folder below it that the commit changes files in and that keeps a lockfile of its own. A workspace's members
+    have none, and install with the root."""
+    folders = ["."] if (root / "package.json").is_file() else []
+    for folder in _nearest(root, changed, "package.json"):
+        here = root / folder
+        if folder not in folders and any((here / name).is_file() for name in
+                                         ("pnpm-lock.yaml", "yarn.lock", "package-lock.json", "npm-shrinkwrap.json")):
+            folders.append(folder)
+    return [(folder, _node_installs(root / folder)) for folder in folders[:3]]
+
+
+def go_plan(root: Path, changed: list[str] | tuple = ()) -> list[tuple[str, list[list[str]]]]:
+    """(folder, its installs) for a Go checkout: ``go mod download`` in each module the commit changes files in."""
+    folders = _nearest(root, [path for path in changed if path.endswith(".go")], "go.mod")
+    if not folders and (root / "go.mod").is_file():
+        folders = ["."]
+    return [(folder, [["go", "mod", "download"]]) for folder in folders[:3]]
+
+
+def _install_other(record: dict, directory: Path, plan: list, deadline: float) -> None:
+    """Run a JavaScript or Go install plan by ``deadline``: in each folder, its installs in turn until one works."""
+    for folder, installs in plan:
+        for cmd in installs:
+            left = deadline - time.monotonic()
+            if left < 30:
+                record["setup"].append({"run": "out of time", "ok": False, "seconds": 0,
+                                        "tail": f"setup may take {SETUP_BUDGET // 60} minutes; the rest was skipped"})
+                return
+            label = ("" if folder == "." else f"({folder}) ") + " ".join(cmd)
+            if _step(record, label, cmd, min(900, left), cwd=directory / folder):
+                break
+
+
 def _venv_python(venv: Path) -> Path:
     return venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
 
@@ -256,6 +324,15 @@ def setup(entry: dict, directory: Path, venv: Path) -> dict:
         return record
     diff = _run(["git", "-C", str(directory), "diff", "--name-only", f"{entry['commit']}~1", entry["commit"]], 120)
     changed = diff.stdout.split() if diff is not None and diff.returncode == 0 else []
+    language = entry.get("language", "python")
+    if language != "python":
+        # llmproof itself runs in its own virtualenv; this one, empty, is the --python the check step hands it
+        record["language"], record["python"] = language, sys.executable
+        _step(record, f"venv ({sys.executable})", [sys.executable, "-m", "venv", str(venv)], 300)
+        os.environ.setdefault("COREPACK_ENABLE_DOWNLOAD_PROMPT", "0")  # corepack fetches pnpm or yarn unasked
+        plan = node_plan(directory, changed) if language == "javascript" else go_plan(directory, changed)
+        _install_other(record, directory, plan, started + SETUP_BUDGET)
+        return record
     attempts, deadline = [], started + SETUP_BUDGET
     for n, python in enumerate([sys.executable, *_older_pythons(entry["python"])]):
         if attempts and time.monotonic() > deadline - 120:

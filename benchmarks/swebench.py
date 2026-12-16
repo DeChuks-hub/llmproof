@@ -289,7 +289,9 @@ def _llmproof(task: dict, case: str, base: str, tests: list, out: Path) -> dict:
         found.update(verdict=data.get("verdict"), stats=data.get("stats"), notes=data.get("notes", [])[:8],
                      changed=data.get("changed", []), flagged=bool(data.get("findings")),
                      findings=[{k: f.get(k) for k in ("kind", "function", "input", "expected", "actual")}
-                               for f in data.get("findings", [])])
+                               for f in data.get("findings", [])],
+                     intended=[{k: i.get(k) for k in ("function", "call", "before", "now", "matched", "via")}
+                               for i in data.get("intended", [])][:10])
         shown = data.get("task_examples") or {}  # the issue's own example on both versions: reported, never counted
         found["examples"] = {"state": shown.get("state"), "why": shown.get("why"), "leaves_it": shown.get("leaves_it"),
                              "blocked": shown.get("blocked"), "stopped": shown.get("stopped"),
@@ -449,6 +451,42 @@ def _examples_summary(ran: list) -> list:
                 f"{count(1, 'confirmed', 'accepted fix')}, {count(0, 'confirmed', 'wrong patch')}."]
 
 
+GAPS = {"untested", "weak-tests"}  # findings about the project's tests, not about what the change does
+
+
+def _kinds_summary(ran: list) -> list:
+    """llmproof's flags split by what they prove: a behaviour change (a test that fails on the patch), or only a
+    gap in the project's own tests, which is as true of an accepted fix as of a wrong patch."""
+    def split(case: str) -> tuple[int, int]:
+        kinds = [{f.get("kind") for f in (r["cases"][case].get("llmproof") or {}).get("findings") or []} for r in ran]
+        return sum(1 for k in kinds if k - GAPS), sum(1 for k in kinds if k and not k - GAPS)
+    (wb, wg), (fb, fg) = split("wrong"), split("fix")
+    return ["", f"llmproof's flags by what they prove: a behaviour change on {wb} wrong patches and {fb} accepted "
+                f"fixes; only gaps in the project's own tests (untested, weak-tests) on {wg} wrong patches and {fg} "
+                "accepted fixes."]
+
+
+def _details(ran: list) -> list:
+    """Each case's llmproof findings and first notes, folded away under the table: what to read when a case
+    is missed or flagged, without downloading the run's results."""
+    lines = ["", "<details><summary>llmproof, case by case: its findings and first notes</summary>", ""]
+    for r in ran:
+        for case in ("wrong", "fix"):
+            c = r["cases"][case].get("llmproof") or {}
+            stats = c.get("stats") or {}
+            found = "; ".join(f"{f.get('kind')} `{_plain(f.get('function', ''), 80)}`" for f in c.get("findings") or [])
+            notes = "; ".join(f"`{_plain(n, 220)}`" for n in (c.get("notes") or [])[:4])
+            asked = "; ".join(f"`{_plain(i.get('call', ''), 80)}` (the intent names `{_plain(i.get('matched', ''), 40)}`)"
+                              for i in (c.get("intended") or [])[:3])
+            lines.append(f"- **{r['task']}** ({case}): {_plain(c.get('verdict') or 'stopped', 20)}, "
+                         f"{stats.get('functions', 0)} functions, {stats.get('inputs', 0)} inputs"
+                         + (f", {stats['dropped']} dropped (their tests didn't behave as found)"
+                            if stats.get("dropped") else "")
+                         + (f"; found {found}" if found else "") + (f"; asked for, not counted: {asked}" if asked else "")
+                         + (f"; notes {notes}" if notes else ""))
+    return lines + ["", "</details>"]
+
+
 def summary(folder: Path) -> str:
     """For each tool: the wrong patches it flags, the accepted fixes it flags (each one a false alarm,
     unless a person reads it as a true statement about the fix), and its time per case."""
@@ -466,6 +504,8 @@ def summary(folder: Path) -> str:
         lines.append(f"| {LABELS[tool]} | {sum(1 for w, _ in pairs if w.get('flagged'))} of {len(ran)} | "
                      f"{sum(1 for _, f in pairs if f.get('flagged'))} of {len(ran)} | "
                      f"{times[len(times) // 2] if times else 0:.0f} s | {stopped} |")
+    if "llmproof" in tools:
+        lines += _kinds_summary(ran)
     lines += _examples_summary(ran)
     lines += ["", "| Task | Why it is wrong | " + " | ".join(f"{LABELS[t]}: wrong / fix" for t in tools) + " |",
               "|---|---|" + "---|" * len(tools)]
@@ -476,6 +516,8 @@ def summary(folder: Path) -> str:
             continue
         cells = [" / ".join(_mark(tool, r["cases"][case].get(tool) or {}) for case in ("wrong", "fix")) for tool in tools]
         lines.append(f"| {r['task']} | {r['why']} | " + " | ".join(cells) + " |")
+    if "llmproof" in tools and ran:
+        lines += _details(ran)
     return "\n".join(lines) + "\n"
 
 

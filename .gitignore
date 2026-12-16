@@ -12,6 +12,8 @@ dist/
 
 # The benchmark sample is rebuilt by benchmarks/sample/make_sample.py
 benchmarks/sample/build/
+# TypeScript's parser, installed by pick-repos.yml for benchmarks/jsfunctions.mjs
+benchmarks/node_modules/
 *-results.jsonl
 
 # Personal working notes for Claude Code; not part of the project

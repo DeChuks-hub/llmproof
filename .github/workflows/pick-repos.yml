@@ -1,0 +1,50 @@
+name: pick-repos
+# Picks public JavaScript/TypeScript or Go repositories with AI-written commits for benchmarks/real-repos.json,
+# by the fixed rules in benchmarks/pickrepos.py, only when started by hand: Actions -> pick-repos -> Run workflow.
+# The picks appear on the run's summary page, as entries to add to real-repos.json.
+#
+# It searches GitHub with this run's token, which can only read, and clones the candidates without checking them
+# out. Nothing from them runs: TypeScript's parser and Go's go/parser read the changed files as text.
+on:
+  workflow_dispatch:
+    inputs:
+      language:
+        description: "Language of the repositories to pick"
+        required: true
+        type: choice
+        options: ["javascript", "go"]
+      want:
+        description: "How many to pick"
+        required: true
+        default: "10"
+
+permissions: {}
+
+jobs:
+  pick:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false  # nothing here pushes: the token is not left in .git/config
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version: "24"
+      - name: Install llmproof, and TypeScript's parser for the JavaScript reader
+        run: |
+          python -m pip install --quiet --disable-pip-version-check -e ".[dev]"
+          npm install --prefix benchmarks --no-save --no-package-lock --ignore-scripts typescript@5.9
+      - name: The readers read what they should
+        run: python -m pytest -p no:randomly -q tests/test_real_repos.py -k reader
+      - name: Pick the repositories
+        env:
+          GITHUB_TOKEN: ${{ github.token }}  # GitHub's GraphQL search needs one; this one can only read
+          LANGUAGE: ${{ inputs.language }}
+          WANT: ${{ inputs.want }}
+        run: python -I benchmarks/pickrepos.py "$LANGUAGE" --want "$WANT" --work "$RUNNER_TEMP/pick"

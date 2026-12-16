@@ -47,6 +47,8 @@ How they were picked on 2026-10-28, by rules applied in order, so the set isn't 
 
 Each check uses the settings of llmproof's Claude Code hook: 150 inputs per function, at most 20 planted bugs, and five minutes for the test suite.
 
+**JavaScript, TypeScript and Go.** An entry with `"language": "javascript"` or `"go"` installs its dependencies with npm, pnpm or yarn, by its lockfile, or with `go mod download`, and runs on Node 24 or GitHub's Go. `pickrepos.py` picks such repositories by the same kind of rules, written out at its top, and the **pick-repos** workflow runs it: it searches GitHub with the run's read-only token, clones the candidates without checking them out, and reads the changed files with TypeScript's own parser or Go's go/parser. Nothing from a candidate runs. The picks appear on the run's summary page, as entries for `real-repos.json`.
+
 ### Results, 14 December 2026
 
 The same 20 commits, checked again by the release candidate, 0.1.0rc1 (commit `26340ba`), in batches 1 to 4. The figures are copied into `results/real-repos.json`, and a test checks the ones quoted here and in the main README against that file.

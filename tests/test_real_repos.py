@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import pathlib
+import shutil
 import sys
 import time
 
@@ -27,7 +28,8 @@ def test_the_list_is_four_batches_of_five_repositories_at_pinned_commits(realrep
     assert len({r["repo"] for r in repos}) == len(repos) and len(first) == 20
     assert [len(realrepos.matrix(batch)) for batch in (1, 2, 3, 4)] == [5, 5, 5, 5]
     assert all(r["batch"] >= 5 for r in repos if r.get("set") == "gallery")
-    assert all(set(row) == {"id", "repo", "python"} for row in realrepos.matrix(1))
+    assert all(set(row) == {"id", "repo", "python", "language"} for row in realrepos.matrix(1))
+    assert {row["language"] for row in realrepos.matrix(1)} == {"python"}  # an entry that names none is Python
 
 
 def test_a_few_repositories_can_be_picked_from_any_batch(realrepos):
@@ -53,13 +55,51 @@ def test_installs_from_an_attempt_that_was_not_kept_are_not_counted(realrepos):
 
 
 @pytest.mark.parametrize("key, bad", [("repo", "a/b; curl x"), ("commit", "main"), ("id", "$(id)"),
-                                      ("python", "3.12 && x"), ("batch", "1")])
+                                      ("python", "3.12 && x"), ("batch", "1"), ("language", "rust; x")])
 def test_an_entry_a_workflow_should_not_see_is_refused(realrepos, tmp_path, key, bad):
     entry = {"id": "x", "repo": "a/b", "commit": "0" * 40, "python": "3.12", "batch": 1}
     cases = tmp_path / "cases.json"
     cases.write_text(json.dumps({"repos": [dict(entry, **{key: bad})]}), encoding="utf-8")
     with pytest.raises(ValueError):
         realrepos.load(cases)
+
+
+def test_a_javascript_checkout_installs_by_its_lockfile_and_a_go_one_downloads_its_modules(realrepos, tmp_path):
+    def make(files):
+        root = tmp_path / str(len(list(tmp_path.iterdir())))
+        for name in files:
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            (root / name).write_text("{}", encoding="utf-8")
+        return root
+    pnpm = make(["package.json", "pnpm-lock.yaml", "packages/core/package.json"])
+    # a workspace member has no lockfile of its own: the root's install covers it
+    assert realrepos.node_plan(pnpm, ["packages/core/src/price.ts"]) == [
+        (".", [["corepack", "pnpm", "install", "--frozen-lockfile"], ["corepack", "pnpm", "install"]])]
+    berry = make(["package.json", "yarn.lock", ".yarnrc.yml"])
+    assert realrepos.node_plan(berry)[0][1][0] == ["corepack", "yarn", "install", "--immutable"]
+    classic = make(["package.json", "yarn.lock"])
+    assert realrepos.node_plan(classic)[0][1][0] == ["corepack", "yarn", "install", "--frozen-lockfile"]
+    npm = make(["package.json", "package-lock.json", "web/package.json", "web/package-lock.json"])
+    assert realrepos.node_plan(npm, ["web/src/app.ts", "README.md"]) == [
+        (".", [["npm", "ci"], ["npm", "install"]]), ("web", [["npm", "ci"], ["npm", "install"]])]
+    assert realrepos.node_plan(make(["package.json"])) == [(".", [["npm", "install"]])]
+    go = make(["go.mod", "tools/go.mod"])
+    assert realrepos.go_plan(go, ["tools/gen/main.go", "docs/x.md"]) == [("tools", [["go", "mod", "download"]])]
+    assert realrepos.go_plan(go, ["README.md"]) == [(".", [["go", "mod", "download"]])]
+
+
+def test_a_javascript_install_that_fails_locked_is_tried_plain_and_stops_when_time_is_up(realrepos, tmp_path,
+                                                                                         monkeypatch):
+    calls = []
+    monkeypatch.setattr(realrepos, "_step", lambda record, label, cmd, timeout, cwd=None: calls.append(label) or
+                        cmd[-1] != "ci")
+    record = {"setup": []}
+    plan = [(".", [["npm", "ci"], ["npm", "install"]]), ("web", [["npm", "ci"], ["npm", "install"]])]
+    realrepos._install_other(record, tmp_path, plan, deadline=time.monotonic() + 600)
+    assert calls == ["npm ci", "npm install", "(web) npm ci", "(web) npm install"]
+    calls.clear()
+    realrepos._install_other(record, tmp_path, plan, deadline=time.monotonic() + 10)
+    assert calls == [] and record["setup"][-1]["run"] == "out of time"
 
 
 @pytest.mark.skipif(sys.version_info < (3, 11), reason="tomllib is new in Python 3.11")
@@ -140,3 +180,70 @@ def test_the_gallery_shows_each_test_and_nothing_can_break_out_of_its_code(realr
                                             "input": "g(0)", "expected": "returned 0", "actual": "returned 1"}]})
     assert "- Your code: `returned 0`; with the planted bug `returned 1`" in realrepos.gallery([gap])
     assert realrepos.gallery([]) == "No findings.\n"
+
+
+@pytest.fixture
+def pickrepos(realrepos):
+    import pickrepos
+    return pickrepos
+
+
+def _repo(name, stars=50, **extra):
+    return dict({"nameWithOwner": name, "stargazerCount": stars, "diskUsage": 2048, "isArchived": False,
+                 "isFork": False, "isPrivate": False, "primaryLanguage": {"name": "TypeScript"}}, **extra)
+
+
+def test_the_picker_keeps_by_fixed_rules_and_says_why_it_left_each_out(pickrepos):
+    rules = pickrepos.left_out_by_metadata
+    assert rules(_repo("o/a"), "javascript") is None
+    assert rules(_repo("o/a", stars=9), "javascript") == "9 stars"
+    assert rules(_repo("o/a", diskUsage=40 * 1024), "javascript") == "40 MB"
+    assert rules(_repo("o/a", isFork=True), "javascript") == "private, archived or a fork"
+    assert rules(_repo("o/a"), "go") == "mostly TypeScript"
+    assert pickrepos.heavy(["react", "@playwright/test", "electron", "expo-router", "@tensorflow/tfjs"],
+                           "javascript") == ["@playwright/test", "@tensorflow/tfjs", "electron"]
+    assert pickrepos.heavy(["github.com/go-rod/rod", "github.com/spf13/cobra"], "go") == ["github.com/go-rod/rod"]
+    pulls = [{"repository": _repo("o/small", 20), "mergeCommit": {"oid": "a" * 40}, "mergedAt": "2026-12-01", "n": 1},
+             {"repository": _repo("o/big", 900), "mergeCommit": {"oid": "b" * 40}, "mergedAt": "2026-11-01", "n": 2},
+             {"repository": _repo("o/big", 900), "mergeCommit": {"oid": "c" * 40}, "mergedAt": "2026-12-09", "n": 3},
+             {"repository": _repo("o/open", 999), "mergeCommit": None, "n": 4},  # no merge commit: nothing to check
+             {"repository": _repo("o/Known", 5000), "mergeCommit": {"oid": "d" * 40}, "n": 5}]
+    grouped = pickrepos.by_repository(pulls, exclude={"o/known"})
+    assert [(repo["nameWithOwner"], [p["n"] for p in prs]) for repo, prs in grouped] == [("o/big", [3, 2]),
+                                                                                       ("o/small", [1])]
+
+
+def test_the_picks_report_escapes_what_strangers_wrote(pickrepos):
+    picks = [{"id": "o--r", "repo": "o/r", "title": "Fix ```` and | <b>"}]
+    text = pickrepos.report(picks, [("o/x](https://evil.example)", 12, "no test files <script>")], "javascript")
+    assert "`````json\n" in text  # a fence longer than any run of backticks in the picks
+    assert "<script>" not in text and "&lt;script&gt;" in text
+    assert pickrepos._go_text(["func f() int {", "\t// a comment", "\treturn 1 // one", "}"], 1, 4) == \
+        "func f() int { return 1 }"
+
+
+@pytest.mark.skipif(shutil.which("node") is None or not (ROOT / "benchmarks" / "node_modules" / "typescript").exists(),
+                    reason="needs Node and npm's typescript package in benchmarks/ (pick-repos.yml installs it)")
+def test_the_javascript_reader_lists_what_a_file_exports_without_comments(pickrepos, tmp_path):
+    source = tmp_path / "price.ts"
+    source.write_text(
+        "// a comment\nexport function total(items: number[]): number {\n  // why\n  return items.length;\n}\n"
+        "function hidden() { return 1 }\nexport const half = (n: number) => n / 2;\n"
+        "export class Cart {\n  constructor(private n: number) {}\n  add(x: number) { return this.n + x; }\n"
+        "  get size() { return this.n; }\n}\nconst later = () => 3;\nexport { later };\n", encoding="utf-8")
+    common = tmp_path / "old.cjs"
+    common.write_text("function a() { return 1 }\nexports.b = function () { return 2 };\nmodule.exports = { a };\n",
+                      encoding="utf-8")
+    reader = pickrepos.Reader("javascript", tmp_path / "work")
+    found = reader.functions({"price.ts": source.read_text(encoding="utf-8"), "old.cjs": common.read_text(encoding="utf-8")})
+    assert sorted(found["price.ts"]) == ["Cart.add", "Cart.constructor", "Cart.size", "half", "later", "total"]
+    assert "why" not in found["price.ts"]["total"] and "comment" not in found["price.ts"]["total"]
+    assert sorted(found["old.cjs"]) == ["a", "b"]
+
+
+@pytest.mark.skipif(shutil.which("go") is None, reason="needs Go on PATH")
+def test_the_go_reader_lists_functions_that_are_not_methods(pickrepos, tmp_path):
+    text = ("package p\n\n// Total adds.\nfunc Total(a, b int) int {\n\t// sum\n\treturn a + b\n}\n\n"
+            "func (c *Cart) Add(x int) int { return x }\n\nfunc init() {}\n")
+    found = pickrepos.Reader("go", tmp_path / "work").functions({"p.go": text})
+    assert found == {"p.go": {"Total": "func Total(a, b int) int { return a + b }"}}
