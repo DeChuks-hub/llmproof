@@ -488,6 +488,8 @@ class _Process:  # only on windows
 def _start(cmd: list[str], cwd: str, env: dict, sid) -> _Process:  # only on windows
     """Start ``cmd`` in the AppContainer with no capabilities, suspended, its output (both streams) in a pipe and its
     input empty. It inherits those two handles and no other."""
+    if sys.platform != "win32":  # tells mypy on other systems that the rest is Windows only
+        raise Unavailable("an AppContainer is a Windows sandbox")
     import msvcrt
 
     api = _windows()

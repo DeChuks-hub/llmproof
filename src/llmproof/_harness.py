@@ -454,6 +454,10 @@ def _describe_class(tp, depth):
             return spec, True
     if issubclass(tp, enum.Enum):
         return (("enum", tp), True) if len(tp) else (None, False)
+    if issubclass(tp, BaseException) and hasattr(tp.__init__, "__objclass__"):  # made as Python's own errors are
+        made = _errors(tp)
+        if made is not None:
+            return made, True
     if tp.__module__ == "builtins" or inspect.isabstract(tp) or getattr(tp, "_is_protocol", False):
         return None, False
     spec, declared = _describe_init(tp, depth)
@@ -462,6 +466,34 @@ def _describe_class(tp, depth):
         if made is not None:
             return made, True  # what your own code makes is a valid value
     return spec, declared
+
+
+# Errors a function that takes an exception may meet, each made as Python makes it: one that takes an Exception
+# may treat a KeyError or a TimeoutError its own way.
+_ERRORS = ((ValueError, ("invalid literal for int() with base 10: 'abc'",)), (KeyError, ("missing",)),
+           (TypeError, ("unsupported operand type(s) for +: 'int' and 'str'",)), (RuntimeError, ("",)),
+           (TimeoutError, ("timed out",)), (ConnectionError, ("connection refused",)),
+           (FileNotFoundError, (2, "No such file or directory")), (PermissionError, (13, "Permission denied")),
+           (IndexError, ("list index out of range",)), (NotImplementedError, ()),
+           (ZeroDivisionError, ("division by zero",)))
+_MESSAGES = (("something went wrong",), (), ("bad value: 'x'", 42))
+
+
+def _errors(tp):
+    """A spec for an exception class whose constructor is Python's own (it takes any arguments, and its type hints
+    say nothing): ``tp`` made with a message, with none and with two arguments, then the common errors that are a
+    ``tp`` too. Each is built once here, and kept only if it really gives a ``tp``."""
+    ways = [(tp, args) for args in _MESSAGES] + [(cls, args) for cls, args in _ERRORS
+                                                 if cls is not tp and issubclass(cls, tp)]
+    recipes: list = []
+    for cls, args in ways:
+        recipe = {"newp": [cls.__module__, cls.__qualname__, [{"v": a} for a in args], {}]}
+        try:
+            if recipe not in recipes and isinstance(build(recipe), tp):
+                recipes.append(recipe)
+        except Exception:
+            continue
+    return ("made", tp, recipes) if recipes else None
 
 
 _NO_DEFAULT = object()

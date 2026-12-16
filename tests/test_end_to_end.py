@@ -1116,6 +1116,23 @@ def test_objects_llmproof_cannot_build_are_made_the_way_your_code_makes_them(mak
     assert "Registry({'a': 1})" in made or "Registry.default()" in made or "empty_registry()" in made
 
 
+ERRORS = """def describe(error: Exception) -> str:
+    if isinstance(error, KeyError):
+        return f"missing key {error}"
+    return f"{type(error).__name__}: {error}"
+"""
+
+
+def test_a_function_that_takes_an_exception_is_checked_with_errors_python_makes(make_repo):
+    # From tabato/viral-ops: a function that takes an Exception was left unchecked, as llmproof built none.
+    repo = make_repo({"errors.py": ERRORS},
+                     {"errors.py": ERRORS.replace('f"missing key {error}"', 'f"missing key {error.args}"')})
+    result = check(Options(path=str(repo), python=sys.executable, examples=30, jobs=1, mutants=False))
+    calls = {f.call for f in result.findings if f.kind == "changed"}
+    assert calls and all(c.startswith("describe(KeyError(") for c in calls), (calls, result.notes)
+    assert all("KeyError(" in f.test_source and "import KeyError" not in f.test_source for f in result.findings)
+
+
 def test_browse_pages_through_the_last_checks_findings(make_repo):
     from llmproof import browse
 

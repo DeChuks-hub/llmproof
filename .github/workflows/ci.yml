@@ -133,8 +133,12 @@ jobs:
       - run: python -m pip install --disable-pip-version-check "ruff==0.12.4" "mypy==1.16.1"
       - name: ruff
         run: ruff check src tests benchmarks
-      - name: mypy
-        run: mypy src/llmproof
+      - name: mypy, as it reads the code on Linux, Windows and macOS
+        # Code for one system hides behind checks mypy follows; a name the other systems' stubs lack fails here.
+        run: |
+          mypy src/llmproof
+          mypy --platform win32 src/llmproof
+          mypy --platform darwin src/llmproof
 
   dogfood:
     # llmproof checks its own pull requests: every change to llmproof meets the same proof gate.

@@ -505,6 +505,33 @@ def test_a_class_llmproof_cannot_build_is_made_by_its_factories_and_your_tests(m
     assert isinstance(made, _Registry) and made.entries == {"x": 0}
 
 
+class _AppError(Exception):
+    pass
+
+
+class _HTTPError(Exception):
+    def __init__(self, status: int, reason: str):
+        super().__init__(status, reason)
+        self.status = status
+
+
+def test_exceptions_are_made_as_python_makes_them_and_each_is_the_kind_asked_for():
+    # From tabato/viral-ops: "nothing was checked: the changed function takes an Exception". Python's own errors, and
+    # a project's that keep Python's constructor, have no type hints to build them from.
+    spec, declared = h.describe(Exception)
+    made = [h.build(r) for r in spec[2]]
+    assert spec[0] == "made" and declared and all(isinstance(e, Exception) for e in made)
+    assert {type(e) for e in made} >= {Exception, ValueError, KeyError, TimeoutError, FileNotFoundError}
+    assert [e.args for e in made if type(e) is Exception] == [("something went wrong",), (), ("bad value: 'x'", 42)]
+    assert {type(e) for e in map(h.build, h.describe(KeyError)[0][2])} == {KeyError}  # only what was asked for
+    oserrors = {type(e) for e in map(h.build, h.describe(OSError)[0][2])}
+    assert oserrors == {OSError, TimeoutError, ConnectionError, FileNotFoundError, PermissionError}
+    own = [h.build(r) for r in h.describe(_AppError)[0][2]]
+    assert [type(e) for e in own] == [_AppError] * 3 and str(own[0]) == "something went wrong"
+    assert h.describe(_HTTPError)[0][0] == "class"  # a constructor of its own is read by its type hints, as before
+    assert h.describe(UnicodeDecodeError) == (None, False)  # needs five arguments: still left out
+
+
 def _hang_env(ws, project: Path, swap: Path, limits: dict, **extra) -> dict:
     return dict(os.environ, PYTHONPATH=os.pathsep.join([str(ws.bin), str(project)]), LLMPROOF_MUTANT=str(swap),
                 LLMPROOF_TEST_LIMITS=str(ws.file("limits", limits)), PYTHONDONTWRITEBYTECODE="1", **extra)

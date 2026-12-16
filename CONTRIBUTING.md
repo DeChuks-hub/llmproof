@@ -38,7 +38,7 @@ The rules every change keeps, each checked by a test:
 - **A test is never weakened, skipped or deleted** to make something pass, and a warning is never silenced
   without a written reason.
 
-`ruff check src tests benchmarks` and `mypy src/llmproof` must stay clean.
+`ruff check src tests benchmarks` and `mypy src/llmproof` must stay clean, and mypy as it reads the code on the other systems too (`--platform win32`, `--platform linux`, `--platform darwin`): CI's lint job runs all three.
 
 ## Questions and ideas
 

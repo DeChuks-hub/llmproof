@@ -54,3 +54,43 @@ def test_the_summary_reports_the_issues_examples_apart_from_the_counts(swebench,
     _task(tmp_path / "plain", "a", dict(flagged, examples={}), dict(quiet, examples={}))  # a run without the option
     assert "Task examples" not in swebench.summary(tmp_path / "plain")
     assert swebench._examples_summary([]) == []
+
+
+def _docker(calls: list, answers: list):
+    """A stand-in for subprocess.run that records each docker command and the DOCKER_CONFIG it ran with."""
+    import subprocess
+
+    def run(cmd, **kwargs):
+        calls.append((cmd, (kwargs.get("env") or {}).get("DOCKER_CONFIG")))
+        code, err = answers.pop(0)
+        return subprocess.CompletedProcess(cmd, code, stdout="[]" if cmd[1] == "info" else "", stderr=err)
+    return run
+
+
+def test_a_pull_the_registry_refuses_is_tried_again_with_no_stored_login(swebench, monkeypatch):
+    calls: list = []
+    refused = "Error response from daemon: authentication required - incorrect username or password"
+    monkeypatch.setattr(swebench.subprocess, "run", _docker(calls, [(1, refused), (0, "")]))
+    monkeypatch.setattr(swebench.time, "sleep", lambda seconds: None)
+    assert swebench._pull("swebench/sweb.eval.x86_64.a:latest").returncode == 0
+    (first, login), (second, empty) = calls
+    assert first == second == ["docker", "pull", "-q", "swebench/sweb.eval.x86_64.a:latest"]
+    assert login is None and empty and not pathlib.Path(empty).exists()  # an empty config, gone afterwards
+
+
+def test_a_pull_that_fails_twice_says_both_reasons_and_the_mirrors(swebench, monkeypatch):
+    calls: list = []
+    monkeypatch.setattr(swebench.subprocess, "run", _docker(calls, [(1, "failed to resolve ref"), (1, "denied"),
+                                                                    (0, "")]))
+    monkeypatch.setattr(swebench.time, "sleep", lambda seconds: None)
+    pulled = swebench._pull("swebench/sweb.eval.x86_64.a:latest")
+    assert pulled.returncode == 1
+    assert pulled.stderr == "failed to resolve ref | with no login: denied | mirrors: []"
+    assert calls[-1][0][:2] == ["docker", "info"]
+
+
+def test_a_pull_that_works_is_not_repeated(swebench, monkeypatch):
+    calls: list = []
+    monkeypatch.setattr(swebench.subprocess, "run", _docker(calls, [(0, "")]))
+    assert swebench._pull("swebench/sweb.eval.x86_64.a:latest").returncode == 0
+    assert len(calls) == 1

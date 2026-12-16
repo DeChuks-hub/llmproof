@@ -12,6 +12,12 @@
   sockets, `ctypes`, Node's own sockets and Go's `net.Dial`, which got around llmproof's network block before, get
   nowhere. Where the system has no sandbox llmproof can use (macOS, or Linux without bubblewrap), the check stops and
   says what to do.
+- **Functions that take an exception are checked.** llmproof made no exception to pass one, so a function like
+  `describe(error: Exception)` was left unchecked (on tabato/viral-ops, nothing at all was checked). It now makes
+  the class with a message, with no arguments and with two, and for a broad class (`Exception`, `OSError`) the common
+  errors that belong to it too, as Python makes them: `ValueError`, `KeyError`, `TimeoutError`, `FileNotFoundError`
+  with its errno, and others. A project's own exception class that keeps Python's constructor is made the same way;
+  one with a constructor of its own is still made from its type hints.
 - **Laws the old code kept.** On the first 50 inputs of each changed function, llmproof checks six laws a function
   may keep: applied again to its own result, it changes nothing more; a function beside it, found by name (`dumps`
   and `loads`, `encode` and `decode`, `to_dict` and `from_dict`, `rgb_to_hex` and `hex_to_rgb`), undoes it; two

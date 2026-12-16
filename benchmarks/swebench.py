@@ -25,6 +25,8 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
+import time
 import urllib.request
 from pathlib import Path
 
@@ -149,6 +151,26 @@ IMAGE = "swebench/sweb.eval.x86_64.{}:latest"  # SWE-bench's own image for the t
 TESTBED = "/opt/miniconda3/envs/testbed/bin/python"
 
 
+def _pull(image: str) -> subprocess.CompletedProcess:
+    """Pull the task's image from Docker Hub. On 16 December every pull on some of GitHub's runner images failed
+    ("authentication required - incorrect username or password", or "failed to resolve ref"), and no task ran.
+    Anyone may pull these public images, so a failed pull gets one more try, a few seconds later, with no stored
+    login. If that fails too, the reason says which registry mirrors the runner's Docker uses."""
+    pulled = subprocess.run(["docker", "pull", "-q", image], capture_output=True, text=True, timeout=900)
+    if pulled.returncode == 0:
+        return pulled
+    time.sleep(5)
+    with tempfile.TemporaryDirectory() as empty:
+        again = subprocess.run(["docker", "pull", "-q", image], capture_output=True, text=True, timeout=900,
+                               env={**os.environ, "DOCKER_CONFIG": empty})
+    if again.returncode != 0:
+        mirrors = subprocess.run(["docker", "info", "--format", "{{json .RegistryConfig.Mirrors}}"],
+                                 capture_output=True, text=True, timeout=60).stdout.strip()
+        again.stderr = f"{pulled.stderr.strip()[-150:]} | with no login: {again.stderr.strip()[-150:]} | " \
+                       f"mirrors: {mirrors or 'none'}"
+    return again
+
+
 def check(slot: int, pilot: Path, bundle: Path, out: Path, tools: str = "llmproof") -> None:
     """Run the tools (llmproof, and mutmut and CrossHair to compare) on the accepted fix and on the wrong
     patch, inside the task's SWE-bench container, with no network. Writes out/result.json."""
@@ -157,9 +179,9 @@ def check(slot: int, pilot: Path, bundle: Path, out: Path, tools: str = "llmproo
     out.mkdir(parents=True, exist_ok=True)
     (out / "task.json").write_text(json.dumps(task), encoding="utf-8")
     image = IMAGE.format(task["instance"].replace("__", "_1776_").lower())
-    pulled = subprocess.run(["docker", "pull", "-q", image], capture_output=True, text=True, timeout=900)
+    pulled = _pull(image)
     if pulled.returncode != 0:
-        result = {"task": task["id"], "stopped": f"no image: {pulled.stderr.strip()[-300:]}"}
+        result = {"task": task["id"], "stopped": f"no image: {pulled.stderr.strip()[-400:]}"}
     else:
         name, late = f"llmproof-check-{slot}", None
         try:
