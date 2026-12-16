@@ -706,6 +706,8 @@ def canon(x, depth: int = 0, budget=None):
     if isinstance(x, io.IOBase):  # a file or stream: an iterator, but one never read here (see _stream)
         return {"io": [type(x).__module__, type(x).__qualname__, _stream(x, sub, budget)]}
     if isinstance(x, (types.GeneratorType, cabc.Iterator)):
+        if _UNREAD[0]:  # an argument as it is before the call (_snapshot): reading it would empty it for the call
+            return {"trunc": "iterator"}
         items = list(itertools.islice(x, 1001))
         return {"it": [canon(v, sub, budget) for v in items[:1000]]} if len(items) <= 1000 else {"trunc": "iterator"}
     if hasattr(x, "__dict__") and not isinstance(x, (type, types.ModuleType, types.FunctionType, types.MethodType)):
@@ -734,6 +736,20 @@ def _stream(stream, depth: int, budget):
     if held is not None:
         return canon(held, depth, budget) if len(held) <= 20000 else "trunc"
     return mode if isinstance(mode, str) else "open"
+
+
+_UNREAD = [False]  # while set, canon records an iterator without reading it (see _snapshot)
+
+
+def _snapshot(value) -> dict:
+    """An argument as it is before a call, recorded without reading any iterator in it, which the call would then
+    find empty: an iterator is recorded as truncated, and the law that the call leaves the argument alone then says
+    nothing about that input (see _pure)."""
+    _UNREAD[0] = True
+    try:
+        return _state(value)
+    finally:
+        _UNREAD[0] = False
 
 
 def _state(value) -> dict:
@@ -1161,6 +1177,37 @@ def plan(params, count: int, gen: Gen, seeds=None, replay=None):
     return out
 
 
+# Near copies of a text: what a comparison most often gets wrong, and where it and the hash part ways
+_TWINS: tuple = (str.upper, lambda s: s + " ", lambda s: " " + s, str.lower, str.title, str.strip)
+
+
+def _twin(recipe, k: int):
+    """A near copy of an input: every text in it changed the same small way (case, spaces around), or not at all."""
+    (key, val), = recipe.items()
+    if key == "v" and isinstance(val, str):
+        return {"v": _TWINS[k % len(_TWINS)](val)}
+    if key == "new":
+        return {"new": [val[0], val[1], {name: _twin(v, k) for name, v in val[2].items()}]}
+    if key == "newp":
+        return {"newp": [val[0], val[1], [_twin(a, k) for a in val[2]], {n: _twin(v, k) for n, v in val[3].items()}]}
+    if key in ("l", "t"):
+        return {key: [_twin(x, k) for x in val]}
+    return recipe
+
+
+def twin_rows(rows: list, count: int = 24) -> list:
+    """For a comparison (__eq__(self, other), __lt__, ...): rows whose other is the same as self, or a near copy of it,
+    first. Unlike two values made apart, which are seldom equal, these are the pairs it has to get right."""
+    twins = [[row[0], row[0] if k % 4 == 0 else _twin(row[0], k), *row[2:]] for k, row in enumerate(rows[:count])]
+    out, seen = [], set()
+    for row in twins + rows:
+        key = _sort_key(row)
+        if key not in seen:
+            seen.add(key)
+            out.append(row)
+    return out
+
+
 # ------------------------------------------------------------------ calling
 
 class _Skip(Exception):
@@ -1250,6 +1297,9 @@ def forwards_arguments(module, qualname: str) -> bool:
     return any(p.kind in (p.VAR_POSITIONAL, p.VAR_KEYWORD) for p in sig.parameters.values())
 
 
+_COMPARISONS = ("__eq__", "__ne__", "__lt__", "__le__", "__gt__", "__ge__")
+
+
 def resolve_target(module, qualname: str) -> Target:
     parts = qualname.split(".")
     if len(parts) == 1:
@@ -1285,6 +1335,9 @@ def resolve_target(module, qualname: str) -> Target:
     if spec is None or spec[0] not in ("class", "made"):
         raise _Skip(f"llmproof cannot build a {cls.__name__} to call this method on")
     params, returns = _params_of(raw, skip_first=True)
+    if attr in _COMPARISONS and params and not params[0].declared:  # what it is compared with: another of the class
+        other = params[0]
+        params[0] = Param(other.name, other.kind, spec, False, other.default, other.annotation, other.hint)
     params.insert(0, Param("self", "SELF", spec, declared, None, cls.__qualname__, cls))
     return Target("method", None, params, returns, attr=attr, is_generator=inspect.isgeneratorfunction(raw))
 
@@ -1557,16 +1610,18 @@ def fault_patch(fault: dict):
 
 
 def call_once(target: Target, row, watchdog: Watchdog, timeout: float, trace: str | None = None, only=None,
-              fault: dict | None = None) -> dict:
+              fault: dict | None = None, keep: dict | None = None) -> dict:
+    """One call on an input row. With ``keep``, the values it was given and what it returned are kept there, for
+    the laws checked after it (check_laws), and whether it left its arguments as it found them is recorded."""
     try:
         values = [build(r) for r in row]
     except BaseException as exc:  # a constructor in the project rejected the input
         return {"k": "skip", "why": f"could not build the input: {type(exc).__name__}: {_safe_str(exc)}"}
-    return call_with(target, values, watchdog, timeout, trace, only, fault)
+    return call_with(target, values, watchdog, timeout, trace, only, fault, keep=keep)
 
 
 def call_with(target: Target, values: list, watchdog: Watchdog, timeout: float, trace: str | None = None,
-              only=None, fault: dict | None = None, state: bool = True) -> dict:
+              only=None, fault: dict | None = None, state: bool = True, keep: dict | None = None) -> dict:
     """One call on values already built: what it returned or raised, as call_once records it. With
     ``fault``, one thing the function calls fails while it runs (see fault_patch). With ``state`` False, what
     the call left in its arguments is not recorded."""
@@ -1578,15 +1633,17 @@ def call_with(target: Target, values: list, watchdog: Watchdog, timeout: float, 
         except BaseException as exc:  # the fault could not be set up: no outcome of the function's own
             return {"k": "skip", "why": f"could not make {fault['where']} fail: {type(exc).__name__}: {_safe_str(exc)}"}
     try:
-        return _call_with(target, values, watchdog, timeout, trace, only, state)
+        return _call_with(target, values, watchdog, timeout, trace, only, state, keep)
     finally:
         if fault is not None:
             patch.__exit__(None, None, None)
 
 
 def _call_with(target: Target, values: list, watchdog: Watchdog, timeout: float, trace, only,
-               state: bool = True) -> dict:
+               state: bool = True, keep: dict | None = None) -> dict:
     call, args, kwargs = target.bind(values)
+    # The arguments a caller passes in, as they were before the call: the law that it leaves them alone (see _pure)
+    found = {i: _snapshot(values[i]) for i in _passed_in(target, values)} if keep is not None and state else {}
     tracer = LineTrace(trace, only) if trace else None
     watchdog.ready(timeout)
     watchdog.deadline = time.monotonic() + timeout
@@ -1596,6 +1653,8 @@ def _call_with(target: Target, values: list, watchdog: Watchdog, timeout: float,
         result = call(*args, **kwargs)
         if inspect.isawaitable(result):
             result = asyncio.run(_await(result))
+        if keep is not None:
+            keep.update(values=values, result=result)
         out = {"k": "ok", "r": canon(result)}
         if target.returns is not inspect.Parameter.empty and not target.is_generator:
             wrong = check_type(result, target.returns)
@@ -1615,6 +1674,9 @@ def _call_with(target: Target, values: list, watchdog: Watchdog, timeout: float,
         changed = {str(i): _state(v) for i, v in enumerate(values) if _mutable(v)}
         if changed:
             out["m"] = changed
+        verdict = _pure(found, changed)
+        if verdict is not None:
+            out["law"] = {"pure": verdict}
     return out
 
 
@@ -1645,6 +1707,263 @@ def run_sequence(module, cls_name: str, sequence: dict, watchdog: Watchdog, time
     return {"k": "seq", "steps": steps}
 
 
+# ------------------------------------------------------------------ laws
+
+LAW_INPUTS = 50  # laws are checked on a function's first inputs only: each check costs a call or two more
+# Names of functions that undo each other, as (does, undoes): loads(dumps(x)) == x. Each is found as a whole word of
+# a function's name (to_dict, encode_url) or, when it is long enough, at the end of one (b64encode).
+_UNDO_NAMES = (("dumps", "loads"), ("encode", "decode"), ("serialize", "deserialize"), ("serialise", "deserialise"),
+               ("pack", "unpack"), ("compress", "decompress"), ("quote", "unquote"), ("escape", "unescape"),
+               ("encrypt", "decrypt"), ("marshal", "unmarshal"), ("stringify", "parse"), ("format", "parse"),
+               ("to", "from"))
+
+
+class _NotApplicable(Exception):
+    """The law says nothing about this input: == can't compare the values it needs, say."""
+
+
+def _passed_in(target: Target, values: list) -> list[int]:
+    """The arguments a caller hands the function that it could change: mutable ones, never a method's own object."""
+    first = 1 if target.kind == "method" else 0
+    return [i for i in range(first, len(values)) if _mutable(values[i])]
+
+
+def _pure(before: dict, after: dict) -> str | None:
+    """Whether a call left the arguments it was handed as it found them: "held" or "broke"; None when it was handed
+    none it could change, or one whose state couldn't be read in full."""
+    if not before:
+        return None
+    pairs = [(_sort_key(was), _sort_key(after.get(str(i), {"trunc": ""}))) for i, was in before.items()]
+    if any('"trunc":' in was or '"trunc":' in now for was, now in pairs):
+        return None
+    return "held" if all(was == now for was, now in pairs) else "broke"
+
+
+def _undo_names(name: str) -> list[tuple[str, bool]]:
+    """(the name of a function that may undo ``name``'s function or be undone by it, whether ``name``'s is the one
+    undone), most likely first."""
+    found = []
+    pair = re.fullmatch(r"([a-z0-9]+(?:_[a-z0-9]+)*?)_to_([a-z0-9]+(?:_[a-z0-9]+)*)", name)
+    if pair:  # rgb_to_hex, undone by hex_to_rgb
+        found.append((f"{pair.group(2)}_to_{pair.group(1)}", True))
+    for does, undoes in _UNDO_NAMES:
+        for this, that, doing in ((undoes, does, False), (does, undoes, True)):  # unescape is not also escape
+            hit = re.search(rf"(?<![A-Za-z0-9]){this}(?![A-Za-z0-9])", name)
+            if hit is None and len(this) > 4:
+                hit = re.search(rf"(?<=[a-z0-9]){this}$", name)
+            if hit:
+                found.append((name[:hit.start()] + that + name[hit.end():], doing))
+                break
+    return found
+
+
+def _takes(func, *args) -> bool:
+    try:
+        inspect.signature(func).bind(*args)
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
+def _partner(module, cls, name: str, kind: str, own: list):
+    """(what the engine is told, how to call it) for a function that undoes this one or that this one undoes, found by
+    name beside it (law_plan), or None. "at" is the argument the round trip starts from."""
+    for other, doing in _undo_names(name):
+        if kind == "function":
+            found = getattr(module, other, None)
+            if own and callable(found) and not isinstance(found, type) and _takes(found, None):
+                return ({"partner": other, "does": doing, "on": "module", "at": 0},
+                        lambda value, row, found=found: (found, (value,)))
+            continue
+        raw = inspect.getattr_static(cls, other, None) if isinstance(cls, type) else None
+        if isinstance(raw, (staticmethod, classmethod)) and _takes(getattr(cls, other), None):
+            if kind in ("static", "classmethod") and own:  # Codec.dumps and Codec.loads
+                return ({"partner": other, "does": doing, "on": "class", "at": 0},
+                        lambda value, row, found=getattr(cls, other): (found, (value,)))
+            if kind == "method" and doing:  # point.to_dict(), undone by Point.from_dict
+                return ({"partner": other, "does": True, "on": "class", "at": 0},
+                        lambda value, row, found=getattr(cls, other): (found, (value,)))
+        elif inspect.isfunction(raw):
+            if kind == "method" and len(own) >= 1 and _takes(raw, None, None):  # codec.encode(x) and codec.decode(s)
+                return ({"partner": other, "does": doing, "on": "object", "at": 1},
+                        lambda value, row: (getattr(build(row[0]), other), (value,)))
+            if kind in ("static", "classmethod") and not doing and own and _takes(raw, None):  # Point.from_dict(d)
+                return ({"partner": other, "does": False, "on": "self", "at": 0},
+                        lambda value, row: (_own_method(value, cls, other), ()))
+    return None
+
+
+def _own_method(value, cls, name: str):
+    if not isinstance(value, cls):
+        raise _NotApplicable
+    return getattr(value, name)
+
+
+def law_plan(module, qualname: str, target: Target) -> dict:
+    """{law: (what the engine is told about it, what checking it needs)} for the laws this function could keep. Applied
+    to what it returned, it changes nothing more ("idem"); a function beside it undoes it, or it undoes one ("undo");
+    two objects built alike are equal and hash alike ("alike"); two a comparison finds equal hash alike ("eqhash");
+    the order of its first two arguments makes no difference ("comm"); it leaves the arguments it is handed as it
+    found them ("pure", checked with the call itself).
+    Each is checked input by input (check_laws). The engine reports a law the old version kept on every input it
+    applied to and the new version breaks: proof of a regression that needs no word of what the code should do."""
+    parts = qualname.split(".")
+    cls = getattr(module, parts[0], None) if len(parts) == 2 else None
+    name, kind, params = parts[-1], target.kind, target.params
+    free = kind in ("function", "static", "classmethod")
+    own = params[1:] if kind == "method" else params
+    plan: dict = {"pure": ({}, None)}
+    if kind == "method" or (free and params):
+        plan["idem"] = ({}, None)
+    partner = _partner(module, cls, name, kind, own) if kind != "init" else None
+    if partner is not None:
+        plan["undo"] = partner
+    if (kind == "init" or (kind == "method" and name in ("__eq__", "__ne__", "__hash__"))) \
+            and isinstance(cls, type) and cls.__eq__ is not object.__eq__:
+        plan["alike"] = ({}, None)
+        if name in ("__eq__", "__ne__") and len(params) >= 2:
+            plan["eqhash"] = ({}, None)
+    if free and len(params) >= 2 and params[0].spec == params[1].spec \
+            and all(p.kind in ("POSITIONAL_ONLY", "POSITIONAL_OR_KEYWORD") for p in params[:2]):
+        plan["comm"] = ({}, None)
+    return plan
+
+
+def _law_call(func, args, kwargs, watchdog: Watchdog, timeout: float):
+    """One more call a law needs, under the time limit of any call: what it returned, awaited if need be."""
+    watchdog.ready(timeout)
+    watchdog.deadline = time.monotonic() + timeout
+    try:
+        result = func(*args, **kwargs)
+        if inspect.isawaitable(result):
+            result = asyncio.run(_await(result))
+        return result
+    finally:
+        watchdog.deadline = None
+
+
+def _equal(a, b) -> bool:
+    """a == b, as a test asserts it. _NotApplicable when that gives no plain True or False (an array of answers)."""
+    same = a == b
+    if type(same) is not bool:
+        raise _NotApplicable
+    return same
+
+
+def _alike(a, b) -> bool:
+    try:
+        return _equal(a, b)
+    except Exception:
+        return False
+
+
+def _comparable(value) -> None:
+    """_NotApplicable unless == compares ``value`` by what it holds: its type has an __eq__ of its own, and it equals
+    itself (no NaN)."""
+    if type(value).__eq__ is object.__eq__ or not _equal(value, value):
+        raise _NotApplicable
+
+
+def _idem(target: Target, row: list, kept: dict, law, watchdog: Watchdog, timeout: float) -> str:
+    """f(f(x)) == f(x), x being its first argument (a method's own object): applied again to what it returned, with
+    the rest of the arguments as before, the function changes nothing more."""
+    once = kept["result"]
+    if type(once) is not type(kept["values"][0]):
+        raise _NotApplicable
+    _comparable(once)
+    call, args, kwargs = target.bind([once, *(build(r) for r in row[1:])])
+    twice = _law_call(call, args, kwargs, watchdog, timeout)
+    if not _equal(twice, once):
+        return "broke"
+    return "trivial" if _alike(once, build(row[0])) else "held"
+
+
+def _undo(target: Target, row: list, kept: dict, law, watchdog: Watchdog, timeout: float) -> str:
+    """g(f(x)) == x when g undoes f; when f undoes g, f(g(f(y))) == f(y): what it decodes, encoded and decoded
+    again, comes back the same (a weaker law, which also holds when many inputs decode alike)."""
+    (info, partner), once, at = law, kept["result"], law[0]["at"]
+    if info["does"]:
+        start = build(row[at])
+        _comparable(start)
+        if not _alike(start, build(row[at])):  # == must compare what it holds: two built alike are equal
+            raise _NotApplicable
+        func, args = partner(once, row)
+        if not _equal(_law_call(func, args, {}, watchdog, timeout), start):
+            return "broke"
+        return "trivial" if _alike(once, start) else "held"
+    _comparable(once)
+    func, args = partner(once, row)
+    values = [build(r) for r in row]
+    if target.kind == "method":
+        values[0] = kept["values"][0]  # the same object, as the test calls it again
+    values[at] = _law_call(func, args, {}, watchdog, timeout)
+    call, args, kwargs = target.bind(values)
+    if not _equal(_law_call(call, args, kwargs, watchdog, timeout), once):
+        return "broke"
+    return "trivial" if _alike(once, build(row[at])) else "held"
+
+
+def _copies(target: Target, row: list, kept: dict, law, watchdog: Watchdog, timeout: float) -> str:
+    """a == b and hash(a) == hash(b) for two objects built alike."""
+    if target.kind == "init":
+        a = kept["result"]
+        call, args, kwargs = target.bind([build(r) for r in row])
+        b = _law_call(call, args, kwargs, watchdog, timeout)
+    else:
+        a, b = build(row[0]), build(row[0])
+    if not _equal(a, b):
+        return "broke"
+    return "held" if hash(a) == hash(b) else "broke"
+
+
+def _eqhash(target: Target, row: list, kept: dict, law, watchdog: Watchdog, timeout: float) -> str:
+    """Two objects that compare equal hash alike: the two a comparison is given, __eq__(self, other)."""
+    a, b = build(row[0]), build(row[1])
+    if type(a) is not type(b):
+        raise _NotApplicable
+    if not _equal(a, b):
+        return "trivial"
+    return "held" if hash(a) == hash(b) else "broke"
+
+
+def _comm(target: Target, row: list, kept: dict, law, watchdog: Watchdog, timeout: float) -> str:
+    """f(a, b) == f(b, a): the order of its first two arguments makes no difference."""
+    once = kept["result"]
+    _comparable(once)
+    call, args, kwargs = target.bind([build(row[1]), build(row[0]), *(build(r) for r in row[2:])])
+    if not _equal(once, _law_call(call, args, kwargs, watchdog, timeout)):
+        return "broke"
+    return "trivial" if _alike(build(row[0]), build(row[1])) else "held"
+
+
+_LAW_CHECKS = {"idem": _idem, "undo": _undo, "alike": _copies, "eqhash": _eqhash, "comm": _comm}
+
+
+def check_laws(target: Target, row: list, kept: dict, plan: dict, watchdog: Watchdog, timeout: float,
+               state: dict) -> dict:
+    """Whether a call that returned kept each law of ``plan`` (law_plan) on its input: {law: "held", "trivial" (held,
+    but only as nothing changed), "broke" or "raised" (an extra call it needs raised)}. A law that says nothing about
+    this input is left out. state["probe"] names the law being checked, so a call that hangs is recorded against the
+    law, not the function (see main)."""
+    found = {}
+    for law, check in _LAW_CHECKS.items():
+        if law not in plan:
+            continue
+        state["probe"] = law
+        try:
+            found[law] = check(target, row, kept, plan[law], watchdog, timeout)
+        except _NotApplicable:
+            continue
+        except KeyboardInterrupt:
+            raise
+        except BaseException:  # SystemExit too: the law broke there
+            found[law] = "raised"
+        finally:
+            watchdog.deadline = None
+    state["probe"] = None
+    return found
+
+
 def same(a: dict, b: dict) -> bool:
     """Whether two outcomes count as the same behaviour (used for the determinism check)."""
     if a["k"] != b["k"]:
@@ -1662,7 +1981,7 @@ def main(job_path: str) -> None:
     with open(job_path, encoding="utf-8") as fh:
         job = json.load(fh)
     result: dict[str, typing.Any] = {"targets": {}, "error": None}
-    state: dict[str, typing.Any] = {"target": None, "index": None}
+    state: dict[str, typing.Any] = {"target": None, "index": None, "probe": None}
 
     def flush():
         tmp = job["out"] + ".tmp"
@@ -1674,7 +1993,10 @@ def main(job_path: str) -> None:
         name, index = state["target"], state["index"]
         if name is not None:
             entry = result["targets"][name]
-            entry["outcomes"][index] = {"k": "timeout"}
+            if state["probe"]:  # a law's extra call hung, after the call itself was recorded
+                entry["outcomes"][index].setdefault("law", {})[state["probe"]] = "timeout"
+            else:
+                entry["outcomes"][index] = {"k": "timeout"}
             entry["stopped_at"] = index
         flush()
 
@@ -1749,10 +2071,19 @@ def main(job_path: str) -> None:
         entry["params"] = [p.meta() for p in target.params]
         entry["declared"] = all(p.declared for p in target.params)
         entry["returns"] = _annotation_text(target.returns)
+        laws: dict = {}
+        if spec.get("laws"):  # True, or the laws to check (a finding's input, made simpler)
+            laws = law_plan(module, spec["qualname"], target)
+            if isinstance(spec["laws"], list):
+                laws = {law: plan for law, plan in laws.items() if law in spec["laws"]}
+            entry["laws"] = {law: info for law, (info, _) in laws.items()}
         inputs = spec.get("inputs")
         if inputs is None:
             inputs = plan(target.params, spec.get("examples", 200), Gen(job.get("seed", 0), spec.get("consts")),
                           spec.get("seeds"), spec.get("replay"))
+            if target.kind == "method" and target.attr in _COMPARISONS and len(target.params) >= 2 \
+                    and target.params[1].spec == target.params[0].spec:
+                inputs = twin_rows(inputs)
         entry["inputs"] = inputs
         entry["outcomes"] = [None] * len(inputs)
         repeat = spec.get("repeat", 0)
@@ -1762,6 +2093,7 @@ def main(job_path: str) -> None:
         trace = getattr(module, "__file__", None) if spec.get("trace") or spec.get("trace_lines") else None
         only = spec.get("trace_lines")
         stop_at = time.monotonic() + spec.get("budget", 20.0)
+        laws_until = time.monotonic() + spec.get("budget", 20.0) / 2  # the calls laws add never take the whole budget
         held = set(spec.get("skip") or ())
         for i in range(spec.get("start", 0), len(inputs)):
             if time.monotonic() > stop_at:
@@ -1773,12 +2105,17 @@ def main(job_path: str) -> None:
             state["target"], state["index"] = name, i
             position.set(number, i)
             watchdog.ready(timeout)
-            outcome = call_once(target, inputs[i], watchdog, timeout, trace, only, spec.get("fault"))
+            kept: dict | None = {} if laws and i < LAW_INPUTS and time.monotonic() < laws_until else None
+            outcome = call_once(target, inputs[i], watchdog, timeout, trace, only, spec.get("fault"), keep=kept)
             if i < repeat and not entry.get("nondeterministic"):
                 again = call_once(target, inputs[i], watchdog, timeout)
                 if not same(outcome, again):
                     entry["nondeterministic"] = True
             entry["outcomes"][i] = outcome
+            if kept and outcome["k"] == "ok":
+                verdicts = check_laws(target, inputs[i], kept, laws, watchdog, timeout, state)
+                if verdicts:
+                    outcome.setdefault("law", {}).update(verdicts)
         state["target"] = None
         watchdog.rest()
     flush()

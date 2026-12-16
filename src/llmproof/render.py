@@ -7,6 +7,7 @@ import datetime
 import json
 import keyword
 import re
+from typing import Callable
 
 MARKER = "Written by llmproof."
 
@@ -150,17 +151,22 @@ def _var(name: str, taken: set[str]) -> str:
     return candidate
 
 
-def call(meta: dict, row: list, imp: Imports, as_vars=()) -> tuple[list[str], str, dict[int, str]]:
-    """Setup lines, the call expression, and variable names for the arguments listed in ``as_vars``."""
+def call(meta: dict, row: list, imp: Imports, as_vars=(), given=None) -> tuple[list[str], str, dict[int, str]]:
+    """Setup lines, the call expression, and variable names for the arguments listed in ``as_vars``. ``given`` maps
+    argument positions to source written in their place: a value the test has already worked out (``once``)."""
     module, qualname, kind, params = meta["module"], meta["qualname"], meta["kind"], meta["params"]
+    given = given or {}
     setup: list[str] = []
     names: dict[int, str] = {}
-    taken = {"obj", "result", "pytest", "math"}
+    taken = {"obj", "result", "pytest", "math", "once", "decoded"}
     start = 0
     if kind == "method":
         cls, method = qualname.split(".")
-        setup.append(f"obj = {value(row[0], imp)}")
-        names[0], callee, start = "obj", f"obj.{_name(method, dotted=False)}", 1
+        if 0 in given:  # called on a value the test worked out, not on a new object
+            callee, start = f"{given[0]}.{_name(method, dotted=False)}", 1
+        else:
+            setup.append(f"obj = {value(row[0], imp)}")
+            names[0], callee, start = "obj", f"obj.{_name(method, dotted=False)}", 1
         imp.name(module, cls)
     elif kind == "init":
         callee = imp.name(module, qualname.split(".")[0])
@@ -169,7 +175,9 @@ def call(meta: dict, row: list, imp: Imports, as_vars=()) -> tuple[list[str], st
     args, by_name = [], False
     for i in range(start, len(params)):
         param, recipe = params[i], row[i]
-        if i in as_vars:
+        if i in given:
+            source = given[i]
+        elif i in as_vars:
             names[i] = _var(param["name"], taken)
             setup.append(f"{names[i]} = {value(recipe, imp)}")
             source = names[i]
@@ -250,6 +258,56 @@ def body(meta: dict, row: list, expect: dict, imp: Imports, check_args: dict | N
     for index, state in sorted(positions.items()):
         lines += assertion(names.get(index, "obj"), {"k": "ok", "r": state}, imp)
     return lines, expr
+
+
+def law_lines(meta: dict, row: list, law: str, info: dict, imp: Imports,
+              check_args: dict | None = None) -> tuple[list[str], str]:
+    """A test body asserting, on ``row``, a law the old version kept (see _harness.law_plan), and the call as text.
+    ``info`` is what the harness said of the law; ``check_args``, for "pure", the arguments the new version changes,
+    each with the state the old one left it in."""
+    setup, expr, _ = call(meta, row, imp)
+    if law == "idem":
+        _, again, _ = call(meta, row, imp, given={0: "once"})
+        return [*setup, f"once = {expr}", f"assert {again} == once"], expr
+    if law == "undo":
+        at, partner = info["at"], _partner(meta, row, info, imp)
+        if info["does"]:
+            return [*setup, f"assert {partner(expr)} == {value(row[at], imp)}"], expr
+        _, again, _ = call(meta, row, imp, given={at: partner("decoded")})
+        return [*setup, f"decoded = {expr}", f"assert {again} == decoded"], expr
+    if law == "alike":
+        made = expr if meta["kind"] == "init" else value(row[0], imp)
+        return [f"a = {made}", f"b = {made}", "assert a == b", "assert hash(a) == hash(b)"], made
+    if law == "eqhash":
+        first, second = value(row[0], imp), value(row[1], imp)
+        return [f"a = {first}", f"b = {second}", "assert not (a == b) or hash(a) == hash(b)"], f"{first} == {second}"
+    if law == "comm":
+        _, swapped, _ = call(meta, [row[1], row[0], *row[2:]], imp)
+        return [*setup, f"assert {expr} == {swapped}"], expr
+    if law == "pure":
+        own = {0} if meta["kind"] == "method" else set()
+        positions = {int(k): v for k, v in (check_args or {}).items() if int(k) not in own}
+        if not positions:
+            raise NotRenderable("the new version changes no argument it is handed")
+        setup, named, names = call(meta, row, imp, as_vars=set(positions))
+        lines = [*setup, named]
+        for index, state in sorted(positions.items()):
+            lines += assertion(names[index], {"k": "ok", "r": state}, imp)
+        return lines, expr
+    raise NotRenderable(f"no law named {law!r}")
+
+
+def _partner(meta: dict, row: list, info: dict, imp: Imports) -> Callable[[str], str]:
+    """The call of the function that undoes the one checked, or that it undoes, around a value's source."""
+    name, on = _name(info["partner"], dotted=False), info["on"]
+    if on == "self":
+        return lambda inner: f"{inner}.{name}()"
+    if on == "object":
+        made = value(row[0], imp)
+        return lambda inner: f"{made}.{name}({inner})"
+    owner = imp.name(meta["module"], name if on == "module" else meta["qualname"].split(".")[0])
+    callee = owner if on == "module" else f"{owner}.{name}"
+    return lambda inner: f"{callee}({inner})"
 
 
 def sequence(self_recipe, steps: list, expect: dict, imp: Imports) -> tuple[list[str], str]:

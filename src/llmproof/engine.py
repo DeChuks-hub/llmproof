@@ -86,14 +86,23 @@ class Options:
     task_examples: bool = False  # run the example the intent shows on both versions (examples.py)
 
 
-KIND_ORDER = ("breaks", "changed", "crash", "contract", "cant-fail", "weak-tests", "untested")
+KIND_ORDER = ("breaks", "changed", "law", "crash", "contract", "cant-fail", "weak-tests", "untested")
 # The end of each test's name says what it shows: test_bulk_price_changed, test_average_order_crash, ...
-SUFFIXES = {"changed": "changed", "crash": "crash", "contract": "returns_declared_type",
+SUFFIXES = {"changed": "changed", "law": "keeps_law", "crash": "crash", "contract": "returns_declared_type",
             "cant-fail": "new_behaviour", "weak-tests": "catches_bug", "untested": "covers_change"}
 TITLES = {"breaks": "Your change breaks one of your tests", "changed": "Behaviour changed",
+          "law": "Breaks a law the old code kept",
           "crash": "Crashes on a valid input", "contract": "Returns a type it does not declare",
           "cant-fail": "Your new test can't fail", "weak-tests": "Your tests miss a bug",
           "untested": "No test covers this change"}
+# Laws a function may keep (see _harness.law_plan): the end of its test's name, and what the law says of the function
+LAW_SUFFIXES = {"idem": "stays_idempotent", "undo": "round_trips", "alike": "copies_equal_and_hash_alike",
+                "eqhash": "equal_means_equal_hash", "comm": "ignores_argument_order", "pure": "leaves_arguments_alone"}
+LAW_MIN_INPUTS = 5  # a law counts as kept when the old version kept it on every input it applied to, at least this many,
+LAW_MIN_CHANGED = 2  # on this many of which the function changed something: not a law kept by doing nothing. Python
+# asks "equal means equal hash" of every class, so that one needs no example of an equal pair (most pairs are unequal)
+# Words of an intent that ask for a function to change what it is handed: then breaking "pure" is what was asked for
+_IN_PLACE = re.compile(r"\bin[- ]?place\b|\bmutat", re.IGNORECASE)
 BROKEN_LIMIT = 10  # of your failing tests, the most checked against the old code: each runs four times
 # Until a run on real projects shows each with no false alarm, these languages are a preview (README: What it finds).
 PREVIEW = ("{} checks are a preview: they have not yet been run on enough real projects to promise no false "
@@ -405,6 +414,47 @@ def _arg_changes(ref: dict, other: dict | None) -> dict | None:
     a, b = ref.get("m") or {}, other.get("m") or {}
     changed = {k: a[k] for k in a if k not in b or not oc.same_value(a[k], b[k])}
     return changed or None
+
+
+def _law(outcome: dict | None, law: str) -> str | None:
+    """What one call's checks said of a law (see _harness.check_laws): "held", "trivial", "broke", "raised", "timeout"
+    or None (it says nothing about that input)."""
+    return ((outcome or {}).get("law") or {}).get(law)
+
+
+def _law_text(c: _Candidate) -> str:
+    """What a law finding's law says of its function, in words."""
+    law, info, name = c.extra["law"], c.extra["info"], c.target.qualname.rpartition(".")[2]
+    if law == "idem":
+        return "applied again to what it returns, it changes nothing more"
+    if law == "undo":
+        partner = info["partner"]
+        return (f"{partner} undoes it: {partner} gives back what {name} was given" if info["does"] else
+                f"it undoes {partner}: what it gives, put through {partner} and back, comes back the same")
+    if law == "alike":
+        return "two objects built alike are equal, and hash alike"
+    if law == "eqhash":
+        return "two objects that compare equal hash alike"
+    if law == "comm":
+        return "the order of its first two arguments makes no difference"
+    return "it leaves the arguments it is handed as it found them"
+
+
+def _law_formula(c: _Candidate) -> str:
+    """A law finding's law as a formula, as its test asserts it."""
+    law, info, name = c.extra["law"], c.extra["info"], c.target.qualname.rpartition(".")[2]
+    if law == "idem":
+        return f"x.{name}().{name}() == x.{name}()" if c.meta["kind"] == "method" else f"{name}({name}(x)) == {name}(x)"
+    if law == "undo":
+        partner = info["partner"]
+        return f"{partner}({name}(x)) == x" if info["does"] else f"{name}({partner}({name}(y))) == {name}(y)"
+    if law == "alike":
+        return "a == b and hash(a) == hash(b)"
+    if law == "eqhash":
+        return "a == b implies hash(a) == hash(b)"
+    if law == "comm":
+        return f"{name}(a, b) == {name}(b, a)"
+    return "each argument it is handed, as it was before the call"
 
 
 def _simplicity(row: list, typical: list) -> tuple:
@@ -1545,7 +1595,7 @@ class _Run:
         for (module, import_root), group in self._groups(self.targets):
             lines = changed.get(os.path.normcase(group[0].rel)) or None  # each call records which of them it runs
             specs = [self._spec(t, repeat=25, seeds=self.seeds.get(t.key, []), replay=self.replays.get(t.name, []),
-                                trace_lines=lines) for t in group]
+                                trace_lines=lines, laws=True) for t in group]
             out = self._harness(self._job(module, self._paths(self.root, import_root), specs))
             lifted = self._lift(module, import_root, _last_line(out["error"]["detail"])) if out.get("error") else None
             if lifted:
@@ -1667,7 +1717,7 @@ class _Run:
         for t in olds:
             groups.setdefault(self._base_module(t), []).append(t)
         for (module, import_root), group in groups.items():
-            specs = [self._spec(t, inputs=self.current[t.key]["inputs"], repeat=10) for t in group]
+            specs = [self._spec(t, inputs=self.current[t.key]["inputs"], repeat=10, laws=True) for t in group]
             out = self._harness(self._job(module, self._paths(self.ws.base, import_root), specs))
             if out.get("error"):
                 in_place = self._base_in_place(group, specs)
@@ -1777,6 +1827,8 @@ class _Run:
         verdicts = [oc.same_outcome(a, b, declared) if i in allowed else None for i, (a, b) in enumerate(pairs)]
         diffs = [i for i, v in enumerate(verdicts) if v is False]
         self.changed_inputs[t.key] = set(diffs)
+        # A law can break where no input's own result changed: f(x) as before, f(f(x)) not.
+        self._compare_laws(t, old, cur, usable, meta, added=width < len(cur["params"]))
         if not diffs:
             return
         pick = self._pick(rows, diffs, lambda i, imp: render.body(meta, rows[i], pairs[i][0], imp,
@@ -1787,6 +1839,33 @@ class _Run:
         self.candidates.append(_Candidate(
             "changed", t, meta, rows[pick], before, now, _arg_changes(before, now), line=t.lineno,
             extra={"differs": len(diffs), "compared": sum(1 for v in verdicts if v is not None), "diffs": diffs}))
+
+    def _compare_laws(self, t: Target, old: dict, cur: dict, usable: list, meta: dict, added: bool) -> None:
+        """A law the old version kept on every input it applied to (and enough of them), broken by the new version:
+        a regression proven with no word of what the code should do (see _harness.law_plan). The intent doesn't set
+        it aside, as it does a behaviour change: a task asks for new results, and rarely for a function that no longer
+        undoes its partner or that now changes what it is handed."""
+        rows = cur["inputs"]
+        for law, info in sorted((cur.get("laws") or {}).items()):
+            if (old.get("laws") or {}).get(law) != info or (law == "pure" and added):
+                continue  # checked another way in each version; or the new parameters, which the old code never had
+            seen = [(i, _law(old["outcomes"][i], law), _law(cur["outcomes"][i], law)) for i in usable]
+            kept = [was for _, was, _ in seen if was in ("held", "trivial", "broke", "raised")]
+            if len(kept) < LAW_MIN_INPUTS or kept.count("held") < (0 if law == "eqhash" else LAW_MIN_CHANGED) \
+                    or any(was in ("broke", "raised") for was in kept):
+                continue
+            broken = [i for i, was, now in seen if was in ("held", "trivial") and now in ("broke", "raised")]
+
+            def lines(i, imp, law=law, info=info):
+                return render.law_lines(meta, rows[i], law, info, imp, _arg_changes(old["outcomes"][i], cur["outcomes"][i]))
+
+            pick = self._pick(rows, broken, lines) if broken else None
+            if pick is None:
+                continue
+            was, now = old["outcomes"][pick], cur["outcomes"][pick]
+            self.candidates.append(_Candidate(
+                "law", t, meta, rows[pick], was, now, _arg_changes(was, now) if law == "pure" else None,
+                line=t.lineno, extra={"law": law, "info": info, "broken": len(broken), "kept": len(kept)}))
 
     def _compare_sequences(self) -> None:
         """What a changed method leaves in an object, seen through the calls after it: short sequences of
@@ -2021,6 +2100,8 @@ class _Run:
         kept = []
         for c in self.candidates:
             phrase = None
+            if c.kind == "law" and c.extra["law"] == "pure" and _IN_PLACE.search(self.intent.text):
+                continue  # the task asks for a change made in place: that it changes what it is handed is no regression
             if c.kind == "changed" and not c.extra.get("import"):
                 phrase = self.intent.mentions(c.target.qualname) or self._names_every_changed_input(c)
                 if not phrase:
@@ -3097,7 +3178,7 @@ class _Run:
     def _references(self, c: _Candidate) -> tuple | None:
         """Where the version a candidate is compared against lives: (module, paths, replacement, file)."""
         t = c.target
-        if c.kind in ("changed", "cant-fail") and self.base_dir is not None:
+        if c.kind in ("changed", "cant-fail", "law") and self.base_dir is not None:
             if t.key in self.in_place:
                 return t.module, tuple(self._paths(self.root, t.import_root)), OLD_IN_PLACE, None
             module, import_root = self._base_module(t)
@@ -3117,6 +3198,11 @@ class _Run:
             if c.kind == "changed" and ref is not None and oc.same_outcome(ref, cur, declared) is False:
                 render.body(c.meta, row, ref, imp, _arg_changes(ref, cur))
                 return ref, cur, _arg_changes(ref, cur)
+            if c.kind == "law" and ref is not None and _law(ref, c.extra["law"]) in ("held", "trivial") \
+                    and _law(cur, c.extra["law"]) in ("broke", "raised"):
+                changes = _arg_changes(ref, cur)
+                render.law_lines(c.meta, row, c.extra["law"], c.extra["info"], imp, changes)
+                return ref, cur, changes if c.extra["law"] == "pure" else None
             if c.kind == "cant-fail" and ref is not None and oc.same_outcome(ref, cur, declared) is False:
                 render.body(c.meta, row, cur, imp, _arg_changes(cur, ref))
                 return cur, ref, _arg_changes(cur, ref)
@@ -3150,6 +3236,8 @@ class _Run:
             for n, c in enumerate(todo):
                 t = c.target
                 spec = self._spec(t, inputs=plans[id(c)], key=f"s{n}")
+                if c.kind == "law":  # the law checked again on each simpler input
+                    spec["laws"] = [c.extra["law"]]
                 here.setdefault((t.module, tuple(self._paths(self.root, t.import_root)), None, None), []).append(spec)
                 where = self._references(c)
                 if where is not None:
@@ -3237,6 +3325,8 @@ class _Run:
     def _call_text(self, c: _Candidate) -> str:
         if c.extra.get("sequence"):
             return c.extra["text"]
+        if c.kind == "law":  # as the law's test makes it: Tag(name='a') == Tag(name=' a'), say
+            return render.law_lines(c.meta, c.row, c.extra["law"], c.extra["info"], render.Imports(), c.check_args)[1]
         return f"import {c.extra['import']}" if c.extra.get("import") else render.call(c.meta, c.row, render.Imports())[1]
 
     def _kind_facts(self, c: _Candidate) -> list:
@@ -3275,6 +3365,12 @@ class _Run:
             for test_id in c.extra.get("weak_new_tests", [])[:3]:
                 facts.append(("your new test", f"{test_id} runs this code but passes on the old version too"))
             return facts
+        if c.kind == "law":
+            raised = _law(c.other, c.extra["law"]) == "raised"
+            return [("law", _law_text(c)), ("input", call),
+                    ("before", f"kept on all {plural(c.extra['kept'], 'input')} it applied to"),
+                    ("now", "broken on this input" + (": a call the law makes raises" if raised else "")),
+                    ("broken on", f"{c.extra['broken']} of the inputs tried")]
         if c.kind == "cant-fail":
             tests = c.extra["tests"]
             more = f" (and {plural(len(tests) - 1, 'more')})" if len(tests) > 1 else ""
@@ -3316,6 +3412,9 @@ class _Run:
             return "no accidental error", oc.describe(c.expect, render.text)
         if c.kind == "contract":
             return f"a value of type {c.extra.get('declared', '')}", f"returned {render.text(c.expect['r'])}"
+        if c.kind == "law":
+            raised = _law(c.other, c.extra["law"]) == "raised"
+            return _law_formula(c), "broken: a call the law makes raises" if raised else "broken on this input"
         return _describe_pair(c.expect, c.other)
 
     def _source(self, c: _Candidate, name: str, command: str) -> str:
@@ -3372,6 +3471,15 @@ class _Run:
                    f"Now it {_present(now)}.", "",
                    f"This test pins the old behaviour, so it fails on your code and passes on {short}.",
                    "If you meant to change this, delete the test. If not, it shows the regression."]
+        elif c.kind == "law":
+            lines, call_text = render.law_lines(c.meta, c.row, c.extra["law"], c.extra["info"], imp, c.check_args)
+            by_raising = _law(c.other, c.extra["law"]) == "raised"
+            doc = [f"llmproof: {t.name} breaks a law the old code kept", "",
+                   f"The law: {_law_text(c)} ({_law_formula(c)}).",
+                   f"Before this change ({short}), it held on all {plural(c.extra['kept'], 'input')} it applied to.",
+                   f"Now it breaks on {call_text}" + (", where a call the law makes raises." if by_raising else "."), "",
+                   f"This test checks the law on that input: it fails on your code and passes on {short}.",
+                   "A change rarely breaks a law like this on purpose. If yours did, delete the test."]
         elif c.kind == "cant-fail":
             lines, call_text = render.body(c.meta, c.row, c.expect, imp, c.check_args)
             now, before = _describe_pair(c.expect, c.other)
@@ -3436,7 +3544,8 @@ class _Run:
         sandbox.write_own(self.findings_dir / "conftest.py", render.conftest(os.path.relpath(self.root, self.findings_dir), roots))
         written, used = [], set()
         for c in ordered[: self.o.max_findings]:
-            name = stem = render.name_for_test(c.extra.get("import") or c.target.qualname, SUFFIXES[c.kind])
+            suffix = LAW_SUFFIXES[c.extra["law"]] if c.kind == "law" else SUFFIXES[c.kind]
+            name = stem = render.name_for_test(c.extra.get("import") or c.target.qualname, suffix)
             n = 2
             while stem in used:
                 stem, n = f"{name}_{n}", n + 1
@@ -3715,7 +3824,8 @@ class _Run:
             return {}
         rels = [rel for _, _, rel, _ in written]
         runs = [self._run_tests(rels, {}), self._run_tests(rels, {})]
-        against_old = [(rel, c.target.key in self.in_place) for c, _, rel, _ in written if c.kind in ("changed", "cant-fail")]
+        against_old = [(rel, c.target.key in self.in_place) for c, _, rel, _ in written
+                       if c.kind in ("changed", "cant-fail", "law")]
         exported = [rel for rel, in_place in against_old if not in_place]
         old = self._run_tests(exported, {"LLMPROOF_PROJECT_ROOT": str(self.base_dir)}) \
             if exported and self.base_dir is not None else {}
@@ -3737,7 +3847,7 @@ class _Run:
             if states[1][0] != state:
                 continue  # flaky: it did not do the same thing twice
             before = old.get(rel, ("missing", ""))[0]
-            if c.kind == "changed":
+            if c.kind in ("changed", "law"):
                 if state == "failed" and before == "passed":
                     checked[rel] = f"fails on your code (2 fresh runs), passes on {short}"
                 elif state == "failed" and c.extra.get("deleted") and c.extra.get("old_error") \

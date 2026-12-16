@@ -4,7 +4,8 @@ llmproof keeps every finding it proves, with the input that broke the code, in
 .llmproof/session.sqlite. The next check tries those inputs first, so a bug found once is found again
 however the other inputs change. ``llmproof replay`` runs their tests again and says which bugs are
 still there and which are gone. It replays the findings whose test fails on the code that has the
-bug (a behaviour change, a crash, a wrong return type); the others are tests to keep (``llmproof keep``).
+bug (a behaviour change, a broken law, a crash, a wrong return type); the others are tests to keep
+(``llmproof keep``).
 """
 
 from __future__ import annotations
@@ -18,7 +19,7 @@ from pathlib import Path
 from . import gitdiff, render, sandbox
 from . import session as session_mod
 
-REPLAYABLE = ("changed", "crash", "contract")
+REPLAYABLE = ("changed", "law", "crash", "contract")
 
 
 @dataclass

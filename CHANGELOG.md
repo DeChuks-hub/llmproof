@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- **Laws the old code kept.** On the first 50 inputs of each changed function, llmproof checks six laws a function
+  may keep: applied again to its own result, it changes nothing more; a function beside it, found by name (`dumps`
+  and `loads`, `encode` and `decode`, `to_dict` and `from_dict`, `rgb_to_hex` and `hex_to_rgb`), undoes it; two
+  objects built alike are equal and hash alike; two objects that compare equal hash alike; the order of its first
+  two arguments makes no difference; it leaves the arguments it is handed as they were. A law the old version kept
+  on every input it applied to (at least 5, and at least 2 where the function changed something), and the new
+  version breaks, is a finding of its own: "Breaks a law the old code kept", with a test that checks the law on that
+  input, which fails on your code and passes on the base commit. The intent doesn't set these aside, as it does a
+  behaviour change. Only an intent that asks for a change made in place sets aside "leaves its arguments alone".
+- A comparison (`__eq__`, `__lt__` and the like) whose other argument has no type hint is given another object of
+  its class, and first the same object and near copies of it (its text in another case, or with spaces around).
+  Before, it was given any value at all, which is never equal.
+
 - **Task checks (`--task-checks AGENT`), optional.** Your coding agent writes pytest checks from the intent and
   the old code, without seeing the change. Each check is read against an allowlist before any of it runs, and runs
   twice on each version with a guard on, from the moment the first check's file loads until the run ends: no

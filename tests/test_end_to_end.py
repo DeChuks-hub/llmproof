@@ -1334,3 +1334,58 @@ def test_free_workers_are_shared_evenly_by_the_planted_bugs_still_waiting():
     assert engine._parts_for(4, 10) == 1  # a long queue: each bug runs whole
     assert (engine._parts_for(4, 1), engine._parts_for(2, 0), engine._parts_for(3, 0)) == (2, 2, 3)
     assert engine._hang_limits(["a", "b"], {"a": 0.2, "b": 3.0}) == {"a": 5.0, "b": 30.0}
+
+
+LAW_BASE = {
+    "phone.py": "import re\n\n\ndef normalize_phone(text: str) -> str:\n    return '+' + re.sub(r'\\D', '', text)\n",
+    "codec.py": ("def encode(text: str) -> str:\n    return text.replace('%', '%25').replace(' ', '%20')\n\n\n"
+                 "def decode(text: str) -> str:\n    return text.replace('%20', ' ').replace('%25', '%')\n"),
+    "stats.py": "def middle(values: list) -> int:\n    ordered = sorted(values)\n    return len(ordered) // 2\n",
+    "tags.py": ("class Tag:\n    def __init__(self, name: str):\n        self.name = name\n\n"
+                "    def __eq__(self, other):\n        return isinstance(other, Tag) and self.name.lower() == other.name.lower()\n\n"
+                "    def __hash__(self):\n        return hash(self.name.lower())\n"),
+    "sizes.py": "def overlap(a: int, b: int) -> int:\n    return min(a, b)\n",
+}
+LAW_CHANGES = {
+    "phone.py": "import re\n\n\ndef normalize_phone(text: str) -> str:\n    return '+1' + re.sub(r'\\D', '', text)\n",
+    "codec.py": LAW_BASE["codec.py"].replace(".replace(' ', '%20')\n", ".replace(' ', '%20').replace('+', '%2B')\n"),
+    "stats.py": "def middle(values: list) -> int:\n    values.sort()\n    return len(values) // 2\n",
+    "tags.py": LAW_BASE["tags.py"].replace("self.name.lower() == other.name.lower()",
+                                           "self.name.strip().lower() == other.name.strip().lower()"),
+    "sizes.py": "def overlap(a: int, b: int) -> int:\n    return min(a, b) if a >= 0 else 0\n",
+}
+LAW_TASK = ("normalize_phone should add the US country code. encode should escape plus signs too. Tag should ignore "
+            "spaces around names. middle should not copy the list first. overlap should treat negative sizes as zero.")
+
+
+def test_a_law_the_old_code_kept_is_proven_broken_even_where_the_change_was_asked_for(make_repo):
+    # The intent names every function, so none of these behaviour changes counts: each was asked for. But each change
+    # breaks a law its old version kept on every input: a phone number normalized twice gets two country codes, decode
+    # no longer undoes encode, middle sorts the caller's list, two equal tags hash apart, and overlap treats a negative
+    # first size as zero but not a negative second one (so applying it again changes its answer too). Each is a
+    # failing test, with no word of what the code should do.
+    repo = make_repo(LAW_BASE, LAW_CHANGES)
+    result = check(Options(path=str(repo), python=sys.executable, examples=40, jobs=1, mutants=False, intent=LAW_TASK))
+    found = sorted((f.function, f.test_file.rsplit("/", 1)[1]) for f in result.findings)
+    assert found == [("codec.encode", "test_encode_round_trips.py"),
+                     ("phone.normalize_phone", "test_normalize_phone_stays_idempotent.py"),
+                     ("sizes.overlap", "test_overlap_ignores_argument_order.py"),
+                     ("sizes.overlap", "test_overlap_stays_idempotent.py"),  # overlap(overlap(1, -5), -5) is 0 now
+                     ("stats.middle", "test_middle_leaves_arguments_alone.py"),
+                     ("tags.Tag.__eq__", "test_tag___eq_equal_means_equal_hash.py")], [
+        (f.kind, f.function, f.call) for f in result.findings]
+    assert all(f.kind == "law" and f.checked.startswith("fails on your code (2 fresh runs), passes on")
+               for f in result.findings)
+    assert {i["function"] for i in result.intended} >= {"phone.normalize_phone", "codec.encode", "stats.middle"}
+
+
+def test_a_law_the_change_keeps_or_is_asked_to_break_is_not_reported(make_repo):
+    base = {"text.py": "def squeeze(text: str) -> str:\n    return ' '.join(text.split())\n",
+            "lists.py": "def ordered(items: list) -> list:\n    return sorted(items)\n"}
+    changes = {"text.py": "def squeeze(text: str) -> str:\n    return '-'.join(text.split())\n",
+               "lists.py": "def ordered(items: list) -> list:\n    items.sort()\n    return items\n"}
+    repo = make_repo(base, changes)
+    task = "squeeze should join words with dashes. ordered should sort the list in place."
+    result = check(Options(path=str(repo), python=sys.executable, examples=40, jobs=1, mutants=False, intent=task))
+    assert not result.findings, [(f.kind, f.function, f.call) for f in result.findings]  # still idempotent; asked for
+    assert {i["function"] for i in result.intended} == {"text.squeeze", "lists.ordered"}

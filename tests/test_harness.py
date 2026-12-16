@@ -676,3 +676,156 @@ def test_a_sequence_leaves_its_object_as_each_step_left_it():
     sequence = {"self": {"new": [_Feed.__module__, "_Feed", {}]}, "steps": [["take", []], ["take", []], ["take", []]]}
     outcome = h.run_sequence(sys.modules[__name__], "_Feed", sequence, h.Watchdog(lambda: None), 2.0)
     assert outcome == {"k": "seq", "steps": [{"k": "ok", "r": {"v": n}} for n in (1, 2, 3)]}
+
+
+# Laws a function may keep (see _harness.law_plan), checked call by call.
+
+def law_squeeze(text: str) -> str:
+    return " ".join(text.split())
+
+
+def law_shout(text: str) -> str:
+    return text + "!"
+
+
+def law_unwrap(text: str) -> str:
+    if not text.startswith("<"):
+        raise ValueError("not wrapped")
+    return text[1:]
+
+
+def law_encode(text: str) -> str:
+    return text.replace("%", "%25").replace(" ", "%20")
+
+
+def law_decode(text: str) -> str:
+    return text.replace("%20", " ").replace("%25", "%")
+
+
+def law_wider(a: int, b: int) -> int:
+    return max(a, b)
+
+
+def law_count(items: list) -> int:
+    return len(sorted(items))
+
+
+def law_count_in_place(items: list) -> int:
+    items.sort()
+    return len(items)
+
+
+class LawTag:
+    def __init__(self, name: str):
+        self.name = name
+
+    def __eq__(self, other):
+        return isinstance(other, LawTag) and self.name.strip().lower() == other.name.strip().lower()
+
+    def __hash__(self):
+        return hash(self.name.lower())
+
+
+class LawPoint:
+    def __init__(self, x: int):
+        self.x = x
+
+    def __eq__(self, other):
+        return isinstance(other, LawPoint) and self.x == other.x
+
+    def __hash__(self):
+        return hash(self.x)
+
+    def to_dict(self) -> dict:
+        return {"x": self.x}
+
+    @classmethod
+    def from_dict(cls, data: dict) -> LawPoint:
+        return cls(data["x"])
+
+
+def _tag(name: str) -> dict:
+    return {"new": [__name__, "LawTag", {"name": {"v": name}}]}
+
+
+def _laws(qualname: str, rows: list) -> tuple[dict, dict]:
+    """What law_plan tells the engine about a function of this module, and {law: verdicts} over ``rows``."""
+    module = sys.modules[__name__]
+    target = h.resolve_target(module, qualname)
+    plan = h.law_plan(module, qualname, target)
+    seen: dict = {}
+    for row in rows:
+        kept: dict = {}
+        out = h.call_once(target, row, h.Watchdog(lambda: None), 2.0, keep=kept)
+        if kept and out["k"] == "ok":
+            out.setdefault("law", {}).update(h.check_laws(target, row, kept, plan, h.Watchdog(lambda: None), 2.0,
+                                                          {"probe": None}))
+        for law, verdict in (out.get("law") or {}).items():
+            seen.setdefault(law, []).append(verdict)
+    return {law: info for law, (info, _) in plan.items()}, seen
+
+
+def test_each_function_is_checked_for_the_laws_it_could_keep():
+    assert set(_laws("law_squeeze", [])[0]) == {"pure", "idem"}
+    assert _laws("law_encode", [])[0]["undo"] == {"partner": "law_decode", "does": True, "on": "module", "at": 0}
+    assert _laws("law_decode", [])[0]["undo"] == {"partner": "law_encode", "does": False, "on": "module", "at": 0}
+    assert set(_laws("law_wider", [])[0]) == {"pure", "idem", "comm"}
+    assert set(_laws("LawTag.__eq__", [])[0]) == {"pure", "idem", "alike", "eqhash"}
+    assert set(_laws("LawTag.__init__", [])[0]) == {"pure", "alike"}
+    assert _laws("LawPoint.to_dict", [])[0]["undo"] == {"partner": "from_dict", "does": True, "on": "class", "at": 0}
+    assert _laws("LawPoint.from_dict", [])[0]["undo"] == {"partner": "to_dict", "does": False, "on": "self", "at": 0}
+
+
+def test_a_function_that_undoes_another_is_found_by_its_name():
+    assert h._undo_names("escape") == [("unescape", True)]
+    assert h._undo_names("unescape") == [("escape", False)]  # not also taken for escape, which it ends with
+    assert h._undo_names("b64encode") == [("b64decode", True)]
+    assert h._undo_names("rgb_to_hex")[0] == ("hex_to_rgb", True)
+    assert ("to_dict", False) in h._undo_names("from_dict")
+    assert h._undo_names("photo") == [] and h._undo_names("total") == []
+
+
+def test_each_law_is_held_or_broken_call_by_call():
+    assert _laws("law_squeeze", [[{"v": "  a  b "}], [{"v": "a b"}]])[1] == {"idem": ["held", "trivial"]}
+    assert _laws("law_shout", [[{"v": "a"}]])[1] == {"idem": ["broke"]}
+    assert _laws("law_unwrap", [[{"v": "<<a"}], [{"v": "<a"}]])[1] == {"idem": ["broke", "raised"]}
+    assert _laws("law_encode", [[{"v": "a b"}], [{"v": "ab"}]])[1] == {"idem": ["broke", "trivial"],
+                                                                       "undo": ["held", "trivial"]}
+    assert _laws("law_decode", [[{"v": "a%20b"}]])[1]["undo"] == ["held"]
+    assert _laws("law_wider", [[{"v": 1}, {"v": 2}], [{"v": 3}, {"v": 3}]])[1]["comm"] == ["held", "trivial"]
+    items = [{"l": [{"v": 2}, {"v": 1}]}]
+    assert _laws("law_count", [items])[1] == {"pure": ["held"]}  # an int from a list: idempotence says nothing
+    assert _laws("law_count_in_place", [items])[1] == {"pure": ["broke"]}
+    point = [{"new": [__name__, "LawPoint", {"x": {"v": 1}}]}]
+    assert _laws("LawPoint.to_dict", [point])[1]["undo"] == ["held"]
+    assert _laws("LawPoint.from_dict", [[{"d": [[{"v": "x"}, {"v": 2}]]}]])[1]["undo"] == ["held"]
+    found = _laws("LawTag.__eq__", [[_tag("a"), _tag("A")], [_tag("a"), _tag(" a")], [_tag("a"), _tag("b")]])[1]
+    assert found["eqhash"] == ["held", "broke", "trivial"] and found["alike"] == ["held"] * 3
+    assert _laws("LawTag.__init__", [[{"v": "a"}]])[1]["alike"] == ["held"]
+
+
+def test_a_comparison_is_given_another_object_of_its_class_and_near_copies_first():
+    target = h.resolve_target(sys.modules[__name__], "LawTag.__eq__")
+    assert target.params[1].spec == target.params[0].spec  # not any value at all, which is never equal
+    rows = [[_tag("Ab"), _tag("zz")], [_tag("cd"), _tag("zz")]]
+    twins = h.twin_rows(rows)
+    assert twins[0] == [_tag("Ab"), _tag("Ab")] and twins[1] == [_tag("cd"), _tag("cd ")]
+    assert twins[2:] == rows
+
+
+class _Queue:
+    def __init__(self):
+        self.items = iter([1, 2, 3])
+
+
+def law_drain(queue: _Queue) -> int:
+    return sum(queue.items)
+
+
+def test_what_an_argument_holds_is_never_read_before_the_call():
+    # Recording an argument as it was before the call, for the law that the call leaves it alone, read the iterator it
+    # held to its end: the function then found it empty, and returned 0 where any caller gets 6.
+    target = h.resolve_target(sys.modules[__name__], "law_drain")
+    kept: dict = {}
+    outcome = h.call_with(target, [_Queue()], h.Watchdog(lambda: None), 2.0, keep=kept)
+    assert outcome["r"] == {"v": 6} and "law" not in outcome  # an iterator can't be compared without reading it

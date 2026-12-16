@@ -320,3 +320,72 @@ def test_argument_variables_never_take_a_name_already_used_or_a_keyword():
     assert lines == ["result2 = []", "arg = []", "arg2 = []", "result = fill(result2, arg, arg2)", "assert result is None",
                      "assert result2 == []", "assert arg == []", "assert arg2 == []"]
     assert expr == "fill(result2, arg, arg2)"
+
+
+def _law_meta(qualname: str, kind: str, *names: str, module: str = "shop") -> dict:
+    params = [{"name": "self", "kind": "SELF", "default": None}] if kind == "method" else []
+    params += [{"name": n, "kind": "POSITIONAL_OR_KEYWORD", "default": None} for n in names]
+    return {"module": module, "qualname": qualname, "kind": kind, "params": params}
+
+
+def _made(cls: str, **fields) -> dict:
+    return {"new": ["shop", cls, {k: {"v": v} for k, v in fields.items()}]}
+
+
+def test_each_law_is_written_as_the_check_that_found_it_broken():
+    def law(meta, row, name, info=None, check_args=None):
+        imp = render.Imports()
+        lines, text = render.law_lines(meta, row, name, info or {}, imp, check_args)
+        render.module_text(["doc"], "test_it", lines, imp)  # every one is valid Python
+        return lines, text
+
+    squeeze = {"module": "shop", "qualname": "squeeze", "kind": "function",
+               "params": [{"name": "text", "kind": "POSITIONAL_OR_KEYWORD", "default": None},
+                          {"name": "sep", "kind": "POSITIONAL_OR_KEYWORD", "default": {"v": " "}}]}
+    assert law(squeeze, [{"v": " a "}, {"v": " "}], "idem") == (
+        ["once = squeeze(' a ')", "assert squeeze(once) == once"], "squeeze(' a ')")
+    assert law(_law_meta("Path.tidy", "method", "deep"), [_made("Path", text="a"), {"v": 1}], "idem")[0] == [
+        "obj = Path(text='a')", "once = obj.tidy(1)", "assert once.tidy(1) == once"]
+    module = {"partner": "decode", "does": True, "on": "module", "at": 0}
+    assert law(_law_meta("encode", "function", "text"), [{"v": "a b"}], "undo", module)[0] == [
+        "assert decode(encode('a b')) == 'a b'"]
+    assert law(_law_meta("decode", "function", "text"), [{"v": "a%20b"}], "undo",
+               dict(module, partner="encode", does=False))[0] == [
+        "decoded = decode('a%20b')", "assert decode(encode(decoded)) == decoded"]
+    point = [_made("Point", x=1)]
+    assert law(_law_meta("Point.to_dict", "method"), point, "undo",
+               {"partner": "from_dict", "does": True, "on": "class", "at": 0})[0] == [
+        "obj = Point(x=1)", "assert Point.from_dict(obj.to_dict()) == Point(x=1)"]
+    assert law(_law_meta("Point.from_dict", "classmethod", "data"), [{"d": [[{"v": "x"}, {"v": 1}]]}], "undo",
+               {"partner": "to_dict", "does": False, "on": "self", "at": 0})[0] == [
+        "decoded = Point.from_dict({'x': 1})", "assert Point.from_dict(decoded.to_dict()) == decoded"]
+    codec = [_made("Codec"), {"v": "a"}]
+    on_object = {"partner": "decode", "does": True, "on": "object", "at": 1}
+    assert law(_law_meta("Codec.encode", "method", "text"), codec, "undo", on_object)[0] == [
+        "obj = Codec()", "assert Codec().decode(obj.encode('a')) == 'a'"]
+    assert law(_law_meta("Codec.decode", "method", "text"), codec, "undo",
+               dict(on_object, partner="encode", does=False))[0] == [
+        "obj = Codec()", "decoded = obj.decode('a')", "assert obj.decode(Codec().encode(decoded)) == decoded"]
+    assert law(_law_meta("Tag.__init__", "init", "name"), [{"v": "a"}], "alike") == (
+        ["a = Tag('a')", "b = Tag('a')", "assert a == b", "assert hash(a) == hash(b)"], "Tag('a')")
+    assert law(_law_meta("Tag.__hash__", "method"), [_made("Tag", name="a")], "alike")[0][:2] == [
+        "a = Tag(name='a')", "b = Tag(name='a')"]
+    assert law(_law_meta("Tag.__eq__", "method", "other"), [_made("Tag", name="a"), _made("Tag", name=" a")],
+               "eqhash") == (["a = Tag(name='a')", "b = Tag(name=' a')", "assert not (a == b) or hash(a) == hash(b)"],
+                             "Tag(name='a') == Tag(name=' a')")
+    assert law(_law_meta("gap", "function", "a", "b"), [{"v": 1}, {"v": 3}], "comm")[0] == [
+        "assert gap(1, 3) == gap(3, 1)"]
+    items = {"l": [{"v": 2}, {"v": 1}]}
+    assert law(_law_meta("middle", "function", "values"), [items], "pure", check_args={"0": items}) == (
+        ["values = [2, 1]", "middle(values)", "assert values == [2, 1]"], "middle([2, 1])")
+    assert law(_law_meta("Cart.add", "method", "items"), [_made("Cart"), items], "pure",
+               check_args={"0": {"o": ["shop", "Cart", None]}, "1": items})[0] == [
+        "obj = Cart()", "items = [2, 1]", "obj.add(items)", "assert items == [2, 1]"]  # what it does to itself is its own
+
+
+def test_a_law_with_nothing_to_assert_is_refused():
+    meta = _law_meta("Cart.add", "method", "items")
+    with pytest.raises(render.NotRenderable):  # only its own object changed: not a law about what it is handed
+        render.law_lines(meta, [_made("Cart"), {"v": 1}], "pure", {}, render.Imports(), {"0": _made("Cart")})
+    with pytest.raises(render.NotRenderable):
+        render.law_lines(meta, [_made("Cart"), {"v": 1}], "gravity", {}, render.Imports())

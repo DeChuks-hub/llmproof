@@ -373,6 +373,10 @@ SARIF_RULES = {  # kind -> (level in code scanning, what it means)
                         "what you wanted, update the test; otherwise it is a regression."),
     "changed": ("warning", "The changed code gives a different result than the base version on this input. If "
                            "that is what you wanted, say so with --intent; otherwise it is a regression."),
+    "law": ("error", "The base version kept a law on every input tried (applied again to its result it changed "
+                     "nothing; a partner function undid it; objects built alike were equal; equal objects hashed "
+                     "alike; the order of two arguments made no difference; it left its arguments alone), and the "
+                     "changed code breaks it."),
     "crash": ("error", "The changed code raises an exception on an input its type hints allow."),
     "contract": ("error", "The changed code returns a value of a type its annotation does not allow."),
     "cant-fail": ("warning", "A new test passes on the old code too, so it cannot catch the change it was "
