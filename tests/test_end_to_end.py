@@ -1133,6 +1133,34 @@ def test_a_function_that_takes_an_exception_is_checked_with_errors_python_makes(
     assert all("KeyError(" in f.test_source and "import KeyError" not in f.test_source for f in result.findings)
 
 
+SHAPES = """import abc
+
+
+class Shape(abc.ABC):
+    @abc.abstractmethod
+    def area(self) -> float: ...
+
+
+class Square(Shape):
+    def __init__(self, side: float):
+        self.side = side
+
+    def area(self) -> float:
+        return self.side * self.side
+
+
+def describe(shape: Shape) -> str:
+    return f"{type(shape).__name__} of area {shape.area():.2f}"
+"""
+
+
+def test_a_function_that_takes_an_abstract_class_is_checked_with_your_subclasses(make_repo):
+    repo = make_repo({"shapes.py": SHAPES}, {"shapes.py": SHAPES.replace("{shape.area():.2f}", "{shape.area():.1f}")})
+    result = check(Options(path=str(repo), python=sys.executable, examples=30, jobs=1, mutants=False))
+    calls = {f.call for f in result.findings if f.kind == "changed"}
+    assert calls and all(c.startswith("describe(Square(side=") for c in calls), (calls, result.notes)
+
+
 def test_browse_pages_through_the_last_checks_findings(make_repo):
     from llmproof import browse
 

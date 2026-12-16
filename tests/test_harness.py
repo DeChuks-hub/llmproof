@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import abc
 import dataclasses
 import enum
 import importlib
@@ -530,6 +531,43 @@ def test_exceptions_are_made_as_python_makes_them_and_each_is_the_kind_asked_for
     assert [type(e) for e in own] == [_AppError] * 3 and str(own[0]) == "something went wrong"
     assert h.describe(_HTTPError)[0][0] == "class"  # a constructor of its own is read by its type hints, as before
     assert h.describe(UnicodeDecodeError) == (None, False)  # needs five arguments: still left out
+
+
+class _Shape(abc.ABC):
+    @abc.abstractmethod
+    def area(self) -> float: ...
+
+
+class _Square(_Shape):
+    def __init__(self, side: float):
+        self.side = side
+
+    def area(self) -> float:
+        return self.side * self.side
+
+
+class _Rounded(_Shape, abc.ABC):  # abstract too: passed over, and its own subclass is found
+    pass
+
+
+class _Circle(_Rounded):
+    def __init__(self, radius: float):
+        self.radius = radius
+
+    def area(self) -> float:
+        return 3.14 * self.radius ** 2
+
+
+def test_an_abstract_class_of_yours_is_given_its_subclasses_and_one_of_a_package_none():
+    spec, declared = h.describe(_Shape)
+    assert spec[0] == "union" and declared
+    assert {s[1] for s in spec[1]} == {_Square, _Circle}
+    assert all(isinstance(h.build(h.Gen(0).typical(s)), _Shape) for s in spec[1])
+    import collections.abc
+    import numbers
+    assert h.describe(collections.abc.Sequence) == (None, False)  # the standard library's: no subclasses of its own
+    assert h.describe(numbers.Integral)[0] == ("int",)  # as before
+    assert not h._own_module("json") and not h._own_module("no.such.module") and h._own_module(__name__)
 
 
 def _hang_env(ws, project: Path, swap: Path, limits: dict, **extra) -> dict:

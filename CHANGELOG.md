@@ -18,6 +18,10 @@
   errors that belong to it too, as Python makes them: `ValueError`, `KeyError`, `TimeoutError`, `FileNotFoundError`
   with its errno, and others. A project's own exception class that keeps Python's constructor is made the same way;
   one with a constructor of its own is still made from its type hints.
+- **Functions that take one of your abstract classes are checked**, with your subclasses of it that aren't abstract
+  (up to six, from the changed function's module and the modules it imports), each made as llmproof makes any
+  class. Before, an abstract class meant the function was skipped. The standard library's and installed packages'
+  abstract classes are left as they were.
 - **Laws the old code kept.** On the first 50 inputs of each changed function, llmproof checks six laws a function
   may keep: applied again to its own result, it changes nothing more; a function beside it, found by name (`dumps`
   and `loads`, `encode` and `decode`, `to_dict` and `from_dict`, `rgb_to_hex` and `hex_to_rgb`), undoes it; two

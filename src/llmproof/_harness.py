@@ -44,6 +44,7 @@ import random
 import re
 import struct
 import sys
+import sysconfig
 import textwrap
 import threading
 import time
@@ -458,6 +459,8 @@ def _describe_class(tp, depth):
         made = _errors(tp)
         if made is not None:
             return made, True
+    if inspect.isabstract(tp) and not getattr(tp, "_is_protocol", False) and _own_module(tp.__module__):
+        return _union([_describe_class(c, depth + 1) for c in _concrete(tp)])  # what can be passed: your subclasses
     if tp.__module__ == "builtins" or inspect.isabstract(tp) or getattr(tp, "_is_protocol", False):
         return None, False
     spec, declared = _describe_init(tp, depth)
@@ -494,6 +497,37 @@ def _errors(tp):
         except Exception:
             continue
     return ("made", tp, recipes) if recipes else None
+
+
+def _own_module(name: str) -> bool:
+    """A module of the project being checked: one with a file, outside the standard library and installed packages."""
+    path = getattr(sys.modules.get(name), "__file__", None)
+    if not path:
+        return False
+    real, paths = os.path.normcase(os.path.realpath(path)), sysconfig.get_paths()
+    if {"site-packages", "dist-packages"} & set(real.split(os.sep)):  # installed: in a venv, the system or your home
+        return False
+    for key in ("stdlib", "platstdlib", "purelib", "platlib"):
+        folder = os.path.normcase(os.path.realpath(paths[key])) if paths.get(key) else ""
+        if folder and real.startswith(folder.rstrip(os.sep) + os.sep):
+            return False
+    return True
+
+
+def _concrete(tp) -> list:
+    """The classes of your own that a parameter typed as the abstract class ``tp`` can be given: its subclasses
+    that are not abstract, from the modules loaded so far (the changed function's, and those it imports), at most 6."""
+    found: list = []
+    todo, seen = list(tp.__subclasses__()), set()
+    while todo and len(found) < 6:
+        cls = todo.pop(0)
+        if cls in seen:
+            continue
+        seen.add(cls)
+        todo += cls.__subclasses__()
+        if not inspect.isabstract(cls) and "<locals>" not in cls.__qualname__ and _own_module(cls.__module__):
+            found.append(cls)
+    return found
 
 
 _NO_DEFAULT = object()
