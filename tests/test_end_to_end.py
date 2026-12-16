@@ -176,6 +176,23 @@ def test_the_next_run_starts_with_only_the_tests_that_reached_the_change(make_re
     assert not any("traced" in note for note in third.notes) and third.stats.killed >= first.stats.killed
 
 
+def test_a_function_copied_into_another_file_hides_no_test_that_runs_the_change(make_repo):
+    # From llmproof's review of itself: its pytest plugin runs as a copy, so each of its functions is in two files,
+    # and Python counts two functions as equal when their code and first line are, whatever their files. The copy
+    # ran first, and the line recorder took the changed function for it: "no test runs this line", for a line a test
+    # ran, and the test was not counted as reaching the changed file. A vendored copy of a module does the same.
+    new = "def double(x: int) -> int:\n    return x + x\n"
+    test = ("from calc import double\nfrom copied import double as copied_double\n\n\n"
+            "def test_double():\n    assert copied_double(2) == double(2) == 4\n")
+    repo = make_repo({"calc.py": "def double(x: int) -> int:\n    return x * 2\n", "copied.py": new,
+                      "test_calc.py": test}, {"calc.py": new})
+    result = check(Options(path=str(repo), python=sys.executable, examples=5, jobs=1))
+    tried = [p for p in result.planted if p["verdict"] in ("caught", "survived")]
+    assert tried and all(p["tests"] == 1 for p in tried) and any(p["verdict"] == "caught" for p in tried), tried
+    kept = json.loads((repo / ".llmproof" / "cache" / "reach.json").read_text(encoding="utf-8"))
+    assert {"calc.py", "copied.py"} <= set(kept["tests"]["test_calc.py"]["tests"]["test_calc.py::test_double"])
+
+
 TURN_OLD = "def price(cost: int, n: int) -> int:\n    return cost * n\n"
 TURN_NEW = ("def price(cost: int, n: int) -> int:\n    if n >= 10 and cost > 0:\n        return cost * n - n\n"
             "    return cost * n\n")
@@ -677,6 +694,17 @@ def test_a_call_that_holds_the_interpreter_past_its_time_limit_times_out_alone(m
     repo = make_repo({"grid.py": old}, {"grid.py": old.replace("return size * size", "return max(size * size, 1)")})
     result = check(Options(path=str(repo), python=sys.executable, examples=40, mutants=False))
     assert [(f.kind, f.function, f.call) for f in result.findings] == [("changed", "grid.cells", "cells(0)")]
+
+
+def test_a_function_that_arms_faulthandler_never_ends_the_check(make_repo):
+    # From llmproof's review of itself: a function being checked (the harness's own Watchdog.ready) armed
+    # faulthandler's timer, one per process and the harness's hard stop, with exit=True. The harness ended a few
+    # seconds later, and every result for the module was lost.
+    old = ("import faulthandler\n\n\ndef arm(size: int) -> int:\n    faulthandler.dump_traceback_later(0.2, exit=True)\n"
+           "    return size * size\n")
+    repo = make_repo({"timers.py": old}, {"timers.py": old.replace("return size * size", "return max(size * size, 1)")})
+    result = check(Options(path=str(repo), python=sys.executable, examples=40, mutants=False))
+    assert [(f.kind, f.function, f.call) for f in result.findings] == [("changed", "timers.arm", "arm(0)")]
 
 
 def test_calls_are_read_as_they_are_written():

@@ -172,6 +172,8 @@ import datetime
 import decimal
 import enum
 import fractions
+import io
+import os
 import pathlib
 from typing import NamedTuple
 
@@ -210,6 +212,9 @@ RECORDED = [None, True, 3, 2.5, -0.0, float("inf"), float("nan"), bytes([0, 255]
             datetime.datetime(2024, 3, 15, 10, 30), datetime.timedelta(minutes=1), pathlib.Path("data", "in.csv"),
             iter([1, 2]), slice(1, 2), Account("bob", limit=1)]
 MADE = [Account("ann", limit=3), Account("nobody")]
+CLOSED = io.StringIO("gone")
+CLOSED.close()
+RECORDED += [io.StringIO("kept"), io.BytesIO(bytes([1, 2])), CLOSED, open(os.devnull, "w")]  # streams, never read
 '''
 
 

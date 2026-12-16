@@ -45,6 +45,24 @@
   was lost, a change proven on another input with them. Now faulthandler's timer, which needs no interpreter,
   ends such a call 1 to 3 seconds past its time limit, and the function is checked again with that call
   recorded as a timeout. Found by CI on macOS.
+- **Recording a value never reads a file, or ends the check.** An object holding a file opened for writing
+  (llmproof's own Watchdog) made the harness fail as it recorded what a call left in the object, and every result
+  for the module was lost, reported as "could not import"; a constructor given such a file was recorded as raising.
+  A file opened for reading would have been read to its end. Files and streams are now recorded by their mode
+  (in-memory ones by what they hold), never read, and an argument that can't be read after the call is recorded as
+  truncated. In a sequence of method calls the object is no longer read between steps, which could leave an
+  iterator it holds empty for the next step. Found as llmproof reviewed its own change.
+- **Code llmproof checks can't end the check through that timer.** faulthandler has one timer per process. A
+  function being checked that armed it with `exit=True` ended the harness seconds later, and every result for the
+  module was lost; one that cancelled it took the hard stop away. The code the harness checks now gets stand-ins
+  that do nothing. Found as llmproof reviewed its own change.
+- **A function copied into another file no longer hides the tests that run it.** Python counts two functions as
+  equal when their code and first line are, whatever their files. The recorder that notes which test runs each
+  changed line looked a function's file up by the function, so once a copy in another file had run (a vendored
+  module, say, or llmproof's own pytest plugin, which runs as a copy), the original's lines counted as the copy's:
+  no test ran them, their planted bugs counted as untested, and the test did not count as reaching the changed
+  file. Both of llmproof's line recorders now look a file up by its name. Found as llmproof reviewed its own
+  change.
 
 ## 0.1.0 (14 December 2026)
 

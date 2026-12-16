@@ -29,6 +29,7 @@ import importlib
 import importlib.abc
 import importlib.machinery
 import inspect
+import io
 import ipaddress
 import itertools
 import json
@@ -702,6 +703,8 @@ def canon(x, depth: int = 0, budget=None):
         return {"d": items}
     if isinstance(x, BaseException):
         return {"exc": [type(x).__module__, type(x).__qualname__, _safe_str(x)]}
+    if isinstance(x, io.IOBase):  # a file or stream: an iterator, but one never read here (see _stream)
+        return {"io": [type(x).__module__, type(x).__qualname__, _stream(x, sub, budget)]}
     if isinstance(x, (types.GeneratorType, cabc.Iterator)):
         items = list(itertools.islice(x, 1001))
         return {"it": [canon(v, sub, budget) for v in items[:1000]]} if len(items) <= 1000 else {"trunc": "iterator"}
@@ -715,6 +718,31 @@ def canon(x, depth: int = 0, budget=None):
     if " at 0x" in text:
         return {"o": [type(x).__module__, type(x).__qualname__, None]}
     return {"r": text[:2000]}
+
+
+def _stream(stream, depth: int, budget):
+    """What canon records of a file or stream, which it never reads: reading would move it, or fail on one opened
+    for writing, which ended the harness (found as llmproof checked its own Watchdog, which holds one). An in-memory
+    one is recorded by what it holds, which getvalue() reads without moving it; any other by its mode."""
+    try:
+        if stream.closed:
+            return "closed"
+        held = stream.getvalue() if isinstance(stream, (io.StringIO, io.BytesIO)) else None
+        mode = getattr(stream, "mode", None)
+    except Exception:
+        return None
+    if held is not None:
+        return canon(held, depth, budget) if len(held) <= 20000 else "trunc"
+    return mode if isinstance(mode, str) else "open"
+
+
+def _state(value) -> dict:
+    """An argument as a call left it. Recording it never ends the run: one that can't be read (an iterator in it
+    that raises as it is read, say) is recorded as truncated."""
+    try:
+        return canon(value)
+    except Exception:
+        return {"trunc": type(value).__name__}
 
 
 def _sort_key(recipe) -> str:
@@ -1349,6 +1377,21 @@ async def _await(awaitable):
 
 
 HARD_STOP = 3.0  # at most this long past its time limit, faulthandler ends a call that holds the interpreter
+# faulthandler's timer, one per process: the harness's own (Watchdog). Taken before the code it checks is imported.
+_ARM, _DISARM = faulthandler.dump_traceback_later, faulthandler.cancel_dump_traceback_later
+
+
+def keep_the_timer() -> None:
+    """Code the harness calls gets stand-ins for faulthandler's timer that do nothing. Armed by a function being
+    checked with exit=True, the timer ended the harness seconds later and every result for the module was lost
+    (found as llmproof checked its own Watchdog.ready); cancelled, it no longer stops a call that holds the
+    interpreter."""
+    faulthandler.dump_traceback_later = _timer_kept
+    faulthandler.cancel_dump_traceback_later = _timer_kept
+
+
+def _timer_kept(*args, **kwargs) -> None:
+    """faulthandler's timer, as the code the harness checks sees it: kept for the harness."""
 
 
 class Watchdog(threading.Thread):
@@ -1373,13 +1416,13 @@ class Watchdog(threading.Thread):
         """Before each call, and before the input it is called on is built."""
         now = time.monotonic()
         if self.stuck is not None and self.hard_until - now < timeout + 1.0:
-            faulthandler.dump_traceback_later(timeout + HARD_STOP, exit=True, file=self.stuck)
+            _ARM(timeout + HARD_STOP, exit=True, file=self.stuck)
             self.hard_until = now + timeout + HARD_STOP
 
     def rest(self) -> None:
         """After a function's calls: no timer while nothing is called (planning inputs, saving results)."""
         if self.hard_until:
-            faulthandler.cancel_dump_traceback_later()
+            _DISARM()
             self.hard_until = 0.0
 
     def run(self):
@@ -1389,7 +1432,7 @@ class Watchdog(threading.Thread):
             if deadline is not None and time.monotonic() > deadline:
                 try:
                     if self.stuck is not None:
-                        faulthandler.cancel_dump_traceback_later()  # saving may take longer than it allows
+                        _DISARM()  # saving may take longer than it allows
                     self.on_timeout()
                 finally:
                     os._exit(0)
@@ -1426,12 +1469,14 @@ class LineTrace:
         self.path = os.path.normcase(os.path.abspath(path))
         self.only = frozenset(only) if only is not None else None
         self.seen: set = set()
-        self._codes: dict = {}
+        # Whether code is this file's, by file name. Never by code object: Python counts two functions as equal when
+        # their code and first line are, whatever their files (a module, and a vendored copy of it).
+        self._by_file: dict = {}
 
     def _mine(self, code) -> bool:
-        hit = self._codes.get(code)
+        hit = self._by_file.get(code.co_filename)
         if hit is None:
-            hit = self._codes[code] = os.path.normcase(os.path.abspath(code.co_filename)) == self.path
+            hit = self._by_file[code.co_filename] = os.path.normcase(os.path.abspath(code.co_filename)) == self.path
         return hit
 
     def _local(self, frame, event, arg):
@@ -1521,9 +1566,10 @@ def call_once(target: Target, row, watchdog: Watchdog, timeout: float, trace: st
 
 
 def call_with(target: Target, values: list, watchdog: Watchdog, timeout: float, trace: str | None = None,
-              only=None, fault: dict | None = None) -> dict:
+              only=None, fault: dict | None = None, state: bool = True) -> dict:
     """One call on values already built: what it returned or raised, as call_once records it. With
-    ``fault``, one thing the function calls fails while it runs (see fault_patch)."""
+    ``fault``, one thing the function calls fails while it runs (see fault_patch). With ``state`` False, what
+    the call left in its arguments is not recorded."""
     patch = contextlib.nullcontext()
     if fault is not None:
         try:
@@ -1532,13 +1578,14 @@ def call_with(target: Target, values: list, watchdog: Watchdog, timeout: float, 
         except BaseException as exc:  # the fault could not be set up: no outcome of the function's own
             return {"k": "skip", "why": f"could not make {fault['where']} fail: {type(exc).__name__}: {_safe_str(exc)}"}
     try:
-        return _call_with(target, values, watchdog, timeout, trace, only)
+        return _call_with(target, values, watchdog, timeout, trace, only, state)
     finally:
         if fault is not None:
             patch.__exit__(None, None, None)
 
 
-def _call_with(target: Target, values: list, watchdog: Watchdog, timeout: float, trace, only) -> dict:
+def _call_with(target: Target, values: list, watchdog: Watchdog, timeout: float, trace, only,
+               state: bool = True) -> dict:
     call, args, kwargs = target.bind(values)
     tracer = LineTrace(trace, only) if trace else None
     watchdog.ready(timeout)
@@ -1564,8 +1611,8 @@ def _call_with(target: Target, values: list, watchdog: Watchdog, timeout: float,
         watchdog.deadline = None
     if tracer is not None:
         out["lines"] = sorted(tracer.seen)[:500]
-    if out["k"] == "ok":
-        changed = {str(i): canon(v) for i, v in enumerate(values) if _mutable(v)}
+    if out["k"] == "ok" and state:
+        changed = {str(i): _state(v) for i, v in enumerate(values) if _mutable(v)}
         if changed:
             out["m"] = changed
     return out
@@ -1590,8 +1637,9 @@ def run_sequence(module, cls_name: str, sequence: dict, watchdog: Watchdog, time
         except BaseException as exc:
             steps.append({"k": "skip", "why": f"{type(exc).__name__}: {_safe_str(exc)}"})
             break
-        outcome = call_with(_METHODS[cls_name, name], [obj, *values], watchdog, timeout)
-        outcome.pop("m", None)  # what a step leaves in the object shows in the steps after it
+        # What a step leaves in the object shows in the steps after it; reading it after each step could change
+        # it (an iterator it holds, read to its end), so the next step would find what no caller leaves.
+        outcome = call_with(_METHODS[cls_name, name], [obj, *values], watchdog, timeout, state=False)
         outcome.pop("c", None)
         steps.append(outcome)
     return {"k": "seq", "steps": steps}
@@ -1646,6 +1694,7 @@ def main(job_path: str) -> None:
         install_override(swap["module"], swap["file"], swap["replacement"])
     # Where faulthandler writes the stack of a call it ends (see Watchdog), open until the process ends.
     stuck = open(job["stuck"], "w", encoding="utf-8") if job.get("stuck") else None
+    keep_the_timer()
     position = Position(job.get("at"))
     watchdog = Watchdog(on_timeout, stuck)
     watchdog.start()

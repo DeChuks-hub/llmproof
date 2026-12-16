@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import enum
 import importlib
+import io
 import json
 import os
 import socket
@@ -563,3 +564,115 @@ def test_a_test_a_planted_bug_makes_hang_ends_its_own_run_as_caught(tmp_path):
         assert run.returncode == 1 and time.monotonic() - started < 30  # failed: the bug was caught, quickly
     finally:
         ws.cleanup()
+
+
+def test_the_hard_stop_is_armed_again_only_when_it_runs_low(monkeypatch):
+    # Arming faulthandler's timer starts a thread (0.2 ms on Windows): a run of quick calls arms it once, and a
+    # watchdog with nowhere to write the stack (the pytest plugin's) never arms it.
+    armed, cancelled = [], []
+    monkeypatch.setattr(h, "_ARM", lambda seconds, **how: armed.append((seconds, how)))
+    monkeypatch.setattr(h, "_DISARM", lambda: cancelled.append(True))
+    stuck = object()
+    dog = h.Watchdog(lambda: None, stuck)
+    dog.ready(2.0)
+    dog.ready(2.0)
+    assert armed == [(2.0 + h.HARD_STOP, {"exit": True, "file": stuck})]
+    dog.hard_until = time.monotonic() + 2.5  # less left on it than a call's limit and a second
+    dog.ready(2.0)
+    assert len(armed) == 2
+    dog.rest()
+    dog.rest()
+    assert cancelled == [True] and dog.hard_until == 0.0
+    quiet = h.Watchdog(lambda: None)
+    quiet.ready(2.0)
+    quiet.rest()
+    assert len(armed) == 2 and cancelled == [True]
+
+
+def test_the_code_it_checks_can_neither_arm_nor_cancel_the_hard_stop(monkeypatch):
+    # From llmproof's review of itself: a function being checked (Watchdog.ready) armed faulthandler's timer, one per
+    # process, with exit=True, and the harness ended seconds later; every result for the module was lost.
+    import faulthandler
+
+    monkeypatch.setattr(faulthandler, "dump_traceback_later", faulthandler.dump_traceback_later)
+    monkeypatch.setattr(faulthandler, "cancel_dump_traceback_later", faulthandler.cancel_dump_traceback_later)
+    h.keep_the_timer()
+    assert faulthandler.dump_traceback_later is not h._ARM
+    assert faulthandler.cancel_dump_traceback_later is not h._DISARM
+    assert faulthandler.dump_traceback_later(3600, exit=True) is None  # a stand-in: nothing is armed
+    assert faulthandler.cancel_dump_traceback_later() is None
+
+
+def test_the_call_a_stopped_run_was_on_is_read_back_from_its_position(tmp_path):
+    # When faulthandler's timer ends a run, nothing else is saved: the engine reads which call was running from the
+    # file the harness keeps mapped, and runs the job again with that call recorded as a timeout.
+    import struct
+
+    from llmproof import engine
+
+    stuck, at = tmp_path / "out.stuck", tmp_path / "out.at"
+    position = h.Position(str(at))
+    try:
+        position.set(1, 7)
+        assert engine._held(stuck, at, 3) is None  # no stack written: the timer did not end it
+        stuck.write_text("Thread 0x01 (most recent call first):\n", encoding="utf-8")
+        assert engine._held(stuck, at, 3) == (1, 7)
+        assert engine._held(stuck, at, 1) is None  # a place past the job's functions
+        position.set(0, 0)
+        assert engine._held(stuck, at, 1) == (0, 0)
+    finally:
+        position.view.close()
+    for written in (bytes(16), b"\x02", struct.pack("<qq", 2, -1)):  # nothing running yet, cut short, no input
+        at.write_bytes(written)
+        assert engine._held(stuck, at, 3) is None
+    at.unlink()
+    assert engine._held(stuck, at, 3) is None
+    assert h.Position(None).view is None and h.Position("").view is None
+
+
+def test_a_file_is_recorded_without_being_read(tmp_path):
+    # From llmproof's review of itself: recording a Watchdog, which holds a file opened for writing, read that file;
+    # the error ended the harness, and every result for the module was lost. A file opened for reading would have
+    # been read to its end, under the code that holds it.
+    path = tmp_path / "notes.txt"
+    path.write_text("one\ntwo\n", encoding="utf-8")
+    with open(path, encoding="utf-8") as reading, open(tmp_path / "out.txt", "w", encoding="utf-8") as writing:
+        kind = [type(reading).__module__, type(reading).__qualname__]
+        assert h.canon(writing) == {"io": [*kind, "w"]}
+        assert h.canon(types.SimpleNamespace(log=reading)) == {"o": ["types", "SimpleNamespace", {
+            "d": [[{"v": "log"}, {"io": [*kind, "r"]}]]}]}
+        assert reading.readline() == "one\n"  # where it was: nothing was read
+    assert h.canon(reading) == {"io": [*kind, "closed"]}
+    buffer = io.StringIO()
+    buffer.write("kept")
+    assert h.canon(buffer) == {"io": ["_io", "StringIO", {"v": "kept"}]} and buffer.tell() == 4  # what it holds
+
+
+def _keep(thing) -> int:
+    return 1
+
+
+class _Unreadable:
+    def __init__(self):
+        self.items = (1 // 0 for _ in range(1))  # raises as it is read
+
+
+def test_an_argument_that_cannot_be_read_after_the_call_never_ends_the_run():
+    target = h.resolve_target(sys.modules[__name__], "_keep")
+    outcome = h.call_with(target, [_Unreadable()], h.Watchdog(lambda: None), 2.0)
+    assert outcome == {"k": "ok", "r": {"v": 1}, "m": {"0": {"trunc": "_Unreadable"}}}
+
+
+class _Feed:
+    def __init__(self):
+        self.items = iter([1, 2, 3])
+
+    def take(self) -> int:
+        return next(self.items)
+
+
+def test_a_sequence_leaves_its_object_as_each_step_left_it():
+    # Recording what each step left in the object read its iterator to the end, so the next step found it empty.
+    sequence = {"self": {"new": [_Feed.__module__, "_Feed", {}]}, "steps": [["take", []], ["take", []], ["take", []]]}
+    outcome = h.run_sequence(sys.modules[__name__], "_Feed", sequence, h.Watchdog(lambda: None), 2.0)
+    assert outcome == {"k": "seq", "steps": [{"k": "ok", "r": {"v": n}} for n in (1, 2, 3)]}

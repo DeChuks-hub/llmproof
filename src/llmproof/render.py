@@ -106,6 +106,8 @@ def value(recipe: dict, imp: Imports) -> str:
         return f"{imp.name('datetime', 'timedelta')}(seconds={val!r})"
     if key == "path":
         return f"{imp.name('pathlib', 'Path')}({val!r})"
+    if key == "io" and val[0] in ("io", "_io") and val[1] in ("StringIO", "BytesIO") and isinstance(val[2], dict):
+        return f"{imp.name('io', val[1])}({value(val[2], imp)})"  # an in-memory stream, holding what it held
     raise NotRenderable(f"a recorded {key!r} value cannot be written as code")
 
 
@@ -115,7 +117,8 @@ def text(recipe: dict, limit: int = 80) -> str:
         out = value(recipe, Imports())
     except NotRenderable:
         (key, val), = recipe.items()
-        out = f"<{val[1]} object>" if key == "o" else val if key == "r" else "<value>"
+        out = f"<{val[1]} object>" if key == "o" else f"<{val[1]}, {val[2]}>" if key == "io" else \
+            val if key == "r" else "<value>"
     return out if len(out) <= limit else out[: limit - 3] + "..."
 
 
@@ -212,9 +215,24 @@ def assertion(expr: str, outcome: dict, imp: Imports) -> list[str]:
         return [f"assert repr({expr}) == {val!r}"]
     if key == "it":
         return [f"assert list({expr}) == {value({'l': val}, imp)}"]
+    if key == "io":  # a file or stream, recorded without reading it (see _harness._stream)
+        got = expr if expr.isidentifier() else "result"
+        return ([] if got == expr else [f"result = {expr}"]) + [f"assert {_stream_check(got, val[2], imp)}"]
     if key == "v" and (val is None or isinstance(val, bool)):
         return [f"assert {expr} is {val!r}"]
     return [f"assert {expr} == {value(result, imp)}"]
+
+
+def _stream_check(got: str, held, imp: Imports) -> str:
+    """What a proof asserts of a recorded stream: what an in-memory one holds, or a file's mode, or that it is
+    closed."""
+    if isinstance(held, dict):
+        return f"{got}.getvalue() == {value(held, imp)}"
+    if held == "closed":
+        return f"{got}.closed"
+    if isinstance(held, str) and held not in ("open", "trunc"):
+        return f"not {got}.closed and {got}.mode == {held!r}"
+    raise NotRenderable("a stream recorded without its mode or what it holds")
 
 
 def body(meta: dict, row: list, expect: dict, imp: Imports, check_args: dict | None = None) -> tuple[list[str], str]:

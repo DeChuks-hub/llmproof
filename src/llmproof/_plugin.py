@@ -204,8 +204,11 @@ class _LineRecorder:
         self.reached: dict = {}  # test -> the project files whose code it ran
         self.deps: dict = {}  # test -> {"opened": files, "listed": folders, "spawned": bool}, relative to the project
         self._deps: dict | None = None  # the running test's
-        self._seen: set = set()  # code objects the current test started
-        self._codes: dict = {}
+        self._seen: set = set()  # the files of the functions the current test started
+        # What _info found, by file name. Never by code object: Python counts two functions as equal when their code
+        # and first line are, whatever their files, so this plugin's copy (llmproof_plugin.py) and the original, or a
+        # module and a vendored copy of it, would share one entry: the changed file's lines went unrecorded.
+        self._by_file: dict = {}
         self._tool: int | None = None  # the sys.monitoring tool id taken, on Python 3.12+
 
     def begin(self, nodeid) -> None:
@@ -254,17 +257,17 @@ class _LineRecorder:
         nodeid, seen = self.current, self._seen
         self.current, self._seen, self._deps = None, set(), None
         if nodeid is not None and self.root:
-            files = {_norm(code.co_filename) for code in seen}
+            files = {_norm(name) for name in seen}
             self.reached[nodeid] = sorted(f for f in files if f.startswith(self.root))
 
     def _info(self, code):  # pragma: no cover - only called from the monitoring callbacks and the trace functions
         try:
-            return self._codes[code]
+            return self._by_file[code.co_filename]
         except KeyError:
             name = _norm(code.co_filename)
             lines = self.files.get(name)
             info = (name, lines) if lines is not None else None
-            self._codes[code] = info
+            self._by_file[code.co_filename] = info
             return info
 
     def _hit(self, name, line):  # pragma: no cover - only called from the monitoring callbacks and the trace functions
@@ -289,7 +292,7 @@ class _LineRecorder:
 
                 def on_start(code, offset):  # pragma: no cover - a monitoring callback
                     if self.current is not None:
-                        self._seen.add(code)
+                        self._seen.add(code.co_filename)
                     return monitoring.DISABLE  # once per function per test: begin() turns it back on
 
                 monitoring.register_callback(tool, monitoring.events.LINE, on_line)
@@ -307,7 +310,7 @@ class _LineRecorder:
 
         def global_trace(frame, event, arg):  # pragma: no cover - a trace function
             if self.current is not None:
-                self._seen.add(frame.f_code)
+                self._seen.add(frame.f_code.co_filename)
             return local if self._info(frame.f_code) is not None else None
 
         threading.settrace(global_trace)  # pragma: no cover - before Python 3.12 only
