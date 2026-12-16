@@ -3901,15 +3901,21 @@ class _Run:
         if not written:
             return {}
         rels = [rel for _, _, rel, _ in written]
-        runs = [self._run_tests(rels, {}), self._run_tests(rels, {})]
         against_old = [(rel, c.target.key in self.in_place) for c, _, rel, _ in written
                        if c.kind in ("changed", "cant-fail", "law")]
         exported = [rel for rel, in_place in against_old if not in_place]
-        old = self._run_tests(exported, {"LLMPROOF_PROJECT_ROOT": str(self.base_dir)}) \
-            if exported and self.base_dir is not None else {}
         in_place = [rel for rel, here in against_old if here]
+        jobs: dict[str, tuple[list, dict]] = {"first": (rels, {}), "second": (rels, {})}
+        if exported and self.base_dir is not None:
+            jobs["old"] = (exported, {"LLMPROOF_PROJECT_ROOT": str(self.base_dir)})
         if in_place:  # your package as installed, with the changed files swapped back to their old versions
-            old.update(self._run_tests(in_place, {"LLMPROOF_MUTANT": str(self.ws.file("old-swaps", self.old_swaps or []))}))
+            jobs["in place"] = (in_place, {"LLMPROOF_MUTANT": str(self.ws.file("old-swaps", self.old_swaps or []))})
+        # Each run is a fresh process of its own, in a folder of its own: side by side, as many at once as --jobs
+        # allows, the two runs on your code and the one on the old code take the time of one
+        with ThreadPoolExecutor(max_workers=min(len(jobs), self._workers())) as pool:
+            done = dict(zip(jobs, pool.map(lambda job: self._run_tests(*job), jobs.values())))
+        runs = [done["first"], done["second"]]
+        old = {**done.get("old", {}), **done.get("in place", {})}
         short = self.base.sha[:7]
         # Whether each test-gap test fails with its planted bug, and then with each other bug it may catch: each
         # in a fresh process of its own, as before, but side by side.

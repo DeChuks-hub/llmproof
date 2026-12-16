@@ -41,6 +41,8 @@
   be called both ways.
 - An intent that names `format_float` or `clean_name` asks for a change to it: words like "format" and "clean" say
   a change keeps behaviour only as whole words, not inside a function's name.
+- **Faster proofs.** The runs that confirm each proof (twice on the change, once on the old code) run side by
+  side, as many at once as `--jobs` allows: the checks step takes about half the time.
 
 - **Task checks (`--task-checks AGENT`), optional.** Your coding agent writes pytest checks from the intent and
   the old code, without seeing the change. Each check is read against an allowlist before any of it runs, and runs
