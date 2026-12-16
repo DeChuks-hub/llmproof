@@ -14,6 +14,7 @@ code, or a mutant) and written into a test file.
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import builtins
 import collections
@@ -25,6 +26,7 @@ import decimal
 import enum
 import faulthandler
 import fractions
+import functools
 import importlib
 import importlib.abc
 import importlib.machinery
@@ -34,6 +36,7 @@ import ipaddress
 import itertools
 import json
 import mmap
+import numbers
 import os
 import pathlib
 import pkgutil
@@ -41,6 +44,7 @@ import random
 import re
 import struct
 import sys
+import textwrap
 import threading
 import time
 import traceback
@@ -408,6 +412,9 @@ def describe(tp, depth: int = 0):
             return None, False
         return ("dict", key, val), kok and vok
     if origin is not None:
+        for abstract, spec in _ABSTRACT:  # typing.Hashable: an alias of the abstract class
+            if origin is abstract and not args:
+                return spec, True
         return None, False  # Callable, type[...] and generics llmproof cannot build
     if isinstance(tp, type):
         return _describe_class(tp, depth)
@@ -442,6 +449,9 @@ def _describe_class(tp, depth):
         return ("dict", _ANYKEY, _ANY), False
     if issubclass(tp, pathlib.PurePath):
         return ("path",), True
+    for abstract, spec in _ABSTRACT:  # a value of the kind it names: xarray's dimension names are Hashable
+        if tp is abstract:
+            return spec, True
     if issubclass(tp, enum.Enum):
         return (("enum", tp), True) if len(tp) else (None, False)
     if tp.__module__ == "builtins" or inspect.isabstract(tp) or getattr(tp, "_is_protocol", False):
@@ -455,6 +465,8 @@ def _describe_class(tp, depth):
 
 
 _NO_DEFAULT = object()
+_ABSTRACT = ((cabc.Hashable, ("str",)), (numbers.Integral, ("int",)), (numbers.Real, ("float",)),
+             (numbers.Rational, ("int",)), (numbers.Number, ("float",)), (numbers.Complex, ("float",)))
 
 
 def _describe_init(tp, depth):
@@ -557,6 +569,53 @@ _NAME_HINTS = (
     (re.compile(r"(^|_)(items|values|xs|nums|numbers|elements|lst|list|arr|array|rows|scores|prices|amounts)$"), ("list", ("int",))),
     (re.compile(r"(^|_)(mapping|config|options|params|headers|data|record|row|payload|d|dct)$"), ("dict", ("str",), _ANY)),
 )
+
+
+_STR_METHODS = frozenset({
+    "lower", "upper", "strip", "lstrip", "rstrip", "split", "rsplit", "splitlines", "startswith", "endswith", "replace",
+    "encode", "isdigit", "isalpha", "isalnum", "isspace", "isdecimal", "isnumeric", "islower", "isupper", "title",
+    "capitalize", "casefold", "swapcase", "partition", "rpartition", "zfill", "center", "ljust", "rjust", "find",
+    "rfind", "expandtabs", "removeprefix", "removesuffix"})
+_LIST_METHODS = frozenset({"append", "extend", "insert", "sort", "reverse", "remove"})
+_DICT_METHODS = frozenset({"items", "keys", "values", "setdefault"})
+_MATH = frozenset({"sqrt", "floor", "ceil", "log", "log10", "log2", "log1p", "exp", "expm1", "isnan", "isinf",
+                   "isfinite", "sin", "cos", "tan", "fabs", "trunc", "modf", "frexp", "copysign", "isclose", "hypot"})
+_USED_AS = {"float": ("float",), "int": ("int",), "str": ("str",), "list": ("list", _ANY),
+            "dict": ("dict", _ANYKEY, _ANY)}
+
+
+def _source_tree(func):
+    """The syntax tree of a function's own code, read to see what it does with its parameters (used_as); None when
+    there is no source (built in, made at run time) or Python can't read it back."""
+    try:
+        return ast.parse(textwrap.dedent(inspect.getsource(inspect.unwrap(func))))
+    except Exception:
+        return None
+
+
+def used_as(tree, name: str) -> str | None:
+    """What a function's code does with a parameter it gives no type: f"{value:.16G}" formats a number (astropy's
+    _format_float(value), which the name alone would call a text), value.strip() is a text's, value.items() a dict's,
+    math.sqrt(value) a number's. "float", "int", "str", "list" or "dict"; None when the code says nothing, or two
+    things. The engine reads the old version's code too: a change can leave only str(value), which says nothing."""
+    kinds = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FormattedValue) and isinstance(node.value, ast.Name) and node.value.id == name \
+                and isinstance(node.format_spec, ast.JoinedStr):
+            written = "".join(part.value for part in node.format_spec.values
+                              if isinstance(part, ast.Constant) and isinstance(part.value, str))
+            if written[-1:] and written[-1:] in "eEfFgG%n":
+                kinds.add("float")
+            elif written[-1:] and written[-1:] in "dxXob":
+                kinds.add("int")
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name):
+            owner, attr = node.func.value.id, node.func.attr
+            if owner == name:
+                kinds.update(kind for kind, names in (("str", _STR_METHODS), ("list", _LIST_METHODS),
+                                                      ("dict", _DICT_METHODS)) if attr in names)
+            elif owner == "math" and attr in _MATH and any(isinstance(a, ast.Name) and a.id == name for a in node.args):
+                kinds.add("float")
+    return kinds.pop() if len(kinds) == 1 else None
 
 
 def _spec_from_name(name: str):
@@ -1215,12 +1274,13 @@ class _Skip(Exception):
 
 
 class Param:
-    def __init__(self, name, kind, spec, declared, default, annotation, hint=inspect.Parameter.empty):
+    def __init__(self, name, kind, spec, declared, default, annotation, hint=inspect.Parameter.empty, inferred=False):
         self.name, self.kind, self.spec, self.declared = name, kind, spec, declared
         self.default, self.annotation, self.hint = default, annotation, hint
+        self.inferred = inferred  # no type given: read from what its code does with it (used_as)
 
     def meta(self) -> dict:
-        return {"name": self.name, "kind": self.kind, "declared": self.declared,
+        return {"name": self.name, "kind": self.kind, "declared": self.declared, "inferred": self.inferred,
                 "default": self.default, "annotation": self.annotation}
 
 
@@ -1231,6 +1291,9 @@ class Target:
 
     def bind(self, values):
         call, rest, params = self.call, values, self.params
+        if self.kind == "property":  # read when the call is made, under its time limit, never before
+            owner, attr = values[0], self.attr
+            return (lambda: getattr(owner, attr)), [], {}
         if self.kind == "method":
             call = getattr(values[0], self.attr)
             rest, params = values[1:], params[1:]
@@ -1262,6 +1325,7 @@ def _params_of(func, skip_first: bool):
     hints = _hints(inspect.unwrap(func))
     params = []
     items = list(sig.parameters.values())
+    tree: typing.Any = _NO_DEFAULT  # the function's code, read once, when a parameter with no type first needs it
     if skip_first and items:
         items = items[1:]
     for p in items:
@@ -1269,8 +1333,13 @@ def _params_of(func, skip_first: bool):
             continue
         ann = hints.get(p.name, p.annotation)
         has_default = p.default is not p.empty
+        used = None
         if ann is inspect.Parameter.empty:
-            spec = _spec_of_value(p.default) if has_default else _spec_from_name(p.name)
+            if not has_default:
+                tree = _source_tree(func) if tree is _NO_DEFAULT else tree
+                kind = used_as(tree, p.name) if tree is not None else None
+                used = _USED_AS[kind] if kind else None
+            spec = _spec_of_value(p.default) if has_default else used or _spec_from_name(p.name)
             declared = False
         else:
             spec, declared = describe(ann)
@@ -1279,7 +1348,8 @@ def _params_of(func, skip_first: bool):
             if has_default:
                 continue  # leave it at its default
             raise _Skip(f"llmproof cannot make values for '{p.name}: {_annotation_text(ann)}' yet")
-        params.append(Param(p.name, p.kind.name, spec, declared, default, _annotation_text(ann), ann))
+        params.append(Param(p.name, p.kind.name, spec, declared, default, _annotation_text(ann), ann,
+                            inferred=used is not None))
     return params, hints.get("return", inspect.Parameter.empty)
 
 
@@ -1316,14 +1386,22 @@ def resolve_target(module, qualname: str) -> Target:
     if not isinstance(cls, type):
         raise _Skip(f"class {parts[0]} not found in the module")
     attr = parts[1]
-    if attr == "__init__":
-        params, _ = _params_of(getattr(cls, "__init__"), skip_first=True)  # as the class has it, inherited too
+    if attr in ("__init__", "__new__"):  # both run when the class is called: Cls(...) makes one
+        params, _ = _params_of(getattr(cls, attr), skip_first=True)  # as the class has it, inherited too
         return Target("init", cls, params, inspect.Parameter.empty)
     raw = inspect.getattr_static(cls, attr, None)
     if raw is None:
         raise _Skip("not found on the class")
-    if isinstance(raw, property):
-        raise _Skip("properties are not supported yet")
+    if isinstance(raw, (property, functools.cached_property)):  # read, not called: obj.total
+        getter = raw.fget if isinstance(raw, property) else raw.func
+        if getter is None:
+            raise _Skip("a property with nothing to read")
+        spec, declared = _describe_class(cls, 0)
+        if spec is None or spec[0] not in ("class", "made"):
+            raise _Skip(f"llmproof cannot build a {cls.__name__} to read this property on")
+        returns = _hints(inspect.unwrap(getter)).get("return", inspect.Parameter.empty)
+        return Target("property", None, [Param("self", "SELF", spec, declared, None, cls.__qualname__, cls)],
+                      returns, attr=attr)
     if isinstance(raw, (staticmethod, classmethod)):
         func = raw.__func__
         params, returns = _params_of(func, skip_first=isinstance(raw, classmethod))
@@ -1724,7 +1802,7 @@ class _NotApplicable(Exception):
 
 def _passed_in(target: Target, values: list) -> list[int]:
     """The arguments a caller hands the function that it could change: mutable ones, never a method's own object."""
-    first = 1 if target.kind == "method" else 0
+    first = 1 if target.kind in ("method", "property") else 0
     return [i for i in range(first, len(values)) if _mutable(values[i])]
 
 
@@ -1823,10 +1901,33 @@ def law_plan(module, qualname: str, target: Target) -> dict:
         plan["alike"] = ({}, None)
         if name in ("__eq__", "__ne__") and len(params) >= 2:
             plan["eqhash"] = ({}, None)
-    if free and len(params) >= 2 and params[0].spec == params[1].spec \
+    if free and len(params) >= 2 and params[0].spec == params[1].spec and same_role(params[0].name, params[1].name) \
             and all(p.kind in ("POSITIONAL_ONLY", "POSITIONAL_OR_KEYWORD") for p in params[:2]):
         plan["comm"] = ({}, None)
     return plan
+
+
+# Names of two parameters that play the same part, either way round
+_SAME_PART = {frozenset(pair) for pair in (("a", "b"), ("x", "y"), ("u", "v"), ("p", "q"), ("s", "t"),
+                                           ("left", "right"), ("lhs", "rhs"), ("first", "second"), ("this", "that"),
+                                           ("one", "other"), ("this", "other"))}
+
+
+def same_role(first: str, second: str) -> bool:
+    """Whether two parameters' names say they play the same part: a and b, x1 and x2, left and right, range_a and
+    range_b. Only then can their order be a law the old code kept: price(cost, n) gives cost * n either way round,
+    and still isn't meant to be called both ways (llmproof's own record of its work found that)."""
+    first, second = first.strip("_").lower(), second.strip("_").lower()
+    if frozenset((first, second)) in _SAME_PART:
+        return True
+    start = 0
+    while start < min(len(first), len(second)) and first[start] == second[start]:
+        start += 1
+    end = 0
+    while end < min(len(first), len(second)) - start and first[-1 - end] == second[-1 - end]:
+        end += 1
+    one, two = first[start:len(first) - end], second[start:len(second) - end]
+    return bool(one and two) and ((one.isdigit() and two.isdigit()) or frozenset((one, two)) in _SAME_PART)
 
 
 def _law_call(func, args, kwargs, watchdog: Watchdog, timeout: float):
@@ -1981,13 +2082,18 @@ def main(job_path: str) -> None:
     with open(job_path, encoding="utf-8") as fh:
         job = json.load(fh)
     result: dict[str, typing.Any] = {"targets": {}, "error": None}
-    state: dict[str, typing.Any] = {"target": None, "index": None, "probe": None}
+    state: dict[str, typing.Any] = {"target": None, "index": None, "probe": None, "flushed": 0.0}
 
     def flush():
         tmp = job["out"] + ".tmp"
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(result, fh)
         os.replace(tmp, job["out"])
+        state["flushed"] = time.monotonic()
+
+    def save():  # after a function: at most every 2 s, so a job of many functions isn't spent writing what it found
+        if time.monotonic() - state["flushed"] > 2.0:
+            flush()
 
     def on_timeout():
         name, index = state["target"], state["index"]
@@ -1998,6 +2104,7 @@ def main(job_path: str) -> None:
             else:
                 entry["outcomes"][index] = {"k": "timeout"}
             entry["stopped_at"] = index
+        result["stopped"] = True  # ended where it says: the engine resumes after that call (see engine._harness)
         flush()
 
     if job.get("no_network", True):
@@ -2027,7 +2134,12 @@ def main(job_path: str) -> None:
         result["error"] = {"kind": "import", "detail": detail}
         flush()
         return
+    # Saved now, and after each function: a run that ends on its own (out of memory, or ended by the system or by the
+    # code it calls) keeps what it found, and the engine knows the module imported (see engine._harness)
+    result["imported"] = True
+    flush()
     for number, spec in enumerate(job["targets"]):
+        position.set(number, -1)  # setting up its calls: a run that ends now ends outside any call
         name = spec.get("key") or spec["qualname"]  # a key lets one job hold several plans for a function
         if "pick" in spec:  # a switched module: one process tries several planted bugs in turn
             pick_bug(module, spec["pick"])
@@ -2057,6 +2169,7 @@ def main(job_path: str) -> None:
                                                     spec.get("call_timeout", 2.0))
             state["target"] = None
             watchdog.rest()
+            save()
             continue
         try:
             target = resolve_target(module, spec["qualname"])
@@ -2066,6 +2179,10 @@ def main(job_path: str) -> None:
         except Exception as exc:
             entry.update(status="skipped", reason=f"{type(exc).__name__}: {_safe_str(exc)}")
             continue
+        for p in target.params:  # what the old version's code does with it, where this version's says nothing
+            kind = (spec.get("used_as") or {}).get(p.name)
+            if kind in _USED_AS and not p.declared and not p.inferred and p.default is None and p.kind != "SELF":
+                p.spec, p.inferred = _USED_AS[kind], True
         entry["kind"] = target.kind
         entry["forwards"] = forwards_arguments(module, spec["qualname"])
         entry["params"] = [p.meta() for p in target.params]
@@ -2118,6 +2235,8 @@ def main(job_path: str) -> None:
                     outcome.setdefault("law", {}).update(verdicts)
         state["target"] = None
         watchdog.rest()
+        save()
+    result["done"] = True
     flush()
 
 

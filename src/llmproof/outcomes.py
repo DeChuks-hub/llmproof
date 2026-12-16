@@ -85,6 +85,21 @@ def is_crash(outcome: dict | None, root: Path) -> bool:
     return in_project(outcome["at"][0], root)
 
 
+# What a changed function's new version may raise by accident where its old version returned. ValueError counts here
+# (int('-10.0') in astropy-14508's wrong patch): the old version took the same input, so the input was fine.
+REGRESSION_ERRORS = ACCIDENTAL_ERRORS | {("builtins", n) for n in ("ValueError", "OverflowError", "RecursionError")}
+
+
+def crashes_where_it_returned(before: dict | None, now: dict | None, root: Path) -> bool:
+    """The new version raises by accident, in the project's own code (not from a raise statement), where the old
+    version returned: a crash no task asks for, even one that asks to change the function."""
+    if not before or before["k"] != "ok" or not now or now["k"] != "raise" or now.get("deliberate"):
+        return False
+    if tuple(now["x"]) not in REGRESSION_ERRORS or not now.get("at"):
+        return False
+    return in_project(now["at"][0], root)
+
+
 def in_project(filename: str, root: Path) -> bool:
     try:
         path = Path(filename).resolve()

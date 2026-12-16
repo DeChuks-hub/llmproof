@@ -804,6 +804,35 @@ def _held(stuck: Path, at: Path, specs: int) -> tuple[int, int] | None:
     return (number - 1, index) if 0 < number <= specs and index >= 0 else None
 
 
+def _position(at: Path, specs: int) -> tuple[int, int] | None:
+    """Where a harness run was when it ended on its own, as (its function's place in the job, its input's index, or
+    -1 while it set that function's calls up); None before it reached the first function."""
+    try:
+        number, index = struct.unpack("<qq", at.read_bytes()[:16])
+    except (OSError, struct.error):
+        return None
+    return (number - 1, index) if 0 < number <= specs and index >= -1 else None
+
+
+def _read_out(path: Path) -> dict | None:
+    """What a harness run saved, or None when it saved nothing whole."""
+    try:
+        out = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return out if isinstance(out, dict) else None
+
+
+def _why_it_ended(run: sandbox.Run, limit: float) -> str:
+    """Why a harness run ended before it finished, for a note."""
+    if run.timed_out:
+        return f"it ran past its limit of {limit:.0f} s"
+    if run.code is not None and run.code < 0:
+        return f"the system ended it (signal {-run.code})"
+    last = _last_line(run.output) if run.output.strip() else ""
+    return f"it ended with exit code {run.code}" + (f", its last output: {last}" if last else "")
+
+
 def _failure_line(text: str) -> str:
     """A failed test's message, from pytest's report of it: its first E line (assert 7 == 6), else its last line."""
     lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
@@ -1502,7 +1531,7 @@ class _Run:
         job = dict(job, sandbox=str(cwd))
         if replacement is not None:
             job["override"] = {"file": str(file), "replacement": str(replacement)}
-        merged: dict = {"targets": {}, "error": None}
+        merged: dict = {"targets": {}, "error": None, "died": []}  # died: (function, input, why) the run ended on
         pending = job["targets"]
         for _ in range(HARNESS_RESTARTS):
             out_file = self.ws.file("harness-out")
@@ -1511,22 +1540,38 @@ class _Run:
                                                         at=str(at)))
             limit = 30 + sum(t.get("budget", 15) * (2 if t.get("repeat") else 1) for t in pending)
             run = sandbox.run([self.python, str(self.ws.harness), str(job_file)], cwd, self.ws.env(), limit)
-            if not out_file.exists():
-                held = _held(stuck, at, len(pending))
-                if held is None:
-                    merged["error"] = {"kind": "crash", "detail": run.output or "the harness stopped without output"}
-                    return merged
-                # One call held the interpreter past its time limit, so the harness's watchdog couldn't save what
-                # the run had recorded; faulthandler ended it. Run it again, that call recorded as a timeout.
-                number, index = held
-                spec = pending[number]
-                pending = [*pending[:number], dict(spec, skip=sorted({*spec.get("skip", []), index})),
-                           *pending[number + 1:]]
-                continue
-            out = json.loads(out_file.read_text(encoding="utf-8"))
-            if out.get("error"):
+            out = _read_out(out_file)
+            if out is not None and out.get("error"):
                 merged["error"] = out["error"]
                 return merged
+            if out is None or not (out.get("done") or out.get("stopped")):
+                # The run ended before it finished, and not at a call the watchdog recorded as hung. faulthandler ended
+                # a call that held the interpreter past its time limit, or, once the module had imported (the harness
+                # saves then, and after its functions), the run ended on its own: out of memory, past its time, ended
+                # by the system or by the code it called. On SWE-bench (sympy-20801) that read "could not import
+                # sympy.core.numbers", with the last line the run printed, a warning's. Run it again without the call
+                # it was on, recorded as one that never ended.
+                stop = _held(stuck, at, len(pending))
+                if stop is None and out is not None:
+                    stop = _position(at, len(pending))
+                    if stop is not None:
+                        merged["died"].append((pending[stop[0]]["qualname"], stop[1], _why_it_ended(run, limit)))
+                if stop is None:
+                    merged["error"] = {"kind": "crash", "detail": f"{run.output}\nthe harness ended before the module "
+                                                                  f"had imported: {_why_it_ended(run, limit)}"}
+                    return merged
+                number, index = stop
+                spec = pending[number]
+                if index < 0:  # setting up its calls ended the run: the function is left out
+                    merged["targets"].setdefault(_key(spec), {
+                        "status": "skipped", "inputs": [], "outcomes": [], "params": [],
+                        "reason": f"setting up its calls ended llmproof's harness ({_why_it_ended(run, limit)})"})
+                    pending = [*pending[:number], *pending[number + 1:]]
+                else:
+                    pending = [*pending[:number], dict(spec, skip=sorted({*spec.get("skip", []), index})),
+                               *pending[number + 1:]]
+                if out is None:  # nothing was saved: run them all again
+                    continue
             unreached, resumed = [], []
             for spec in pending:
                 entry = out["targets"].get(_key(spec))
@@ -1559,6 +1604,8 @@ class _Run:
     def _spec(self, target: Target, inputs=None, repeat: int = 0, **extra) -> dict:
         spec = {"qualname": target.qualname, "call_timeout": self.o.call_timeout, "budget": self.o.function_budget,
                 "repeat": repeat, **extra}
+        if target.used_as:
+            spec["used_as"] = target.used_as
         if inputs is None:
             spec.update(examples=self.o.examples, consts=target.consts)
         else:
@@ -1610,6 +1657,10 @@ class _Run:
                 self.import_errors.append((module, import_root, group, detail))
                 self.note(f"could not import {module}: {_last_line(detail)}{_raised_at(detail, self.root)}")
                 continue
+            for qualname, index, why in out.get("died", []):
+                if index >= 0:  # a function whose setup ended it is noted as skipped, with why
+                    self.note(f"{module}.{qualname}: input {index + 1} ended llmproof's harness itself ({why}); that "
+                              "call was left out, and the rest ran again")
             for t in group:
                 entry = out["targets"].get(t.qualname)
                 if entry is None:
@@ -1831,14 +1882,31 @@ class _Run:
         self._compare_laws(t, old, cur, usable, meta, added=width < len(cur["params"]))
         if not diffs:
             return
-        pick = self._pick(rows, diffs, lambda i, imp: render.body(meta, rows[i], pairs[i][0], imp,
-                                                                  _arg_changes(*pairs[i])))
+        # Where it now raises by accident on an input the old version returned on, and whose values llmproof didn't
+        # guess (see _trusted): shown first, and kept even when the task asks to change the function (_apply_intent)
+        crashes = [i for i in diffs if oc.crashes_where_it_returned(*pairs[i], self.root) and self._trusted(t, cur, i)]
+        pick = self._pick(rows, crashes or diffs, lambda i, imp: render.body(meta, rows[i], pairs[i][0], imp,
+                                                                             _arg_changes(*pairs[i])))
+        if pick is None and crashes:
+            pick = self._pick(rows, diffs, lambda i, imp: render.body(meta, rows[i], pairs[i][0], imp,
+                                                                      _arg_changes(*pairs[i])))
         if pick is None:
             return
         before, now = pairs[pick]
         self.candidates.append(_Candidate(
             "changed", t, meta, rows[pick], before, now, _arg_changes(before, now), line=t.lineno,
-            extra={"differs": len(diffs), "compared": sum(1 for v in verdicts if v is not None), "diffs": diffs}))
+            extra={"differs": len(diffs), "compared": sum(1 for v in verdicts if v is not None), "diffs": diffs,
+                   "crash": len(crashes) if pick in crashes else 0}))
+
+    def _trusted(self, t: Target, cur: dict, index: int) -> bool:
+        """Whether an input's values are ones the function is known to take, not llmproof's guess: a call your
+        tests made, or values of the types its parameters declare, default to, or are used as in its code."""
+        row = cur["inputs"][index]
+        if row in self.replays.get(t.name, []):
+            return True
+        params = [p for p in cur["params"] if p.get("kind") != "SELF"]
+        return all(p.get("declared") or p.get("inferred") or p.get("default") not in (None, {"v": None})
+                   for p in params)
 
     def _compare_laws(self, t: Target, old: dict, cur: dict, usable: list, meta: dict, added: bool) -> None:
         """A law the old version kept on every input it applied to (and enough of them), broken by the new version:
@@ -2108,6 +2176,8 @@ class _Run:
                     caller = self._named_caller(c.target)
                     if caller:
                         c.extra["via"], phrase = caller
+                if phrase and c.extra.get("crash"):  # the task asks for a change here, not for a crash
+                    c.extra["asked"], phrase = phrase, None
             if phrase:
                 self.intended.append((c, phrase))
             else:
@@ -3359,6 +3429,11 @@ class _Run:
                 facts.insert(4, ("otherwise", "with nothing failing, both versions behave the same on this input"))
             if c.check_args:
                 facts.insert(3, ("arguments", "it now leaves its arguments in a different state"))
+            if c.extra.get("crash"):
+                facts.insert(3, ("crash", f"it now raises by accident where it returned, on {c.extra['crash']} of "
+                                          f"the inputs tried" + (f"; the task asks for a change here "
+                                                                 f"(\"{c.extra['asked']}\"), not for a crash"
+                                                                 if c.extra.get("asked") else "")))
             if c.extra.get("uncovered"):
                 facts.append(("your tests", f"no test checks the new behaviour: "
                                             f"{plural(c.extra['uncovered'], 'planted bug')} in it went unnoticed"))
@@ -3471,6 +3546,9 @@ class _Run:
                    f"Now it {_present(now)}.", "",
                    f"This test pins the old behaviour, so it fails on your code and passes on {short}.",
                    "If you meant to change this, delete the test. If not, it shows the regression."]
+            if c.extra.get("crash"):  # not from a raise statement: Python or a call stopped it, where it returned
+                doc[-1] = ("It raises by accident, where it used to return: a change rarely means that, even one "
+                           "the task asked for. If yours did, delete the test.")
         elif c.kind == "law":
             lines, call_text = render.law_lines(c.meta, c.row, c.extra["law"], c.extra["info"], imp, c.check_args)
             by_raising = _law(c.other, c.extra["law"]) == "raised"

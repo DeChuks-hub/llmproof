@@ -10,11 +10,16 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import gitdiff
+from ._harness import used_as
 
 _TEST_FILE = re.compile(r"(^|/)(test_[^/]*|[^/]*_test|conftest)\.py$")
 _TEST_DIR = re.compile(r"(^|/)(tests?|testing)/")
-_SKIP_DECORATORS = {"overload", "abstractmethod", "property", "cached_property", "setter", "getter", "deleter"}
-_SKIP_NAMES = {"__new__", "__del__", "__init_subclass__", "__class_getitem__", "__set_name__", "__getattr__",
+_SKIP_DECORATORS = {"overload", "abstractmethod", "setter", "getter", "deleter"}  # a property is read: obj.total
+# Methods a class always has, its own or inherited: one it now defines itself is compared with the one it inherited.
+# From SWE-bench (sympy-20801): BooleanFalse gained __eq__, and with it lost the hash Basic gave it.
+_INHERITED = {"__eq__", "__ne__", "__hash__", "__lt__", "__le__", "__gt__", "__ge__", "__bool__", "__len__",
+              "__contains__"}
+_SKIP_NAMES = {"__del__", "__init_subclass__", "__class_getitem__", "__set_name__", "__getattr__",
                "__getattribute__", "__setattr__", "__delattr__"}
 
 
@@ -35,6 +40,7 @@ class Target:
     in_base: bool = False  # the function also exists at the base commit
     base_rel: str | None = None
     reason: str = "changed"
+    used_as: dict = field(default_factory=dict)  # what the old version's code does with each parameter (used_as)
 
     @property
     def name(self) -> str:
@@ -167,6 +173,65 @@ def _changed_module_names(tree: ast.Module, lines: set[int]) -> set[str]:
     return names
 
 
+def _used_in(node) -> dict:
+    """{parameter: what the function's code does with it} ("float", "str", ...), for those its code says one thing
+    about (_harness.used_as)."""
+    if node is None:
+        return {}
+    args = node.args
+    found = {a.arg: used_as(node, a.arg) for a in args.posonlyargs + args.args + args.kwonlyargs}
+    return {name: kind for name, kind in found.items() if kind}
+
+
+def _class_attributes(tree: ast.Module | None) -> dict[str, dict[str, str]]:
+    """{class: {attribute: what its class body sets it to}} for the classes a module defines."""
+    found: dict[str, dict[str, str]] = {}
+    for node in tree.body if tree is not None else []:
+        if isinstance(node, ast.ClassDef):
+            body: dict[str, str] = {}
+            for item in node.body:
+                if isinstance(item, (ast.Assign, ast.AnnAssign)) and (item.value is not None):
+                    for target in item.targets if isinstance(item, ast.Assign) else [item.target]:
+                        if isinstance(target, ast.Name):
+                            body[target.id] = ast.dump(item.value)
+            found[node.name] = body
+    return found
+
+
+def _changed_class_attributes(old: ast.Module | None, new: ast.Module) -> dict[str, set[str]]:
+    """{class: the attributes its body sets that the change added, removed or set to something else}, for each class
+    both versions define. From SWE-bench (sympy-22456): the change removed String's not_in_args, and changed no
+    function, so nothing was checked."""
+    before, after = _class_attributes(old), _class_attributes(new)
+    changed = {}
+    for cls in before.keys() & after.keys():
+        names = {name for name in before[cls].keys() | after[cls].keys() if before[cls].get(name) != after[cls].get(name)}
+        if names:
+            changed[cls] = names
+    return changed
+
+
+def _readers(tree: ast.Module, cls: str, names: set[str]) -> list[tuple[str, str, ast.FunctionDef | ast.AsyncFunctionDef]]:
+    """(cls.method, the class that defines it, its code) for each method that reads one of ``names`` through an object
+    (self.not_in_args, cls.not_in_args): the class's own, and those it inherits from classes the module defines."""
+    classes = {node.name: node for node in tree.body if isinstance(node, ast.ClassDef)}
+    lineage, queue = [], [cls]
+    while queue:
+        name = queue.pop(0)
+        if name in classes and name not in lineage:
+            lineage.append(name)
+            queue += [b.id if isinstance(b, ast.Name) else b.attr for b in classes[name].bases
+                      if isinstance(b, (ast.Name, ast.Attribute))]
+    found, seen = [], set()
+    for owner in lineage:  # the class first: its own method hides one of the same name further up
+        for item in classes[owner].body:
+            if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name not in seen:
+                seen.add(item.name)
+                if any(isinstance(n, ast.Attribute) and n.attr in names for n in ast.walk(item)):
+                    found.append((f"{cls}.{item.name}", owner, item))
+    return found
+
+
 def _uses(node, names: set[str]) -> str | None:
     for n in ast.walk(node):
         if isinstance(n, ast.Name) and n.id in names:
@@ -229,11 +294,15 @@ def find_targets(root: Path, changes: list[gitdiff.ChangedFile], base_sha: str) 
         if not module:
             continue
         old_funcs: dict = {}
+        old_classes: set[str] = set()
+        old_tree = None
         if change.old_path:
             try:
-                old_funcs = dict(functions_in(ast.parse(gitdiff.show(root, base_sha, change.old_path))))
+                old_tree = ast.parse(gitdiff.show(root, base_sha, change.old_path))
+                old_funcs = dict(functions_in(old_tree))
+                old_classes = {node.name for node in old_tree.body if isinstance(node, ast.ClassDef)}
             except (gitdiff.GitError, SyntaxError, ValueError):
-                old_funcs = {}
+                old_funcs, old_tree = {}, None
         module_names = _changed_module_names(tree, change.lines | change.deletions)
         for qualname, node in functions_in(tree):
             if _skip(qualname, node):
@@ -251,8 +320,25 @@ def find_targets(root: Path, changes: list[gitdiff.ChangedFile], base_sha: str) 
                 if used is None:
                     continue
                 reason = f"uses {used}, which changed"
+            cls, _, name = qualname.rpartition(".")
+            inherited = old is None and cls in old_classes and name in _INHERITED  # the class had one, from a base
             found.append(Target(change.path, module, import_root, qualname, start, end, changed,
                                 _merge(constants(node), constants(old) if old is not None else None),
-                                in_base=old is not None, base_rel=change.old_path if old is not None else None,
-                                reason=reason))
+                                in_base=old is not None or inherited,
+                                base_rel=change.old_path if old is not None or inherited else None,
+                                reason=reason, used_as=_used_in(old)))
+        listed = {t.qualname for t in found if t.rel == change.path}
+        for cls, names in sorted(_changed_class_attributes(old_tree, tree).items()):
+            for qualname, owner, node in _readers(tree, cls, names):
+                if qualname in listed or _skip(qualname, node):
+                    continue
+                listed.add(qualname)
+                old = old_funcs.get(f"{owner}.{node.name}")  # where the class finds it: its own, or a base's
+                read = sorted(n.attr for n in ast.walk(node) if isinstance(n, ast.Attribute) and n.attr in names)[0]
+                start = min([node.lineno] + [d.lineno for d in node.decorator_list])
+                found.append(Target(change.path, module, import_root, qualname, start, node.end_lineno or node.lineno,
+                                    set(), _merge(constants(node), constants(old) if old is not None else None),
+                                    in_base=cls in old_classes and old is not None,
+                                    base_rel=change.old_path if cls in old_classes and old is not None else None,
+                                    reason=f"reads {cls}.{read}, which changed", used_as=_used_in(old)))
     return found, notes

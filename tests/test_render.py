@@ -389,3 +389,13 @@ def test_a_law_with_nothing_to_assert_is_refused():
         render.law_lines(meta, [_made("Cart"), {"v": 1}], "pure", {}, render.Imports(), {"0": _made("Cart")})
     with pytest.raises(render.NotRenderable):
         render.law_lines(meta, [_made("Cart"), {"v": 1}], "gravity", {}, render.Imports())
+
+
+def test_a_property_is_read_not_called():
+    meta = {"module": "shop", "qualname": "Order.total", "kind": "property",
+            "params": [{"name": "self", "kind": "SELF", "default": None}]}
+    imp = render.Imports()
+    lines, text = render.body(meta, [_made("Order", price=2.5)], {"k": "ok", "r": {"f": "5.0"}}, imp)
+    assert text == "obj.total" and lines[0] == "obj = Order(price=2.5)"
+    assert any(line.startswith("assert obj.total == ") for line in lines), lines
+    assert "from shop import Order" in "\n".join(imp.lines())

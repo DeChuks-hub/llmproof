@@ -603,6 +603,50 @@ def test_the_code_it_checks_can_neither_arm_nor_cancel_the_hard_stop(monkeypatch
     assert faulthandler.cancel_dump_traceback_later() is None
 
 
+def used_formatted(value):
+    return f"{value:.16G}"
+
+
+def used_as_text(value):
+    return value.strip().lower()
+
+
+def used_as_mapping(rows):
+    return sorted(rows.items())
+
+
+def used_in_math(size):
+    import math
+    return math.sqrt(size) + 1
+
+
+def used_two_ways(value):
+    return value.strip() + f"{value:.2f}"
+
+
+def used_as_is(value):
+    return value
+
+
+def test_a_parameter_with_no_type_gets_one_from_what_its_code_does_with_it():
+    # From SWE-bench (astropy-14508): _format_float(value) formats value with .16G, yet by its name alone ("value")
+    # llmproof called it with texts, and never saw the wrong patch crash on 1e-09.
+    def spec(func):
+        param = h._params_of(func, False)[0][0]
+        return param.spec, param.inferred
+    assert spec(used_formatted) == (("float",), True)
+    assert spec(used_as_text) == (("str",), True)
+    assert spec(used_as_mapping) == (("dict", h._ANYKEY, h._ANY), True)
+    assert spec(used_in_math) == (("float",), True)
+    assert spec(used_two_ways) == (("str",), False)  # the code says two things: its name decides, as before
+    assert spec(used_as_is) == (("str",), False)
+    assert h._params_of(used_formatted, False)[0][0].meta()["inferred"] is True
+    # an abstract type that names what a value can be: any text is hashable (xarray's new_dim: Hashable)
+    assert h.describe(typing.Hashable) == (("str",), True)
+    import numbers
+    assert h.describe(numbers.Real) == (("float",), True) and h.describe(numbers.Integral) == (("int",), True)
+
+
 def test_the_call_a_stopped_run_was_on_is_read_back_from_its_position(tmp_path):
     # When faulthandler's timer ends a run, nothing else is saved: the engine reads which call was running from the
     # file the harness keeps mapped, and runs the job again with that call recorded as a timeout.
@@ -628,6 +672,14 @@ def test_the_call_a_stopped_run_was_on_is_read_back_from_its_position(tmp_path):
     at.unlink()
     assert engine._held(stuck, at, 3) is None
     assert h.Position(None).view is None and h.Position("").view is None
+    # A run that ended on its own, after the module imported: where it was, a call or a function's setup (-1)
+    for written, place in ((struct.pack("<qq", 2, 4), (1, 4)), (struct.pack("<qq", 1, -1), (0, -1)),
+                           (bytes(16), None), (struct.pack("<qq", 4, 0), None), (struct.pack("<qq", 1, -2), None),
+                           (b"\x01", None)):
+        at.write_bytes(written)
+        assert engine._position(at, 3) == place
+    at.unlink()
+    assert engine._position(at, 3) is None
 
 
 def test_a_file_is_recorded_without_being_read(tmp_path):

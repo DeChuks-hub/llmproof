@@ -24,11 +24,12 @@ MAX_CHARS = 20000
 # A sentence with one of these words says the behaviour should stay the same ("tidy up the shipping
 # calculation"). Naming a function in such a sentence never makes a behaviour change in it look
 # asked for: a missed regression is worse than one extra question.
+# Whole words only: format_float or clean_name names a function, and a sentence that names it asks for a change
 _SAME_BEHAVIOUR = re.compile(
-    r"\b(refactor\w*|tid(?:y|ies|ied)|clean\w*|simplif\w*|restructur\w*|reorgani[sz]\w*|renam\w*|mov(?:e|es|ed|ing)|"
-    r"reformat\w*|format\w*|lint\w*|typos?|docs?|documentation|docstrings?|comments?|style|type hints?|typing|"
-    r"annotat\w*|logging|logs?|speed\w*|faster|optimi[sz]\w*|performance|perf|no (?:functional|behaviou?r\w*) changes?|"
-    r"behaviou?r[- ]preserving|without changing)\b", re.IGNORECASE)
+    r"\b(refactor[a-z]*|tid(?:y|ies|ied)|clean[a-z]*|simplif[a-z]*|restructur[a-z]*|reorgani[sz][a-z]*|renam[a-z]*|"
+    r"mov(?:e|es|ed|ing)|reformat[a-z]*|format[a-z]*|lint[a-z]*|typos?|docs?|documentation|docstrings?|comments?|style|"
+    r"type hints?|typing|annotat[a-z]*|logging|logs?|speed[a-z]*|faster|optimi[sz][a-z]*|performance|perf|"
+    r"no (?:functional|behaviou?r[a-z]*) changes?|behaviou?r[- ]preserving|without changing)(?!\w)", re.IGNORECASE)
 
 
 def _sentences(text: str) -> list[str]:

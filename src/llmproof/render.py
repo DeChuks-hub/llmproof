@@ -160,7 +160,7 @@ def call(meta: dict, row: list, imp: Imports, as_vars=(), given=None) -> tuple[l
     names: dict[int, str] = {}
     taken = {"obj", "result", "pytest", "math", "once", "decoded"}
     start = 0
-    if kind == "method":
+    if kind in ("method", "property"):
         cls, method = qualname.split(".")
         if 0 in given:  # called on a value the test worked out, not on a new object
             callee, start = f"{given[0]}.{_name(method, dotted=False)}", 1
@@ -168,6 +168,8 @@ def call(meta: dict, row: list, imp: Imports, as_vars=(), given=None) -> tuple[l
             setup.append(f"obj = {value(row[0], imp)}")
             names[0], callee, start = "obj", f"obj.{_name(method, dotted=False)}", 1
         imp.name(module, cls)
+        if kind == "property":  # read, not called
+            return setup, callee, names
     elif kind == "init":
         callee = imp.name(module, qualname.split(".")[0])
     else:
@@ -250,7 +252,7 @@ def body(meta: dict, row: list, expect: dict, imp: Imports, check_args: dict | N
     for functions whose behaviour is a change to their arguments.
     """
     positions = {int(k): v for k, v in (check_args or {}).items()}
-    own = {0} if meta["kind"] == "method" else set()  # a method's first argument is its object, already `obj`
+    own = {0} if meta["kind"] in ("method", "property") else set()  # a method's first argument is its object, `obj`
     setup, expr, names = call(meta, row, imp, as_vars=set(positions) - own)
     if not positions:
         return setup + assertion(expr, expect, imp), expr
@@ -285,7 +287,7 @@ def law_lines(meta: dict, row: list, law: str, info: dict, imp: Imports,
         _, swapped, _ = call(meta, [row[1], row[0], *row[2:]], imp)
         return [*setup, f"assert {expr} == {swapped}"], expr
     if law == "pure":
-        own = {0} if meta["kind"] == "method" else set()
+        own = {0} if meta["kind"] in ("method", "property") else set()
         positions = {int(k): v for k, v in (check_args or {}).items() if int(k) not in own}
         if not positions:
             raise NotRenderable("the new version changes no argument it is handed")

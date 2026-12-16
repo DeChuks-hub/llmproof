@@ -27,6 +27,10 @@ def test_a_task_that_keeps_behaviour_never_hides_a_change():
     assert Intent("Refactor apply_discount. No behaviour change.").mentions("apply_discount") is None
     assert Intent("Add type hints to bulk_price").mentions("bulk_price") is None
     assert Intent("Speed up bulk_price.\nbulk_price: accept a currency").mentions("bulk_price") == "bulk_price"
+    # A word in a function's name isn't the word: "format_float should ..." asks for a change to format_float
+    assert Intent("format_float should give the shortest text").mentions("format_float") == "format_float"
+    assert Intent("clean_name should keep accents").mentions("clean_name") == "clean_name"
+    assert Intent("Reformat format_float").mentions("format_float") is None
 
 
 def test_the_intent_names_a_value_only_as_a_whole_word():

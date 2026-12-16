@@ -707,6 +707,99 @@ def test_a_function_that_arms_faulthandler_never_ends_the_check(make_repo):
     assert [(f.kind, f.function, f.call) for f in result.findings] == [("changed", "timers.arm", "arm(0)")]
 
 
+def test_a_call_that_ends_the_harness_itself_loses_only_that_call(make_repo):
+    # From SWE-bench (sympy-20801): a harness run that ended on its own after the module had imported lost every
+    # result for the module, and read "could not import sympy.core.numbers", with the last line the run printed.
+    old = "import os\n\n\ndef pick(n: int) -> int:\n    if n == 7:\n        os._exit(3)\n    return n * 2\n"
+    repo = make_repo({"calls.py": old}, {"calls.py": old.replace("return n * 2", "return n * 2 + 1")})
+    result = check(Options(path=str(repo), python=sys.executable, examples=40, mutants=False))
+    assert [(f.kind, f.function) for f in result.findings] == [("changed", "calls.pick")]
+    assert any(note.startswith("calls.pick: input ") and "ended llmproof's harness itself (it ended with exit code 3"
+               in note for note in result.notes), result.notes
+    assert not any("could not import" in note for note in result.notes)
+
+
+FLOAT_OLD = ('def format_float(value):\n    text = f"{value:.16G}"\n    if "." not in text and "E" not in text:\n'
+             '        text += ".0"\n    return text\n')
+# astropy-14508's wrong patch, made small: str() is shorter, but 1e-09 becomes '1e-09.0', and int('-09.0') raises
+FLOAT_NEW = ('def format_float(value):\n    text = str(value)\n    if "." not in text and "E" not in text:\n'
+             '        text += ".0"\n    if "e" in text:\n        digits, power = text.split("e")\n'
+             '        text = f"{digits}E{int(power):+03d}"\n    return text\n')
+
+
+def test_a_crash_where_the_old_code_returned_is_kept_though_the_task_asked_for_the_change(make_repo):
+    # From SWE-bench (astropy-14508): the issue asked for a shorter text for floats in _format_float, so every
+    # change to it was set aside as asked for, the crash included. A change asked for rarely means a crash.
+    repo = make_repo({"cards.py": FLOAT_OLD}, {"cards.py": FLOAT_NEW})
+    task = "format_float should give the shortest text that reads back as the same float."
+    result = check(Options(path=str(repo), python=sys.executable, examples=40, mutants=False, intent=task))
+    assert [(f.kind, f.function, f.call) for f in result.findings] == [("changed", "cards.format_float",
+                                                                         "format_float(1e-09)")]
+    found = result.findings[0]
+    assert "ValueError" in found.actual and "1E-09" in found.expected
+    assert "the task asks for a change here" in dict(found.facts)["crash"]
+    assert "It raises by accident, where it used to return" in found.test_source
+    assert "fails on your code (2 fresh runs), passes on" in found.checked
+    # Without the task, the same crash is what is shown: an input that crashes, before one that only differs
+    result = check(Options(path=str(repo), python=sys.executable, examples=40, mutants=False))
+    assert [(f.kind, f.call) for f in result.findings] == [("changed", "format_float(1e-09)")]
+
+
+SHAPES = ("class Shape:\n    def __init__(self, name: str):\n        self.name = name\n\n"
+          "    def __eq__(self, other):\n        return isinstance(other, Shape) and self.name == other.name\n\n"
+          "    def __hash__(self):\n        return hash(self.name)\n\n\nclass Circle(Shape):\n    pass\n")
+
+
+def test_a_method_that_now_overrides_an_inherited_one_is_compared_with_it(make_repo):
+    # From SWE-bench (sympy-20801): the wrong patch gave BooleanFalse an __eq__ of its own, and so took away the
+    # hash it had from Basic: S.false could no longer go in a set. The method was new, so nothing compared it.
+    circle = ("class Circle(Shape):\n    def __eq__(self, other):\n"
+              "        return isinstance(other, Shape) and self.name.lower() == other.name.lower()\n")
+    repo = make_repo({"shapes.py": SHAPES}, {"shapes.py": SHAPES.replace("class Circle(Shape):\n    pass\n", circle)})
+    task = "Circle should compare names without regard to case."
+    result = check(Options(path=str(repo), python=sys.executable, examples=40, mutants=False, intent=task))
+    found = {(f.kind, f.function, f.test_file.rsplit("/", 1)[-1]) for f in result.findings}
+    # both of Python's laws for equality: two built alike are equal and hash alike; two found equal hash alike
+    assert found == {("law", "shapes.Circle.__eq__", "test_circle___eq_copies_equal_and_hash_alike.py"),
+                     ("law", "shapes.Circle.__eq__", "test_circle___eq_equal_means_equal_hash.py")}, found
+    proof = next(f for f in result.findings if f.test_file.endswith("copies_equal_and_hash_alike.py"))
+    assert "TypeError" in proof.actual or "raises" in proof.actual, proof.actual
+
+
+def test_a_changed_property_is_read_and_compared(make_repo):
+    # Properties were never checked ("properties are not supported yet"), and neither was any change made in one
+    base = ("class Order:\n    def __init__(self, price: float, count: int):\n        self.price, self.count = price, count\n"
+            "\n    @property\n    def total(self) -> float:\n        return self.price * self.count\n")
+    repo = make_repo({"orders.py": base}, {"orders.py": base.replace("return self.price * self.count",
+                                                                     "return round(self.price * self.count)")})
+    result = check(Options(path=str(repo), python=sys.executable, examples=40, mutants=False))
+    assert [(f.kind, f.function) for f in result.findings] == [("changed", "orders.Order.total")]
+    assert "obj.total\n" in result.findings[0].test_source or "obj.total ==" in result.findings[0].test_source
+    assert "obj.total(" not in result.findings[0].test_source  # read, not called
+
+
+def test_a_changed_new_is_called_through_its_class(make_repo):
+    # __new__ was never checked either: sympy makes nearly every object in it (SWE-bench's sympy-22714)
+    base = "class Celsius(float):\n    def __new__(cls, degrees: float):\n        return super().__new__(cls, degrees)\n"
+    repo = make_repo({"temps.py": base}, {"temps.py": base.replace("super().__new__(cls, degrees)",
+                                                                   "super().__new__(cls, max(degrees, -273.15))")})
+    result = check(Options(path=str(repo), python=sys.executable, examples=40, mutants=False))
+    assert [(f.kind, f.function) for f in result.findings] == [("changed", "temps.Celsius.__new__")]
+    assert "Celsius(" in result.findings[0].call
+
+
+def test_a_changed_class_attribute_checks_the_methods_that_read_it(make_repo):
+    # From SWE-bench (sympy-22456): the change removed one of String's class attributes and changed no function, so
+    # nothing was checked. The methods that read it show what changed, the class's own and those it inherits.
+    base = ("class Fee:\n    rate = 0.1\n\n    def __init__(self, amount: float):\n        self.amount = amount\n\n"
+            "    def charge(self) -> float:\n        return round(self.amount * self.rate, 2)\n\n\n"
+            "class LateFee(Fee):\n    rate = 0.2\n")
+    repo = make_repo({"fees.py": base}, {"fees.py": base.replace("    rate = 0.2\n", "    rate = 2.0\n")})
+    result = check(Options(path=str(repo), python=sys.executable, examples=40, mutants=False))
+    assert [(f.kind, f.function) for f in result.findings] == [("changed", "fees.LateFee.charge")]
+    assert result.changed == ["fees.LateFee.charge"]
+
+
 def test_calls_are_read_as_they_are_written():
     source = ("import thing\n\n\nclass A:\n    def run(self, size):\n        zeros = []\n        self.cells(zeros)\n"
               "        A.make()\n        helper(size)\n        thing.cells(1)\n        self.rows = 1\n\n"
@@ -1301,6 +1394,7 @@ def test_a_function_whose_calls_hang_never_keeps_the_next_one_from_being_checked
     result = check(options)
     assert [(f.kind, f.function) for f in result.findings] == [("changed", "m.later")], result.notes
     assert any(n.startswith("m.stuck: checked on") for n in result.notes), result.notes  # and says how little
+    assert not any("ended llmproof's harness itself" in n for n in result.notes), result.notes  # a hang, not a death
 
 
 def test_a_function_the_harness_never_reached_is_said_and_checked_again_next_time(make_repo, monkeypatch):

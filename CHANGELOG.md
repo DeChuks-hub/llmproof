@@ -14,6 +14,33 @@
 - A comparison (`__eq__`, `__lt__` and the like) whose other argument has no type hint is given another object of
   its class, and first the same object and near copies of it (its text in another case, or with spaces around).
   Before, it was given any value at all, which is never equal.
+- **A crash where the old code returned is a finding, even where the task asked for the change.** The intent sets
+  aside a behaviour change in a function it names. It no longer sets aside one where the new version raises by
+  accident (not from a `raise` statement, in your own code) on an input the old version returned on, and whose
+  values llmproof didn't guess: a call your tests made, or values of the types the parameters declare, default to,
+  or are used as. Found on SWE-bench (astropy-14508), where the wrong patch's `_format_float` raised `ValueError`
+  on `1e-09`.
+- **A method that now overrides an inherited one is compared with it.** `__eq__`, `__hash__`, the orderings,
+  `__bool__`, `__len__` and `__contains__`, defined by a class that inherited them before, are compared with what
+  the class did then, laws included. Found on SWE-bench (sympy-20801): `BooleanFalse` gained an `__eq__` and with
+  it lost the hash it had from `Basic`.
+- **Properties, `__new__` and class attributes are checked.** A property is read on an object (`obj.total`) and
+  compared like a method; `__new__` is called through its class, like `__init__`. A class attribute the change
+  adds, removes or sets to something else makes the methods that read it targets, the class's own and those it
+  inherits from classes in the same file. All three were skipped before (SWE-bench's sympy-22456 and
+  sympy-22714 changed nothing else).
+- **A parameter with no type hint takes its type from what the code does with it**, in either version:
+  `f"{value:.16G}"` formats a number, `value.strip()` is a text's, `value.items()` a dict's. Before, the name alone
+  decided, and `value` was a text. `Hashable` and the `numbers` types (`Real`, `Integral`) are made too.
+- **A harness run that ends on its own loses only the call it was on.** The harness saves its results once the
+  module imports, and between functions as it goes, so a run ended by the system, by its time limit or by the code
+  it calls is run again without that call, noted with why. Before, every result for the module was lost, and the note read
+  "could not import" with the last line the run printed (on SWE-bench, a warning sympy printed).
+- The argument-order law applies only to two parameters whose names say they play the same part (`a` and `b`,
+  `x1` and `x2`, `left` and `right`): `price(cost, n)` gives `cost * n` either way round, and still isn't meant to
+  be called both ways.
+- An intent that names `format_float` or `clean_name` asks for a change to it: words like "format" and "clean" say
+  a change keeps behaviour only as whole words, not inside a function's name.
 
 - **Task checks (`--task-checks AGENT`), optional.** Your coding agent writes pytest checks from the intent and
   the old code, without seeing the change. Each check is read against an allowlist before any of it runs, and runs

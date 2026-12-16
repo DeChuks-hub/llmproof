@@ -147,14 +147,14 @@ class Cart:
 
 
 def test_functions_llmproof_cant_call_as_written_are_not_targets(make_repo):
-    # G4: a name Python calls on its own (__getattr__), a property however it is spelled, and an abstract method are
-    # left out; a decorator that is a call (lru_cache(...)) leaves its function in.
+    # G4: a name Python calls on its own (__getattr__) and an abstract method are left out; a decorator that is a call
+    # (lru_cache(...)) leaves its function in, and a property, however it is spelled, is read on an object (obj.size).
     changed = CART.replace("return 0", "return -1").replace("return 1", "return 10").replace("return 2", "return 20")
     changed = changed.replace("return None", "return 0").replace("return n\n", "return n + 1\n").replace("return 3", "return 30")
     repo = make_repo({"cart.py": CART}, {"cart.py": changed})
     base = gitdiff.resolve_base(repo)
     found, _ = find_targets(repo, gitdiff.changed_files(repo, base.sha), base.sha)
-    assert [t.qualname for t in found] == ["Cart.cached", "Cart.count"]
+    assert [t.qualname for t in found] == ["Cart.size", "Cart.total", "Cart.cached", "Cart.count"]
 
 
 TESTS = ("class TestCart:\n    def test_add(self):\n        assert 1\n\n    def test_pay(self):\n        assert 2\n\n\n"
