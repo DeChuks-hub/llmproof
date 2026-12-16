@@ -113,6 +113,79 @@ def test_a_new_parameter_with_a_default_is_compared_on_calls_that_leave_it_out(m
     assert [(f.kind, f.call) for f in changed.findings] == [("changed", "fee(3)")]  # rush left at its default
 
 
+def test_a_difference_whose_test_does_not_fail_as_claimed_is_left_out_and_said_why(make_repo, monkeypatch):
+    # A finding is kept only once its test fails on your code and passes on the old code. One that doesn't was
+    # dropped without a word, and so a CI run under --isolate said nothing of why it proved nothing.
+    from llmproof import engine
+
+    monkeypatch.setattr(engine._Run, "_run_tests", lambda self, rels, extra: {rel: ("passed", "") for rel in rels})
+    result = check(Options(path=str(make_repo({"fees.py": FEE}, {"fees.py": FEE_CHANGED})), python=sys.executable,
+                           examples=20, mutants=False))
+    assert result.verdict == "held" and result.stats.dropped == 1, result.notes
+    assert any("left out a difference llmproof saw, as the test that shows it passed on your code and passed on " in n
+               for n in result.notes), result.notes
+
+
+def test_a_new_parameter_before_kwargs_is_compared_too(make_repo):
+    # **kwargs is a parameter llmproof fills now (from your tests' calls): one added before it is no longer at the
+    # end, yet each value reaches the old version by its name, so the versions are still compared
+    base = "def fee(amount: int, **extra) -> int:\n    return amount // 10\n"
+    broken = "def fee(amount: int, rush: bool = False, **extra) -> int:\n    return amount // 10 + (5 if rush else 1)\n"
+    changed = check(Options(path=str(make_repo({"fees.py": base}, {"fees.py": broken})), python=sys.executable,
+                            examples=40, mutants=False))
+    assert [(f.kind, f.call) for f in changed.findings] == [("changed", "fee(3)")], changed.notes
+
+
+def _param(name, kind="POSITIONAL_OR_KEYWORD", default=None):
+    return {"name": name, "kind": kind, "default": default}
+
+
+def test_versions_are_compared_where_each_value_still_reaches_the_same_parameter():
+    from llmproof import engine
+
+    comparable, alike = engine._Run._comparable, engine._Run._laid_alike
+    kwargs, star = _param("options", "VAR_KEYWORD", {"d": []}), _param("items", "VAR_POSITIONAL", {"t": []})
+    rows = [[{"v": 1}, {"v": 0}, {"d": []}], [{"v": 1}, {"v": 5}, {"d": []}]]
+    added = {"params": [_param("a"), _param("b", default={"v": 0}), kwargs], "inputs": rows}
+    assert comparable({"params": [_param("a"), kwargs]}, added) == [0]  # b left at its default
+    assert not alike({"params": [_param("a"), kwargs]}, added) and alike({"params": [_param("a")]}, added)
+    # added before one passed by place: a caller's f(1, 2) would now give b the 2
+    assert comparable({"params": [_param("a"), _param("c", default={"v": 0})]},
+                      {"params": [_param("a"), _param("b", default={"v": 0}), _param("c", default={"v": 0})],
+                       "inputs": rows}) is None
+    # dropped, with a default: the old version is called with it
+    assert comparable({"params": [_param("a"), _param("verbose", default={"v": False})]},
+                      {"params": [_param("a")], "inputs": [[{"v": 1}]]}) == [0]
+    assert comparable({"params": [_param("a"), _param("needed")]}, {"params": [_param("a")], "inputs": [[{"v": 1}]]}) \
+        is None  # the old version needs a value the new one never takes
+    assert comparable({"params": [_param("a"), _param("b")]},
+                      {"params": [_param("b"), _param("a")], "inputs": [[{"v": 1}, {"v": 2}]]}) is None  # swapped
+    assert comparable({"params": [_param("a"), _param("items")]},
+                      {"params": [_param("a"), star], "inputs": [[{"v": 1}, {"t": []}]]}) is None  # now *items
+    assert comparable({"params": [_param("a")]},
+                      {"params": [_param("a"), _param("b")], "inputs": [[{"v": 1}, {"v": 2}]]}) is None  # no default
+
+
+SPREAD_TOTAL = """def total(*amounts, **options):
+    rate = options.get("rate", 1)
+    return sum(amounts) * rate
+"""
+SPREAD_TESTS = "from money import total\n\n\ndef test_total():\n    assert total(1, 2, 3) > 0\n    assert total(5, rate=2) > 0\n"
+
+
+def test_a_function_that_takes_args_and_kwargs_is_called_as_your_tests_call_it(make_repo):
+    # From SWE-bench (sympy-22714 and others): a function that takes only *args and **kwargs was called as total()
+    # alone, so a change on three amounts went unseen
+    changed = SPREAD_TOTAL.replace("return sum(amounts) * rate",
+                                   "return sum(amounts) * rate + (1 if len(amounts) > 2 else 0)")
+    repo = make_repo({"money.py": SPREAD_TOTAL, "test_money.py": SPREAD_TESTS}, {"money.py": changed})
+    result = check(Options(path=str(repo), python=sys.executable, examples=30, jobs=1, mutants=False))
+    found = [(f.kind, f.call) for f in result.findings if f.kind == "changed"]
+    assert found == [("changed", "total(1, 2, 3)")], (found, result.notes)
+    proof = next(f for f in result.findings if f.kind == "changed")
+    assert "total(1, 2, 3)" in proof.test_source
+
+
 FILL = "def fill(items: list) -> None:\n    items.append(1)\n"
 FILL_CHANGED = "def fill(items: list) -> None:\n    items.append(2)\n"
 
@@ -1133,7 +1206,7 @@ def test_a_function_that_takes_an_exception_is_checked_with_errors_python_makes(
     assert all("KeyError(" in f.test_source and "import KeyError" not in f.test_source for f in result.findings)
 
 
-SHAPES = """import abc
+ABSTRACT_SHAPES = """import abc
 
 
 class Shape(abc.ABC):
@@ -1155,7 +1228,8 @@ def describe(shape: Shape) -> str:
 
 
 def test_a_function_that_takes_an_abstract_class_is_checked_with_your_subclasses(make_repo):
-    repo = make_repo({"shapes.py": SHAPES}, {"shapes.py": SHAPES.replace("{shape.area():.2f}", "{shape.area():.1f}")})
+    repo = make_repo({"shapes.py": ABSTRACT_SHAPES},
+                     {"shapes.py": ABSTRACT_SHAPES.replace("{shape.area():.2f}", "{shape.area():.1f}")})
     result = check(Options(path=str(repo), python=sys.executable, examples=30, jobs=1, mutants=False))
     calls = {f.call for f in result.findings if f.kind == "changed"}
     assert calls and all(c.startswith("describe(Square(side=") for c in calls), (calls, result.notes)

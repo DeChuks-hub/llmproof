@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+import typing
 
 from llmproof import _harness as h
 from llmproof import gitdiff, seeds
@@ -87,3 +88,111 @@ def test_a_second_run_reuses_planted_bug_results(make_repo):
     assert first.stats.mutants > 0 and first.stats.cached == 0
     assert second.stats.cached == second.stats.mutants  # every planted-bug run was skipped
     assert [(f.kind, f.call) for f in second.findings] == [(f.kind, f.call) for f in first.findings]
+
+
+def test_arguments_past_the_named_ones_go_to_args_and_kwargs_where_the_function_has_them():
+    # From SWE-bench (sympy-22714): Point.__new__(cls, *args, **kwargs) was only ever called as Point(), as llmproof
+    # left *args and **kwargs empty and dropped each call in the tests that passed something there.
+    def total(first: int, *amounts, **options):
+        return first + sum(amounts) * options.get("rate", 1)
+
+    params, _ = h._params_of(total, skip_first=False)
+    assert [(p.name, p.kind, p.default, p.seed_only, p.declared) for p in params] == [
+        ("first", "POSITIONAL_OR_KEYWORD", None, False, True),
+        ("amounts", "VAR_POSITIONAL", {"t": []}, True, True),
+        ("options", "VAR_KEYWORD", {"d": []}, True, True)]
+    typical = [{"v": 3}, {"t": []}, {"d": []}]
+    rows = h._seed_rows(params, [{"args": [{"v": 1}, {"v": 2}, {"v": 3}], "kwargs": {"rate": {"v": 5}}},
+                                 {"args": [], "kwargs": {"first": {"v": 4}}},
+                                 {"args": [{"v": 1}], "kwargs": {"first": {"v": 2}}}], typical)  # first, given twice
+    assert rows == [[{"v": 1}, {"t": [{"v": 2}, {"v": 3}]}, {"d": [[{"v": "rate"}, {"v": 5}]]}],
+                    [{"v": 4}, {"t": []}, {"d": []}]]
+    call, args, kwargs = h.Target("function", total, params, None).bind([h.build(r) for r in rows[0]])
+    assert (args, kwargs, call(*args, **kwargs)) == ([1, 2, 3], {"rate": 5}, 26)
+    # what no test passes there stays empty: no guesses go where nothing says what the function takes
+    planned = h.plan(params, 30, h.Gen(1))
+    assert len(planned) > 10 and all(row[1] == {"t": []} and row[2] == {"d": []} for row in planned)
+    # a function without them has no place for more: those calls are passed over, as before
+    def area(width: int, label: str = "") -> int:
+        return width * width
+
+    more = h._params_of(area, skip_first=False)[0]
+    assert h._seed_rows(more, [{"args": [{"v": 1}, {"v": "x"}, {"v": 9}], "kwargs": {}},
+                               {"args": [{"v": 1}], "kwargs": {"color": {"v": "red"}}}], [{"v": 3}, {"v": ""}]) == []
+
+
+def test_a_type_on_args_says_what_each_value_is():
+    def scale(*values: int, **names: str) -> int:
+        return sum(values)
+
+    params, _ = h._params_of(scale, skip_first=False)
+    assert [(p.spec, p.seed_only) for p in params] == [(("tuplevar", ("int",)), False),
+                                                       (("dict", ("str",), ("str",)), False)]
+    planned = h.plan(params, 40, h.Gen(3))
+    filled = [h.build(row[0]) for row in planned if row[0] != {"t": []}]
+    assert filled and all(isinstance(v, int) for values in filled for v in values)
+    # a seed that breaks the type is dropped; so is a value no call could spread (a replayed row, say)
+    assert h._seed_rows(params, [{"args": [{"v": "a"}], "kwargs": {}}], [{"t": []}, {"d": []}]) == []
+    assert not h._fits({"v": 5}, params[0]) and not h._fits({"d": [[{"v": 1}, {"v": "x"}]]}, params[1])
+    assert not h._fits({"new": ["no.such.module", "X", {}]}, params[0])
+    assert h._fits({"t": [{"v": 2}]}, params[0]) and h._fits({"d": [[{"v": "k"}, {"v": "x"}]]}, params[1])
+    # and a call with something that can't be spread where *args goes is no call of the function's own
+    out = h.call_once(h.Target("function", scale, params, None), [{"v": 5}, {"d": []}], h.Watchdog(lambda: None), 2.0)
+    assert out["k"] == "skip" and "doesn't fit" in out["why"]
+
+
+def test_after_a_parameter_left_at_its_default_the_rest_are_passed_by_name():
+    # A parameter llmproof can't make values for is left at its default; the ones after it were passed by place,
+    # and so into its place: f(1, 5) gave cb, not c, the 5. Values in *args would take it too.
+    def later(a: int, cb: typing.Callable = None, c: int = 0, *rest):
+        return a, cb, c, rest
+
+    params, _ = h._params_of(later, skip_first=False)
+    assert [(p.name, p.kind) for p in params] == [("a", "POSITIONAL_OR_KEYWORD"), ("c", "KEYWORD_ONLY")]
+    call, args, kwargs = h.Target("function", later, params, None).bind([1, 5])
+    assert call(*args, **kwargs) == (1, None, 5, ())
+
+    def placed(a: int, cb: typing.Callable = None, c: int = 0, /):
+        return a, cb, c
+
+    assert [p.name for p in h._params_of(placed, skip_first=False)[0]] == ["a"]  # c can't be named: left as it is
+
+
+def test_inputs_planned_for_the_new_parameters_reach_the_old_ones_by_name():
+    # The old version is handed the new version's inputs: a parameter added before **kwargs put its values in the
+    # place of **kwargs. Each value now goes to the parameter of its name; one only the old version has takes its
+    # default, and what a call left in its arguments is recorded where the new version's would be.
+    def old(a: int, verbose: bool = False, **options):
+        return a
+
+    params, _ = h._params_of(old, skip_first=False)
+    rows = [[{"v": 1}, {"v": 2}, {"d": []}], "not a row"]  # planned for new(a, b=0, **options)
+    laid, back = h.fit_rows(rows, ["a", "b", "options"], params)
+    assert laid == [[{"v": 1}, {"v": False}, {"d": []}], "not a row"] and back == {0: 0, 2: 2}
+    outcome = {"k": "ok", "m": {"0": "x", "1": "y"}}
+    h._relabel(outcome, {0: 0, 1: 2})
+    assert outcome["m"] == {"0": "x", "2": "y"}
+    h._relabel(outcome, {})
+    assert "m" not in outcome
+    h._relabel(outcome, {})  # nothing recorded: nothing to move
+    assert h.fit_rows(rows, ["a", "verbose", "options"], params) == (rows, None)
+    assert h.fit_rows(rows, None, params) == (rows, None)
+
+    def needs(a: int, more: int):
+        return a + more
+
+    assert h.fit_rows(rows, ["a", "b", "options"], h._params_of(needs, skip_first=False)[0]) == (rows, None)
+
+
+POINT = ("class Point(tuple):\n    def __new__(cls, *coords, **options):\n"
+         "        return super().__new__(cls, coords)\n")
+
+
+def test_calls_of_a_class_become_inputs_for_its_new_method(make_repo):
+    # sympy's Point is made by __new__, called as Point(1, 2): the tests' calls were matched only to __init__
+    repo = make_repo({"point.py": POINT, "test_point.py": "from point import Point\n\n\ndef test_point():\n"
+                                                         "    assert Point(1, 2) == (1, 2)\n"},
+                     {"point.py": POINT.replace("(cls, coords)", "(cls, tuple(c for c in coords if c))")})
+    base = gitdiff.resolve_base(repo)
+    targets, _ = find_targets(repo, gitdiff.changed_files(repo, base.sha), base.sha)
+    assert seeds.from_tests(repo, targets) == {"point.py::Point.__new__": [{"args": [{"v": 1}, {"v": 2}], "kwargs": {}}]}

@@ -175,15 +175,30 @@ def call(meta: dict, row: list, imp: Imports, as_vars=(), given=None) -> tuple[l
     else:
         callee = imp.name(module, qualname)
     args, by_name = [], False
+    # values in *args: every argument before them is passed by place, so none may be left out at its default
+    spread = any(params[i]["kind"] == "VAR_POSITIONAL" and (row[i] != {"t": []} or i in given or i in as_vars)
+                 for i in range(start, len(params)))
     for i in range(start, len(params)):
         param, recipe = params[i], row[i]
+        if param["kind"] in ("VAR_POSITIONAL", "VAR_KEYWORD"):
+            star = "*" if param["kind"] == "VAR_POSITIONAL" else "**"
+            if i in given:
+                args.append(f"{star}{given[i]}")
+            elif i in as_vars:
+                names[i] = _var(param["name"], taken)
+                setup.append(f"{names[i]} = {value(recipe, imp)}")
+                args.append(f"{star}{names[i]}")
+            else:
+                args += _spread(param["kind"], recipe, imp)
+            continue
         if i in given:
             source = given[i]
         elif i in as_vars:
             names[i] = _var(param["name"], taken)
             setup.append(f"{names[i]} = {value(recipe, imp)}")
             source = names[i]
-        elif param["kind"] != "POSITIONAL_ONLY" and param.get("default") is not None and _same(recipe, param["default"]):
+        elif param["kind"] != "POSITIONAL_ONLY" and param.get("default") is not None and _same(recipe, param["default"]) \
+                and not (spread and param["kind"] == "POSITIONAL_OR_KEYWORD"):
             by_name = True  # left at its default, so later arguments are passed by name
             continue
         else:
@@ -193,6 +208,24 @@ def call(meta: dict, row: list, imp: Imports, as_vars=(), given=None) -> tuple[l
         else:
             args.append(source)
     return setup, f"{callee}({', '.join(args)})", names
+
+
+def _spread(kind: str, recipe: dict, imp: Imports) -> list[str]:
+    """What a call passes in ``*args`` (each value by place) or ``**kwargs`` (each by its name, or in a dict where a
+    name is no identifier)."""
+    (key, val), = recipe.items()
+    if kind == "VAR_POSITIONAL":
+        return [value(x, imp) for x in val] if key == "t" else [f"*{value(recipe, imp)}"]
+    if key != "d":
+        return [f"**{value(recipe, imp)}"]
+    plain, odd = [], []
+    for name, item in val:
+        word = name.get("v") if isinstance(name, dict) and len(name) == 1 else None
+        if isinstance(word, str) and word.isidentifier() and not keyword.iskeyword(word):
+            plain.append(f"{word}={value(item, imp)}")
+        else:
+            odd.append(f"{value(name, imp)}: {value(item, imp)}")
+    return plain + (["**{" + ", ".join(odd) + "}"] if odd else [])
 
 
 def _has_nan(recipe) -> bool:

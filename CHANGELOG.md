@@ -22,6 +22,26 @@
   (up to six, from the changed function's module and the modules it imports), each made as llmproof makes any
   class. Before, an abstract class meant the function was skipped. The standard library's and installed packages'
   abstract classes are left as they were.
+- **`*args` and `**kwargs` get what your tests pass there.** llmproof left them empty, and passed over every call
+  in your tests that gave them something: a function such as `Point.__new__(cls, *args, **kwargs)` (sympy) was only
+  ever called as `Point()`. Arguments past the named ones now go to `*args`, and keywords the function doesn't name
+  to `**kwargs`, as in your tests' calls; a type on them (`*values: int`) gets values of that type too. Nothing else
+  goes there: no guesses where nothing says what the function takes. The tests llmproof writes spread them as
+  your code would: `total(1, 2, 3, rate=5)`. A class's calls in your tests are now also inputs for its `__new__`.
+- **A parameter added before `**kwargs`, or dropped with a default, no longer stops the comparison.** The old
+  version is handed each value by its parameter's name, where before it got them by place; one only it has takes
+  its default. A parameter added before others passed by place still stops it, as callers that pass them by place
+  would now give different ones.
+- **After a parameter llmproof leaves at its default, the rest are passed by name.** A parameter it can't make
+  values for (a callback, say) stays at its default; the ones after it were passed by place, and so into its place:
+  `f(1, 5)` gave the callback the 5.
+- **A difference llmproof saw and couldn't prove is said.** A finding is kept only when its test fails on your code
+  and passes on the old code; one whose test doesn't was dropped without a word. A note now says how its test
+  behaved (up to three such notes a check).
+- **A timer the code under test arms no longer loses a proof.** Code that arms faulthandler's timer with
+  `exit=True` could end llmproof's pytest run before the test was reported, and a proof that failed as claimed was
+  read as missing and left out (now and then: pytest cancels the timer once a failure is reported, so it lost only
+  the race to write the failure out). The timer is cancelled as each test's body ends.
 - **Laws the old code kept.** On the first 50 inputs of each changed function, llmproof checks six laws a function
   may keep: applied again to its own result, it changes nothing more; a function beside it, found by name (`dumps`
   and `loads`, `encode` and `decode`, `to_dict` and `from_dict`, `rgb_to_hex` and `hex_to_rgb`), undoes it; two

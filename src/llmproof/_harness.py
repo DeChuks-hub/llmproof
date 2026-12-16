@@ -1241,6 +1241,8 @@ def _dedupe_keys(pairs):
 
 def _fits(recipe, param) -> bool:
     """Whether a seed value matches the parameter's type hint (seeds must never fake a crash)."""
+    if param.kind in _VARIADIC:
+        return _fits_spread(recipe, param)
     if param.hint is inspect.Parameter.empty:
         return True
     try:
@@ -1249,21 +1251,46 @@ def _fits(recipe, param) -> bool:
         return False
 
 
+def _fits_spread(recipe, param) -> bool:
+    """For *args, a tuple; for **kwargs, a dict keyed by text. A hint is each value's: *args: int."""
+    try:
+        value = build(recipe)
+    except Exception:
+        return False
+    many = param.kind == "VAR_POSITIONAL"
+    if not isinstance(value, tuple if many else dict) or not all(isinstance(k, str) for k in (() if many else value)):
+        return False
+    if param.hint is inspect.Parameter.empty:
+        return True
+    try:
+        return all(check_type(v, param.hint) is None for v in (value if many else value.values()))
+    except Exception:
+        return False
+
+
 def _seed_rows(params, seeds, typical):
-    """Rows from calls found in the project's own tests: {"args": [recipe, ...], "kwargs": {name: recipe}}."""
+    """Rows from calls found in the project's own tests: {"args": [recipe, ...], "kwargs": {name: recipe}}. Arguments
+    past the named ones go to ``*args``, and keywords it doesn't name to ``**kwargs``, where the function has them."""
     rows = []
-    names = [p.name for p in params]
     offset = 1 if params and params[0].kind == "SELF" else 0
+    slots = [i for i in range(offset, len(params)) if params[i].kind in ("POSITIONAL_ONLY", "POSITIONAL_OR_KEYWORD")]
+    named = {p.name: i for i, p in enumerate(params) if p.kind in ("POSITIONAL_OR_KEYWORD", "KEYWORD_ONLY")}
+    many = next((i for i, p in enumerate(params) if p.kind == "VAR_POSITIONAL"), None)
+    keywords = next((i for i, p in enumerate(params) if p.kind == "VAR_KEYWORD"), None)
     for seed in seeds or []:
         args, kwargs = seed.get("args", []), seed.get("kwargs", {})
-        if len(args) > len(params) - offset or any(k not in names for k in kwargs):
+        rest, others = args[len(slots):], {k: v for k, v in kwargs.items() if k not in named}
+        if (rest and many is None) or (others and keywords is None):
             continue
-        row = list(typical)
-        placed = [(i + offset, recipe) for i, recipe in enumerate(args)] + \
-                 [(names.index(key), recipe) for key, recipe in kwargs.items()]
-        if any(params[i].kind == "KEYWORD_ONLY" for i, _ in placed[:len(args)]):
-            continue
+        placed = list(zip(slots, args)) + [(named[k], v) for k, v in kwargs.items() if k in named]
+        if len({i for i, _ in placed}) < len(placed):
+            continue  # one argument given twice: by place and by name
+        if rest:
+            placed.append((many, {"t": list(rest)}))
+        if others:
+            placed.append((keywords, {"d": [[{"v": k}, v] for k, v in others.items()]}))
         if all(_fits(recipe, params[i]) for i, recipe in placed):
+            row = list(typical)
             for i, recipe in placed:
                 row[i] = recipe
             rows.append(row)
@@ -1279,7 +1306,7 @@ def plan(params, count: int, gen: Gen, seeds=None, replay=None):
     rows = [list(row) for row in replay or [] if isinstance(row, list) and len(row) == len(params)
             and all(_fits(recipe, p) for recipe, p in zip(row, params))]
     rows += [typical] + _seed_rows(params, seeds, typical)
-    edge_lists = [gen.edges(p.spec) or [gen.typical(p.spec)] for p in params]
+    edge_lists = [[p.default] if p.seed_only else gen.edges(p.spec) or [gen.typical(p.spec)] for p in params]
     for k in range(max(len(e) for e in edge_lists)):
         for i, es in enumerate(edge_lists):
             if k < len(es):
@@ -1289,7 +1316,7 @@ def plan(params, count: int, gen: Gen, seeds=None, replay=None):
     for _ in range(count * 3):
         if len(rows) >= count * 2:
             break
-        rows.append([gen.rand(p.spec) if gen.rng.random() < 0.75 else gen.rng.choice(es)
+        rows.append([p.default if p.seed_only else gen.rand(p.spec) if gen.rng.random() < 0.75 else gen.rng.choice(es)
                      for p, es in zip(params, edge_lists)])
     out, seen = [], set()
     for row in rows:
@@ -1339,11 +1366,16 @@ class _Skip(Exception):
     """This function cannot be called by the harness; the message says why."""
 
 
+_VARIADIC = ("VAR_POSITIONAL", "VAR_KEYWORD")
+
+
 class Param:
-    def __init__(self, name, kind, spec, declared, default, annotation, hint=inspect.Parameter.empty, inferred=False):
+    def __init__(self, name, kind, spec, declared, default, annotation, hint=inspect.Parameter.empty, inferred=False,
+                 seed_only=False):
         self.name, self.kind, self.spec, self.declared = name, kind, spec, declared
         self.default, self.annotation, self.hint = default, annotation, hint
         self.inferred = inferred  # no type given: read from what its code does with it (used_as)
+        self.seed_only = seed_only  # *args or **kwargs with no type: only what your tests pass there, else nothing
 
     def meta(self) -> dict:
         return {"name": self.name, "kind": self.kind, "declared": self.declared, "inferred": self.inferred,
@@ -1367,6 +1399,10 @@ class Target:
         for p, v in zip(params, rest):
             if p.kind == "KEYWORD_ONLY":
                 kwargs[p.name] = v
+            elif p.kind == "VAR_POSITIONAL":
+                args.extend(v)
+            elif p.kind == "VAR_KEYWORD":
+                kwargs.update(v)
             else:
                 args.append(v)
         return call, args, kwargs
@@ -1394,8 +1430,11 @@ def _params_of(func, skip_first: bool):
     tree: typing.Any = _NO_DEFAULT  # the function's code, read once, when a parameter with no type first needs it
     if skip_first and items:
         items = items[1:]
+    gap = False  # a parameter passed by place was left out: what comes after it can't be passed by place
     for p in items:
         if p.kind in (p.VAR_POSITIONAL, p.VAR_KEYWORD):
+            if not (gap and p.kind is p.VAR_POSITIONAL):
+                params.append(_variadic(p, hints.get(p.name, p.annotation)))
             continue
         ann = hints.get(p.name, p.annotation)
         has_default = p.default is not p.empty
@@ -1412,16 +1451,34 @@ def _params_of(func, skip_first: bool):
         default = to_recipe(p.default) if has_default else None
         if spec is None:
             if has_default:
+                gap = gap or p.kind is not p.KEYWORD_ONLY
                 continue  # leave it at its default
             raise _Skip(f"llmproof cannot make values for '{p.name}: {_annotation_text(ann)}' yet")
-        params.append(Param(p.name, p.kind.name, spec, declared, default, _annotation_text(ann), ann,
+        place = p.kind.name
+        if gap and p.kind is p.POSITIONAL_ONLY:
+            continue  # it can't be named, and its place is taken: it stays at its default, as Python says it must have
+        if gap and p.kind is p.POSITIONAL_OR_KEYWORD:
+            place = "KEYWORD_ONLY"  # by name, so it isn't given in the place of the one left out
+        params.append(Param(p.name, place, spec, declared, default, _annotation_text(ann), ann,
                             inferred=used is not None))
     return params, hints.get("return", inspect.Parameter.empty)
 
 
+def _variadic(p, ann) -> Param:
+    """``*args`` or ``**kwargs``: given nothing, as a plain call gives them, unless your own tests pass something there
+    (_seed_rows), or a type hint says what each value is. Values from your tests are no guess (declared)."""
+    many = p.kind is p.VAR_POSITIONAL
+    inner, declared = describe(ann) if ann is not inspect.Parameter.empty else (None, True)
+    if inner is None:
+        declared = True  # nothing, as a plain call passes, or what your tests pass
+    spec = ("tuplevar", inner or _ANY) if many else ("dict", ("str",), inner or _ANY)
+    return Param(p.name, p.kind.name, spec, declared, {"t": []} if many else {"d": []}, _annotation_text(ann), ann,
+                 seed_only=inner is None)
+
+
 def forwards_arguments(module, qualname: str) -> bool:
-    """Whether the function takes *args or **kwargs. llmproof leaves those empty, so it can't know
-    what the function passes on through them, or what the callee needs."""
+    """Whether the function takes *args or **kwargs. llmproof passes only what your tests pass there, or values of
+    the type they declare, so it can't know all the function passes on through them, or what the callee needs."""
     obj = module
     try:
         for part in qualname.split("."):
@@ -1785,7 +1842,10 @@ def call_with(target: Target, values: list, watchdog: Watchdog, timeout: float, 
 
 def _call_with(target: Target, values: list, watchdog: Watchdog, timeout: float, trace, only,
                state: bool = True, keep: dict | None = None) -> dict:
-    call, args, kwargs = target.bind(values)
+    try:
+        call, args, kwargs = target.bind(values)
+    except (TypeError, ValueError) as exc:  # no tuple where *args goes, no dict where **kwargs goes
+        return {"k": "skip", "why": f"the input doesn't fit its parameters: {type(exc).__name__}: {_safe_str(exc)}"}
     # The arguments a caller passes in, as they were before the call: the law that it leaves them alone (see _pure)
     found = {i: _snapshot(values[i]) for i in _passed_in(target, values)} if keep is not None and state else {}
     tracer = LineTrace(trace, only) if trace else None
@@ -1815,13 +1875,41 @@ def _call_with(target: Target, values: list, watchdog: Watchdog, timeout: float,
     if tracer is not None:
         out["lines"] = sorted(tracer.seen)[:500]
     if out["k"] == "ok" and state:
-        changed = {str(i): _state(v) for i, v in enumerate(values) if _mutable(v)}
+        loose = _loose(target)
+        changed = {str(i): _state(v) for i, v in enumerate(values) if _mutable(v) and i not in loose}
         if changed:
             out["m"] = changed
         verdict = _pure(found, changed)
         if verdict is not None:
             out["law"] = {"pure": verdict}
     return out
+
+
+def fit_rows(rows: list, names, params: list) -> tuple[list, dict | None]:
+    """Rows planned for parameters named ``names`` (the new version's), laid out for these (the old version's): each
+    value goes to the parameter of its name, and one only these have takes its default. With where each of these sits
+    in ``names``, so what a call leaves in its arguments is recorded where the engine looks for it (_relabel). The rows
+    as they are, and None, when the names are the same, or when one only these have has no default: then the engine
+    doesn't compare the versions (engine._comparable)."""
+    own = [p.name for p in params]
+    if names is None or own == list(names):
+        return rows, None
+    at = {name: i for i, name in enumerate(names)}
+    if any(p.name not in at and p.default is None for p in params):
+        return rows, None
+    laid = [[row[at[p.name]] if p.name in at else p.default for p in params]
+            if isinstance(row, list) and len(row) == len(at) else row for row in rows]
+    return laid, {i: at[p.name] for i, p in enumerate(params) if p.name in at}
+
+
+def _relabel(outcome: dict, back: dict) -> None:
+    """What a call left in its arguments, keyed by where each sits in the rows the engine planned (fit_rows)."""
+    if "m" in outcome:
+        moved = {str(back[int(k)]): v for k, v in outcome["m"].items() if int(k) in back}
+        if moved:
+            outcome["m"] = moved
+        else:
+            del outcome["m"]
 
 
 _METHODS: dict = {}  # (class, method) -> its Target, for sequences
@@ -1869,7 +1957,13 @@ class _NotApplicable(Exception):
 def _passed_in(target: Target, values: list) -> list[int]:
     """The arguments a caller hands the function that it could change: mutable ones, never a method's own object."""
     first = 1 if target.kind in ("method", "property") else 0
-    return [i for i in range(first, len(values)) if _mutable(values[i])]
+    loose = _loose(target)
+    return [i for i in range(first, len(values)) if _mutable(values[i]) and i not in loose]
+
+
+def _loose(target: Target) -> set[int]:
+    """Where *args and **kwargs sit: the function gets a tuple and a dict of its own, never the ones the call built."""
+    return {i for i, p in enumerate(target.params) if p.kind in _VARIADIC}
 
 
 def _pure(before: dict, after: dict) -> str | None:
@@ -1957,10 +2051,11 @@ def law_plan(module, qualname: str, target: Target) -> dict:
     free = kind in ("function", "static", "classmethod")
     own = params[1:] if kind == "method" else params
     plan: dict = {"pure": ({}, None)}
-    if kind == "method" or (free and params):
+    loose = {i for i, p in enumerate(params) if p.kind in _VARIADIC}  # *args, **kwargs: a result never takes their place
+    if (kind == "method" or (free and params)) and 0 not in loose:
         plan["idem"] = ({}, None)
     partner = _partner(module, cls, name, kind, own) if kind != "init" else None
-    if partner is not None:
+    if partner is not None and partner[0]["at"] not in loose:
         plan["undo"] = partner
     if (kind == "init" or (kind == "method" and name in ("__eq__", "__ne__", "__hash__"))) \
             and isinstance(cls, type) and cls.__eq__ is not object.__eq__:
@@ -2261,12 +2356,16 @@ def main(job_path: str) -> None:
                 laws = {law: plan for law, plan in laws.items() if law in spec["laws"]}
             entry["laws"] = {law: info for law, (info, _) in laws.items()}
         inputs = spec.get("inputs")
+        back = None  # where each of this version's parameters sits in the inputs given, when they're laid out otherwise
         if inputs is None:
             inputs = plan(target.params, spec.get("examples", 200), Gen(job.get("seed", 0), spec.get("consts")),
                           spec.get("seeds"), spec.get("replay"))
             if target.kind == "method" and target.attr in _COMPARISONS and len(target.params) >= 2 \
                     and target.params[1].spec == target.params[0].spec:
                 inputs = twin_rows(inputs)
+            calls = inputs
+        else:
+            calls, back = fit_rows(inputs, spec.get("names"), target.params)
         entry["inputs"] = inputs
         entry["outcomes"] = [None] * len(inputs)
         repeat = spec.get("repeat", 0)
@@ -2289,14 +2388,16 @@ def main(job_path: str) -> None:
             position.set(number, i)
             watchdog.ready(timeout)
             kept: dict | None = {} if laws and i < LAW_INPUTS and time.monotonic() < laws_until else None
-            outcome = call_once(target, inputs[i], watchdog, timeout, trace, only, spec.get("fault"), keep=kept)
+            outcome = call_once(target, calls[i], watchdog, timeout, trace, only, spec.get("fault"), keep=kept)
             if i < repeat and not entry.get("nondeterministic"):
-                again = call_once(target, inputs[i], watchdog, timeout)
+                again = call_once(target, calls[i], watchdog, timeout)
                 if not same(outcome, again):
                     entry["nondeterministic"] = True
+            if back is not None:
+                _relabel(outcome, back)
             entry["outcomes"][i] = outcome
             if kept and outcome["k"] == "ok":
-                verdicts = check_laws(target, inputs[i], kept, laws, watchdog, timeout, state)
+                verdicts = check_laws(target, calls[i], kept, laws, watchdog, timeout, state)
                 if verdicts:
                     outcome.setdefault("law", {}).update(verdicts)
         state["target"] = None

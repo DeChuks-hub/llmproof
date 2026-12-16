@@ -123,6 +123,38 @@ def test_the_runs_of_your_tests_have_a_memory_cap_too(tmp_path):
     assert run.code == 1 and "MemoryError" in run.output, run.output[-1500:]
 
 
+TIMER_TEST = """import faulthandler
+import time
+
+import pytest
+
+
+@pytest.fixture
+def slow_teardown():
+    yield
+    time.sleep(1.5)
+
+
+def test_timer(slow_teardown):
+    faulthandler.dump_traceback_later(0.3, exit=True)
+"""
+
+
+def test_a_timer_the_code_arms_never_ends_the_run_before_the_test_is_reported(tmp_path):
+    # Why test_a_function_that_arms_faulthandler_never_ends_the_check failed now and then: the code a proof ran armed
+    # faulthandler's timer with exit=True, and the run ended before pytest reported the test. pytest cancels the
+    # timer once it has reported a failure, so a failing proof lost the race only while its failure was written out;
+    # a test that passes never gets that far. Here one passes, and its teardown waits past the timer.
+    (tmp_path / "test_timer.py").write_text(TIMER_TEST, encoding="utf-8")
+    ws = sandbox.Workspace()
+    try:
+        run = sandbox.run([sys.executable, "-m", "pytest", "-q", "-p", "llmproof_plugin", "-p", "no:cacheprovider",
+                           str(tmp_path / "test_timer.py")], tmp_path, ws.env(), 120)
+    finally:
+        ws.cleanup()
+    assert re.search(r"\b1 passed\b", run.output) and "Timeout" not in run.output, run.output[-1500:]
+
+
 @pytest.mark.skipif(os.name != "nt", reason="the job object is Windows's; POSIX has RLIMIT_NPROC, tested below")
 def test_a_run_on_windows_cannot_start_more_processes_than_its_job_allows(tmp_path):
     script = tmp_path / "many.py"

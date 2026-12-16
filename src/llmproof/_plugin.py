@@ -32,6 +32,7 @@ LLMPROOF_MEMORY_MB    each test process's memory cap, as the harness has (0: hal
 
 from __future__ import annotations
 
+import faulthandler
 import json
 import os
 import sys
@@ -454,10 +455,18 @@ def pytest_pycollect_makemodule(parent):
     yield
 
 
+_cancel_timer = faulthandler.cancel_dump_traceback_later  # Python's own, whatever the code checked puts in its place
+
+
 @pytest.hookimpl(hookwrapper=True)
 def pytest_runtest_call(item):
     _guard_from_here(item)  # a test that came from something other than a Python file
-    yield
+    try:
+        yield
+    finally:
+        # faulthandler's timer, armed by the code a test ran (dump_traceback_later(0.2, exit=True)), ended the run
+        # before pytest could report the test: a proof that failed as claimed was read as missing, and left out
+        _cancel_timer()
 
 
 @pytest.hookimpl(hookwrapper=True)

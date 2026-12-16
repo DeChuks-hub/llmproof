@@ -56,7 +56,7 @@ def _literal(node):
 def _matches(call: ast.Call, target: Target) -> bool:
     cls, _, name = target.qualname.rpartition(".")
     func = call.func
-    if name == "__init__":
+    if name in ("__init__", "__new__"):  # both run when the class is called: Point(1, 2)
         name, cls = cls, ""
     if isinstance(func, ast.Name):
         return func.id == name and not cls
@@ -93,7 +93,7 @@ def test_files(root: Path, also: str = "") -> list[str]:
 def from_tests(root: Path, targets: list[Target]) -> dict[str, list]:
     """{function: [seed, ...]}: literal calls to each changed function found in the project's tests."""
     wanted = {t.key: t for t in targets}
-    words = {t.qualname.rpartition(".")[2] if not t.qualname.endswith("__init__") else t.qualname.split(".")[0]
+    words = {t.qualname.split(".")[0] if t.qualname.endswith(("__init__", "__new__")) else t.qualname.rpartition(".")[2]
              for t in targets}
     found: dict[str, list] = {}
     for path in (root / rel for rel in test_files(root)):

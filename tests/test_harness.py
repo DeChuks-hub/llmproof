@@ -893,6 +893,38 @@ def test_each_function_is_checked_for_the_laws_it_could_keep():
     assert _laws("LawPoint.from_dict", [])[0]["undo"] == {"partner": "to_dict", "does": False, "on": "self", "at": 0}
 
 
+def law_join(*parts: str) -> str:
+    return "".join(parts)
+
+
+def law_pad(text: str, *more: str) -> str:
+    return text.strip() + "".join(more)
+
+
+def law_dumps(*values) -> str:
+    return ",".join(map(str, values))
+
+
+def law_loads(text: str) -> tuple:
+    return tuple(text.split(","))
+
+
+def law_keep(n: int, **extra) -> int:
+    return n
+
+
+def test_a_result_never_takes_the_place_of_args():
+    # f(f(x)) puts the result where x was; where x is *args, the result would be spread out: a law no code claims
+    assert set(_laws("law_join", [])[0]) == {"pure"}
+    assert set(_laws("law_pad", [])[0]) == {"pure", "idem"}  # text comes first, so the result can take its place
+    assert set(_laws("law_dumps", [])[0]) == {"pure"}  # no round trip starts from *values
+    assert _laws("law_loads", [])[0]["undo"]["partner"] == "law_dumps"
+    # **kwargs reaches the function as a dict of its own: nothing the caller hands it there can change
+    target = h.resolve_target(sys.modules[__name__], "law_keep")
+    out = h.call_once(target, [{"v": 1}, {"d": [[{"v": "k"}, {"l": []}]]}], h.Watchdog(lambda: None), 2.0, keep={})
+    assert out["k"] == "ok" and "m" not in out and "law" not in out, out
+
+
 def test_a_function_that_undoes_another_is_found_by_its_name():
     assert h._undo_names("escape") == [("unescape", True)]
     assert h._undo_names("unescape") == [("escape", False)]  # not also taken for escape, which it ends with

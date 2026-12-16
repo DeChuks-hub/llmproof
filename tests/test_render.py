@@ -26,6 +26,33 @@ def test_calls_leave_defaults_out_and_name_the_arguments_after_them():
     assert imp.lines() == ["from shop.pricing import total"]
 
 
+STAR = {"module": "shop.pricing", "qualname": "total", "kind": "function",
+        "params": [{"name": "first", "kind": "POSITIONAL_OR_KEYWORD", "default": None},
+                   {"name": "tax", "kind": "POSITIONAL_OR_KEYWORD", "default": {"f": "0.2"}},
+                   {"name": "amounts", "kind": "VAR_POSITIONAL", "default": {"t": []}},
+                   {"name": "currency", "kind": "KEYWORD_ONLY", "default": {"v": "USD"}},
+                   {"name": "options", "kind": "VAR_KEYWORD", "default": {"d": []}}]}
+SPREAD = [{"v": 1}, {"f": "0.2"}, {"t": [{"v": 2}, {"v": 3}]}, {"v": "USD"},
+          {"d": [[{"v": "rate"}, {"v": 5}], [{"v": "a-b"}, {"v": 1}], [{"v": "class"}, {"v": 2}]]}]
+
+
+def test_values_in_args_and_kwargs_are_spread_into_the_call():
+    imp = render.Imports()
+    # what goes in *args goes by place, so tax is written even at its default; a name that is no identifier (or is
+    # a keyword) can't be passed as name=value, so it goes in a dict
+    assert render.call(STAR, SPREAD, imp)[1] == "total(1, 0.2, 2, 3, rate=5, **{'a-b': 1, 'class': 2})"
+    assert render.call(STAR, [{"v": 1}, {"f": "0.2"}, {"t": []}, {"v": "EUR"}, {"d": []}], imp)[1] == \
+        "total(1, currency='EUR')"  # nothing in them: nothing written, and defaults left out as before
+    setup, expr, names = render.call(STAR, SPREAD, imp, as_vars=(2, 4))
+    assert setup == ["amounts = (2, 3)", "options = {'rate': 5, 'a-b': 1, 'class': 2}"], setup
+    assert expr == "total(1, 0.2, *amounts, **options)" and names == {2: "amounts", 4: "options"}
+    empty = [{"v": 1}, {"f": "0.2"}, {"t": []}, {"v": "USD"}, {"d": []}]
+    assert render.call(STAR, empty, imp, given={2: "once", 4: "more"})[1] == "total(1, 0.2, *once, **more)"
+    assert render._spread("VAR_POSITIONAL", {"l": [{"v": 1}]}, imp) == ["*[1]"]  # not written as a tuple
+    assert render._spread("VAR_KEYWORD", {"v": None}, imp) == ["**None"]
+    assert render._spread("VAR_KEYWORD", {"d": [[{"t": [{"v": 1}]}, {"v": 2}]]}, imp) == ["**{(1,): 2}"]
+
+
 def test_methods_build_their_object_first():
     meta = {"module": "shop.cart", "qualname": "Cart.add", "kind": "method",
             "params": [{"name": "self", "kind": "SELF", "default": None},

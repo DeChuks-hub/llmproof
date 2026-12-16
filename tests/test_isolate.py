@@ -261,8 +261,10 @@ def test_a_check_under_isolate_proves_the_same_behaviour_change(make_repo):
     repo = make_repo({"shop.py": price}, {"shop.py": changed})
     result = check(Options(path=str(repo), python=sys.executable, examples=40, mutants=False, isolate=True))
     assert not result.stopped, result.stopped
-    assert result.verdict == "proven" and "changed" in [f.kind for f in result.findings], (result.findings,
-                                                                                         result.notes)
+    s = result.stats  # what CI's one-line summary keeps: the counts, then each note but the long ones on every run
+    why = f"{s.functions} function(s), {s.inputs} inputs, {s.dropped} dropped: " + " | ".join(
+        n for n in result.notes if not n.startswith(("hid ", "ran your code in a sandbox")))
+    assert result.verdict == "proven" and "changed" in [f.kind for f in result.findings], why
     assert any(note.startswith("ran your code in a sandbox") for note in result.notes), result.notes
 
 

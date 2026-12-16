@@ -197,6 +197,31 @@ def test_no_hidden_bidirectional_text():
     assert hits == []
 
 
+def _top_names(node: ast.stmt) -> list[str]:
+    if isinstance(node, ast.Assign):
+        return [t.id for t in node.targets if isinstance(t, ast.Name)]
+    if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+        return [node.target.id]
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        return [node.name]
+    return []
+
+
+def test_no_module_gives_a_top_level_name_twice():
+    # A second SHAPES in test_end_to_end.py replaced the first, so the test that used the first checked code that
+    # never changed (it failed on CI, on every system, and nowhere said why). Ruff finds a function given twice;
+    # not a value.
+    twice = []
+    for path in (p for p in SHIPPED if p.suffix == ".py"):
+        seen: dict[str, int] = {}
+        for node in ast.parse(path.read_text(encoding="utf-8"), filename=str(path)).body:
+            for name in _top_names(node):
+                if name in seen:
+                    twice.append(f"{path.relative_to(ROOT).as_posix()}: {name}, at lines {seen[name]} and {node.lineno}")
+                seen.setdefault(name, node.lineno)
+    assert twice == []
+
+
 def test_releases_wait_for_the_security_scan():
     workflows = ROOT / ".github" / "workflows"
     if not workflows.is_dir():

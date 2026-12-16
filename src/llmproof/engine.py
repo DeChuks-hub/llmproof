@@ -434,6 +434,19 @@ def _keep_last(root: Path, out: str, result: Result) -> None:
 
 # ------------------------------------------------------------------ helpers
 
+def _places(params: list) -> dict:
+    """Where a call puts each parameter: its place among those passed by place, "*" or "**" for *args and **kwargs,
+    or None for one passed by name."""
+    out: dict[str, int | str | None] = {}
+    n = 0
+    for p in params:
+        if p.get("kind") in ("SELF", "POSITIONAL_ONLY", "POSITIONAL_OR_KEYWORD"):
+            out[p["name"]], n = n, n + 1
+        else:
+            out[p["name"]] = {"VAR_POSITIONAL": "*", "VAR_KEYWORD": "**"}.get(p.get("kind"))
+    return out
+
+
 def _arg_changes(ref: dict, other: dict | None) -> dict | None:
     """Arguments that ``ref`` left in a different state than ``other`` did (functions that change their inputs)."""
     if other is None or ref["k"] != "ok" or other["k"] != "ok":
@@ -1439,6 +1452,7 @@ class _Run:
         self.clock = _Clock(result.stats.phases)
         self.switchable: dict[str, tuple] = {}  # file -> (its switched module, the planted bugs it holds)
         self.incomplete: set[str] = set()  # functions left part-checked: the next run of the session redoes them
+        self.why_dropped: dict[str, str] = {}  # a finding's test file -> how its test failed to behave as claimed
         self.mention_cache: dict[str, dict] = {}  # file -> {function: the names it mentions}, for _observers
         self.named_files: list[str] | None = None  # files that define a function named by a word of the intent
         self.class_bases: dict[str, set[str]] = {}  # class -> the names of its bases, the project's classes all read
@@ -1637,6 +1651,9 @@ class _Run:
             spec.update(examples=self.o.examples, consts=target.consts)
         else:
             spec["inputs"] = inputs
+            known = self.current.get(target.key)
+            if known and known.get("params"):  # the version run may name them otherwise: each value goes by its name
+                spec["names"] = [p["name"] for p in known["params"]]
         return spec
 
     @staticmethod
@@ -1865,21 +1882,35 @@ class _Run:
     def _comparable(old: dict, cur: dict) -> list | None:
         """Inputs on which the old and new versions can be compared, or None if they cannot.
 
-        Same parameters: every input. Parameters only added at the end, each with a default (a
-        common AI change): the inputs that leave the new ones at their defaults, which the old
-        version, called without them, must handle the same way.
+        Same parameters: every input. Parameters added, each with a default (a common AI change), or dropped, each
+        with one: the inputs that leave the new ones at their defaults, which the old version, called without them,
+        must handle the same way. The old version is handed each value by its parameter's name (_harness.fit_rows),
+        so a parameter added before **kwargs is no obstacle; one added before others passed by place is, as callers
+        that pass them by place would now give different ones (and so is one that changed into *args or **kwargs).
         """
-        old_names = [p["name"] for p in old["params"]]
+        olds = {p["name"]: p for p in old["params"]}
         params, rows = cur["params"], cur["inputs"]
-        if old_names == [p["name"] for p in params]:
+        then, now = _places(old["params"]), _places(params)
+        shared = [name for name in now if name in then]
+        if any(then[n] != now[n] and {then[n], now[n]} & {"*", "**"} for n in shared):
+            return None  # *args or **kwargs in one version and not the other: a value of another shape
+        if list(olds) == list(now):
             return list(range(len(rows)))
-        extra = params[len(old_names):]
-        if [p["name"] for p in params[:len(old_names)]] != old_names or any(p.get("default") is None for p in extra):
+        extra = [(j, p) for j, p in enumerate(params) if p["name"] not in olds]
+        if any(p.get("default") is None for p in [*(p for _, p in extra), *(p for n, p in olds.items() if n not in now)]):
             return None
-        start = len(old_names)
+        if any(then[n] != now[n] for n in shared):
+            return None  # a value passed by place would now reach another parameter
         return [i for i, row in enumerate(rows)
-                if all(json.dumps(row[start + j], sort_keys=True) == json.dumps(p["default"], sort_keys=True)
-                       for j, p in enumerate(extra))]
+                if all(json.dumps(row[j], sort_keys=True) == json.dumps(p["default"], sort_keys=True)
+                       for j, p in extra)]
+
+    @staticmethod
+    def _laid_alike(old: dict, cur: dict) -> bool:
+        """Whether the old version's parameters are the new version's first ones: an input for the new version, cut
+        short, is one for the old (the calls in a sequence are handed over so)."""
+        names = [p["name"] for p in cur["params"]]
+        return names[:len(old["params"])] == [p["name"] for p in old["params"]]
 
     def _compare_versions(self, t: Target, cur: dict) -> None:
         old = self.old.get(t.key)
@@ -1890,14 +1921,15 @@ class _Run:
             self.note(f"{t.name}: its parameters changed, so old and new behaviour were not compared")
             return
         meta, rows, declared = self._meta(t, cur), cur["inputs"], cur.get("declared", False)
-        width = len(old["params"])
-        if width < len(cur["params"]):
-            added = ", ".join(p["name"] for p in cur["params"][width:])
+        then = {p["name"] for p in old["params"]}
+        new = [i for i, p in enumerate(cur["params"]) if p["name"] not in then]
+        if new:
+            added = ", ".join(cur["params"][i]["name"] for i in new)
             self.note(f"{t.name}: compared on calls that leave the new parameter(s) {added} at their defaults")
 
         def trimmed(outcome):  # the old version never saw the new parameters, so their state is not compared
-            if outcome and outcome.get("m") and width < len(cur["params"]):
-                outcome = dict(outcome, m={k: v for k, v in outcome["m"].items() if int(k) < width})
+            if outcome and outcome.get("m") and new:
+                outcome = dict(outcome, m={k: v for k, v in outcome["m"].items() if int(k) not in new})
             return outcome
 
         allowed = set(usable)
@@ -1906,7 +1938,8 @@ class _Run:
         diffs = [i for i, v in enumerate(verdicts) if v is False]
         self.changed_inputs[t.key] = set(diffs)
         # A law can break where no input's own result changed: f(x) as before, f(f(x)) not.
-        self._compare_laws(t, old, cur, usable, meta, added=width < len(cur["params"]))
+        self._compare_laws(t, old, cur, usable, meta, added=[p["name"] for p in old["params"]] != [p["name"] for p in
+                                                                                             cur["params"]])
         if not diffs:
             return
         # Where it now raises by accident on an input the old version returned on, and whose values llmproof didn't
@@ -1971,7 +2004,7 @@ class _Run:
         for t in self.targets:
             cur, old = self.current.get(t.key), self.old.get(t.key)
             if cur and old and cur.get("kind") == "method" and t.key not in self.in_place \
-                    and self._comparable(old, cur) is not None:
+                    and self._comparable(old, cur) is not None and self._laid_alike(old, cur):
                 classes.setdefault((t.module, t.import_root, t.qualname.split(".")[0]), []).append(t)
         for (module, import_root, cls), changed in classes.items():
             self._class_sequences(module, import_root, cls, changed)
@@ -3667,10 +3700,15 @@ class _Run:
         if written:
             self.say(f"Checking each of the {plural(len(written), 'finding')} by running its test twice")
         checked = self._verify(written)
+        told = 0
         for c, path, rel, command in written:
             if rel not in checked:
                 path.unlink()
                 self.result.stats.dropped += 1
+                if told < 3 and rel in self.why_dropped:  # what llmproof saw but couldn't prove: said, never counted
+                    self.note(f"{c.target.name}: left out a difference llmproof saw, as the test that shows it "
+                              f"{self.why_dropped[rel]}")
+                    told += 1
                 continue
             if c.kind in ("weak-tests", "untested"):  # its "also catches" list may have shrunk
                 sandbox.write_own(path, self._source(c, path.stem, command))
@@ -3956,8 +3994,11 @@ class _Run:
             states = [r.get(rel, ("missing", "")) for r in runs]
             state, failure = states[0]
             if states[1][0] != state:
+                self.why_dropped[rel] = f"{states[0][0]} once and {states[1][0]} once on your code"
                 continue  # flaky: it did not do the same thing twice
-            before = old.get(rel, ("missing", ""))[0]
+            before, was = old.get(rel, ("missing", ""))
+            self.why_dropped[rel] = (f"{state} on your code" + (f" and {before} on {short}" if rel in old else "")
+                                     + (f" ({_last_line(failure or was)})" if failure or was else ""))
             if c.kind in ("changed", "law"):
                 if state == "failed" and before == "passed":
                     checked[rel] = f"fails on your code (2 fresh runs), passes on {short}"
