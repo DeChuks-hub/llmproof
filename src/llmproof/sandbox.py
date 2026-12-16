@@ -2,7 +2,8 @@
 
 This keeps accidents (a hang, a stray network call, a file written to the
 current folder) away from your project. It is not a security boundary: llmproof
-runs your code the way your test suite does, so only check code you would test.
+runs your code the way your test suite does, so only check code you would test,
+unless the workspace puts its runs in the system's sandbox (--isolate: isolate.py).
 """
 
 from __future__ import annotations
@@ -25,7 +26,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import redact
+from . import isolate, redact
 from ._harness import ACTIVE_PROCESS, KILL_ON_JOB_CLOSE, PROCESS_LIMIT, PROCESS_MEMORY, memory_limit
 
 _HERE = Path(__file__).resolve().parent
@@ -47,6 +48,20 @@ OUTPUT_LIMIT = 64 * 1024  # bytes of a process's output kept: the end, where tra
 _live: dict = {}  # token -> (process, Windows job) for every run going on now, so Ctrl+C can stop them all
 _live_lock = threading.Lock()
 _stopping = threading.Event()
+_boxes: dict = {}  # LLMPROOF_BOX -> the sandbox (isolate.Box) every run of an --isolate workspace goes in
+
+
+def _box(env: dict):
+    """The sandbox a run goes in: its workspace's, under --isolate; None otherwise. A key of another process (the
+    llmproof whose sandbox this process runs in) is no box of this one's: what runs here is in that one already. A
+    run meant for a sandbox of this process's that is gone never runs outside it."""
+    key = env.get("LLMPROOF_BOX") or ""
+    if not key.startswith(f"{os.getpid()}-"):
+        return None
+    box = _boxes.get(key)
+    if box is None:
+        raise RuntimeError("llmproof was to run this in a sandbox that no longer exists")
+    return box
 
 
 class _Tail(threading.Thread):
@@ -77,6 +92,7 @@ def run(cmd: list[str], cwd: Path, env: dict, timeout: float) -> Run:
     ends, stop everything it started that is still running: nothing a run starts outlives it."""
     if _stopping.is_set():
         return Run(None, "llmproof was stopped", 0.0)
+    box = _box(env)
     token = secrets.token_hex(8)  # in every process the run starts, so ones that left its process group are found
     kwargs: dict = {}
     if sys.platform == "win32":  # only on windows
@@ -89,11 +105,21 @@ def run(cmd: list[str], cwd: Path, env: dict, timeout: float) -> Run:
         scratch = Path(env["LLMPROOF_TMP"]) / token
         scratch.mkdir()
         env.update(TEMP=str(scratch), TMP=str(scratch), TMPDIR=str(scratch))
-    started = time.monotonic()
-    proc = subprocess.Popen(cmd, cwd=str(cwd), env=env, stdin=subprocess.DEVNULL,
-                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **kwargs)
+    memory = int(env.get("LLMPROOF_MEMORY_MB") or 0)
+    if box is not None and sys.platform == "win32":  # an AppContainer, in its job object before it runs a thing
+        box.allow(cmd, cwd, env)  # only on windows
+        started = time.monotonic()  # only on windows
+        proc = box.start(cmd, cwd, env)  # only on windows
+        job = _windows_job(proc.pid, memory)  # only on windows
+        proc.resume()  # only on windows
+    else:
+        if box is not None:  # bubblewrap
+            cmd = box.command(cmd, cwd, env)
+        started = time.monotonic()
+        proc = subprocess.Popen(cmd, cwd=str(cwd), env=env, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **kwargs)
+        job = _windows_job(proc.pid, memory)
     assert proc.stdout is not None  # a pipe: asked for above
-    job = _windows_job(proc.pid, int(env.get("LLMPROOF_MEMORY_MB") or 0))
     with _live_lock:
         _live[token] = (proc, job)
     tail = _Tail(proc.stdout)
@@ -722,8 +748,21 @@ class Workspace:
     """A temporary folder for one check: the harness, the old code, job files, scratch folders, and the proxy
     that refuses every request its processes send (Refuser)."""
 
-    def __init__(self, keep: bool = False, keep_env=(), parent: Path | None = None, memory_mb: int = 0):
+    def __init__(self, keep: bool = False, keep_env=(), parent: Path | None = None, memory_mb: int = 0,
+                 isolate_runs: bool = False, project: Path | None = None):
         self.dir = Path(tempfile.mkdtemp(prefix=PREFIX, dir=parent))
+        # --isolate: every run of this workspace goes in the system's sandbox, which may read ``project``. Made
+        # first, so that on Windows all the workspace holds (the harness, the old code) can be read in it.
+        self.box: isolate.Box | None = None
+        self._box_key = ""
+        if isolate_runs:
+            try:
+                self.box = isolate.Box(self.dir, project)
+            except BaseException:
+                remove_tree(self.dir)
+                raise
+            self._box_key = f"{os.getpid()}-{secrets.token_hex(8)}"
+            _boxes[self._box_key] = self.box
         self._lock = _hold(self.dir / _LOCK)
         # Everything the processes a check starts write to their own temporary folder (pytest's, a nested
         # run's, go build's) lands inside the workspace, and goes when it goes.
@@ -802,12 +841,16 @@ class Workspace:
         for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
             env[name] = self.proxy.url
         env.update(NO_PROXY="localhost,127.0.0.1,::1", no_proxy="localhost,127.0.0.1,::1", NODE_USE_ENV_PROXY="1")
+        if self.box is not None:  # --isolate: a home folder of its own, and the box the run goes in
+            self.box.adjust(env)
+            env["LLMPROOF_BOX"] = self._box_key
         env.update(extra or {})
         return env
 
     def cleanup(self) -> list[str]:
         """Remove the workspace. Returns what could not be removed ("path: why"), which the check reports."""
         self.proxy.close()
+        _boxes.pop(self._box_key, None)
         for link in self.links:  # first, so removing the folder can never reach into your node_modules
             try:
                 if os.path.islink(link):

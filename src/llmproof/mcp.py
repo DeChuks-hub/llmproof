@@ -53,6 +53,7 @@ CHECK_TOOL: dict = {
             "mutants": {"type": "boolean", "description": "Plant bugs to test how strong the tests are (default: true; false is faster)."},
             "tests": {"type": "array", "items": {"type": "string"}, "description": "Test files or folders to run (default: the whole suite)."},
             "examples": {"type": "integer", "minimum": 10, "maximum": 2000, "description": "Inputs to try per function (default: 200)."},
+            "isolate": {"type": "boolean", "description": "Run the code in the system's sandbox: no network at all, writes only in llmproof's temporary folder, the home folder out of reach (default: false; always, when the server was started with --isolate)."},
         },
         "additionalProperties": False,
     },
@@ -101,8 +102,9 @@ def encode(message) -> bytes:
 
 
 class Server:
-    def __init__(self, root: str | os.PathLike | None = None, say=None):
+    def __init__(self, root: str | os.PathLike | None = None, say=None, isolate: bool = False):
         self.root = Path(root or os.getcwd()).resolve()
+        self.isolate = isolate  # `llmproof mcp --isolate`: every check in the sandbox, whatever the agent asks
         self.protocol = PROTOCOL_VERSIONS[0]
         self.say = say or (lambda message: print(f"llmproof: {message}", file=sys.stderr, flush=True))
 
@@ -166,7 +168,7 @@ class Server:
         if unknown:
             raise _RpcError(INVALID_PARAMS, f"unknown arguments: {', '.join(sorted(unknown))}")
         for key, kind in (("path", str), ("base", str), ("intent", str), ("strict", bool), ("mutants", bool),
-                          ("examples", int), ("tests", list)):
+                          ("examples", int), ("tests", list), ("isolate", bool)):
             if key in args and (not isinstance(args[key], kind) or (kind is int and isinstance(args[key], bool))):
                 raise _RpcError(INVALID_PARAMS, f"{key} must be a {kind.__name__}")
         tests = args.get("tests", [])
@@ -177,7 +179,8 @@ class Server:
             self._inside(str(repo / t), "each test path")
         options = Options(path=str(repo), base=args.get("base"), intent=args.get("intent"),
                           strict=args.get("strict", False), mutants=args.get("mutants", True), tests=tests,
-                          examples=max(10, min(2000, args.get("examples", 200))))
+                          examples=max(10, min(2000, args.get("examples", 200))),
+                          isolate=self.isolate or args.get("isolate", False))  # the agent can ask, never turn it off
         result = check(options, say=self.say)
         data = _clip(_clean(report.to_json(result)))
         text = DATA_NOTICE + "\n\n" + _clip(report.text(result), MAX_REPLY_BYTES // 8)
@@ -229,8 +232,8 @@ def _protocol_streams():
     return reader, writer
 
 
-def run_stdio(root: str | None = None) -> int:
-    server = Server(root)
+def run_stdio(root: str | None = None, isolate: bool = False) -> int:
+    server = Server(root, isolate=isolate)
     reader, writer = _protocol_streams()
     print(f"llmproof {__version__} MCP server on stdio (project: {server.root})", file=sys.stderr, flush=True)
     server.serve(reader, writer)

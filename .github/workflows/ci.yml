@@ -73,11 +73,24 @@ jobs:
         with:
           node-version: "24"  # the JavaScript and TypeScript tests need Node 22.18 or later
       - run: python -m pip install -e ".[dev]"
+      - name: bubblewrap, the sandbox --isolate uses on Linux
+        if: runner.os == 'Linux'
+        run: |
+          command -v bwrap || { sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends bubblewrap; }
+          bwrap --version
+          # Ubuntu 23.10 and later limit unprivileged user namespaces with AppArmor; the log says whether this runner does
+          if ! bwrap --unshare-all --ro-bind / / true; then
+            echo "bubblewrap could not start: lifting AppArmor's limit on unprivileged user namespaces for this job"
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+            bwrap --unshare-all --ro-bind / / true
+          fi
       - name: Run the tests (with coverage on Linux and the newest Python)
         shell: bash  # runs with -eo pipefail: the step fails when pytest does
         env:
           COVERAGE: ${{ matrix.os == 'ubuntu-latest' && matrix.python-version == '3.13' }}
           COVERAGE_ELSEWHERE: windows|macos  # only Linux measures: lines that run only there are left out (pyproject.toml)
+          # the --isolate tests fail, rather than skip, where the sandbox should be: Linux (bubblewrap) and Windows
+          LLMPROOF_TEST_ISOLATE: ${{ runner.os != 'macOS' && 'require' || '' }}
         run: |
           extra=()
           if [ "$COVERAGE" = "true" ]; then

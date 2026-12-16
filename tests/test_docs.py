@@ -55,7 +55,7 @@ def test_the_readme_says_before_anything_else_what_llmproof_does_not_protect_you
     # D: llmproof runs the code it checks. A reader learns that before installing it, not in the Limits section.
     intro = " ".join(README.read_text(encoding="utf-8").split("\n## ", 1)[0].split())
     for words in ("not a sandbox", "best-effort", "raw sockets", "`ctypes`", "Go's `net.Dial`",
-                  "macOS has no memory or process cap", "only in CI"):
+                  "macOS has no memory or process cap", "only in CI", "`--isolate`", "no network at all"):
         assert words in intro, words
 
 

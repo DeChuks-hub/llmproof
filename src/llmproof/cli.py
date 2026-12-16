@@ -84,6 +84,10 @@ def _check_options(p: argparse.ArgumentParser) -> None:
                    help="run the example the intent shows (a >>> or In [1]: transcript) twice on each version, with "
                         "the guard task checks have, and say which lines give what it shows. Reported apart from the "
                         "proofs, never counted")
+    p.add_argument("--isolate", action="store_true",
+                   help="run your code in the system's sandbox: no network at all, writes only in llmproof's "
+                        "temporary folder, and your home folder out of its reach (Linux: needs bubblewrap; Windows: an "
+                        "AppContainer; not on macOS yet)")
     p.add_argument("--keep", action="store_true", help="keep the temporary working folder, for debugging")
     p.add_argument("--quiet", action="store_true", help="no progress messages")
 
@@ -165,6 +169,8 @@ def _parser() -> argparse.ArgumentParser:
                        description="Model Context Protocol server on stdio. Claude Code: "
                                    "claude mcp add llmproof -- llmproof mcp")
     m.add_argument("--root", help="the project the server may check (default: the current folder)")
+    m.add_argument("--isolate", action="store_true",
+                   help="run every check's code in the system's sandbox, whatever the agent asks (see check --isolate)")
 
     from .install import AGENTS
     i = sub.add_parser("install", help="connect llmproof to a coding agent in this project",
@@ -195,6 +201,8 @@ def _parser() -> argparse.ArgumentParser:
     h.add_argument("--wake", action="store_true",
                    help="the background entry (Claude Code's asyncRewake): wake the agent with proof the hook could "
                         "not wait for")
+    h.add_argument("--isolate", action="store_true",
+                   help="run the code in the system's sandbox, here and in the background (see check --isolate)")
     h.add_argument("--job", metavar="SPEC", help=argparse.SUPPRESS)  # the check the hook runs in the background
     return parser
 
@@ -252,7 +260,8 @@ def _options(args) -> Options:
                    keep_workspace=args.keep, keep_env=args.keep_env, shrink=not args.no_shrink,
                    memory_mb=args.memory, node=args.node, go=args.go, budget=args.budget, fresh=args.fresh,
                    deep=args.deep, task_checks=args.task_checks, count_task_checks=args.count_task_checks,
-                   task_checks_timeout=args.task_checks_timeout, task_examples=args.task_examples)
+                   task_checks_timeout=args.task_checks_timeout, task_examples=args.task_examples,
+                   isolate=args.isolate)
 
 
 def main(argv=None) -> int:
@@ -272,10 +281,15 @@ def main(argv=None) -> int:
         return EXIT_STOPPED if result.stopped else EXIT_PROOF if result.findings else EXIT_OK
     if args.command == "mcp":
         from . import mcp
-        return mcp.run_stdio(args.root)
+        return mcp.run_stdio(args.root, isolate=args.isolate)
     if args.command == "clean":
         removed = sandbox.sweep(older_than=max(0.0, args.older_than) * 3600)
         print(f"removed {len(removed)} folder{'' if len(removed) == 1 else 's'} that earlier runs left behind")
+        if sys.platform == "win32":  # only on windows: what --isolate let its AppContainer read
+            from . import isolate
+            taken = isolate.forget()  # only on windows
+            if taken:  # only on windows
+                print(f"took back the sandbox's access to {len(taken)} folder{'' if len(taken) == 1 else 's'}")
         return EXIT_OK
     if args.command == "badge" and not args.stats:
         from .history import badge
@@ -355,7 +369,7 @@ def main(argv=None) -> int:
             return hook.wake(sys.stdin.read())
         return hook.run(sys.stdin.read(), Options(mutants=not args.no_mutants, tests=args.tests,
                                                   examples=args.examples, max_mutants=args.max_mutants,
-                                                  budget=args.budget))
+                                                  budget=args.budget, isolate=args.isolate))
     result = check(_options(args), say=_progress(args.quiet or args.json or args.markdown))
     gate = score_gate(result, args.min_score)
     if gate:

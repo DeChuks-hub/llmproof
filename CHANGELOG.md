@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **`--isolate`: your code in the system's own sandbox.** Every process that runs the code a check runs, and every
+  process it starts, gets no network at all (not even this machine's other programs), writes only in llmproof's
+  temporary folder, and has an empty home folder of its own, so SSH keys and cloud credentials are out of its reach.
+  It reads the system's folders, your project, and the Python, Node or Go it runs on. Linux uses bubblewrap (the
+  sandbox Flatpak uses), with namespaces of its own and a root holding only those folders. Windows uses an
+  AppContainer, Windows' own sandbox for apps, with no capabilities; the first time, llmproof lets it read your
+  project and its Python by adding one entry to their permissions, and `llmproof clean` takes them back. Raw
+  sockets, `ctypes`, Node's own sockets and Go's `net.Dial`, which got around llmproof's network block before, get
+  nowhere. Where the system has no sandbox llmproof can use (macOS, or Linux without bubblewrap), the check stops and
+  says what to do.
 - **Laws the old code kept.** On the first 50 inputs of each changed function, llmproof checks six laws a function
   may keep: applied again to its own result, it changes nothing more; a function beside it, found by name (`dumps`
   and `loads`, `encode` and `decode`, `to_dict` and `from_dict`, `rgb_to_hex` and `hex_to_rgb`), undoes it; two

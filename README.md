@@ -17,7 +17,7 @@ llmproof answers with tests, for Python, and as a preview for JavaScript, TypeSc
 - **HELD:** no proof was found. llmproof says exactly how much it tried. This is a measured absence, never a guarantee.
 - **STOPPED:** the check could not run, and llmproof says why.
 
-**Run it only on code you would run your own tests on.** llmproof runs the code it checks, with your permissions: it is not a sandbox. Secret-looking environment variables never reach that code, and its network calls are blocked, but only best-effort: Python's and Node's connections, and programs that heed proxy settings, stay on this machine, while code that opens its own connections (raw sockets, `ctypes`, Go's `net.Dial`) gets through. Every process has a time limit, and on Windows and Linux a memory and process cap too; macOS has no memory or process cap. Check strangers' pull requests only in CI. [SECURITY.md](SECURITY.md) has the details.
+**Run it only on code you would run your own tests on, or with `--isolate`.** llmproof runs the code it checks, with your permissions: on its own, it is not a sandbox. Secret-looking environment variables never reach that code, and its network calls are blocked, but only best-effort: Python's and Node's connections, and programs that heed proxy settings, stay on this machine, while code that opens its own connections (raw sockets, `ctypes`, Go's `net.Dial`) gets through. With `--isolate`, on Linux and Windows, the code runs in the system's own sandbox instead: no network at all, writes only in llmproof's temporary folder, and your home folder out of its reach. Every process has a time limit, and on Windows and Linux a memory and process cap too; macOS has no memory or process cap, and no `--isolate` yet. Check strangers' pull requests with `--isolate`, or only in CI. [SECURITY.md](SECURITY.md) has the details.
 
 ## Try it in a minute
 
@@ -176,6 +176,7 @@ llmproof review --markdown              # the same check, advisory, as a pull-re
 - **What it compares:** with no `--base`, uncommitted Python changes are compared with `HEAD`, and a clean branch with the point where it left `main`.
 - **`--strict`:** count every behaviour change, even ones the intent names.
 - **`--keep-env NAME`:** let one secret-looking environment variable through to your tests. Repeat it for more.
+- **`--isolate`:** run your code in the system's own sandbox. It gets no network at all, not even this machine's other programs; it writes only in llmproof's temporary folder; and it has an empty home folder of its own, so your SSH keys and cloud credentials are out of its reach. It reads the system's folders, your project, and the Python, Node or Go it runs on. Linux uses bubblewrap, the sandbox Flatpak uses (`sudo apt install bubblewrap`). Windows uses an AppContainer, Windows' own sandbox for apps: the first time, llmproof lets it read your project and its Python by adding one entry to their permissions, and `llmproof clean` takes those back. A test that needs the network, or a file in your home folder, fails the same way on both versions. Not on macOS yet.
 - **Which Python runs your tests:** the active virtualenv, else `./.venv`, else the one running llmproof. `--python` picks another.
 - **Exit codes for `check`:** `0` HELD, `1` PROVEN, `2` STOPPED, `130` stopped with Ctrl+C. `review` exits `0` unless it was stopped, so it comments on a pull request without failing it.
 - **The fix packet:** each finding in `--json` carries the input, the expected and actual results, the suspect line, and the test's file, name, source and command.
@@ -203,6 +204,7 @@ llmproof browse             # page through the last check's findings: read a tes
 llmproof badge              # Markdown for a "proof-checked" badge (--stats adds what it caught)
 llmproof stats              # "llmproof caught 11 bugs in the last 7 days; 9 of them are fixed."
 llmproof clean              # remove temporary folders that killed runs left (each check removes a few itself)
+                            # and, on Windows, take back what --isolate let its sandbox read
 ```
 
 Add `.llmproof/` to your `.gitignore`. It holds the findings, a cache of planted-bug results, the session a big branch is checked in, and the history behind `stats`. llmproof never reads a cache or session that git tracks, since a commit could plant results in it. Mark a line `# pragma: no mutate` to keep planted bugs off it.
@@ -262,6 +264,8 @@ It adds llmproof's MCP server to `.mcp.json` and the Stop hook to `.claude/setti
 ```
 
 When the agent tries to finish, the hook checks the change, reading the task from the session as the intent, and hands any findings back to the agent to fix. If the same findings remain after a retry, the hook lets the agent stop. So does a third retry in a row with new findings. That way a bug the agent can't fix never traps it in a loop. The hook never keeps the agent waiting more than 10 seconds (`llmproof hook --budget SECONDS`). The check runs in a process of its own, and when it needs longer, the agent stops while the check goes on. Proof it finds then wakes the agent through the hook's second entry, `llmproof hook --wake`, which Claude Code runs in the background (`asyncRewake`). Without that entry, the proof reaches the agent the next time it stops on the same code. A check that a newer stop replaces gives way to it. `LLMPROOF_HOOK=off` in the environment, or under `env` in Claude Code's settings, switches both entries off. When the agent finishes, you see the session's score: "llmproof caught 3 bugs in this session; the agent fixed all 3."
+
+To run the agent's code in the system's sandbox every time, add `--isolate` to the hook's command (`llmproof hook --isolate`: the check it leaves running in the background goes in the sandbox too) and to the server's (`llmproof mcp --isolate`). An agent can ask the server for the sandbox on any check; it can never turn off one the server was started with.
 
 ### With other agents
 
@@ -374,7 +378,7 @@ Java, C#, Rust and the rest are not supported yet; each needs its own harness an
 - **No proof is not a guarantee.** HELD means only that a few hundred inputs and a few dozen planted bugs found nothing.
 - **Task checks are a model's reading of the task.** They can be wrong, so they are reported apart and count only with `--count-task-checks`. They send the intent and the old code of the changed functions to your agent, and through it to whoever runs the model. Their guard sees what Python reports: a C extension of your own code that opens files itself can still read them. A function of yours that evaluates a string, or looks up an attribute by name, runs whatever string a check passes it, in the guard's own process, where that code can work against the guard. Task checks are Python only for now.
 - **A task example is text someone pasted.** It may show what another version gave, so it is reported apart and never counts. Its steps call your code, numpy, pandas, scipy, sympy and mpmath with the guard on, and use those libraries whole: a function that reads a file, as pandas' `read_csv` does, reads what the guard allows (your project's files but `.git` and `.env`, and Python's own), and one that evaluates a string, as sympy's `sympify` does, or looks up an attribute by name, as pandas' `eval` does, runs whatever that string says. Such code runs in the guard's own process, where it can work against the guard, which sees only what Python reports. So run examples from strangers only where their code could run anyway, such as a CI job with no secrets.
-- **It is not a sandbox.** It runs your code with your permissions. See [SECURITY.md](SECURITY.md).
+- **It is not a sandbox unless you pass `--isolate`,** which works on Linux and Windows. Without it, llmproof runs your code with your permissions. See [SECURITY.md](SECURITY.md).
 
 ## Development
 

@@ -35,7 +35,8 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Callable
 
-from . import __version__, examples, gitdiff, goengine, history, jsengine, mutate, redact, render, sandbox, taskchecks
+from . import __version__, examples, gitdiff, goengine, history, isolate, jsengine, mutate, redact, render, sandbox
+from . import taskchecks
 from . import deep as deep_mod
 from . import intent as intent_mod
 from . import outcomes as oc
@@ -84,6 +85,7 @@ class Options:
     count_task_checks: bool = False  # a task check that fails on your change makes the verdict PROVEN
     task_checks_timeout: float = 300.0  # seconds the agent has to answer
     task_examples: bool = False  # run the example the intent shows on both versions (examples.py)
+    isolate: bool = False  # run your code in the system's sandbox: no network, writes only in the workspace (isolate.py)
 
 
 KIND_ORDER = ("breaks", "changed", "law", "crash", "contract", "cant-fail", "weak-tests", "untested")
@@ -268,6 +270,12 @@ def _check(options: Options, say: Callable[[str], None]) -> Result:
     if options.python and not _starts(options.python, options.keep_env):
         result.stopped = f"the Python given with --python can't be started: {options.python}"
         return result
+    if options.isolate:
+        try:
+            isolate.mechanism()
+        except isolate.Unavailable as exc:
+            result.stopped = str(exc)
+            return result
     result.base = base.label
     python = [c for c in changes if c.path.endswith(".py")]
     scripts = [c for c in changes if jsengine.is_source(c.path) and c.lines]
@@ -298,15 +306,24 @@ def _check(options: Options, say: Callable[[str], None]) -> Result:
     else:
         intent = intent_mod.gather(root, base.sha, options.intent)
         result.intent_sources = intent.sources
-        workspace = sandbox.Workspace(keep=options.keep_workspace, keep_env=options.keep_env,
-                                      memory_mb=options.memory_mb)
+        try:
+            workspace = sandbox.Workspace(keep=options.keep_workspace, keep_env=options.keep_env,
+                                          memory_mb=options.memory_mb, isolate_runs=options.isolate, project=root)
+        except isolate.Unavailable as exc:
+            result.stopped = str(exc)
+            return result
+        if workspace.box is not None:
+            result.stopped = _sandbox_trouble(workspace, root, options, say)
+            if not result.stopped:
+                result.notes.append(f"ran your code in a sandbox ({workspace.box.kind}): no network at all, writes only "
+                                    "in llmproof's temporary folder, and your home folder out of its reach")
         if workspace.hidden:
             names = ", ".join(workspace.hidden[:6]) + (", ..." if len(workspace.hidden) > 6 else "")
             result.notes.append(f"hid {plural(len(workspace.hidden), 'secret-looking environment variable')} from "
                                 f"your code ({names}); --keep-env NAME lets one through")
         try:
             run: _Run | None = None
-            if todo:
+            if todo and not result.stopped:
                 run = _Run(root, base, todo, python, intent, options, workspace, say, result)
                 run.deadline = started + options.budget if options.budget > 0 else None
                 run.replays = _replays(store, todo)
@@ -364,6 +381,16 @@ def _check(options: Options, say: Callable[[str], None]) -> Result:
     history.record(root, options.out, result)  # the score behind `llmproof stats`
     _keep_last(root, options.out, result)
     return result
+
+
+def _sandbox_trouble(workspace: sandbox.Workspace, root: Path, options: Options, say: Callable[[str], None]) -> str | None:
+    """None when the Python that runs your tests starts in the workspace's sandbox (--isolate), else what stopped it. On
+    Windows the first start lets the AppContainer read your project and its Python: once per folder, and a big one
+    takes a while."""
+    assert workspace.box is not None
+    say(f"starting your code in a sandbox ({workspace.box.kind})")
+    run = sandbox.run([sandbox.find_python(root, options.python), "--version"], root, workspace.env(), 120)
+    return None if run.code == 0 else isolate.trouble(run.output)
 
 
 def _hang_limits(tests, seconds: dict) -> dict:

@@ -55,7 +55,8 @@ _ID = re.compile(r"[0-9a-f]{16}")
 # reveal (keep_env stays out) or run besides (extra_mutants). Its budget is BACKGROUND_BUDGET, not the hook's.
 _PASSED: dict = {"path": str, "base": (str, type(None)), "intent": (str, type(None)), "strict": bool, "examples": int,
                  "seed": int, "mutants": bool, "max_mutants": int, "tests": list, "python": (str, type(None)),
-                 "jobs": int, "out": str, "max_findings": int, "max_functions": int, "session": bool}
+                 "jobs": int, "out": str, "max_findings": int, "max_functions": int, "session": bool,
+                 "isolate": bool}
 
 
 @dataclasses.dataclass
