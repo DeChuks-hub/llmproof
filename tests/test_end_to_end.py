@@ -623,8 +623,10 @@ def test_a_named_function_that_never_calls_the_change_leaves_it_counted(make_rep
     assert [(f.kind, f.function) for f in result.findings if f.kind == "changed"] == [("changed", "joins.glue")]
 
 
-GRID = "class Grid(Shape):\n    def cells(self, size: int) -> list:\n        return [0] * size\n"
-GRID_NOW = GRID.replace("[0] * size", "[0] * (size or 1)")
+# No [0] * size: on macOS, where nothing caps memory, a generated size of 2**31 - 1 would fill 16 GB (see
+# test_a_call_that_holds_the_interpreter_past_its_time_limit_times_out_alone).
+GRID = "class Grid(Shape):\n    def cells(self, size: int) -> int:\n        return size * size\n"
+GRID_NOW = GRID.replace("size * size", "max(size * size, 1)")
 
 
 def test_a_name_a_function_keeps_a_value_in_is_not_a_call(make_repo):
@@ -632,7 +634,7 @@ def test_a_name_a_function_keeps_a_value_in_is_not_a_call(make_repo):
     # named zeros, and the arrays' zeros calls the changed _new. llmproof took the variable for a call, and the
     # change for asked for, so the wrong patch's change to the mutable array, which the fix leaves alone, went
     # unflagged.
-    shapes = "class Shape:\n    def zeros(self, size: int) -> list:\n        return self.cells(size)\n\n\n"
+    shapes = "class Shape:\n    def zeros(self, size: int) -> int:\n        return self.cells(size)\n\n\n"
     matrix = ("class Matrix:\n    def __init__(self) -> None:\n        self.rows = [1, 0]\n\n"
               "    def rank(self) -> int:\n        zeros = [row for row in self.rows if not row]\n"
               "        return len(self.rows) - len(zeros)\n")
@@ -657,12 +659,24 @@ def test_a_call_through_self_reaches_only_a_class_that_can_run_it(make_repo):
 
 
 def test_a_call_through_self_in_a_base_class_reaches_the_subclass_method(make_repo):
-    shape = "class Shape:\n    def summary(self) -> list:\n        return self.cells(3)\n\n\n"
+    shape = "class Shape:\n    def summary(self) -> int:\n        return self.cells(3)\n\n\n"
     repo = make_repo({"shapes.py": shape + GRID}, {"shapes.py": shape + GRID_NOW})
     result = check(Options(path=str(repo), python=sys.executable, examples=40, mutants=False,
                            intent="Make the summary show one row per cell."))
     assert [(i["function"], i["via"]) for i in result.intended] == [("shapes.Grid.cells", "Shape.summary")]
     assert not [f for f in result.findings if f.kind == "changed"]
+
+
+def test_a_call_that_holds_the_interpreter_past_its_time_limit_times_out_alone(make_repo):
+    # Found by CI on macOS, where nothing caps memory: [0] * (2**31 - 1) filled memory in one C call, which holds
+    # the interpreter, so the harness's watchdog thread never ran to stop it. The harness was stopped from outside
+    # after a minute, and every result for the module was lost, with them a change proven on another input. One
+    # sum() over a huge range holds the interpreter the same way, on every system.
+    old = ("def cells(size: int) -> int:\n    if size == 2**31 - 1:\n        return sum(range(10**12))\n"
+           "    return size * size\n")
+    repo = make_repo({"grid.py": old}, {"grid.py": old.replace("return size * size", "return max(size * size, 1)")})
+    result = check(Options(path=str(repo), python=sys.executable, examples=40, mutants=False))
+    assert [(f.kind, f.function, f.call) for f in result.findings] == [("changed", "grid.cells", "cells(0)")]
 
 
 def test_calls_are_read_as_they_are_written():

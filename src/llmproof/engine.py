@@ -27,6 +27,7 @@ import random
 import re
 import shutil
 import sqlite3
+import struct
 import sys
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
@@ -740,6 +741,19 @@ def _last_line(text: str) -> str:
     return lines[-1][:200] if lines else "no details"
 
 
+def _held(stuck: Path, at: Path, specs: int) -> tuple[int, int] | None:
+    """The call that held the harness's interpreter past its time limit, as (its function's place in the job, its
+    input's index): None unless faulthandler ended the run (it writes the stack first) and the harness had said
+    which call was running (see _harness.Watchdog and _harness.Position)."""
+    try:
+        if not stuck.stat().st_size:
+            return None
+        number, index = struct.unpack("<qq", at.read_bytes()[:16])
+    except (OSError, struct.error):
+        return None
+    return (number - 1, index) if 0 < number <= specs and index >= 0 else None
+
+
 def _failure_line(text: str) -> str:
     """A failed test's message, from pytest's report of it: its first E line (assert 7 == 6), else its last line."""
     lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
@@ -1442,12 +1456,23 @@ class _Run:
         pending = job["targets"]
         for _ in range(HARNESS_RESTARTS):
             out_file = self.ws.file("harness-out")
-            job_file = self.ws.file("harness-job", dict(job, targets=pending, out=str(out_file)))
+            stuck, at = out_file.with_suffix(".stuck"), out_file.with_suffix(".at")
+            job_file = self.ws.file("harness-job", dict(job, targets=pending, out=str(out_file), stuck=str(stuck),
+                                                        at=str(at)))
             limit = 30 + sum(t.get("budget", 15) * (2 if t.get("repeat") else 1) for t in pending)
             run = sandbox.run([self.python, str(self.ws.harness), str(job_file)], cwd, self.ws.env(), limit)
             if not out_file.exists():
-                merged["error"] = {"kind": "crash", "detail": run.output or "the harness stopped without output"}
-                return merged
+                held = _held(stuck, at, len(pending))
+                if held is None:
+                    merged["error"] = {"kind": "crash", "detail": run.output or "the harness stopped without output"}
+                    return merged
+                # One call held the interpreter past its time limit, so the harness's watchdog couldn't save what
+                # the run had recorded; faulthandler ended it. Run it again, that call recorded as a timeout.
+                number, index = held
+                spec = pending[number]
+                pending = [*pending[:number], dict(spec, skip=sorted({*spec.get("skip", []), index})),
+                           *pending[number + 1:]]
+                continue
             out = json.loads(out_file.read_text(encoding="utf-8"))
             if out.get("error"):
                 merged["error"] = out["error"]

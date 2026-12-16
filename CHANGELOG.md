@@ -39,6 +39,12 @@
   variable is never a call, a method is reached only as `x.name`, and through `self` or `cls` only from a class
   that can run it. Found on sympy-15017, where `Matrix.rank` keeps a list in a variable named `zeros` and the
   arrays' `zeros` calls the changed `_new`: the change looked asked for, and a wrong patch went unflagged.
+- **A call that holds the interpreter past its time limit times out alone.** One long C call, such as
+  `[0] * (2**31 - 1)` on a generated size on macOS, where nothing caps memory, kept the harness's watchdog
+  thread from running. The harness was stopped from outside a minute later, and every result for the module
+  was lost, a change proven on another input with them. Now faulthandler's timer, which needs no interpreter,
+  ends such a call 1 to 3 seconds past its time limit, and the function is checked again with that call
+  recorded as a timeout. Found by CI on macOS.
 
 ## 0.1.0 (14 December 2026)
 

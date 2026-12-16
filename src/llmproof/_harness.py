@@ -23,6 +23,7 @@ import dataclasses
 import datetime
 import decimal
 import enum
+import faulthandler
 import fractions
 import importlib
 import importlib.abc
@@ -31,11 +32,13 @@ import inspect
 import ipaddress
 import itertools
 import json
+import mmap
 import os
 import pathlib
 import pkgutil
 import random
 import re
+import struct
 import sys
 import threading
 import time
@@ -1345,13 +1348,39 @@ async def _await(awaitable):
     return await awaitable
 
 
-class Watchdog(threading.Thread):
-    """Ends the process when one call runs too long, after saving what has been recorded."""
+HARD_STOP = 3.0  # at most this long past its time limit, faulthandler ends a call that holds the interpreter
 
-    def __init__(self, on_timeout):
+
+class Watchdog(threading.Thread):
+    """Ends the process when one call runs too long, after saving what has been recorded.
+
+    A call that holds the interpreter keeps this thread from running at all: one long C call, such as
+    [0] * (2**31 - 1) where nothing caps memory (macOS), or sum() over a huge range. So faulthandler's timer,
+    a thread that needs no interpreter, ends the process instead, between 1 and HARD_STOP seconds past the
+    call's time limit, after writing the stack to ``stuck``; the engine then runs the job again, with that
+    call recorded as a timeout (see Position). Building the input a call is given counts too: a build that
+    takes more than a call's time limit and a second can be ended the same way. Arming the timer starts a
+    thread (0.2 ms on Windows), so it is armed again only when less than that is left on it."""
+
+    def __init__(self, on_timeout, stuck=None):
         super().__init__(daemon=True)
         self.deadline = None
         self.on_timeout = on_timeout
+        self.stuck = stuck
+        self.hard_until = 0.0  # when faulthandler's timer ends the process, unless it is armed again first
+
+    def ready(self, timeout: float) -> None:
+        """Before each call, and before the input it is called on is built."""
+        now = time.monotonic()
+        if self.stuck is not None and self.hard_until - now < timeout + 1.0:
+            faulthandler.dump_traceback_later(timeout + HARD_STOP, exit=True, file=self.stuck)
+            self.hard_until = now + timeout + HARD_STOP
+
+    def rest(self) -> None:
+        """After a function's calls: no timer while nothing is called (planning inputs, saving results)."""
+        if self.hard_until:
+            faulthandler.cancel_dump_traceback_later()
+            self.hard_until = 0.0
 
     def run(self):
         while True:
@@ -1359,9 +1388,29 @@ class Watchdog(threading.Thread):
             deadline = self.deadline
             if deadline is not None and time.monotonic() > deadline:
                 try:
+                    if self.stuck is not None:
+                        faulthandler.cancel_dump_traceback_later()  # saving may take longer than it allows
                     self.on_timeout()
                 finally:
                     os._exit(0)
+
+
+class Position:
+    """Which call is running: its function's place in the job (counted from 1) and its input's index, kept in a
+    file mapped into memory. When faulthandler ends the process, nothing else is saved; a mapped file keeps
+    what was written in it, and writing costs no system call."""
+
+    def __init__(self, path: str | None):
+        self.view = None
+        if path:
+            with open(path, "w+b") as fh:
+                fh.write(bytes(16))
+                fh.flush()
+                self.view = mmap.mmap(fh.fileno(), 16)
+
+    def set(self, number: int, index: int) -> None:
+        if self.view is not None:
+            self.view[:16] = struct.pack("<qq", number + 1, index)
 
 
 class LineTrace:
@@ -1492,6 +1541,7 @@ def call_with(target: Target, values: list, watchdog: Watchdog, timeout: float, 
 def _call_with(target: Target, values: list, watchdog: Watchdog, timeout: float, trace, only) -> dict:
     call, args, kwargs = target.bind(values)
     tracer = LineTrace(trace, only) if trace else None
+    watchdog.ready(timeout)
     watchdog.deadline = time.monotonic() + timeout
     if tracer is not None:
         tracer.start()
@@ -1594,7 +1644,10 @@ def main(job_path: str) -> None:
         install_override(job["module"], override["file"], override["replacement"])
     for swap in job.get("overrides") or []:  # several modules at once: the old version, in place
         install_override(swap["module"], swap["file"], swap["replacement"])
-    watchdog = Watchdog(on_timeout)
+    # Where faulthandler writes the stack of a call it ends (see Watchdog), open until the process ends.
+    stuck = open(job["stuck"], "w", encoding="utf-8") if job.get("stuck") else None
+    position = Position(job.get("at"))
+    watchdog = Watchdog(on_timeout, stuck)
     watchdog.start()
     try:
         module = importlib.import_module(job["module"])
@@ -1618,14 +1671,21 @@ def main(job_path: str) -> None:
             inputs = spec.get("inputs") or []
             entry.update(kind="sequence", inputs=inputs, outcomes=[None] * len(inputs))
             stop_at = time.monotonic() + spec.get("budget", 20.0)
+            held = set(spec.get("skip") or ())
             for i in range(spec.get("start", 0), len(inputs)):
                 if time.monotonic() > stop_at:
                     entry["stopped_at"], entry["budget_hit"] = i, True
                     break
+                if i in held:  # it held the interpreter past its time limit in an earlier run
+                    entry["outcomes"][i] = {"k": "timeout"}
+                    continue
                 state["target"], state["index"] = name, i
+                position.set(number, i)
+                watchdog.ready(spec.get("call_timeout", 2.0))
                 entry["outcomes"][i] = run_sequence(module, spec["qualname"], inputs[i], watchdog,
                                                     spec.get("call_timeout", 2.0))
             state["target"] = None
+            watchdog.rest()
             continue
         try:
             target = resolve_target(module, spec["qualname"])
@@ -1653,11 +1713,17 @@ def main(job_path: str) -> None:
         trace = getattr(module, "__file__", None) if spec.get("trace") or spec.get("trace_lines") else None
         only = spec.get("trace_lines")
         stop_at = time.monotonic() + spec.get("budget", 20.0)
+        held = set(spec.get("skip") or ())
         for i in range(spec.get("start", 0), len(inputs)):
             if time.monotonic() > stop_at:
                 entry["stopped_at"], entry["budget_hit"] = i, True
                 break
+            if i in held:  # it held the interpreter past its time limit in an earlier run
+                entry["outcomes"][i] = {"k": "timeout"}
+                continue
             state["target"], state["index"] = name, i
+            position.set(number, i)
+            watchdog.ready(timeout)
             outcome = call_once(target, inputs[i], watchdog, timeout, trace, only, spec.get("fault"))
             if i < repeat and not entry.get("nondeterministic"):
                 again = call_once(target, inputs[i], watchdog, timeout)
@@ -1665,6 +1731,7 @@ def main(job_path: str) -> None:
                     entry["nondeterministic"] = True
             entry["outcomes"][i] = outcome
         state["target"] = None
+        watchdog.rest()
     flush()
 
 
