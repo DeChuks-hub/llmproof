@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import sys
-import typing
 
 from llmproof import _harness as h
 from llmproof import gitdiff, seeds
@@ -143,17 +142,20 @@ def test_a_type_on_args_says_what_each_value_is():
 
 def test_after_a_parameter_left_at_its_default_the_rest_are_passed_by_name():
     # A parameter llmproof can't make values for is left at its default; the ones after it were passed by place,
-    # and so into its place: f(1, 5) gave cb, not c, the 5. Values in *args would take it too.
-    def later(a: int, cb: typing.Callable = None, c: int = 0, *rest):
-        return a, cb, c, rest
+    # and so into its place: f(1, 5) gave view, not c, the 5. Values in *args would take it too. (Not a default of
+    # None: before Python 3.11 that made the hint Optional, and None a value llmproof can make.)
+    empty = memoryview(b"")
+
+    def later(a: int, view: memoryview = empty, c: int = 0, *rest):
+        return a, view, c, rest
 
     params, _ = h._params_of(later, skip_first=False)
     assert [(p.name, p.kind) for p in params] == [("a", "POSITIONAL_OR_KEYWORD"), ("c", "KEYWORD_ONLY")]
     call, args, kwargs = h.Target("function", later, params, None).bind([1, 5])
-    assert call(*args, **kwargs) == (1, None, 5, ())
+    assert call(*args, **kwargs) == (1, empty, 5, ())
 
-    def placed(a: int, cb: typing.Callable = None, c: int = 0, /):
-        return a, cb, c
+    def placed(a: int, view: memoryview = empty, c: int = 0, /):
+        return a, view, c
 
     assert [p.name for p in h._params_of(placed, skip_first=False)[0]] == ["a"]  # c can't be named: left as it is
 

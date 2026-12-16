@@ -27,6 +27,7 @@ import enum
 import faulthandler
 import fractions
 import functools
+import hashlib
 import importlib
 import importlib.abc
 import importlib.machinery
@@ -331,8 +332,9 @@ _DICT_LIKE = (dict, cabc.Mapping, cabc.MutableMapping, collections.OrderedDict)
 _SET_LIKE = (set, cabc.Set, cabc.MutableSet)
 _ANY = ("any",)
 _ANYKEY = ("anykey",)
+_ALIAS = getattr(typing, "TypeAliasType", None)  # type X = ...: Python 3.12 on
 _HASHABLE_KINDS = {"int", "float", "bool", "str", "bytes", "none", "decimal", "fraction", "date",
-                   "datetime", "timedelta", "path", "enum", "literal", "anykey"}
+                   "datetime", "timedelta", "path", "enum", "literal", "anykey", "classes", "callable"}
 
 
 def _hashable(spec) -> bool:
@@ -373,7 +375,14 @@ def describe(tp, depth: int = 0):
         return _ANY, False
     if getattr(tp, "__supertype__", None) is not None:  # typing.NewType
         return describe(tp.__supertype__, depth + 1)
+    if _ALIAS is not None and isinstance(tp, _ALIAS):  # type Grid = list[list[int]]: what it stands for
+        return describe(tp.__value__, depth + 1)
     origin, args = typing.get_origin(tp), typing.get_args(tp)
+    if _ALIAS is not None and isinstance(origin, _ALIAS):  # an alias given its parameters: NumPy 2.5's NDArray[X]
+        try:
+            return describe(origin.__value__[args], depth + 1)
+        except TypeError:
+            return None, False
     if origin is getattr(typing, "Annotated", object()):
         return describe(args[0], depth + 1)
     if origin in _UNION_TYPES:
@@ -412,11 +421,17 @@ def describe(tp, depth: int = 0):
         if not _hashable(key):
             return None, False
         return ("dict", key, val), kok and vok
+    if origin is cabc.Callable or tp is cabc.Callable:  # a function your code calls back
+        return _callable(args)
+    if _is_ndarray(origin or tp):  # numpy.ndarray, NDArray[numpy.float64]
+        return _ndarray_spec(args)
+    if origin is type and len(args) == 1:  # type[X]: classes, passed as they are
+        return _classes(args[0])
     if origin is not None:
         for abstract, spec in _ABSTRACT:  # typing.Hashable: an alias of the abstract class
             if origin is abstract and not args:
                 return spec, True
-        return None, False  # Callable, type[...] and generics llmproof cannot build
+        return None, False  # generics llmproof cannot build
     if isinstance(tp, type):
         return _describe_class(tp, depth)
     return None, False
@@ -530,6 +545,89 @@ def _concrete(tp) -> list:
     return found
 
 
+def _classes(tp):
+    """``type[X]``: your subclasses of X that aren't abstract, then X itself if it isn't, at most six, each passed as
+    the class itself. ``type[X | Y]`` takes both; ``type[T]``, the class T is bound to. ``type[Any]`` gets object,
+    a guess: any class would do."""
+    if isinstance(tp, typing.TypeVar):
+        tp = tp.__bound__
+    found: list = []
+    guessed = False
+    for part in typing.get_args(tp) if typing.get_origin(tp) in _UNION_TYPES else (tp,):
+        if part is typing.Any:  # a class itself since Python 3.11
+            part, guessed = object, True
+        if not isinstance(part, type):
+            return None, False  # type[Any], or a class llmproof can't name
+        try:
+            subclasses = _concrete(part) if part not in (object, type) else []  # never every class there is
+        except TypeError:  # a metaclass's __subclasses__ wants an argument
+            subclasses = []
+        for cls in [*subclasses, part]:
+            if cls not in found and not inspect.isabstract(cls) and "<locals>" not in cls.__qualname__ \
+                    and cls.__module__ != "__main__":
+                found.append(cls)
+    found = found[:6]
+    return (("classes", [{"ref": [c.__module__, c.__qualname__]} for c in found]), not guessed) if found else (None, False)
+
+
+def _is_ndarray(tp) -> bool:
+    return isinstance(tp, type) and tp.__name__ == "ndarray" and tp.__module__ == "numpy"
+
+
+def _ndarray_spec(args):
+    """A NumPy array of the dtype the hint names (``NDArray[numpy.int64]``), or of floats where it names none, a
+    guess: not declared. Only of numbers and booleans."""
+    np = sys.modules.get("numpy")
+    if np is None:
+        return None, False
+    named = typing.get_args(args[1]) if len(args) == 2 else ()
+    if named and isinstance(named[0], type) and issubclass(named[0], np.generic):
+        try:
+            dtype = np.dtype(named[0])
+        except TypeError:  # abstract, as numpy.floating is: no dtype of its own
+            dtype = np.dtype("int64" if issubclass(named[0], np.integer) else "float64") \
+                if issubclass(named[0], np.number) else None
+        if dtype is None or dtype.kind not in "biuf":
+            return None, False  # text or dates: arrays llmproof doesn't make
+        return ("ndarray", str(dtype), dtype.kind), True
+    return ("ndarray", "float64", "f"), False  # no dtype named: floats, a guess
+
+
+def _nd(dtype: str, values) -> dict:
+    """The recipe of ``numpy.array(values, dtype=dtype)``, for values in (nested) lists."""
+    def item(v):
+        if isinstance(v, list):
+            return {"l": [item(x) for x in v]}
+        return _f(v) if isinstance(v, float) else {"v": v}
+    shape, level = [], values
+    while isinstance(level, list):
+        shape.append(len(level))
+        level = level[0] if level else None
+    return {"nd": [dtype, shape, item(values)]}
+
+
+_NAN, _INF = float("nan"), float("inf")
+# Arrays a function that takes one meets: none at all, one value, signs, NaN and infinity, two rows. Each fits the
+# smallest dtype of its kind (int8, uint8).
+_ARRAY_EDGES = {"f": ([], [0.0], [-1.5, 2.5], [_NAN, 1.0], [_INF, -1.0], [[1.0, 2.0], [3.0, 4.0]], [1e-12, 1e12]),
+                "i": ([], [0], [-1, 1], [100, -100], [[1, 2], [3, 4]]),
+                "u": ([], [0], [1, 255], [[1, 2], [3, 4]]),
+                "b": ([], [True], [True, False, True], [[True, False], [False, True]])}
+_ARRAY_TYPICAL = {"f": [1.0, 2.0, 3.0], "i": [1, 2, 3], "u": [1, 2, 3], "b": [True, False]}
+
+
+def _callable(args):
+    """``Callable[[A], R]``: a function your code calls back, made as a lambda a test can show. One gives back its
+    first argument, where that is what it must return; the others return values of R, made anew at each call. With no
+    R, what it returns is a guess (not declared): your code may count on what its callbacks give back."""
+    takes, gives = (args[0], args[1]) if len(args) == 2 else (Ellipsis, typing.Any)
+    ret, declared = describe(gives)
+    if ret is None:
+        return None, False
+    first = ret == _ANY or (isinstance(takes, (list, tuple)) and len(takes) > 0 and takes[0] == gives)
+    return ("callable", ret, first and takes != []), declared
+
+
 _NO_DEFAULT = object()
 _ABSTRACT = ((cabc.Hashable, ("str",)), (numbers.Integral, ("int",)), (numbers.Real, ("float",)),
              (numbers.Rational, ("int",)), (numbers.Number, ("float",)), (numbers.Complex, ("float",)))
@@ -617,6 +715,10 @@ def _spec_of_value(value):
     """Guess a spec from a default value (used when a parameter has no annotation)."""
     if isinstance(value, enum.Enum):
         return ("enum", type(value))
+    if isinstance(value, type):  # a class: it, and your subclasses of it
+        return _classes(value)[0] or _ANY
+    if isinstance(value, (types.FunctionType, types.BuiltinFunctionType, types.MethodType, functools.partial)):
+        return ("callable", _ANY, True)  # a function, as your default is: it, and lambdas in its place
     for kind, cls in (("bool", bool), ("int", int), ("float", float), ("str", str), ("bytes", bytes)):
         if type(value) is cls:
             return (kind,)
@@ -745,11 +847,34 @@ def build(recipe):
         return datetime.timedelta(seconds=val)
     if key == "path":
         return pathlib.Path(val)
+    if key == "ref":  # a class or function itself, by its name: what type[X] or a callback takes
+        return _resolve(val[0], val[1])
+    if key == "lam":
+        return _lambda(val)
+    if key == "nd":  # a NumPy array: only ever recorded where your code uses NumPy
+        return importlib.import_module("numpy").array(build(val[2]), dtype=val[0]).reshape(val[1])
+    if key == "ng":  # a NumPy number
+        return importlib.import_module("numpy").dtype(val[0]).type(build(val[1]))
     raise ValueError(f"unknown recipe {key!r}")
 
 
+def _lambda(val):
+    """The function a "lam" recipe stands for, doing what the lambda the test writes does:
+    ``lambda first, *args, **kwargs: first``, or ``lambda *args, **kwargs: <value>``, which makes the value anew at
+    each call, as the lambda's own expression does."""
+    if val[0] == "arg":
+        def given_back(first, *args, **kwargs):
+            return first
+        return given_back
+    made = val[1]
+
+    def returns(*args, **kwargs):
+        return build(made)
+    return returns
+
+
 _BUILDABLE = {"v", "f", "b", "l", "t", "s", "fs", "d", "it", "e", "new", "newp", "call", "dec", "frac", "date", "dt",
-              "td", "path"}
+              "td", "path", "ref", "lam", "nd", "ng"}
 
 
 def _buildable(recipe) -> bool:
@@ -762,6 +887,10 @@ def _buildable(recipe) -> bool:
         return all(_buildable(a) for a in val[2]) and all(_buildable(v) for v in val[3].values())
     if key == "d":
         return all(_buildable(k) and _buildable(v) for k, v in val)
+    if key == "lam":
+        return val == ["arg"] or (len(val) == 2 and val[0] == "ret" and isinstance(val[1], dict) and _buildable(val[1]))
+    if key in ("nd", "ng"):
+        return isinstance(val[-1], dict) and _buildable(val[-1])
     return True
 
 
@@ -808,6 +937,12 @@ def canon(x, depth: int = 0, budget=None):
     if isinstance(x, pathlib.PurePath):
         return {"path": str(x)}
     sub = depth + 1
+    named = _named(x)
+    if named is not None:
+        return {"ref": named}  # a class or function itself, by the name a test imports it by
+    np = sys.modules.get("numpy")  # never imported here: only where your code uses NumPy
+    if np is not None and (type(x) is np.ndarray or isinstance(x, np.generic)):
+        return _numpy(np, x, sub, budget)
     if dataclasses.is_dataclass(x) and not isinstance(x, type):
         cls = type(x)
         return {"dc": [cls.__module__, cls.__qualname__,
@@ -845,6 +980,41 @@ def canon(x, depth: int = 0, budget=None):
     if " at 0x" in text:
         return {"o": [type(x).__module__, type(x).__qualname__, None]}
     return {"r": text[:2000]}
+
+
+_ARRAY_ITEMS = 1000  # a longer array is compared by a digest of its bytes, and can't be written in a test
+
+
+def _numpy(np, x, depth: int, budget):
+    """A NumPy array by its dtype, shape and values, so arrays are compared by what they hold: their text showed a
+    long one's first and last few values only, rounded to 8 digits. Past _ARRAY_ITEMS values, or of a kind a test
+    can't write out (dates, complex numbers), a digest of its bytes stands in for the values. A NumPy number, by its
+    type and value."""
+    kind = x.dtype.kind
+    if isinstance(x, np.generic):
+        return {"ng": [str(x.dtype), canon(x.item(), depth, budget)]} if kind in "biuf" else {"r": repr(x)[:2000]}
+    if kind in "biufUSO" and x.size <= _ARRAY_ITEMS:
+        return {"nd": [str(x.dtype), list(x.shape), canon(x.tolist(), depth, budget)]}
+    if kind in "biufcmM":
+        return {"ndh": [str(x.dtype), list(x.shape), hashlib.sha256(np.ascontiguousarray(x).tobytes()).hexdigest()]}
+    return {"trunc": "ndarray"}
+
+
+def _named(x):
+    """[module, qualname] of a class or function a test can import by that name: the name leads back to it. One
+    made inside a function, a lambda, one in a script run as __main__, or one a decorator hides has no such name."""
+    if not isinstance(x, (type, types.FunctionType, types.BuiltinFunctionType)):
+        return None
+    module, qualname = getattr(x, "__module__", None), getattr(x, "__qualname__", None)
+    if not isinstance(module, str) or not isinstance(qualname, str) or module == "__main__" or "<" in qualname:
+        return None
+    found = sys.modules.get(module)
+    try:
+        for part in qualname.split("."):
+            found = getattr(found, part)
+    except Exception:
+        return None
+    return [module, qualname] if found is x else None
 
 
 def _stream(stream, depth: int, budget):
@@ -920,6 +1090,7 @@ _FRACTION_EDGES = ("0", "1", "-1", "1/2", "1/3", "-2/3", "22/7")
 _PATH_EDGES = ("data.txt", "a/b/c.txt", "no_extension", "UPPER.TXT", ".hidden", "file.tar.gz", "with space.txt")
 _ANY_POOL: tuple[dict, ...] = ({"v": 0}, {"v": 1}, {"v": -1}, {"f": "2.5"}, {"v": ""}, {"v": "a"}, {"v": "abc"}, {"v": None},
              {"v": True}, {"l": []}, {"l": [{"v": 1}, {"v": 2}]}, {"d": [[{"v": "a"}, {"v": 1}]]})
+_CALLBACK_RESULTS = ({"v": None}, {"v": True}, {"v": False}, {"v": 0})  # what a callback of no declared type returns
 _ANYKEY_POOL = ({"v": 0}, {"v": 1}, {"v": -1}, {"v": ""}, {"v": "a"}, {"v": "abc"}, {"v": None}, {"v": True})
 _LETTERS = "abcdefghijklmnopqrstuvwxyz"
 _CHARS = _LETTERS + _LETTERS.upper() + "0123456789 .,-_/:@#'\"éß"
@@ -1023,6 +1194,12 @@ class Gen:
         kind = spec[0]
         if kind == "made":  # an object made the way your own code makes one
             return spec[2][0]
+        if kind == "classes":
+            return spec[1][0]
+        if kind == "callable":
+            return {"lam": ["arg"]} if spec[2] else {"lam": ["ret", self.typical(spec[1], depth + 1)]}
+        if kind == "ndarray":
+            return _nd(spec[1], _ARRAY_TYPICAL[spec[2]])
         plain = {"int": {"v": 3}, "float": {"f": "2.5"}, "bool": {"v": True}, "str": {"v": "hello"},
                  "bytes": {"b": "64617461"}, "none": {"v": None}, "decimal": {"dec": "19.99"},
                  "fraction": {"frac": "1/2"}, "date": {"date": "2024-03-15"},
@@ -1073,6 +1250,13 @@ class Gen:
         consts = self.consts
         if kind == "made":
             return list(spec[2])
+        if kind == "classes":
+            return list(spec[1])
+        if kind == "callable":
+            results = list(_CALLBACK_RESULTS) if spec[1] == _ANY else self.edges(spec[1], depth + 1)[:4]
+            return _dedupe(([{"lam": ["arg"]}] if spec[2] else []) + [{"lam": ["ret", r]} for r in results])
+        if kind == "ndarray":
+            return [_nd(spec[1], values) for values in _ARRAY_EDGES[spec[2]]]
         if kind == "int":
             near = []
             for c in consts.get("int", []):
@@ -1165,6 +1349,19 @@ class Gen:
         rng, kind = self.rng, spec[0]
         if kind == "made":
             return rng.choice(spec[2])
+        if kind == "classes":
+            return rng.choice(spec[1])
+        if kind == "callable":
+            if spec[1] != _ANY and rng.random() < 0.5:
+                return {"lam": ["ret", self.rand(spec[1], depth + 1)]}
+            return rng.choice(self.edges(spec, depth))
+        if kind == "ndarray":
+            if rng.random() < 0.3:
+                return rng.choice(self.edges(spec, depth))
+            count, of = rng.choice((1, 2, 3, 5, 8)), spec[2]
+            values = [round(rng.uniform(-100, 100), 2) if of == "f" else rng.random() < 0.5 if of == "b" else
+                      rng.randint(0, 100) if of == "u" else rng.randint(-100, 100) for _ in range(count)]
+            return _nd(spec[1], values)
         if kind == "int":
             roll = rng.random()
             if roll < 0.45:

@@ -83,6 +83,17 @@ def value(recipe: dict, imp: Imports) -> str:
         return "{" + ", ".join(f"{value(k, imp)}: {value(v, imp)}" for k, v in val) + "}"
     if key == "e":
         return f"{imp.name(val[0], val[1])}.{_name(val[2], dotted=False)}"
+    if key == "ref":  # a class or function itself
+        return imp.name(val[0], val[1])
+    if key == "lam":  # a function your code calls back
+        return "lambda first, *args, **kwargs: first" if val[0] == "arg" else \
+            f"lambda *args, **kwargs: {value(val[1], imp)}"
+    if key == "nd":  # a NumPy array
+        made = f"{imp.module('numpy')}.array({value(val[2], imp)}, dtype={val[0]!r})"
+        return made if _nested_shape(val[2]) == list(val[1]) else f"{made}.reshape({tuple(val[1])!r})"
+    if key == "ng":  # a NumPy number; numpy.bool went from NumPy 1.24 to 2.0
+        return f"{imp.module('numpy')}.{_name('bool_' if val[0] == 'bool' else val[0], dotted=False)}" \
+               f"({value(val[1], imp)})"
     if key in ("new", "dc"):
         args = ", ".join(f"{_name(k, dotted=False)}={value(v, imp)}" for k, v in val[2].items())
         return f"{imp.name(val[0], val[1])}({args})"
@@ -112,6 +123,17 @@ def value(recipe: dict, imp: Imports) -> str:
     raise NotRenderable(f"a recorded {key!r} value cannot be written as code")
 
 
+def _nested_shape(recipe) -> list:
+    """The shape numpy.array gives the values a recipe writes: lists nest, an empty one ends it."""
+    shape = []
+    while isinstance(recipe, dict) and "l" in recipe:
+        shape.append(len(recipe["l"]))
+        if not recipe["l"]:
+            break
+        recipe = recipe["l"][0]
+    return shape
+
+
 def text(recipe: dict, limit: int = 80) -> str:
     """A value as short readable text for reports."""
     try:
@@ -119,7 +141,7 @@ def text(recipe: dict, limit: int = 80) -> str:
     except NotRenderable:
         (key, val), = recipe.items()
         out = f"<{val[1]} object>" if key == "o" else f"<{val[1]}, {val[2]}>" if key == "io" else \
-            val if key == "r" else "<value>"
+            f"<{val[0]} array of shape {tuple(val[1])}>" if key == "ndh" else val if key == "r" else "<value>"
     return out if len(out) <= limit else out[: limit - 3] + "..."
 
 
@@ -228,6 +250,15 @@ def _spread(kind: str, recipe: dict, imp: Imports) -> list[str]:
     return plain + (["**{" + ", ".join(odd) + "}"] if odd else [])
 
 
+def _holds(recipe, key: str) -> bool:
+    """Whether a recipe holds a value of kind ``key`` anywhere inside it."""
+    if isinstance(recipe, dict):
+        return key in recipe or any(_holds(v, key) for v in recipe.values())
+    if isinstance(recipe, list):
+        return any(_holds(v, key) for v in recipe)
+    return False
+
+
 def _has_nan(recipe) -> bool:
     if isinstance(recipe, dict):
         if recipe.get("f") == "nan":
@@ -248,6 +279,12 @@ def assertion(expr: str, outcome: dict, imp: Imports) -> list[str]:
     (key, val), = result.items()
     if key == "f" and val == "nan":
         return [f"assert {imp.module('math')}.isnan({expr})"]
+    if key == "nd":  # a NumPy array: its dtype, then its values, NaN equal to NaN, and its shape
+        np, got = imp.module("numpy"), expr if expr.isidentifier() else "result"
+        return ([] if got == expr else [f"result = {expr}"]) + [
+            f"assert {got}.dtype == {np}.dtype({val[0]!r})", f"{np}.testing.assert_array_equal({got}, {value(result, imp)})"]
+    if _holds(result, "nd"):  # arrays in a list, tuple or dict, which == can't compare
+        return [f"{imp.module('numpy')}.testing.assert_equal({expr}, {value(result, imp)})"]
     if _has_nan(result):
         raise NotRenderable("NaN inside a container never equals itself")
     if key == "o":

@@ -73,6 +73,9 @@ jobs:
         with:
           node-version: "24"  # the JavaScript and TypeScript tests need Node 22.18 or later
       - run: python -m pip install -e ".[dev]"
+      - name: NumPy, for the tests of the arrays llmproof records and makes (tests/test_arrays.py skips without it)
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.13'
+        run: python -m pip install --disable-pip-version-check "numpy==2.5.4"
       - name: bubblewrap, the sandbox --isolate uses on Linux
         if: runner.os == 'Linux'
         run: |

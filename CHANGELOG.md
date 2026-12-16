@@ -37,7 +37,33 @@
   `f(1, 5)` gave the callback the 5.
 - **A difference llmproof saw and couldn't prove is said.** A finding is kept only when its test fails on your code
   and passes on the old code; one whose test doesn't was dropped without a word. A note now says how its test
-  behaved (up to three such notes a check).
+  behaved (up to three such notes a check), and for a test that reported nothing (it didn't load, or pytest didn't
+  start) what pytest said.
+- **A proof is checked on the old code even where a pytest plugin imports your package first.** pytest loads its
+  plugins before any `conftest.py`, and some import the package they serve (astropy's import astropy), so the run of
+  a proof on the old code ran your code, failed as on yours, and the proof was left out (astropy-14508 on
+  SWE-bench). The old copy's folders now come first on that run's path, where every import finds them.
+- **Functions that take a class or a callback are checked.** `type[X]` and `Callable` were "cannot make values", so
+  the function went unchecked (xarray's `_stack_once(index_cls: type[Index])`, sphinx's `connect(event, callback)`,
+  and every function that takes a key, a hook or a model class). `type[X]` gets your subclasses of X that aren't
+  abstract and X itself, up to six, each passed as the class. A `Callable` gets lambdas a test can show:
+  `lambda first, *args, **kwargs: first` where giving back its argument is what it must return, and
+  `lambda *args, **kwargs: <value>` returning values of the type it declares (with none declared, `None`, `True`,
+  `False` and `0`, and a crash on them is no proof). A function as a default (`key=str.lower`) is passed too, with
+  lambdas in its place.
+- **NumPy arrays are inputs, and are compared by what they hold.** A parameter typed `numpy.ndarray` or
+  `NDArray[numpy.int64]` was "cannot make values"; it now gets arrays of that dtype (of floats where none is named,
+  a guess): none at all, one value, both signs, NaN and infinity, two rows. An array your tests pass is an input
+  too. An array result was compared by its text, which shows a long array's first and last few values only, rounded
+  to 8 digits, so a change in the middle went unseen; arrays are now compared by dtype, shape and every value (past
+  1000 values, by a digest of their bytes) and NumPy numbers by type and value, and proofs check them with
+  `numpy.testing.assert_array_equal`. llmproof never imports NumPy itself, only reads what your code made.
+- **Type aliases are read as what they stand for:** `type Grid = list[list[int]]` (Python 3.12), and NumPy 2.5's
+  `NDArray[X]`, which is one.
+- **Classes and functions are recorded by name.** A class or function that a call in your tests passed, or that a
+  function returned, was a value llmproof couldn't write down, so the call was left out as an input, and any two
+  functions returned looked the same. One a test can import by its name (yours, or Python's own, as `len`) is now
+  written as that name; a lambda, one made inside a function, or one a decorator hides still isn't.
 - **A timer the code under test arms no longer loses a proof.** Code that arms faulthandler's timer with
   `exit=True` could end llmproof's pytest run before the test was reported, and a proof that failed as claimed was
   read as missing and left out (now and then: pytest cancels the timer once a failure is reported, so it lost only

@@ -126,6 +126,25 @@ def test_a_difference_whose_test_does_not_fail_as_claimed_is_left_out_and_said_w
                for n in result.notes), result.notes
 
 
+def test_a_test_file_that_said_nothing_is_missing_with_what_pytest_said():
+    # "missing on your code" told no one why a proof was left out (Windows CI, under --isolate)
+    from llmproof import engine
+
+    class Run:
+        findings_dir = Path(".")
+
+        def _pytest_outcomes(self, rels, extra, folder, said=None):
+            said.append(engine._telling_line("collecting\nE   ModuleNotFoundError: No module named 'shop'\n1 error\n"))
+            return {"b.py::test_b": {"outcome": "passed"}}
+
+    assert engine._Run._run_tests(Run(), ["a.py", "b.py"], {}) == {
+        "a.py": ("missing", "ModuleNotFoundError: No module named 'shop'"), "b.py": ("passed", "")}
+    assert engine._telling_line("C:\\py\\python.exe: No module named pytest\n") == "C:\\py\\python.exe: No module named pytest"
+    assert engine._telling_line("Traceback:\nPermissionError: [WinError 5] Access is denied\n  hint\n") == \
+        "PermissionError: [WinError 5] Access is denied"
+    assert engine._telling_line("") == ""
+
+
 def test_a_new_parameter_before_kwargs_is_compared_too(make_repo):
     # **kwargs is a parameter llmproof fills now (from your tests' calls): one added before it is no longer at the
     # end, yet each value reaches the old version by its name, so the versions are still compared
@@ -184,6 +203,67 @@ def test_a_function_that_takes_args_and_kwargs_is_called_as_your_tests_call_it(m
     assert found == [("changed", "total(1, 2, 3)")], (found, result.notes)
     proof = next(f for f in result.findings if f.kind == "changed")
     assert "total(1, 2, 3)" in proof.test_source
+
+
+CLASSES = """class Shape:
+    sides = 0
+
+
+class Square(Shape):
+    sides = 4
+
+
+class Triangle(Shape):
+    sides = 3
+
+
+def corners(kind: type[Shape]) -> int:
+    return kind.sides
+"""
+
+
+def test_a_function_that_takes_a_class_is_called_with_your_classes(make_repo):
+    # type[Shape] was "cannot make values", so the function went unchecked
+    repo = make_repo({"shapes.py": CLASSES}, {"shapes.py": CLASSES.replace("return kind.sides",
+                                                                          "return kind.sides if kind.sides != 3 else 4")})
+    result = check(Options(path=str(repo), python=sys.executable, examples=20, jobs=1, mutants=False))
+    found = [(f.kind, f.call) for f in result.findings]
+    assert found == [("changed", "corners(Triangle)")], (found, result.notes)
+    proof = result.findings[0]
+    assert "from shapes import Triangle, corners" in proof.test_source or "import Triangle" in proof.test_source, \
+        proof.test_source
+
+
+CALLBACKS = """from typing import Callable
+
+
+def apply_all(items: list[int], func: Callable[[int], int]) -> list[int]:
+    return [func(item) for item in items]
+"""
+
+
+def test_a_function_that_takes_a_function_is_called_with_lambdas(make_repo):
+    # Callable was "cannot make values", so a function that takes a key, a callback or a hook went unchecked
+    repo = make_repo({"calls.py": CALLBACKS}, {"calls.py": CALLBACKS.replace("for item in items]",
+                                                                            "for item in items if item]")})
+    result = check(Options(path=str(repo), python=sys.executable, examples=20, jobs=1, mutants=False))
+    found = [(f.kind, f.call) for f in result.findings]
+    # the change, and a law the old code kept: done twice, as once (the new code drops the zeros it made)
+    assert {kind for kind, _ in found} == {"changed", "law"} and all("lambda" in call for _, call in found), \
+        (found, result.notes)
+    assert all("lambda" in f.test_source for f in result.findings)
+
+
+def test_a_proof_runs_on_the_old_code_even_where_a_plugin_imported_yours_first(make_repo, monkeypatch):
+    # pytest loads plugins before any conftest.py, and astropy's import astropy: the run of astropy-14508's proof on
+    # the old code ran the new code, which failed it as yours does, and the proof was left out
+    price = "def price(amount: int) -> int:\n    return amount * 2\n"
+    repo = make_repo({"shop.py": price, "preload.py": "import shop  # noqa: F401\n"},
+                     {"shop.py": price.replace("amount * 2", "amount * 2 + (amount > 10)")})
+    monkeypatch.setenv("PYTHONPATH", str(repo))
+    monkeypatch.setenv("PYTEST_PLUGINS", "preload")
+    result = check(Options(path=str(repo), python=sys.executable, examples=40, jobs=1, mutants=False))
+    assert [f.kind for f in result.findings] == ["changed"], (result.stats.dropped, result.notes)
 
 
 FILL = "def fill(items: list) -> None:\n    items.append(1)\n"

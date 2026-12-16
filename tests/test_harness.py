@@ -60,7 +60,7 @@ def test_describe_reads_common_annotations():
     assert h.describe(Tier) == (("enum", Tier), True)
     spec, declared = h.describe(Point)
     assert spec[0] == "class" and [f[0] for f in spec[2]] == ["x", "y"] and declared
-    assert h.describe(typing.Callable[[int], int]) == (None, False)  # cannot be generated
+    assert h.describe(typing.Iterator[memoryview]) == (None, False)  # cannot be generated
     assert h.describe(typing.Any) == (("any",), False)  # can be guessed, but is not declared
 
 
@@ -568,6 +568,119 @@ def test_an_abstract_class_of_yours_is_given_its_subclasses_and_one_of_a_package
     assert h.describe(collections.abc.Sequence) == (None, False)  # the standard library's: no subclasses of its own
     assert h.describe(numbers.Integral)[0] == ("int",)  # as before
     assert not h._own_module("json") and not h._own_module("no.such.module") and h._own_module(__name__)
+
+
+_T = typing.TypeVar("_T", bound=_Square)
+
+
+def test_a_parameter_that_takes_a_class_is_given_your_subclasses_and_the_class_itself():
+    # type[X] was "cannot make values" (xarray-7393's index_cls: type[Index]), and so is the type[BaseModel] of
+    # every function that parses into a model you pass it
+    def named(cls) -> list:
+        return [cls.__module__, cls.__qualname__]
+
+    assert h.describe(type[_Shape]) == (("classes", [{"ref": named(_Square)}, {"ref": named(_Circle)}]), True)
+    assert h.describe(typing.Type[_Square]) == (("classes", [{"ref": named(_Square)}]), True)
+    assert h.describe(type[typing.Union[_Square, int]]) == (("classes", [{"ref": named(_Square)}, {"ref": named(int)}]),
+                                                           True)
+    assert h.describe(type[_T]) == (("classes", [{"ref": named(_Square)}]), True)  # what the TypeVar is bound to
+    assert h.describe(type[object]) == (("classes", [{"ref": named(object)}]), True)  # never every class there is
+    assert h.describe(type[type])[0] == ("classes", [{"ref": named(type)}])
+    assert h.describe(type[typing.Any]) == (("classes", [{"ref": named(object)}]), False)  # any class: a guess
+    local = type("Local", (), {})
+    local.__qualname__ = "test.<locals>.Local"
+    assert h.describe(type[local]) == (None, False)  # no test could import it
+    spec = h.describe(type[_Shape])[0]
+    gen = h.Gen(1)
+    assert gen.typical(spec) == {"ref": named(_Square)} and gen.edges(spec) == spec[1] and gen.rand(spec) in spec[1]
+    # a class is a value like any other: built from its name, recorded by it, and written as it
+    assert h.build({"ref": named(_Circle)}) is _Circle and h.canon(_Circle) == {"ref": named(_Circle)}
+    assert h.to_recipe(_Square) == {"ref": named(_Square)} and h.canon(local)["r"].startswith("<class")
+    assert h._spec_of_value(_Square) == ("classes", [{"ref": named(_Square)}]) and h._hashable(spec)
+    from llmproof import render
+    imp = render.Imports()
+    assert render.value({"ref": named(_Circle)}, imp) == "_Circle" and render.value({"ref": named(int)}, imp) == "int"
+    assert imp.lines() == [f"from {__name__} import _Circle"]
+
+
+@pytest.mark.skipif(not hasattr(typing, "TypeAliasType"), reason="type aliases came with Python 3.12")
+def test_a_type_alias_is_read_as_what_it_stands_for():
+    # `type Grid = list[list[int]]` was a name llmproof couldn't read; NumPy 2.5's NDArray[X] is one too
+    alias = getattr(typing, "TypeAliasType")
+    grid = alias("Grid", list[list[int]])
+    assert h.describe(grid) == (("list", ("list", ("int",))), True)
+    item = typing.TypeVar("item")
+    pair = alias("Pair", tuple[item, item], type_params=(item,))
+    assert h.describe(pair[int]) == (("tuple", [("int",), ("int",)]), True)
+    assert h.describe(typing.Optional[pair[str]]) == (("union", [("tuple", [("str",), ("str",)]), ("none",)]), True)
+
+
+def _double(n: int) -> int:
+    return n * 2
+
+
+def _wrapped(func):
+    import functools
+
+    @functools.wraps(func)
+    def wrapper(*args, **kwargs):
+        return func(*args, **kwargs)
+    return wrapper
+
+
+@_wrapped
+def _hidden(n: int) -> int:
+    return n
+
+
+def test_a_parameter_that_takes_a_function_is_given_lambdas_a_test_can_show():
+    # Callable was "cannot make values", so sphinx's Sphinx.connect(event, callback) went unchecked, and with it
+    # every function that takes a key, a callback or a hook
+    import collections.abc
+    from llmproof import render
+
+    assert h.describe(typing.Callable[[int], int]) == (("callable", ("int",), True), True)  # gives back an int
+    assert h.describe(typing.Callable[[int], str]) == (("callable", ("str",), False), True)  # an int is no str
+    assert h.describe(typing.Callable[[], int]) == (("callable", ("int",), False), True)  # nothing to give back
+    assert h.describe(typing.Callable[..., None]) == (("callable", ("none",), False), True)
+    assert h.describe(typing.Callable) == (("callable", h._ANY, True), False)  # what it returns: a guess
+    assert h.describe(collections.abc.Callable) == (("callable", h._ANY, True), False)
+    assert h.describe(collections.abc.Callable[[str], str]) == (("callable", ("str",), True), True)
+    assert h.describe(typing.Callable[[int], memoryview]) == (None, False)  # a result llmproof can't make
+    assert h.describe(typing.Optional[typing.Callable[[int], int]])[0] == ("union", [("callable", ("int",), True),
+                                                                                    ("none",)])
+    gen = h.Gen(3)
+    spec = ("callable", ("int",), True)
+    assert gen.typical(spec) == {"lam": ["arg"]}
+    assert gen.typical(("callable", ("str",), False)) == {"lam": ["ret", {"v": "hello"}]}
+    edges = gen.edges(spec)
+    assert edges[0] == {"lam": ["arg"]} and {"lam": ["ret", {"v": 0}]} in edges and len(edges) == 5
+    assert gen.edges(("callable", h._ANY, False)) == [{"lam": ["ret", r]} for r in h._CALLBACK_RESULTS]
+    assert all(h._buildable(gen.rand(spec)) for _ in range(30))
+    assert {gen.rand(("callable", h._ANY, True))["lam"][0] for _ in range(30)} == {"arg", "ret"}
+    # built as the test writes it: the same function, and a new value at each call
+    given_back = h.build({"lam": ["arg"]})
+    assert given_back(5, 6, x=7) == 5
+    fresh = h.build({"lam": ["ret", {"l": []}]})
+    assert fresh() == [] and fresh(1) is not fresh(1)
+    assert h._buildable({"lam": ["arg"]}) and h._buildable({"lam": ["ret", {"v": 1}]})
+    assert not h._buildable({"lam": ["ret", {"o": ["m", "C", None]}]}) and not h._buildable({"lam": ["what"]})
+    imp = render.Imports()
+    assert render.value({"lam": ["arg"]}, imp) == "lambda first, *args, **kwargs: first"
+    assert render.value({"lam": ["ret", {"l": [{"v": 1}]}]}, imp) == "lambda *args, **kwargs: [1]"
+    # a function of yours, or Python's, is recorded by its name, and so can come from your tests' calls
+    assert h.canon(_double) == {"ref": [__name__, "_double"]} and h.build({"ref": [__name__, "_double"]}) is _double
+    assert h.canon(len) == {"ref": ["builtins", "len"]} and render.value({"ref": ["builtins", "len"]}, imp) == "len"
+    assert h.to_recipe(_double) == {"ref": [__name__, "_double"]}
+    assert h.canon(given_back) == h.canon(lambda: 0) == {"o": ["builtins", "function", None]}  # no name to import
+    assert h.canon(_hidden.__wrapped__)["o"][1] == "function"  # its name leads to the decorator's wrapper, not to it
+    assert h.canon("".join)["o"][1] == "builtin_function_or_method"  # a bound method: no name of its own
+    stray = types.FunctionType(_double.__code__, {}, "stray")
+    stray.__module__ = "no.such.module"
+    assert h.canon(stray)["o"][1] == "function"
+    # a function as a default: it, and lambdas in its place
+    assert h._spec_of_value(_double) == ("callable", h._ANY, True) and h._spec_of_value(len)[0] == "callable"
+    assert h._hashable(spec)
 
 
 def _hang_env(ws, project: Path, swap: Path, limits: dict, **extra) -> dict:

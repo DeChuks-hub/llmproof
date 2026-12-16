@@ -831,6 +831,19 @@ def _last_line(text: str) -> str:
     return lines[-1][:200] if lines else "no details"
 
 
+def _telling_line(output: str) -> str:
+    """What a pytest run's output says about why it went wrong: the last error it showed (an "E " line), else the
+    last line naming an exception, else its last line ("No module named pytest")."""
+    lines = [line.strip() for line in (output or "").splitlines() if line.strip()]
+    for line in reversed(lines):
+        if line.startswith("E "):
+            return line[1:].strip()[:200]
+    for line in reversed(lines):
+        if re.search(r"\w(Error|Exception|Exit)\b", line):
+            return line[:200]
+    return lines[-1][:200] if lines else ""
+
+
 def _held(stuck: Path, at: Path, specs: int) -> tuple[int, int] | None:
     """The call that held the harness's interpreter past its time limit, as (its function's place in the job, its
     input's index): None unless faulthandler ended the run (it writes the stack first) and the harness had said
@@ -3726,14 +3739,18 @@ class _Run:
             _clear(self.findings_dir)
 
     def _run_tests(self, rels: list[str], extra: dict) -> dict:
-        """Run llmproof's own test files in a temporary folder: {file: (outcome, failure text)}."""
-        tests = self._pytest_outcomes(rels, extra, self.findings_dir)
+        """Run llmproof's own test files in a temporary folder: {file: (outcome, failure text)}. A file that said
+        nothing (it didn't load, or pytest didn't start) is "missing", with what pytest said: a proof left out for it
+        said only "missing", which told no one why (Windows CI, under --isolate)."""
+        said: list = []
+        tests = self._pytest_outcomes(rels, extra, self.findings_dir, said=said)
         if tests is None:
             return {rel: ("timeout", "") for rel in rels}
-        return {nodeid.split("::")[0]: (t["outcome"], t.get("failure", "")) for nodeid, t in tests.items()}
+        found = {nodeid.split("::")[0]: (t["outcome"], t.get("failure", "")) for nodeid, t in tests.items()}
+        return {**{rel: ("missing", said[0]) for rel in rels}, **found}
 
     def _pytest_outcomes(self, rels: list[str], extra: dict, folder: Path, timeout: float | None = None,
-                         each_file_alone: bool = False) -> dict | None:
+                         each_file_alone: bool = False, said: list | None = None) -> dict | None:
         """Run test files of llmproof's folder ``folder`` (no conftest.py above it applies) in a temporary folder:
         {test id: {"outcome", "failure"}}, or None when the run took too long. ``each_file_alone``: a file that fails
         to load costs only its own tests; pytest otherwise runs none once one file fails to load."""
@@ -3746,6 +3763,8 @@ class _Run:
                           timeout or 60 + 15 * len(rels))
         if run.timed_out:
             return None
+        if said is not None:  # what the run said, for a file that said nothing of how it went
+            said.append(_telling_line(run.output))
         try:
             return dict(json.loads(record.read_text(encoding="utf-8"))["tests"])
         except (OSError, ValueError, KeyError, TypeError):  # no record, or a broken one: no test said how it went
@@ -3936,7 +3955,18 @@ class _Run:
         when the old code had to run in place. None when there is no old version to run."""
         if self.old_swaps and any(t.key in self.in_place for t in self.targets):
             return {"LLMPROOF_MUTANT": str(self.ws.file("old-swaps", self.old_swaps))}
-        return {"LLMPROOF_PROJECT_ROOT": str(self.base_dir)} if self._export_base() else None
+        return self._base_env() if self._export_base() else None
+
+    def _base_env(self) -> dict:
+        """How llmproof's tests run on the base copy: LLMPROOF_PROJECT_ROOT for their conftest.py, and the copy's
+        folders first on the path, so every import finds the old version, a pytest plugin's too. pytest loads
+        plugins before any conftest.py, and astropy's import astropy: the run of astropy-14508's proof on the old
+        code ran your code, and the proof was left out."""
+        assert self.base_dir is not None
+        roots = sorted({str(self.base_dir / t.import_root) for t in self.targets})
+        rest = [p for p in self.ws.env()["PYTHONPATH"].split(os.pathsep)[1:] if p]
+        return {"LLMPROOF_PROJECT_ROOT": str(self.base_dir),
+                "PYTHONPATH": os.pathsep.join([str(self.ws.bin), *roots, *rest])}
 
     def _task_functions(self) -> tuple[list, dict]:
         """The changed functions as the agent sees them (the old code, or a new one's signature), and what a check
@@ -3972,7 +4002,7 @@ class _Run:
         in_place = [rel for rel, here in against_old if here]
         jobs: dict[str, tuple[list, dict]] = {"first": (rels, {}), "second": (rels, {})}
         if exported and self.base_dir is not None:
-            jobs["old"] = (exported, {"LLMPROOF_PROJECT_ROOT": str(self.base_dir)})
+            jobs["old"] = (exported, self._base_env())
         if in_place:  # your package as installed, with the changed files swapped back to their old versions
             jobs["in place"] = (in_place, {"LLMPROOF_MUTANT": str(self.ws.file("old-swaps", self.old_swaps or []))})
         # Each run is a fresh process of its own, in a folder of its own: side by side, as many at once as --jobs

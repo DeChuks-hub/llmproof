@@ -53,6 +53,40 @@ def test_values_in_args_and_kwargs_are_spread_into_the_call():
     assert render._spread("VAR_KEYWORD", {"d": [[{"t": [{"v": 1}]}, {"v": 2}]]}, imp) == ["**{(1,): 2}"]
 
 
+def test_classes_functions_and_callbacks_are_written_by_name_and_as_lambdas():
+    imp = render.Imports()
+    assert render.value({"ref": ["shop.pricing", "Tax"]}, imp) == "Tax"
+    assert render.value({"ref": ["builtins", "len"]}, imp) == "len"
+    assert render.value({"lam": ["arg"]}, imp) == "lambda first, *args, **kwargs: first"
+    assert render.value({"lam": ["ret", {"l": [{"v": 0}]}]}, imp) == "lambda *args, **kwargs: [0]"
+    assert imp.lines() == ["from shop.pricing import Tax"]
+
+
+def test_numpy_arrays_and_numbers_are_written_as_numpy_makes_them_and_compared_with_its_own_tools():
+    imp = render.Imports()
+    grid = {"nd": ["int64", [2, 2], {"l": [{"l": [{"v": 1}, {"v": 2}]}, {"l": [{"v": 3}, {"v": 4}]}]}]}
+    assert render.value(grid, imp) == "numpy.array([[1, 2], [3, 4]], dtype='int64')"
+    empty = {"nd": ["float64", [0, 3], {"l": []}]}
+    assert render.value(empty, imp) == "numpy.array([], dtype='float64').reshape((0, 3))"  # [] alone is (0,)
+    assert render.value({"nd": ["int64", [], {"v": 5}]}, imp) == "numpy.array(5, dtype='int64')"
+    assert render.value({"ng": ["int64", {"v": 3}]}, imp) == "numpy.int64(3)"
+    assert render.value({"ng": ["bool", {"v": True}]}, imp) == "numpy.bool_(True)"  # numpy.bool is NumPy 2's alone
+    assert imp.lines() == ["import numpy"]
+    nan = {"nd": ["float64", [2], {"l": [{"f": "1.0"}, {"f": "nan"}]}]}
+    assert render.assertion("scale(x)", {"k": "ok", "r": nan}, imp) == [
+        "result = scale(x)", "assert result.dtype == numpy.dtype('float64')",
+        "numpy.testing.assert_array_equal(result, numpy.array([1.0, float(\"nan\")], dtype='float64'))"]
+    assert render.assertion("result", {"k": "ok", "r": grid}, imp)[0] == "assert result.dtype == numpy.dtype('int64')"
+    # arrays in a tuple, a list or a dict: == can't compare them, numpy.testing.assert_equal can
+    assert render.assertion("f()", {"k": "ok", "r": {"t": [grid, {"v": 2}]}}, imp) == [
+        "numpy.testing.assert_equal(f(), (numpy.array([[1, 2], [3, 4]], dtype='int64'), 2))"]
+    long = {"ndh": ["float64", [2000], "ab12"]}  # compared by a digest: too long to write out
+    assert render.text(long) == "<float64 array of shape (2000,)>"
+    with pytest.raises(render.NotRenderable):
+        render.value(long, imp)
+    assert render._nested_shape({"l": [{"l": []}, {"l": []}]}) == [2, 0] and render._nested_shape({"v": 1}) == []
+
+
 def test_methods_build_their_object_first():
     meta = {"module": "shop.cart", "qualname": "Cart.add", "kind": "method",
             "params": [{"name": "self", "kind": "SELF", "default": None},
