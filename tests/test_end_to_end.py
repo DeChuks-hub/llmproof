@@ -334,6 +334,27 @@ def test_a_changed_line_no_input_ran_is_said_so_the_held_verdict_is_read_for_wha
     assert reached.stats.unreached == 0 and not any("no input llmproof tried" in n for n in reached.notes)
 
 
+VIP = """def label(code: str, amount: int) -> str:
+    if amount >= 1000 and code.startswith("vip-"):
+        return "vip"
+    return "normal"
+"""
+
+
+def test_a_changed_line_the_first_inputs_missed_is_searched_for_and_the_change_there_proven(make_repo):
+    # Only an amount of 1000 or more with a code that starts "vip-" runs the changed line. llmproof's first inputs never
+    # had both; nudged towards the numbers and texts the code compares with, inputs that ran the function do.
+    changed = {"shop.py": VIP.replace('"vip"\n', '"VIP"\n')}
+    result = check(Options(path=str(make_repo({"shop.py": VIP}, changed)), python=sys.executable, examples=10, jobs=1,
+                           mutants=False))
+    assert [f.kind for f in result.findings] == ["changed"] and result.stats.searched == 1, result.notes
+    assert result.stats.unreached == 0 and any(n.startswith("llmproof's search found inputs for 1 changed line its "
+                                                            "first inputs never ran") for n in result.notes)
+    unsearched = check(Options(path=str(make_repo({"shop.py": VIP}, changed, "other")), python=sys.executable,
+                               examples=10, jobs=1, mutants=False, search=0))
+    assert not unsearched.findings and unsearched.stats.unreached == 1 and unsearched.stats.searched == 0
+
+
 def test_a_proof_runs_on_the_old_code_even_where_a_plugin_imported_yours_first(make_repo, monkeypatch):
     # pytest loads plugins before any conftest.py, and astropy's import astropy: the run of astropy-14508's proof on
     # the old code ran the new code, which failed it as yours does, and the proof was left out

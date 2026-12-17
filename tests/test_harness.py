@@ -1156,3 +1156,93 @@ def test_what_an_argument_holds_is_never_read_before_the_call():
     kept: dict = {}
     outcome = h.call_with(target, [_Queue()], h.Watchdog(lambda: None), 2.0, keep=kept)
     assert outcome["r"] == {"v": 6} and "law" not in outcome  # an iterator can't be compared without reading it
+
+
+# ---- searching for inputs that run a changed line no input ran
+
+
+def test_a_nudge_stays_in_its_type_and_half_the_time_aims_at_the_constants_the_code_compares_with():
+    gen = h.Gen(7, {"int": [400], "str": ["zz"]})
+    ints = {step["v"] for _ in range(40) for step in h._steps({"v": 5}, gen)}
+    assert {6, 4, 0, 1, -1, 10, -5, 2} <= ints and {399, 400, 401} <= ints and all(type(n) is int for n in ints)
+    texts = {step["v"] for _ in range(40) for step in h._steps({"v": "ab"}, gen)}
+    assert {"", "a", "b", "AB", "abab", " ab", "zz"} <= texts and all(type(s) is str for s in texts)
+    floats = {step["f"] for _ in range(40) for step in h._steps({"f": "1.5"}, gen)}
+    assert {"2.5", "0.5", "-1.5", "inf", "nan", "400.0"} <= floats
+    assert h._steps({"v": True}, gen) == [{"v": False}]
+    assert h._steps({"b": "6869"}, gen) == [{"b": "68"}, {"b": "686900"}, {"b": ""}]
+    point_spec = h.describe(Point)[0]
+    for _ in range(20):  # a collection keeps its items' type; a fixed tuple its length; a Literal its values
+        assert all(type(r["v"]) is int for r in h.nudge({"l": [{"v": 1}, {"v": 2}]}, ("list", ("int",)), gen)["l"])
+        pair = h.nudge({"t": [{"v": 1}, {"v": "x"}]}, ("tuple", [("int",), ("str",)]), gen)["t"]
+        assert [type(r["v"]) for r in pair] == [int, str] and pair != [{"v": 1}, {"v": "x"}]
+        assert h.nudge({"v": "a"}, ("literal", ["a", "b"]), gen) in ({"v": "a"}, {"v": "b"})
+        point = h.build(h.nudge(h.Gen(0).typical(point_spec), point_spec, gen))
+        assert isinstance(point, Point) and type(point.x) is int and type(point.y) is int
+
+
+def test_nudging_a_row_changes_only_what_it_may_and_keeps_each_value_in_its_type():
+    params = [h.Param("n", "POSITIONAL_OR_KEYWORD", ("int",), True, None, "int", hint=int),
+              h.Param("rest", "VAR_POSITIONAL", None, False, None, None, seed_only=True)]
+    gen, row = h.Gen(3), [{"v": 3}, {"t": [{"v": "kept"}]}]
+    children = [h.nudge_row(row, params, gen) for _ in range(30)]
+    assert all(c[1] == row[1] and c[0] != row[0] and type(c[0]["v"]) is int for c in children if c is not None)
+    assert sum(c is not None for c in children) > 20
+    assert h.nudge_row(row[1:], params[1:], gen) is None  # what your tests pass to *args is never changed
+
+
+def search_label(code: str, amount: int) -> str:
+    if amount >= 1000 and code.startswith("vip-"):
+        return "vip"  # the changed line: only the two together run it
+    return "normal"
+
+
+def search_flaky(n: int) -> float:
+    if n > 500:
+        return time.perf_counter()  # a result that changes by itself
+    return 0.0
+
+
+def _searched(fn, rows, consts, stop_after=None):
+    """h.search on fn, from the given first inputs, for the line under its if, as the harness runs it."""
+    target, first = _target(fn), fn.__code__.co_firstlineno
+    watchdog, calls = h.Watchdog(lambda: None), []
+    entry = {"inputs": [list(row) for row in rows],
+             "outcomes": [h.call_once(target, row, watchdog, 2.0, __file__, [first + 2]) for row in rows]}
+
+    def run(row, lines, at):
+        calls.append((at, row))
+        if stop_after is not None and len(calls) > stop_after:
+            return None  # out of time
+        return h.call_once(target, row, watchdog, 2.0, __file__, lines)
+
+    done = h.search(target, entry, h.Gen(1, consts), [[first + 2, first + 2]], [first + 1, first + 3], [first + 2], run)
+    return entry, done, calls
+
+
+def test_the_search_nudges_inputs_that_ran_until_one_runs_the_changed_line_and_keeps_a_few_that_do():
+    rows = [[{"v": "abc"}, {"v": 5}], [{"v": "x"}, {"v": 20}]]
+    entry, done, _ = _searched(search_label, rows, {"int": [1000], "str": ["vip-"]})
+    found = list(zip(entry["inputs"][2:], entry["outcomes"][2:]))
+    assert done["reached"] == 1 and done["kept"] == len(found) == h.SEARCH_PER_LINE, done
+    line = search_label.__code__.co_firstlineno + 2
+    assert all(o["r"] == {"v": "vip"} and o["lines"] == [line] for _, o in found), found
+    assert all(row[1]["v"] >= 1000 and row[0]["v"].startswith("vip-") for row, _ in found)
+    assert entry["inputs"][:2] == rows  # the first inputs, as they were
+    # Without the constants the code compares with, nothing near those inputs runs it: nothing is added
+    entry, done, _ = _searched(search_label, rows, {})
+    assert done["reached"] == 0 and done["tries"] == h.SEARCH_TRIES and entry["inputs"] == rows
+
+
+def test_an_input_whose_result_changes_by_itself_is_not_kept():
+    entry, done, calls = _searched(search_flaky, [[{"v": 3}]], {"int": [500]})
+    assert done["reached"] == done["kept"] == 0 and entry["inputs"] == [[{"v": 3}]] and len(entry["outcomes"]) == 1
+    over = [row[0]["v"] for at, row in calls if row[0]["v"] > 500]  # each ran the line, then gave another result
+    assert over and all(over.count(n) == 2 for n in over), over
+
+
+def test_out_of_time_the_search_ends_and_gives_back_the_place_it_took():
+    entry, done, calls = _searched(search_label, [[{"v": "abc"}, {"v": 5}]], {"int": [1000], "str": ["vip-"]},
+                                   stop_after=3)
+    assert [at for at, _ in calls] == [None, 1, 1, 1] and entry["inputs"] == [[{"v": "abc"}, {"v": 5}]] and len(entry["outcomes"]) == 1
+    assert done["reached"] == 0

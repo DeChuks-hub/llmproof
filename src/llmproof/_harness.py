@@ -1592,6 +1592,232 @@ def twin_rows(rows: list, count: int = 24) -> list:
     return out
 
 
+# ------------------------------------------------------------------ searching
+
+SEARCH_TRIES = 400  # nudged inputs the search may call for one function, at most
+SEARCH_KEEP = 24  # of those, how many it may add to the function's inputs
+SEARCH_PER_LINE = 6  # inputs kept for each changed line it reaches: the first one there may not show a difference
+SEARCH_START = 24  # inputs that ran the function, called again to learn which of its lines each one runs
+
+
+def _steps(recipe, gen) -> list:
+    """Small changes to one plain value, each of the same type: a number one more or less, doubled, negated or
+    zero; a text a character longer or shorter, or in capitals; a flag the other way. Half the time, where the code
+    and the intent hold constants of its type, one of those instead (or a number one either side of it): the values
+    its branches compare against."""
+    (key, val), = recipe.items()
+    consts, aim = gen.consts, gen.rng.random() < 0.5
+    if key == "v" and isinstance(val, bool):
+        return [{"v": not val}]
+    if key == "v" and isinstance(val, int):
+        ints = [n + d for n in consts.get("int", []) if isinstance(n, int) and not isinstance(n, bool) for d in (0, 1, -1)]
+        near = ints if aim and ints else [val + 1, val - 1, 0, 1, -1, val * 2, -val, val // 2]
+        return [{"v": n} for n in dict.fromkeys(near) if n != val]
+    if key == "f":
+        x = float(val)
+        aimed = [float(n) for n in consts.get("float", []) + consts.get("int", [])
+                 if isinstance(n, (int, float)) and not isinstance(n, bool)]
+        floats = aimed if aim and aimed else [x + 1, x - 1, 0.0, -0.0, x * 2, x / 2, -x, float("inf"), float("-inf"),
+                                              float("nan")]
+        return [{"f": r} for r in dict.fromkeys(repr(n) for n in floats) if r != repr(x)]
+    if key == "v" and isinstance(val, str):
+        aimed_texts = [s for s in consts.get("str", []) if isinstance(s, str)]
+        texts = aimed_texts if aim and aimed_texts else ["", val + gen.rng.choice(_LETTERS), val[:-1], val[1:],
+                                                         val.upper(), val.lower(), val + val, " " + val]
+        return [{"v": s} for s in dict.fromkeys(texts) if s != val]
+    if key == "b":
+        data = bytes.fromhex(val)
+        return [{"b": d.hex()} for d in dict.fromkeys((data[:-1], data + b"\x00", b"")) if d != data]
+    return []
+
+
+def nudge(recipe, spec, gen, depth: int = 0):
+    """``recipe`` changed a little and kept within its type (``spec``): one value in it stepped (see _steps), a
+    collection one item longer or shorter, or, for a value no step fits (a member of a Literal, an enum, a class
+    passed as itself), another value of its type. None where nothing about it can change."""
+    rng, kind = gen.rng, spec[0]
+    (key, val), = recipe.items()
+    if depth > 4:
+        return None
+    if kind in ("int", "float", "str", "bytes", "bool"):
+        steps = _steps(recipe, gen)
+        return rng.choice(steps) if steps else gen.rand(spec, depth)
+    if kind in ("list", "iter", "set", "frozenset", "tuplevar") and key in ("l", "it", "s", "fs", "t"):
+        items, roll = list(val), rng.random()
+        if items and roll < 0.4:
+            at = rng.randrange(len(items))
+            changed = nudge(items[at], spec[1], gen, depth + 1)
+            if changed is None:
+                return None
+            items[at] = changed
+        elif items and roll < 0.6:
+            del items[rng.randrange(len(items))]
+        elif roll < 0.8:
+            items.append(gen.rand(spec[1], depth + 1))
+        elif items and roll < 0.9:
+            items.insert(rng.randrange(len(items) + 1), rng.choice(items))
+        else:
+            items = []
+        return {key: _dedupe(items) if kind in ("set", "frozenset") else items}
+    if kind == "tuple" and key == "t" and val and len(val) == len(spec[1]):
+        at = rng.randrange(len(val))
+        changed = nudge(val[at], spec[1][at], gen, depth + 1)
+        return None if changed is None else {"t": [*val[:at], changed, *val[at + 1:]]}
+    if kind == "dict" and key == "d":
+        pairs, roll = [list(pair) for pair in val], rng.random()
+        if pairs and roll < 0.5:
+            at = rng.randrange(len(pairs))
+            changed = nudge(pairs[at][1], spec[2], gen, depth + 1)
+            if changed is None:
+                return None
+            pairs[at][1] = changed
+        elif pairs and roll < 0.7:
+            del pairs[rng.randrange(len(pairs))]
+        elif roll < 0.9:
+            pairs.append([gen.rand(spec[1], depth + 1), gen.rand(spec[2], depth + 1)])
+        else:
+            pairs = []
+        return {"d": _dedupe_keys(pairs)}
+    if kind == "class" and key == "new":
+        fields = {name: field_spec for name, field_spec, _ in spec[2]}
+        names = [name for name in val[2] if name in fields]
+        if not names:
+            return None
+        name = rng.choice(names)
+        changed = nudge(val[2][name], fields[name], gen, depth + 1)
+        return None if changed is None else {"new": [val[0], val[1], {**val[2], name: changed}]}
+    if key in ("newp", "new"):  # made as your tests or factories make it: what its arguments must be isn't known
+        return _nudge_plain(recipe, gen, depth)
+    if kind in ("union", "literal", "enum", "none", "path", "classes", "made", "callable", "ndarray", "decimal",
+                "fraction", "date", "datetime", "timedelta", "any", "anykey", "class"):
+        return gen.rand(spec, depth)
+    return None
+
+
+def _nudge_plain(recipe, gen, depth: int = 0):
+    """One plain value somewhere in ``recipe`` stepped (see _steps), where nothing says what type it must be: the
+    arguments of an object made as your tests make one. Its type stays the same, and no collection changes length."""
+    (key, val), = recipe.items()
+    if depth > 4:
+        return None
+    steps = _steps(recipe, gen)
+    if steps:
+        return gen.rng.choice(steps)
+    if key in ("l", "t") and val:
+        at = gen.rng.randrange(len(val))
+        changed = _nudge_plain(val[at], gen, depth + 1)
+        return None if changed is None else {key: [*val[:at], changed, *val[at + 1:]]}
+    if key == "newp":
+        places = [("args", at) for at in range(len(val[2]))] + [("kwargs", name) for name in val[3]]
+        if not places:
+            return None
+        where, at = gen.rng.choice(places)
+        changed = _nudge_plain(val[2][at] if where == "args" else val[3][at], gen, depth + 1)
+        if changed is None:
+            return None
+        if where == "args":
+            return {"newp": [val[0], val[1], [*val[2][:at], changed, *val[2][at + 1:]], val[3]]}
+        return {"newp": [val[0], val[1], val[2], {**val[3], at: changed}]}
+    if key == "new" and val[2]:
+        name = gen.rng.choice(list(val[2]))
+        changed = _nudge_plain(val[2][name], gen, depth + 1)
+        return None if changed is None else {"new": [val[0], val[1], {**val[2], name: changed}]}
+    return None
+
+
+def nudge_row(row, params, gen):
+    """``row`` with one to three of its arguments nudged (see nudge): a branch that asks two things of two arguments
+    is passed only when both change. None when nothing changed. Each argument is kept only where it still fits the
+    parameter's type hint, as a seed must: a value outside its type could make a crash that proves nothing."""
+    open_places = [at for at, p in enumerate(params) if not p.seed_only]
+    if not open_places:
+        return None
+    out = list(row)
+    for _ in range(gen.rng.choice((1, 1, 2, 3))):
+        at = gen.rng.choice(open_places)
+        changed = nudge(out[at], params[at].spec, gen)
+        if changed is not None and _sort_key(changed) != _sort_key(out[at]) and _fits(changed, params[at]):
+            out[at] = changed
+    return out if _sort_key(out) != _sort_key(row) else None
+
+
+def search(target, entry: dict, gen, goals: list, body: list, only, run) -> dict:
+    """Inputs for the changed lines no input ran, each line given as the first and last lines of its statement
+    (``goals``). It nudges (see nudge_row) inputs that ran the function, as a fuzzer does: a nudge that runs a line
+    of the function (``body``: its first and last lines) that none had run is kept to nudge again, and one that runs
+    a changed line no input had run joins the function's inputs, a few for each such line, so the old version is
+    compared on it like any other, once a second call has given the same result (the first inputs are checked that
+    way too: a result that changes by itself proves nothing). ``run(row, lines, at)`` calls the function on a row,
+    recording the lines given;
+    ``at`` is the row's place in the inputs, where a call that hangs is recorded (a hang only the change makes is a
+    finding too), or None for an input already there. Each nudge takes its place before it is called and gives it
+    up unless kept. Seeded through ``gen``: the same function and inputs get the same search. Returns what it did."""
+    inputs, outcomes = entry["inputs"], entry["outcomes"]
+
+    def reached(lines) -> set:
+        return {at for at, (first, last) in enumerate(goals) if any(first <= n <= last for n in lines)}
+
+    before = set().union(*(reached((o or {}).get("lines") or ()) for o in outcomes))
+    wanted = {at: 0 for at in range(len(goals)) if at not in before}  # changed lines no input ran: inputs kept for each
+    done = {"lines": len(wanted), "reached": 0, "tries": 0, "kept": 0}
+    ran = [at for at, o in enumerate(outcomes) if o and o.get("k") in ("ok", "raise")]
+    if not wanted or not ran:
+        return done
+    every = frozenset(range(body[0], body[1] + 1)) | frozenset(only or ())
+    changed = frozenset(only or ())
+    corpus, covered = [], set()
+    for at in ran[::max(1, len(ran) // SEARCH_START)][:SEARCH_START]:
+        outcome = run(inputs[at], every, None)
+        if outcome is None:
+            return done
+        corpus.append(inputs[at])
+        covered |= set(outcome.get("lines") or ())
+    seen, found = {_sort_key(row) for row in inputs}, set()
+    while wanted and done["tries"] < SEARCH_TRIES and done["kept"] < SEARCH_KEEP:
+        done["tries"] += 1
+        recent = gen.rng.random() < 0.5
+        parent = corpus[-1 - gen.rng.randrange(min(len(corpus), 4))] if recent else gen.rng.choice(corpus)
+        child = nudge_row(parent, target.params, gen)
+        if child is None or _sort_key(child) in seen:
+            continue
+        seen.add(_sort_key(child))
+        inputs.append(child)
+        outcomes.append(None)
+        outcome = run(child, every, len(inputs) - 1)
+        lines = set((outcome or {}).pop("lines", None) or ())
+        hits = {at for at in reached(lines) if at in wanted} if outcome and outcome.get("k") in ("ok", "raise") else set()
+        if not hits:
+            inputs.pop()
+            outcomes.pop()
+        if outcome is None:  # out of time
+            break
+        if outcome.get("k") not in ("ok", "raise"):  # it couldn't be made
+            continue
+        if not lines <= covered:
+            covered |= lines
+            corpus.append(child)
+        if hits:
+            again = run(child, changed, len(inputs) - 1)
+            if again is None or not same(outcome, again):
+                inputs.pop()
+                outcomes.pop()
+                if again is None:
+                    break
+                continue
+            outcome["lines"] = sorted(lines & changed)
+            outcomes[-1] = outcome
+            done["kept"] += 1
+            found |= hits
+            for at in hits:
+                wanted[at] += 1
+                if wanted[at] >= SEARCH_PER_LINE:
+                    del wanted[at]
+            if child not in corpus:
+                corpus.append(child)
+    done["reached"] = len(found)
+    return done
+
+
 # ------------------------------------------------------------------ calling
 
 class _Skip(Exception):
@@ -2639,6 +2865,28 @@ def main(job_path: str) -> None:
         state["target"] = None
         watchdog.rest()
         save()
+        # Changed lines no input ran: a search for inputs that do (see search), after the inputs above are saved.
+        # Never in a run that resumes this function after a call that hung: it would run the same search again.
+        if spec.get("search") and spec.get("goals") and trace and spec.get("inputs") is None and not \
+                entry.get("budget_hit") and not entry.get("nondeterministic") and not spec.get("skip"):
+            until = min(stop_at, time.monotonic() + spec["search"])  # past its inputs, a search that ends the run
+            # (see engine._harness) costs only itself: the inputs above, saved, are kept
+
+            def run(row, lines, at):
+                if time.monotonic() > until:
+                    return None
+                state["target"], state["index"] = (None, None) if at is None else (name, at)
+                position.set(number, len(inputs) if at is None else at)
+                watchdog.ready(timeout)
+                try:
+                    return call_once(target, row, watchdog, timeout, trace, lines)
+                finally:
+                    state["target"] = None
+
+            entry["searched"] = search(target, entry, Gen(job.get("seed", 0) + 1, spec.get("consts")), spec["goals"],
+                                       spec.get("body") or [0, -1], only, run)
+            watchdog.rest()
+            save()
     result["done"] = True
     flush()
 

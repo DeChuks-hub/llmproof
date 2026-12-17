@@ -61,6 +61,9 @@ def _check_options(p: argparse.ArgumentParser) -> None:
     p.add_argument("--go", help="the Go that builds and runs your Go packages (default: go on PATH)")
     p.add_argument("--node", help="the Node (22.18 or later) that runs your JavaScript and TypeScript "
                                   "(default: node on PATH)")
+    p.add_argument("--search", type=float, default=5.0, metavar="SECONDS",
+                   help="for each changed function, seconds to search for inputs that run the changed lines its "
+                        "first inputs didn't, by nudging inputs that ran it (default: 5; 0: no search)")
     p.add_argument("--deep", action="store_true",
                    help="let CrossHair search for the inputs that reach each path of the changed functions "
                         "(needs pip install crosshair-tool where your tests run; slower)")
@@ -261,7 +264,7 @@ def _options(args) -> Options:
                    memory_mb=args.memory, node=args.node, go=args.go, budget=args.budget, fresh=args.fresh,
                    deep=args.deep, task_checks=args.task_checks, count_task_checks=args.count_task_checks,
                    task_checks_timeout=args.task_checks_timeout, task_examples=args.task_examples,
-                   isolate=args.isolate)
+                   isolate=args.isolate, search=args.search)
 
 
 def main(argv=None) -> int:

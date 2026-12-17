@@ -59,6 +59,7 @@ class Options:
     seed: int = 1234
     call_timeout: float = 2.0  # seconds for one call
     function_budget: float = 15.0  # seconds of calls per function and version
+    search: float = 5.0  # seconds to search for inputs that run a function's changed lines no input ran; 0: none
     mutants: bool = True
     max_mutants: int = 40
     mutants_per_function: int = 12
@@ -152,6 +153,7 @@ class Stats:
     unproven: int = 0  # survived, but no input showed a difference: probably harmless
     dropped: int = 0  # candidate findings whose test did not behave as claimed
     unreached: int = 0  # changed statements that none of llmproof's inputs ran: there, the check says nothing
+    searched: int = 0  # of the changed statements its first inputs missed, how many its search found inputs for
     cached: int = 0  # planted-bug results reused from the cache
     skipped: int = 0  # planted bugs that changed no result on any input, so no test run could make them a finding
     unchecked: int = 0  # planted bugs left unchecked when --budget ran out, or llmproof already had enough proofs
@@ -1528,6 +1530,7 @@ class _Run:
         self.call_cache: dict[str, dict] = {}  # file -> _calls_written, for _named_caller
         self.reach: dict[str, dict] = {}  # function -> the changed lines recorded, and {line: the inputs that ran it}
         self.regions: dict[str, dict] = {}  # function -> {changed line: the lines of the statement that holds it}
+        self.bodies: dict[str, list] = {}  # function -> its first and last lines, for the search to follow
         self.body_starts: dict[str, dict] = {}  # file -> {function: the first line of its body}
         self.old_swaps: list | None = None  # the changed files' old versions, for running the old code in place
         self.base_in_place = False  # whether some old code had to run that way (said once in a note)
@@ -1759,7 +1762,7 @@ class _Run:
                 lines = sorted(set(lines).union(*(range(first, last + 1) for t in group
                                                   for first, last in self._regions_of(t).values())))
             specs = [self._spec(t, repeat=25, seeds=self.seeds.get(t.key, []), replay=self.replays.get(t.name, []),
-                                trace_lines=lines, laws=True) for t in group]
+                                trace_lines=lines, laws=True, **self._search_for(t, lines)) for t in group]
             out = self._harness(self._job(module, self._paths(self.root, import_root), specs))
             lifted = self._lift(module, import_root, _last_line(out["error"]["detail"])) if out.get("error") else None
             if lifted:
@@ -1775,6 +1778,10 @@ class _Run:
                 self.note(f"could not import {module}: {_last_line(detail)}{_raised_at(detail, self.root)}")
                 continue
             for qualname, index, why in out.get("died", []):
+                if index >= len((out["targets"].get(qualname) or {}).get("inputs") or [None] * (index + 1)):
+                    self.note(f"{module}.{qualname}: the search for inputs that run its changed lines ended "
+                              f"llmproof's harness itself ({why}); it kept the inputs it had")
+                    continue
                 if index >= 0:  # a function whose setup ended it is noted as skipped, with why
                     self.note(f"{module}.{qualname}: input {index + 1} ended llmproof's harness itself ({why}); that "
                               "call was left out, and the rest ran again")
@@ -1797,10 +1804,22 @@ class _Run:
                               "(randomness, the clock, or shared state)")
                 else:
                     self.current[t.key] = entry
+                    self.result.stats.searched += (entry.get("searched") or {}).get("reached", 0)
                     self._index_reach(t, entry, lines)
                     self.result.stats.inputs += sum(1 for o in entry["outcomes"] if o and o["k"] != "skip")
         self.result.stats.functions = len(self.current)
+        if self.result.stats.searched:
+            self.note(f"llmproof's search found inputs for {plural(self.result.stats.searched, 'changed line')} its "
+                      "first inputs never ran (see --search); the old code ran on each, as on any other input")
         self._note_unreached()
+
+    def _search_for(self, t: Target, lines: list | None) -> dict:
+        """What the harness searches inputs for, past the first ones (see _harness.search): the statements of t's
+        changed lines, and t's own lines, which it follows. Nothing where nothing is traced or --search is 0."""
+        goals = sorted(set(self._regions_of(t).values())) if lines and self.o.search > 0 else []
+        if not goals or t.key not in self.bodies:
+            return {}
+        return {"search": self.o.search, "goals": [list(g) for g in goals], "body": self.bodies[t.key]}
 
     def _regions_of(self, t: Target) -> dict[int, tuple[int, int]]:
         """_regions for t's changed lines, read from its file once."""
@@ -1811,6 +1830,8 @@ class _Run:
                 tree = ast.Module(body=[], type_ignores=[])
             fn = next((node for name, node in mutate.functions_in(tree) if name == t.qualname), None)
             self.regions[t.key] = _regions(fn, t.changed) if fn is not None and fn.body else {}
+            if fn is not None and fn.body:
+                self.bodies[t.key] = [fn.body[0].lineno, fn.end_lineno or fn.body[-1].lineno]
         return self.regions[t.key]
 
     def _note_unreached(self) -> None:

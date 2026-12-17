@@ -72,6 +72,15 @@
   even where none of them ran the line that changed, as behind a branch only one number reaches: there it had tried
   nothing, and said nothing about it. A note now names each such line (up to three, and how many more), the JSON
   report's `stats.unreached` counts them, and a test of yours that runs the line gives llmproof inputs that do.
+- **llmproof searches for inputs that run the changed lines its first inputs missed.** For up to `--search` seconds
+  a function (default 5; `0` turns it off), it nudges inputs that ran the function, as coverage-guided fuzzers do:
+  a number one more or less, doubled or negated; a text a character longer or shorter; a collection an item longer
+  or shorter; and, half the time, the numbers and texts the code compares with. Every nudge stays within its
+  parameter's type. A nudge that runs a line of the function no input ran is nudged again, and one that runs a
+  changed line joins the inputs (up to six for each line, each once a second call gives the same result), so the
+  old code is compared on it like any other. Behind `if amount >= 1000 and code.startswith("vip-")`, where no first
+  input had both, the search found the change and proved it. A note says how many changed lines it found inputs
+  for, and `stats.searched` counts them.
 - **Task checks close the pipes to your agent once it has answered.** They were left for Python's garbage
   collector, which, where warnings are errors, failed whatever ran when it got to them.
 - **`--isolate` on Windows works with Python 3.9.** In the sandbox on GitHub's Windows runners, Windows won't give
