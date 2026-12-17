@@ -360,11 +360,11 @@ def test_a_changed_line_the_first_inputs_missed_is_searched_for_and_the_change_t
 COUPON_SHOP = """from coupons import is_valid
 
 
-def total(order: dict) -> int:
-    items = order["items"]
+def total(order: dict, *extras: int, fee: int = 0) -> int:
+    items = [*order["items"], *extras]
     if is_valid(order.get("coupon")):
-        return sum(items) - 5
-    return sum(items)
+        return sum(items) + fee - 5
+    return sum(items) + fee
 """
 COUPONS = """_CODES = {"SPRING" + "-" + str(6 * 4)}  # made when it runs: written nowhere
 
@@ -379,8 +379,8 @@ from shop import total
 
 
 def test_a_valid_coupon_takes_money_off():
-    order = {"coupon": next(iter(_CODES)), "items": [10, 20, 30]}
-    assert total(order) < 60
+    order = {"coupon": next(iter(_CODES)), "items": [10, 20]}
+    assert total(order, 30, fee=1) < 61
 
 
 def test_a_read_only_order_adds_up_too():
@@ -390,7 +390,8 @@ def test_a_read_only_order_adds_up_too():
 
 def test_a_changed_line_only_a_call_in_your_tests_runs_is_run_on_both_versions_and_the_change_proven(make_repo):
     # The coupon is made at run time, so neither llmproof's inputs nor its search can know it, and the test that passes
-    # one writes no call out for llmproof to read. Recorded as the test runs, its call is an input like any other.
+    # one writes no call out for llmproof to read. Recorded as the test runs, its call is an input like any other: its
+    # values go by name, since the function's code lists fee before extras, and its signature after.
     files = {"shop.py": COUPON_SHOP, "coupons.py": COUPONS, "test_shop.py": COUPON_TEST}
     changed = {"shop.py": COUPON_SHOP.replace("- 5", "- 6")}
     result = check(Options(path=str(make_repo(files, changed)), python=sys.executable, examples=10, jobs=1))

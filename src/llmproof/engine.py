@@ -2579,9 +2579,13 @@ class _Run:
             for name, count in (got.get("types") or {}).items():
                 unwritten[name] = unwritten.get(name, 0) + count
             t, cur = by_key.get(key), self.current.get(key)
-            if t is None or cur is None or got.get("names") != [p["name"] for p in cur.get("params") or []]:
-                continue  # its parameters are laid out otherwise than the harness lays them
-            rows = [row for row in got.get("rows") or [] if row not in cur["inputs"]][: self.o.test_calls]
+            names, params = got.get("names") or [], [p["name"] for p in (cur or {}).get("params") or []]
+            if t is None or cur is None or sorted(names) != sorted(params) or len(set(params)) != len(params):
+                continue  # parameters the harness doesn't lay out as the function's code names them
+            # The code lists keyword-only parameters before *args, the signature after: each value goes by its name.
+            at = [names.index(name) for name in params]
+            rows = [laid for laid in ([row[i] for i in at] for row in got.get("rows") or [])
+                    if laid not in cur["inputs"]][: self.o.test_calls]
             if rows:
                 groups.setdefault((t.module, t.import_root), []).append((t, rows))
         added = 0
