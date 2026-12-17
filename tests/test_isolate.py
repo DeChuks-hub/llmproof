@@ -6,6 +6,7 @@ on both, so these tests fail there instead of skipping when the sandbox is missi
 from __future__ import annotations
 
 import os
+import pathlib
 import shutil
 import socket
 import subprocess
@@ -16,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-from llmproof import cli, isolate, jsengine, sandbox
+from llmproof import _harness, cli, isolate, jsengine, sandbox
 from llmproof.engine import Options, check
 
 
@@ -252,6 +253,28 @@ def test_under_isolate_a_run_that_hangs_is_still_stopped_at_its_time_limit(boxed
     (project / "hang.py").write_text("import time\nprint('started', flush=True)\ntime.sleep(600)\n", encoding="utf-8")
     run = sandbox.run([sys.executable, str(project / "hang.py")], ws.scratch(), ws.env(), 3)
     assert run.timed_out and "started" in run.output and run.seconds < 30, run
+
+
+def test_in_the_windows_box_python_3_9_resolves_a_path_windows_wont_name_as_python_3_10_does(tmp_path, monkeypatch):
+    # The AppContainer on GitHub's Windows runners refuses the call that asks for a file's full name; Python 3.9.13's
+    # Path.resolve() passed that on, and pytest resolves each conftest.py it loads, so no proof loaded under --isolate
+    # (full.yml, run 50029390412). The plugin has it go on as os.path.realpath does, there and only there.
+    sys.modules.setdefault("llmproof_harness", _harness)  # the name the plugin imports the harness by, in a check
+    from llmproof import _plugin
+
+    def refused(self, strict=False):
+        raise PermissionError(13, "Access is denied", str(self))
+
+    monkeypatch.setattr(pathlib.Path, "resolve", refused)
+    for elsewhere in (({}, "win32", (3, 9, 13)), ({"LLMPROOF_BOX": "1-a"}, "linux", (3, 9, 13)),
+                      ({"LLMPROOF_BOX": "1-a"}, "win32", (3, 10, 0))):
+        _plugin._resolve_in_the_box(*elsewhere)
+        assert pathlib.Path.resolve is refused, elsewhere
+    _plugin._resolve_in_the_box({"LLMPROOF_BOX": "1-a"}, "win32", (3, 9, 13))
+    conftest = tmp_path / "conftest.py"
+    assert conftest.resolve() == pathlib.Path(os.path.realpath(conftest))
+    with pytest.raises(PermissionError):
+        conftest.resolve(strict=True)
 
 
 def test_a_check_under_isolate_proves_the_same_behaviour_change(make_repo):

@@ -81,7 +81,31 @@ def _null_device() -> None:
     os.devnull = stand_in
 
 
+def _resolve_in_the_box(environ=os.environ, platform=sys.platform, version=sys.version_info) -> None:
+    """In llmproof's sandbox on Windows, Python 3.9's Path.resolve() goes on where Windows won't give a file's full
+    name, as os.path.realpath does and as Path.resolve() does from Python 3.10 on. The sandbox (an AppContainer) on
+    GitHub's Windows runners refuses that call ("PermissionError: [WinError 5] Access is denied"), Python 3.9.13's
+    Path.resolve() passes the refusal on, and pytest resolves each conftest.py it loads: under --isolate, no proof
+    loaded there (full.yml, run 50029390412). Elsewhere, nothing changes."""
+    if platform != "win32" or version >= (3, 10) or not environ.get("LLMPROOF_BOX"):
+        return
+    import pathlib
+
+    resolve = pathlib.Path.resolve
+
+    def resolve_or_realpath(self, strict=False):
+        try:
+            return resolve(self, strict=strict)
+        except PermissionError:
+            if strict:
+                raise
+            return type(self)(os.path.realpath(self))
+
+    setattr(pathlib.Path, "resolve", resolve_or_realpath)
+
+
 _null_device()
+_resolve_in_the_box()
 if os.environ.get("LLMPROOF_NO_NETWORK") == "1":
     block_network()
 if "LLMPROOF_MEMORY_MB" in os.environ:  # a run llmproof started: the same limits as the harness

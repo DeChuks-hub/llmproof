@@ -74,6 +74,10 @@
   report's `stats.unreached` counts them, and a test of yours that runs the line gives llmproof inputs that do.
 - **Task checks close the pipes to your agent once it has answered.** They were left for Python's garbage
   collector, which, where warnings are errors, failed whatever ran when it got to them.
+- **`--isolate` on Windows works with Python 3.9.** In the sandbox on GitHub's Windows runners, Windows won't give
+  a file's full name, and Python 3.9.13's `Path.resolve()` stopped there ("Access is denied"), so pytest loaded
+  no proof's `conftest.py` and every proof was left out. There, it now goes on as `os.path.realpath` does, as
+  `Path.resolve()` does from Python 3.10 on.
 - **A function written with its module or class before its name is named.** An issue that says the root issue is
   `io.fits.Card._format_float()` (astropy.io.fits.card's `_format_float`) named nothing, because a name with dots
   before it never counted, so the accepted fix's change, which the issue asks for, counted as a behaviour change
