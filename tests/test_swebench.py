@@ -29,7 +29,8 @@ def _task(folder, task: str, wrong: dict, fix: dict) -> None:
 def test_the_summary_reports_the_issues_examples_apart_from_the_counts(swebench, tmp_path):
     flagged = {"flagged": True, "findings": [{"kind": "changed", "function": "m.f"}, {"kind": "breaks", "function": "m|g`x"}],
                "seconds": 20, "examples": {"state": "ran", "leaves_it": True}, "verdict": "held",
-               "stats": {"functions": 2, "inputs": 50}, "notes": ["one", "a | b"]}
+               "stats": {"functions": 2, "inputs": 50, "unreached": 3, "searched": 1, "search_goals": 4,
+                         "search_tries": 120, "search_skipped": 1}, "notes": ["one", "a | b"]}
     quiet = {"flagged": False, "findings": [], "seconds": 10, "examples": {"state": "ran", "confirmed": True},
              "intended": [{"function": "m.h", "call": "h(1)", "matched": "h`"}]}
     _task(tmp_path / "run", "a", flagged, quiet)
@@ -47,8 +48,8 @@ def test_the_summary_reports_the_issues_examples_apart_from_the_counts(swebench,
     assert lines[-2:] == ["| a | it reads the wrong field | proof (breaks, changed) / - |",
                           "| b | it reads the wrong field | - / - |"]
     # each case's findings and first notes, folded under the table, with the text made safe for Markdown
-    assert "- **a** (wrong): held, 2 functions, 50 inputs; found changed `m.f`; breaks `m/g'x`; notes `one`; `a / b`" \
-        in text
+    assert ("- **a** (wrong): held, 2 functions, 50 inputs, 3 changed lines no input ran, search reached 1 of 4 in 120 "
+            "tries, search not run in 1 functions; found changed `m.f`; breaks `m/g'x`; notes `one`; `a / b`") in text
     assert "- **a** (fix): stopped, 0 functions, 0 inputs; asked for, not counted: `h(1)` (the intent names `h'`)" in text
     assert text.rstrip().endswith("</details>")
     _task(tmp_path / "plain", "a", dict(flagged, examples={}), dict(quiet, examples={}))  # a run without the option

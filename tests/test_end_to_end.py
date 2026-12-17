@@ -348,11 +348,13 @@ def test_a_changed_line_the_first_inputs_missed_is_searched_for_and_the_change_t
     result = check(Options(path=str(make_repo({"shop.py": VIP}, changed)), python=sys.executable, examples=10, jobs=1,
                            mutants=False))
     assert [f.kind for f in result.findings] == ["changed"] and result.stats.searched == 1, result.notes
+    assert result.stats.search_goals == 1 and 0 < result.stats.search_tries <= 400 and result.stats.search_skipped == 0
     assert result.stats.unreached == 0 and any(n.startswith("llmproof's search found inputs for 1 changed line its "
                                                             "first inputs never ran") for n in result.notes)
     unsearched = check(Options(path=str(make_repo({"shop.py": VIP}, changed, "other")), python=sys.executable,
                                examples=10, jobs=1, mutants=False, search=0))
     assert not unsearched.findings and unsearched.stats.unreached == 1 and unsearched.stats.searched == 0
+    assert unsearched.stats.search_goals == unsearched.stats.search_tries == unsearched.stats.search_skipped == 0
 
 
 def test_a_proof_runs_on_the_old_code_even_where_a_plugin_imported_yours_first(make_repo, monkeypatch):

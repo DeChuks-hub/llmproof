@@ -154,6 +154,9 @@ class Stats:
     dropped: int = 0  # candidate findings whose test did not behave as claimed
     unreached: int = 0  # changed statements that none of llmproof's inputs ran: there, the check says nothing
     searched: int = 0  # of the changed statements its first inputs missed, how many its search found inputs for
+    search_goals: int = 0  # the changed statements its search looked for: those its first inputs missed
+    search_tries: int = 0  # the inputs its search tried
+    search_skipped: int = 0  # functions with such statements left unsearched: out of time, or a call hung
     cached: int = 0  # planted-bug results reused from the cache
     skipped: int = 0  # planted bugs that changed no result on any input, so no test run could make them a finding
     unchecked: int = 0  # planted bugs left unchecked when --budget ran out, or llmproof already had enough proofs
@@ -1761,8 +1764,9 @@ class _Run:
             if lines:  # and the lines of the statements that hold them, to tell the changed lines no call ran
                 lines = sorted(set(lines).union(*(range(first, last + 1) for t in group
                                                   for first, last in self._regions_of(t).values())))
+            searches = {t.key: self._search_for(t, lines) for t in group}
             specs = [self._spec(t, repeat=25, seeds=self.seeds.get(t.key, []), replay=self.replays.get(t.name, []),
-                                trace_lines=lines, laws=True, **self._search_for(t, lines)) for t in group]
+                                trace_lines=lines, laws=True, **searches[t.key]) for t in group]
             out = self._harness(self._job(module, self._paths(self.root, import_root), specs))
             lifted = self._lift(module, import_root, _last_line(out["error"]["detail"])) if out.get("error") else None
             if lifted:
@@ -1804,7 +1808,7 @@ class _Run:
                               "(randomness, the clock, or shared state)")
                 else:
                     self.current[t.key] = entry
-                    self.result.stats.searched += (entry.get("searched") or {}).get("reached", 0)
+                    self._count_search(entry.get("searched"), bool(searches.get(t.key)))
                     self._index_reach(t, entry, lines)
                     self.result.stats.inputs += sum(1 for o in entry["outcomes"] if o and o["k"] != "skip")
         self.result.stats.functions = len(self.current)
@@ -1812,6 +1816,16 @@ class _Run:
             self.note(f"llmproof's search found inputs for {plural(self.result.stats.searched, 'changed line')} its "
                       "first inputs never ran (see --search); the old code ran on each, as on any other input")
         self._note_unreached()
+
+    def _count_search(self, searched: dict | None, asked: bool) -> None:
+        """Add what one function's search did to the stats (see _harness.search)."""
+        stats = self.result.stats
+        if searched:
+            stats.searched += searched.get("reached", 0)
+            stats.search_goals += searched.get("lines", 0)
+            stats.search_tries += searched.get("tries", 0)
+        elif asked:
+            stats.search_skipped += 1
 
     def _search_for(self, t: Target, lines: list | None) -> dict:
         """What the harness searches inputs for, past the first ones (see _harness.search): the statements of t's
