@@ -49,6 +49,10 @@ jobs:
           esac
           # Bugs are planted only in lines those tests run (--use-coverage): the rest are Windows' or macOS's.
           python -m coverage run --source=src/llmproof -m pytest -q -p no:randomly -o addopts= "${tests[@]}"
+          # pyproject.toml's patch = ["subprocess"] gives each process a data file of its own; mutmut reads .coverage.
+          # Without this, mutmut 2.4.5 stopped at once ("No .coverage file found") and planted nothing (run 50029500784).
+          python -m coverage combine
+          test -f .coverage
           runner="python -m pytest -x -q -p no:randomly -o addopts= $(printf '%q ' "${tests[@]}")"  # mutmut splits it as a shell would
           code=0
           mutmut run --paths-to-mutate "src/llmproof/$MODULE.py" --use-coverage --runner "$runner" || code=$?
