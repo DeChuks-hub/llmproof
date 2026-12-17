@@ -60,6 +60,28 @@ if _LIMITS:
         _limits = json.load(_fh)
 _guard: list = []  # the watchdog that ends a run of its own when one test hangs (made on first use)
 
+
+
+def _null_device() -> None:
+    """Where the null device can't be opened, an empty file of this process's own, in the run's temporary folder,
+    stands in for it. pytest opens os.devnull as it starts (to stand in for stdin while it captures output, and
+    for its log file), before any test runs: Windows' sandbox (an AppContainer) on GitHub's Windows runners
+    refuses it, so under --isolate no test ran at all ("PermissionError: [Errno 13] Permission denied: 'nul'").
+    This plugin is loaded before pytest opens it. Where the device opens, nothing changes."""
+    try:
+        with open(os.devnull, "r+b"):
+            return
+    except OSError:
+        pass
+    import tempfile
+
+    stand_in = os.path.join(_TMP or tempfile.gettempdir(), f"llmproof-devnull-{os.getpid()}")
+    with open(stand_in, "wb"):
+        pass
+    os.devnull = stand_in
+
+
+_null_device()
 if os.environ.get("LLMPROOF_NO_NETWORK") == "1":
     block_network()
 if "LLMPROOF_MEMORY_MB" in os.environ:  # a run llmproof started: the same limits as the harness

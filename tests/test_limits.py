@@ -155,6 +155,33 @@ def test_a_timer_the_code_arms_never_ends_the_run_before_the_test_is_reported(tm
     assert re.search(r"\b1 passed\b", run.output) and "Timeout" not in run.output, run.output[-1500:]
 
 
+NO_NULL_DEVICE = """import os
+import sys
+
+import pytest
+
+# As Windows' sandbox on GitHub's runners does: the null device can't be opened
+os.devnull = os.path.join(os.path.dirname(os.path.abspath(__file__)), "no-such-folder", "nul")
+sys.exit(pytest.main(sys.argv[1:]))
+"""
+
+
+def test_your_tests_run_where_the_null_device_cannot_be_opened(tmp_path):
+    # CI run 49935284870, Windows: under --isolate, pytest stopped as it started with "PermissionError: [Errno 13]
+    # Permission denied: 'nul'", opening the null device to stand in for stdin, so no proof could be checked there.
+    (tmp_path / "test_one.py").write_text("def test_one():\n    assert True\n", encoding="utf-8")
+    (tmp_path / "launch.py").write_text(NO_NULL_DEVICE, encoding="utf-8")
+    ws = sandbox.Workspace()
+    try:
+        argv = [sys.executable, str(tmp_path / "launch.py"), "-q", "-p", "no:cacheprovider", str(tmp_path / "test_one.py")]
+        bare = sandbox.run(argv, tmp_path, ws.env(), 120)
+        run = sandbox.run(argv[:2] + ["-p", "llmproof_plugin"] + argv[2:], tmp_path, ws.env(), 120)
+    finally:
+        ws.cleanup()
+    assert "no-such-folder" in bare.output and not re.search(r"\b1 passed\b", bare.output), bare.output[-1500:]
+    assert re.search(r"\b1 passed\b", run.output), run.output[-1500:]
+
+
 @pytest.mark.skipif(os.name != "nt", reason="the job object is Windows's; POSIX has RLIMIT_NPROC, tested below")
 def test_a_run_on_windows_cannot_start_more_processes_than_its_job_allows(tmp_path):
     script = tmp_path / "many.py"
