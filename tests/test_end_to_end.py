@@ -292,6 +292,48 @@ def test_a_retry_loop_that_gives_up_early_is_caught_by_the_calls_its_callback_go
                "after calling load 3 times" in f.test_source for f in found), [f.test_source for f in found]
 
 
+def test_each_changed_line_maps_to_the_lines_of_the_statement_a_call_would_report():
+    source = (
+        "def total(items, rate=1):\n"           # 1: the signature runs when the function is defined
+        "    \"\"\"Add them up.\"\"\"\n"     # 2: a docstring runs nothing
+        "    try:\n"                            # 3: nor does try:
+        "        value = sum(\n"                # 4: a statement of three lines
+        "            items)\n"                  # 5
+        "    except TypeError as error:\n"      # 6: an except's header
+        "        raise ValueError(error)\n"     # 7
+        "    if value > 10 and \\\n"            # 8: an if's header, on two lines
+        "            rate:\n"                   # 9
+        "        value *= rate\n"               # 10
+        "    else:\n"                           # 11: else: runs nothing
+        "        value += 1\n"                  # 12
+        "    # a comment\n"                     # 13
+        "    return value\n")                   # 14
+    fn = ast.parse(source).body[0]
+    assert engine._regions(fn, set(range(1, 15))) == {4: (4, 5), 5: (4, 5), 6: (6, 6), 7: (7, 7), 8: (8, 9),
+                                                     9: (8, 9), 10: (10, 10), 12: (12, 12), 14: (14, 14)}
+
+
+LUCKY = """def label(amount: int) -> str:
+    if str(amount)[::-1] == "8675309":
+        return "lucky"
+    return "plain"
+"""
+
+
+def test_a_changed_line_no_input_ran_is_said_so_the_held_verdict_is_read_for_what_it_is(make_repo):
+    # Only 9035768 reaches the changed line, and nothing llmproof makes is that number: the check held, but it tried
+    # nothing there, and said nothing about it until now
+    result = check(Options(path=str(make_repo({"shop.py": LUCKY}, {"shop.py": LUCKY.replace('"lucky"', '"LUCKY"')})),
+                           python=sys.executable, examples=30, jobs=1, mutants=False))
+    assert not result.findings and result.stats.unreached == 1, ([f.kind for f in result.findings], result.notes)
+    assert any(n.startswith("no input llmproof tried ran 1 changed line, so the check says nothing about it: "
+                            "shop.label, line 3 (return \"LUCKY\")") for n in result.notes), result.notes
+    # Where every changed line ran, nothing is said
+    reached = check(Options(path=str(make_repo({"shop.py": LUCKY}, {"shop.py": LUCKY.replace('"plain"', '"PLAIN"')}, "other")),
+                            python=sys.executable, examples=30, jobs=1, mutants=False))
+    assert reached.stats.unreached == 0 and not any("no input llmproof tried" in n for n in reached.notes)
+
+
 def test_a_proof_runs_on_the_old_code_even_where_a_plugin_imported_yours_first(make_repo, monkeypatch):
     # pytest loads plugins before any conftest.py, and astropy's import astropy: the run of astropy-14508's proof on
     # the old code ran the new code, which failed it as yours does, and the proof was left out

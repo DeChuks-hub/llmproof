@@ -151,6 +151,7 @@ class Stats:
     survived: int = 0
     unproven: int = 0  # survived, but no input showed a difference: probably harmless
     dropped: int = 0  # candidate findings whose test did not behave as claimed
+    unreached: int = 0  # changed statements that none of llmproof's inputs ran: there, the check says nothing
     cached: int = 0  # planted-bug results reused from the cache
     skipped: int = 0  # planted bugs that changed no result on any input, so no test run could make them a finding
     unchecked: int = 0  # planted bugs left unchecked when --budget ran out, or llmproof already had enough proofs
@@ -1073,6 +1074,37 @@ def _runs_unnamed(qualname: str, fn: ast.FunctionDef | ast.AsyncFunctionDef) -> 
         (d.attr if isinstance(d, ast.Attribute) else getattr(d, "id", "")) in _IMPLICIT for d in fn.decorator_list)
 
 
+# Statements whose header runs apart from their body: a call that runs the header reports one of its lines
+_HEADED = (ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith, ast.FunctionDef, ast.AsyncFunctionDef,
+           ast.ClassDef, ast.ExceptHandler)
+
+
+def _regions(fn: ast.FunctionDef | ast.AsyncFunctionDef, changed: set[int]) -> dict[int, tuple[int, int]]:
+    """{changed line: (first, last)}, the lines of the innermost statement that holds it, one of which a call that
+    runs it reports: a statement's every line, or a header's (an if's test, a for's, a with's, an except's), not
+    its body's. A line no call reports has none: the signature and decorators (they run when the function is
+    defined), the docstring, `try:`, `else:` and `finally:`, a blank line or a comment."""
+    first = fn.body[0]
+    docstring = isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) and isinstance(first.value.value, str)
+    spans = []
+    for node in ast.walk(fn):
+        if node is fn or (docstring and node is first) or not isinstance(node, (ast.stmt, ast.ExceptHandler)):
+            continue
+        if type(node).__name__ in ("Try", "TryStar"):
+            continue  # `try:` runs nothing of its own; what it holds are statements of their own
+        end = node.end_lineno or node.lineno
+        body = getattr(node, "body", None)
+        if isinstance(node, _HEADED) and body:
+            end = max(node.lineno, body[0].lineno - 1)
+        spans.append((node.lineno, end))
+    found = {}
+    for line in changed:
+        holding = [span for span in spans if span[0] <= line <= span[1]] if line >= first.lineno else []
+        if holding:
+            found[line] = max(holding)  # the innermost starts last
+    return found
+
+
 _CLASS_DEF = re.compile(r"^[ \t]*class[ \t]+(\w+)[ \t]*(?:\(([^)]*)\))?[ \t]*:", re.M)
 
 
@@ -1495,6 +1527,7 @@ class _Run:
         self.class_bases: dict[str, set[str]] = {}  # class -> the names of its bases, the project's classes all read
         self.call_cache: dict[str, dict] = {}  # file -> _calls_written, for _named_caller
         self.reach: dict[str, dict] = {}  # function -> the changed lines recorded, and {line: the inputs that ran it}
+        self.regions: dict[str, dict] = {}  # function -> {changed line: the lines of the statement that holds it}
         self.body_starts: dict[str, dict] = {}  # file -> {function: the first line of its body}
         self.old_swaps: list | None = None  # the changed files' old versions, for running the old code in place
         self.base_in_place = False  # whether some old code had to run that way (said once in a note)
@@ -1722,6 +1755,9 @@ class _Run:
         changed = {os.path.normcase(c.path): sorted(c.lines) for c in self.changes}
         for (module, import_root), group in self._groups(self.targets):
             lines = changed.get(os.path.normcase(group[0].rel)) or None  # each call records which of them it runs
+            if lines:  # and the lines of the statements that hold them, to tell the changed lines no call ran
+                lines = sorted(set(lines).union(*(range(first, last + 1) for t in group
+                                                  for first, last in self._regions_of(t).values())))
             specs = [self._spec(t, repeat=25, seeds=self.seeds.get(t.key, []), replay=self.replays.get(t.name, []),
                                 trace_lines=lines, laws=True) for t in group]
             out = self._harness(self._job(module, self._paths(self.root, import_root), specs))
@@ -1764,6 +1800,41 @@ class _Run:
                     self._index_reach(t, entry, lines)
                     self.result.stats.inputs += sum(1 for o in entry["outcomes"] if o and o["k"] != "skip")
         self.result.stats.functions = len(self.current)
+        self._note_unreached()
+
+    def _regions_of(self, t: Target) -> dict[int, tuple[int, int]]:
+        """_regions for t's changed lines, read from its file once."""
+        if t.key not in self.regions:
+            try:
+                tree = ast.parse((self.root / t.rel).read_text(encoding="utf-8"))
+            except (OSError, SyntaxError, UnicodeDecodeError, ValueError):
+                tree = ast.Module(body=[], type_ignores=[])
+            fn = next((node for name, node in mutate.functions_in(tree) if name == t.qualname), None)
+            self.regions[t.key] = _regions(fn, t.changed) if fn is not None and fn.body else {}
+        return self.regions[t.key]
+
+    def _note_unreached(self) -> None:
+        """Say which changed lines none of llmproof's inputs ran: there, a function that held was never tried."""
+        missed = []
+        for t in self.targets:
+            if t.key in self.current:
+                ran = set(self.reach.get(t.key, {}).get("by_line", ()))
+                missed += [(t, first) for first in sorted({first for first, last in self._regions_of(t).values()
+                                                           if ran.isdisjoint(range(first, last + 1))})]
+        self.result.stats.unreached = len(missed)
+        if not missed:
+            return
+        shown = []
+        for t, first in missed[:3]:
+            try:
+                code = (self.root / t.rel).read_text(encoding="utf-8").splitlines()[first - 1].strip()
+            except (OSError, UnicodeDecodeError, IndexError):
+                code = ""
+            shown.append(f"{t.name}, line {first}" + (f" ({code[:57] + '...' if len(code) > 60 else code})" if code else ""))
+        more = f"; and {len(missed) - 3} more" if len(missed) > 3 else ""
+        self.note(f"no input llmproof tried ran {plural(len(missed), 'changed line')}, so the check says nothing about "
+                  f"{'it' if len(missed) == 1 else 'them'}: {'; '.join(shown)}{more}. A test of yours that runs "
+                  f"{'it' if len(missed) == 1 else 'them'} gives llmproof inputs that do")
 
     def _export_base(self) -> bool:
         """The base version of the project, exported once into the workspace."""

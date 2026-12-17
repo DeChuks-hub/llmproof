@@ -504,6 +504,7 @@ def _details(ran: list) -> list:
                          f"{stats.get('functions', 0)} functions, {stats.get('inputs', 0)} inputs"
                          + (f", {stats['dropped']} dropped (their tests didn't behave as found)"
                             if stats.get("dropped") else "")
+                         + (f", {stats['unreached']} changed lines no input ran" if stats.get("unreached") else "")
                          + (f"; found {found}" if found else "") + (f"; asked for, not counted: {asked}" if asked else "")
                          + (f"; notes {notes}" if notes else ""))
     return lines + ["", "</details>"]
