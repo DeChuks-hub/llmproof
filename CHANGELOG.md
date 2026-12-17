@@ -80,7 +80,8 @@
   changed line joins the inputs (up to six for each line, each once a second call gives the same result), so the
   old code is compared on it like any other. Behind `if amount >= 1000 and code.startswith("vip-")`, where no first
   input had both, the search found the change and proved it. A note says how many changed lines it found inputs
-  for, and `stats.searched` counts them.
+  for, and `stats.searched` counts them. It gives up after 150 nudges in a row that run no line none ran before, so
+  a search that is getting nowhere costs less than its full time.
 - **The calls your tests make to the changed functions are inputs too.** As your tests run (the run that finds which
   test runs each changed line), llmproof records the arguments of up to `--test-calls` different calls to each changed
   function (default 30; `0` turns it off), then runs them on both versions like its own inputs. A call is kept when

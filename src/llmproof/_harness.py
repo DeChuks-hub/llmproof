@@ -1670,6 +1670,7 @@ SEARCH_TRIES = 400  # nudged inputs the search may call for one function, at mos
 SEARCH_KEEP = 24  # of those, how many it may add to the function's inputs
 SEARCH_PER_LINE = 6  # inputs kept for each changed line it reaches: the first one there may not show a difference
 SEARCH_START = 24  # inputs that ran the function, called again to learn which of its lines each one runs
+SEARCH_STALL = 150  # nudges in a row that run no line none ran before and add no input: the search ends there
 
 
 def _steps(recipe, gen) -> list:
@@ -1823,7 +1824,8 @@ def search(target, entry: dict, gen, goals: list, body: list, only, run) -> dict
     recording the lines given;
     ``at`` is the row's place in the inputs, where a call that hangs is recorded (a hang only the change makes is a
     finding too), or None for an input already there. Each nudge takes its place before it is called and gives it
-    up unless kept. Seeded through ``gen``: the same function and inputs get the same search. Returns what it did."""
+    up unless kept. It gives up after SEARCH_STALL nudges in a row that run no line no input ran and add no input.
+    Seeded through ``gen``: the same function and inputs get the same search. Returns what it did."""
     inputs, outcomes = entry["inputs"], entry["outcomes"]
 
     def reached(lines) -> set:
@@ -1845,7 +1847,9 @@ def search(target, entry: dict, gen, goals: list, body: list, only, run) -> dict
         corpus.append(inputs[at])
         covered |= set(outcome.get("lines") or ())
     seen, found = {_sort_key(row) for row in inputs}, set()
-    while wanted and done["tries"] < SEARCH_TRIES and done["kept"] < SEARCH_KEEP:
+    progress = 0  # the try that last ran a line no input had run, or added an input
+    while wanted and done["tries"] < SEARCH_TRIES and done["kept"] < SEARCH_KEEP \
+            and done["tries"] - progress < SEARCH_STALL:
         done["tries"] += 1
         recent = gen.rng.random() < 0.5
         parent = corpus[-1 - gen.rng.randrange(min(len(corpus), 4))] if recent else gen.rng.choice(corpus)
@@ -1868,6 +1872,7 @@ def search(target, entry: dict, gen, goals: list, body: list, only, run) -> dict
         if not lines <= covered:
             covered |= lines
             corpus.append(child)
+            progress = done["tries"]
         if hits:
             again = run(child, changed, len(inputs) - 1)
             if again is None or not same(outcome, again):
@@ -1879,6 +1884,7 @@ def search(target, entry: dict, gen, goals: list, body: list, only, run) -> dict
             outcome["lines"] = sorted(lines & changed)
             outcomes[-1] = outcome
             done["kept"] += 1
+            progress = done["tries"]
             found |= hits
             for at in hits:
                 wanted[at] += 1

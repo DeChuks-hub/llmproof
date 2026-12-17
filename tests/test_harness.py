@@ -1229,9 +1229,10 @@ def test_the_search_nudges_inputs_that_ran_until_one_runs_the_changed_line_and_k
     assert all(o["r"] == {"v": "vip"} and o["lines"] == [line] for _, o in found), found
     assert all(row[1]["v"] >= 1000 and row[0]["v"].startswith("vip-") for row, _ in found)
     assert entry["inputs"][:2] == rows  # the first inputs, as they were
-    # Without the constants the code compares with, nothing near those inputs runs it: nothing is added
+    # Without the constants the code compares with, nothing near those inputs runs it: nothing is added, and once
+    # SEARCH_STALL nudges in a row have run no line none ran before, the search gives up
     entry, done, _ = _searched(search_label, rows, {})
-    assert done["reached"] == 0 and done["tries"] == h.SEARCH_TRIES and entry["inputs"] == rows
+    assert done["reached"] == 0 and done["tries"] == h.SEARCH_STALL < h.SEARCH_TRIES and entry["inputs"] == rows
 
 
 def test_an_input_whose_result_changes_by_itself_is_not_kept():
