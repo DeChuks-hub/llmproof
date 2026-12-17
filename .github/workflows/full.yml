@@ -1,10 +1,8 @@
 name: full
-# The evidence for gates G1 and G2 in HARDENING.md, started by hand, since it is costly: every supported Python on
-# Linux (3.15 may fail), the oldest and the newest on Windows, the newest on macOS, and the whole suite five times in
-# random order, with warnings as errors. While the repository is private, a run costs about 300 Linux minutes' worth
-# (November 2026's job times: Linux 12 minutes a job, Windows 22, macOS 8; a minute costs $0.006 on Linux, $0.010 on
-# Windows, $0.062 on macOS). Every Python on every system would cost about 900, most of a month's allowance. Once the
-# repository is public, its minutes are free: then every Python on every system.
+# The evidence for gates G1 and G2 in HARDENING.md, started by hand: every supported Python on Linux, Windows and
+# macOS (3.15 may fail), and the whole suite five times in random order, with warnings as errors. The repository is
+# public, so its standard runners are free; while it was private, only the oldest and the newest Python ran on Windows
+# and the newest on macOS, as every Python on every system would have cost most of a month's allowance.
 on:
   workflow_dispatch:
 
@@ -19,17 +17,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest]
+        os: [ubuntu-latest, windows-latest, macos-latest]
         python-version: ["3.10", "3.11", "3.12", "3.13", "3.14", "3.15"]
         include:
           - os: ubuntu-24.04  # setup-python has no 3.9 for Ubuntu 26.04 (ubuntu-latest)
             python-version: "3.9"
           - os: windows-latest
             python-version: "3.9"
-          - os: windows-latest
-            python-version: "3.13"
           - os: macos-latest
-            python-version: "3.13"
+            python-version: "3.9"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:

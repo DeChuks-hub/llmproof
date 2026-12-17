@@ -82,9 +82,10 @@ patch = ["_exit", "subprocess"]  # a process that ends with os._exit keeps what 
 disable_warnings = ["include-ignored"]
 
 [tool.coverage.report]
-# CI's figure on 13 November 2026 (Linux, Python 3.13, at 35811e3): 79.2%, before the processes the tests start
-# were measured. No change may lower it; raised as tests close the gaps (G4).
-fail_under = 79
+# CI's figure on 17 December 2026 (Linux, Python 3.13, at bee82e1, run 49941204746): 92.6%, with the processes the
+# tests start and the harness and plugin copies counted (79.2% on 13 November, before they were). The floor sits just
+# under it, so a run's usual wobble passes and a real drop doesn't (G4).
+fail_under = 92
 # Code that runs on one kind of system only says so: "# only on windows", or posix, linux, macos (or two: "# only on
 # windows and macos" is left out where windows is, as on Linux). A measurement
 # leaves out what never runs where it is taken: COVERAGE_ELSEWHERE names those systems (CI's Linux job sets

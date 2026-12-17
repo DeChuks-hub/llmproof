@@ -528,17 +528,17 @@ def test_the_first_minute_is_checked_with_the_built_wheel_alone_on_linux_and_win
     assert "llmproof demo" in job and '"$code" -eq 1' in job and "-le 60" in job
 
 
-def test_the_full_run_tests_every_python_on_linux_and_the_oldest_and_newest_elsewhere():
-    # full.yml (G1, G2) is started by hand. With every Python on every system it would cost about 900 Linux minutes'
-    # worth while the repository is private (a Windows minute costs about 1.7 Linux minutes, a macOS minute about
-    # 10), most of a month's allowance. It now runs every supported Python on Linux, the oldest and the newest on
-    # Windows, the newest on macOS, and the suite five times in random order on Linux: about 300.
+def test_the_full_run_tests_every_python_on_every_system():
+    # full.yml (G1, G2) is started by hand. While the repository was private, every Python on every system would have
+    # cost most of a month's allowance (a Windows minute about 1.7 Linux minutes, a macOS minute about 10), so it ran
+    # the oldest and the newest on Windows and the newest on macOS. The repository is public and its standard runners
+    # are free: every supported Python on every system, and the suite five times in random order on Linux.
     path = ROOT / ".github" / "workflows" / "full.yml"
     if not path.exists():
         pytest.skip("the source archive has no workflows")
     linux = {("ubuntu-24.04", "3.9")} | {("ubuntu-latest", f"3.{minor}") for minor in range(10, 16)}
-    assert _matrix("full.yml", "matrix", "workflow_dispatch") == \
-        linux | {("windows-latest", "3.9"), ("windows-latest", "3.13"), ("macos-latest", "3.13")}
+    elsewhere = {(system, f"3.{minor}") for system in ("windows-latest", "macos-latest") for minor in range(9, 16)}
+    assert _matrix("full.yml", "matrix", "workflow_dispatch") == linux | elsewhere
     random_order = _jobs(path.read_text(encoding="utf-8"))["random-order"]
     assert "runs-on: ubuntu-latest" in random_order and "        seed: [1, 2, 3, 4, 5]\n" in random_order
 
