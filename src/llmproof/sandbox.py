@@ -263,7 +263,9 @@ def _stop(proc: subprocess.Popen, job, token: str) -> None:
 
 
 def _marked(token: str) -> list[int]:  # only on posix
-    """This user's processes that carry a run's token in their environment (Linux and macOS)."""
+    """This user's processes that carry a run's token in their environment (Linux and macOS). No bug is planted in
+    the two lines that match it (mutmut, and llmproof's own): `not in` there kills every other process of this user,
+    on GitHub's runners the runner's own (mutmut run 50030325505 lost its runner)."""
     mark = f"LLMPROOF_RUN={token}".encode()
     found: list[int] = []
     if sys.platform.startswith("linux"):  # only on linux
@@ -274,7 +276,7 @@ def _marked(token: str) -> list[int]:  # only on posix
         for name in entries:
             try:
                 with open(f"/proc/{name}/environ", "rb") as fh:
-                    if mark in fh.read().split(b"\0"):
+                    if mark in fh.read().split(b"\0"):  # pragma: no mutate
                         found.append(int(name))
             except OSError:
                 continue
@@ -286,7 +288,7 @@ def _marked(token: str) -> list[int]:  # only on posix
             return found
         for line in out.splitlines():
             words = line.split()
-            if mark in words[1:] and words[0].isdigit():
+            if mark in words[1:] and words[0].isdigit():  # pragma: no mutate
                 found.append(int(words[0]))
     return [pid for pid in found if pid != os.getpid()]
 

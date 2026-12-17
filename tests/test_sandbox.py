@@ -144,8 +144,9 @@ def test_an_agent_that_has_answered_leaves_no_pipe_open(tmp_path, monkeypatch):
     monkeypatch.setattr(sandbox.subprocess, "Popen", kept)
     (tmp_path / "agent.py").write_text("import sys\n\nsys.stdout.write(sys.stdin.read())\n", encoding="utf-8")
     run = sandbox.ask([sys.executable, "agent.py"], tmp_path, dict(os.environ), "write checks", 60)
-    assert run.code == 0 and run.output == "write checks" + sandbox.ASKED and len(started) == 1
-    assert started[0].stdout.closed and started[0].stderr.closed
+    agents = [p for p in started if p.args == [sys.executable, "agent.py"]]  # on macOS, ps too: see _marked
+    assert run.code == 0 and run.output == "write checks" + sandbox.ASKED and len(agents) == 1
+    assert agents[0].stdout.closed and agents[0].stderr.closed
 
 
 def test_a_prompt_an_agent_stops_reading_is_dropped_quietly():
