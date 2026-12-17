@@ -131,6 +131,23 @@ def test_an_agent_reads_its_prompt_on_stdin_and_one_that_never_answers_is_stoppe
     assert _gone(int(pid_file.read_text(encoding="utf-8"))) and not sandbox._live
 
 
+def test_an_agent_that_has_answered_leaves_no_pipe_open(tmp_path, monkeypatch):
+    # ask closes the pipes it read the answer from as it returns, as run does, rather than leaving them for the
+    # garbage collector: with warnings as errors, that failed whichever test it ran in (run 50029390412).
+    started = []
+    popen = subprocess.Popen
+
+    def kept(*args, **kwargs):
+        started.append(popen(*args, **kwargs))
+        return started[-1]
+
+    monkeypatch.setattr(sandbox.subprocess, "Popen", kept)
+    (tmp_path / "agent.py").write_text("import sys\n\nsys.stdout.write(sys.stdin.read())\n", encoding="utf-8")
+    run = sandbox.ask([sys.executable, "agent.py"], tmp_path, dict(os.environ), "write checks", 60)
+    assert run.code == 0 and run.output == "write checks" + sandbox.ASKED and len(started) == 1
+    assert started[0].stdout.closed and started[0].stderr.closed
+
+
 def test_a_prompt_an_agent_stops_reading_is_dropped_quietly():
     class Closed:  # the agent ended, or closed its stdin, before taking the prompt
         def write(self, data):

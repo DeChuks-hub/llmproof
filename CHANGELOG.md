@@ -72,6 +72,8 @@
   even where none of them ran the line that changed, as behind a branch only one number reaches: there it had tried
   nothing, and said nothing about it. A note now names each such line (up to three, and how many more), the JSON
   report's `stats.unreached` counts them, and a test of yours that runs the line gives llmproof inputs that do.
+- **Task checks close the pipes to your agent once it has answered.** They were left for Python's garbage
+  collector, which, where warnings are errors, failed whatever ran when it got to them.
 - **A function written with its module or class before its name is named.** An issue that says the root issue is
   `io.fits.Card._format_float()` (astropy.io.fits.card's `_format_float`) named nothing, because a name with dots
   before it never counted, so the accepted fix's change, which the issue asks for, counted as a behaviour change

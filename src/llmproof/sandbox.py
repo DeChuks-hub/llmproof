@@ -172,7 +172,9 @@ def ask(cmd: list[str], cwd: Path, env: dict, text: str, timeout: float) -> Run:
         if mine:
             _stop(proc, None, token)
     for tail in (out, err):
-        tail.join(timeout=5)
+        tail.join(timeout=5)  # a process that escaped every kill may hold a pipe open: don't wait for it
+        if not tail.is_alive():
+            tail.stream.close()
     return Run(code, out.text() + ASKED + err.text()[-2000:], time.monotonic() - started)
 
 

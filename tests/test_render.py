@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import importlib
+import io
 import subprocess
 import sys
 
@@ -318,7 +319,9 @@ def test_every_kind_of_recorded_value_is_asserted_by_code_that_holds_against_it(
         for i, x in enumerate(samples.RECORDED):
             lines += render.assertion(f"RECORDED[{i}]", {"k": "ok", "r": h.canon(x)}, imp)
     finally:
-        sys.modules.pop("render_samples", None)
+        for x in getattr(sys.modules.pop("render_samples", None), "RECORDED", ()):
+            if isinstance(x, io.IOBase):
+                x.close()  # the null device among them: closed now, not whenever the garbage collector finds it
     made = [{"newp": ["render_samples", "Account", [{"v": "ann"}], {"limit": {"v": 3}}]},  # as your tests make one
             {"call": ["render_samples", "Account.empty"]}]  # a factory of yours that takes nothing
     lines += [f"assert MADE[{i}] == {render.value(recipe, imp)}" for i, recipe in enumerate(made)]
