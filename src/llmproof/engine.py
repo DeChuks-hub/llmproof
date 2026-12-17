@@ -159,6 +159,8 @@ class Stats:
     search_tries: int = 0  # the inputs its search tried
     search_skipped: int = 0  # functions with such statements left unsearched: out of time, or a call hung
     captured: int = 0  # inputs taken from the calls your tests make to the changed functions, recorded as they ran
+    # the type of an argument of such a call that could not be written down to run again -> how many calls held one
+    unwritten: dict = field(default_factory=dict)
     cached: int = 0  # planted-bug results reused from the cache
     skipped: int = 0  # planted bugs that changed no result on any input, so no test run could make them a finding
     unchecked: int = 0  # planted bugs left unchecked when --budget ran out, or llmproof already had enough proofs
@@ -2572,7 +2574,10 @@ class _Run:
             traced.update((t.key, lines) for t in group)
         by_key = {t.key: t for t in self.targets}
         groups: dict[tuple, list] = {}
+        unwritten = self.result.stats.unwritten
         for key, got in captured.items():
+            for name, count in (got.get("types") or {}).items():
+                unwritten[name] = unwritten.get(name, 0) + count
             t, cur = by_key.get(key), self.current.get(key)
             if t is None or cur is None or got.get("names") != [p["name"] for p in cur.get("params") or []]:
                 continue  # its parameters are laid out otherwise than the harness lays them
@@ -2841,8 +2846,12 @@ class _Run:
             for name, line, ids in data.get("hits") or []:
                 hits.setdefault((name, line), set()).update(ids)
             for key, got in (data.get("captured") or {}).items():
-                kept = captured.setdefault(key, {"names": got.get("names") or [], "rows": []})
+                kept = captured.setdefault(key, {"names": [], "rows": [], "looked": 0, "types": {}})
+                kept["names"] = kept["names"] or got.get("names") or []
                 kept["rows"] += [row for row in got.get("rows") or [] if row not in kept["rows"]]
+                kept["looked"] += got.get("looked") or 0
+                for name, count in (got.get("types") or {}).items():
+                    kept["types"][name] = kept["types"].get(name, 0) + count
         merged["hits"] = [[name, line, sorted(ids)] for (name, line), ids in hits.items()]
         merged["captured"] = captured
         code = 1 if any(run.code == 1 for run, _ in parts) else 0

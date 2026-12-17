@@ -267,8 +267,9 @@ class _LineRecorder:
             self.wanted.setdefault((_norm(f["file"]), f["name"]), []).append((f["first"], f["last"], f["key"]))
         self.names = frozenset(name for _, name in self.wanted)  # checked first: most calls are of other functions
         self.limit = int((capture or {}).get("limit") or 0)  # different calls recorded for each function, at most
-        self.captured: dict = {}  # key -> {"names": its parameters, "rows": [the recipes of one call's arguments]}
-        self._looked: dict = {}  # key -> how many of its calls were looked at
+        # key -> {"names": its parameters, "rows": [the recipes of one call's arguments], "looked": its calls looked at,
+        # "types": {the type of an argument that could not be written down: how many calls held one}}
+        self.captured: dict = {}
         self._texts: dict = {}  # key -> the rows recorded, as text
         self._keys: dict = {}  # (file, name, first line) of a function seen -> its key, or None
 
@@ -349,21 +350,26 @@ class _LineRecorder:
                                             if first <= code.co_firstlineno <= last), None)
         if key is None or self.current is None:
             return key is not None
-        looked = self._looked[key] = self._looked.get(key, 0) + 1
-        kept = self.captured.setdefault(key, {"names": [], "rows": []})
-        if looked > _CALLS_LOOKED or len(kept["rows"]) >= self.limit:
+        kept = self.captured.setdefault(key, {"names": [], "rows": [], "looked": 0, "types": {}})
+        kept["looked"] += 1
+        if kept["looked"] > _CALLS_LOOKED or len(kept["rows"]) >= self.limit:
             return False
         test, self.current = self.current, None
+        text, missed = None, ["?"]
         try:
             count = code.co_argcount + code.co_kwonlyargcount + bool(code.co_flags & 4) + bool(code.co_flags & 8)
             names = list(code.co_varnames[:count])  # positional, keyword-only, then *args and **kwargs
             values = frame.f_locals
             row = [capture_recipe(values[name]) for name in names]
-            text = json.dumps(row, sort_keys=True) if all(r is not None for r in row) else None
+            missed = [type(values[name]).__name__ for name, r in zip(names, row) if r is None]
+            text = None if missed else json.dumps(row, sort_keys=True)
         except Exception:
-            text = None
+            pass
         finally:
             self.current = test
+        for name in dict.fromkeys(missed):  # what keeps llmproof from running such calls again, for the report
+            if name in kept["types"] or len(kept["types"]) < 10:
+                kept["types"][name] = kept["types"].get(name, 0) + 1
         seen = self._texts.setdefault(key, set())
         if text is not None and text not in seen:
             seen.add(text)
@@ -708,7 +714,7 @@ def pytest_sessionfinish(session, exitstatus):
         with open(_TRACE + ".out", "w", encoding="utf-8") as fh:
             deps = {nodeid: {"opened": sorted(d["opened"]), "listed": sorted(d["listed"]), "spawned": d["spawned"]}
                     for nodeid, d in _recorder.deps.items()}
-            captured = {key: got for key, got in _recorder.captured.items() if got["rows"]}
+            captured = _recorder.captured
             json.dump({"tests": tests, "hits": hits, "broken": _broken, "reached": _recorder.reached, "deps": deps,
                        "captured": captured}, fh)
     _status.append(int(exitstatus))

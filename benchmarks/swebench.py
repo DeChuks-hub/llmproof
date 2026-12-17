@@ -506,6 +506,10 @@ def _details(ran: list) -> list:
                             if stats.get("dropped") else "")
                          + (f", {stats['unreached']} changed lines no input ran" if stats.get("unreached") else "")
                          + (f", {stats['captured']} inputs from its tests' calls" if stats.get("captured") else "")
+                         + (", tests' calls not written down, by argument type: " + ", ".join(
+                             f"{_plain(name, 30)} {count}" for name, count in sorted(
+                                 stats["unwritten"].items(), key=lambda item: (-item[1], item[0]))[:4])
+                            if stats.get("unwritten") else "")
                          + (f", search reached {stats.get('searched', 0)} of {stats['search_goals']} in "
                             f"{stats.get('search_tries', 0)} tries" if stats.get("search_goals") else "")
                          + (f", search not run in {stats['search_skipped']} functions" if stats.get("search_skipped")

@@ -372,13 +372,19 @@ COUPONS = """_CODES = {"SPRING" + "-" + str(6 * 4)}  # made when it runs: writte
 def is_valid(code):
     return code in _CODES
 """
-COUPON_TEST = """from coupons import _CODES
+COUPON_TEST = """from types import MappingProxyType
+
+from coupons import _CODES
 from shop import total
 
 
 def test_a_valid_coupon_takes_money_off():
     order = {"coupon": next(iter(_CODES)), "items": [10, 20, 30]}
     assert total(order) < 60
+
+
+def test_a_read_only_order_adds_up_too():
+    assert total(MappingProxyType({"items": [1, 2]})) == 3
 """
 
 
@@ -391,6 +397,7 @@ def test_a_changed_line_only_a_call_in_your_tests_runs_is_run_on_both_versions_a
     assert "changed" in [f.kind for f in result.findings] and result.stats.captured == 1, result.notes
     assert result.stats.unreached == 0 and any(n.startswith("llmproof ran 1 call your tests make") for n in result.notes)
     assert "SPRING-24" in next(f for f in result.findings if f.kind == "changed").test_source
+    assert result.stats.unwritten == {"mappingproxy": 1}  # a call llmproof could not write down to run again
     unrecorded = check(Options(path=str(make_repo(files, changed, "other")), python=sys.executable, examples=10,
                                jobs=1, test_calls=0))
     assert "changed" not in [f.kind for f in unrecorded.findings] and unrecorded.stats.unreached == 1
