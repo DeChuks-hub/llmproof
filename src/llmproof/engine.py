@@ -60,6 +60,7 @@ class Options:
     call_timeout: float = 2.0  # seconds for one call
     function_budget: float = 15.0  # seconds of calls per function and version
     search: float = 5.0  # seconds to search for inputs that run a function's changed lines no input ran; 0: none
+    test_calls: int = 30  # different calls your tests make to each changed function, recorded and run as inputs; 0: none
     mutants: bool = True
     max_mutants: int = 40
     mutants_per_function: int = 12
@@ -157,6 +158,7 @@ class Stats:
     search_goals: int = 0  # the changed statements its search looked for: those its first inputs missed
     search_tries: int = 0  # the inputs its search tried
     search_skipped: int = 0  # functions with such statements left unsearched: out of time, or a call hung
+    captured: int = 0  # inputs taken from the calls your tests make to the changed functions, recorded as they ran
     cached: int = 0  # planted-bug results reused from the cache
     skipped: int = 0  # planted bugs that changed no result on any input, so no test run could make them a finding
     unchecked: int = 0  # planted bugs left unchecked when --budget ran out, or llmproof already had enough proofs
@@ -786,7 +788,7 @@ class TurnCache:
 
     def merged(self, data: dict | None, reused: set) -> dict:
         """This run's baseline record with the reused results put back in, as one run of all of them would give."""
-        out: dict[str, Any] = {"tests": {}, "hits": [], "broken": {}, "reached": {}, "deps": {}}
+        out: dict[str, Any] = {"tests": {}, "hits": [], "broken": {}, "reached": {}, "deps": {}, "captured": {}}
         if data is not None:
             out.update({k: data.get(k) or out[k] for k in out})
             out["hits"] = list(out["hits"])
@@ -1534,6 +1536,9 @@ class _Run:
         self.reach: dict[str, dict] = {}  # function -> the changed lines recorded, and {line: the inputs that ran it}
         self.regions: dict[str, dict] = {}  # function -> {changed line: the lines of the statement that holds it}
         self.bodies: dict[str, list] = {}  # function -> its first and last lines, for the search to follow
+        self.spans: dict[str, list] = {}  # function -> its lines from its first decorator on, as its code counts them
+        self.planted: list = []  # the small bugs to plant in the changed lines (made in _first_tests)
+        self.suite: dict | None = None  # the baseline run of your tests (made in _first_tests too)
         self.body_starts: dict[str, dict] = {}  # file -> {function: the first line of its body}
         self.old_swaps: list | None = None  # the changed files' old versions, for running the old code in place
         self.base_in_place = False  # whether some old code had to run that way (said once in a note)
@@ -1593,6 +1598,9 @@ class _Run:
                 then = " The error comes from your code, not from a missing package."
             self.result.stopped = f"could not import the changed code: {module}: {error}{_raised_at(detail, self.root)}.{then}"
             return
+        if self.current:
+            self._first_tests()
+        self._note_reach()
         with self.clock("inputs"):
             self._run_base()
             self._compare()
@@ -1758,12 +1766,8 @@ class _Run:
         return ".".join(parts[k:] + [module]), "/".join(parts[:k])
 
     def _run_current(self) -> None:
-        changed = {os.path.normcase(c.path): sorted(c.lines) for c in self.changes}
         for (module, import_root), group in self._groups(self.targets):
-            lines = changed.get(os.path.normcase(group[0].rel)) or None  # each call records which of them it runs
-            if lines:  # and the lines of the statements that hold them, to tell the changed lines no call ran
-                lines = sorted(set(lines).union(*(range(first, last + 1) for t in group
-                                                  for first, last in self._regions_of(t).values())))
+            lines = self._lines_to_trace(group)
             searches = {t.key: self._search_for(t, lines) for t in group}
             specs = [self._spec(t, repeat=25, seeds=self.seeds.get(t.key, []), replay=self.replays.get(t.name, []),
                                 trace_lines=lines, laws=True, **searches[t.key]) for t in group]
@@ -1812,25 +1816,43 @@ class _Run:
                     self._index_reach(t, entry, lines)
                     self.result.stats.inputs += sum(1 for o in entry["outcomes"] if o and o["k"] != "skip")
         self.result.stats.functions = len(self.current)
+
+    def _lines_to_trace(self, group: list) -> list | None:
+        """For functions of one file, the lines each call records it runs: the file's changed lines, and the lines of
+        the statements that hold them, to tell the changed lines no call ran. None where the file has none."""
+        lines = {os.path.normcase(c.path): c.lines for c in self.changes}.get(os.path.normcase(group[0].rel))
+        if not lines:
+            return None
+        return sorted(set(lines).union(*(range(first, last + 1) for t in group
+                                         for first, last in self._regions_of(t).values())))
+
+    def _note_reach(self) -> None:
+        """Once every input is in, the calls your tests make too: what the search found, and the changed lines no
+        input ran."""
         if self.result.stats.searched:
             self.note(f"llmproof's search found inputs for {plural(self.result.stats.searched, 'changed line')} its "
                       "first inputs never ran (see --search); the old code ran on each, as on any other input")
         self._note_unreached()
 
-    def _count_search(self, searched: dict | None, asked: bool) -> None:
-        """Add what one function's search did to the stats (see _harness.search)."""
+    def _count_search(self, searched: dict | None, asked: bool, again: bool = False) -> None:
+        """Add what one function's search did to the stats (see _harness.search). ``again``: a second search, from
+        the calls your tests make (_captured_round), for statements the first looked for: they count once."""
         stats = self.result.stats
         if searched:
             stats.searched += searched.get("reached", 0)
-            stats.search_goals += searched.get("lines", 0)
             stats.search_tries += searched.get("tries", 0)
-        elif asked:
+            if not again:
+                stats.search_goals += searched.get("lines", 0)
+        elif asked and not again:
             stats.search_skipped += 1
 
-    def _search_for(self, t: Target, lines: list | None) -> dict:
+    def _search_for(self, t: Target, lines: list | None, left: set | None = None) -> dict:
         """What the harness searches inputs for, past the first ones (see _harness.search): the statements of t's
-        changed lines, and t's own lines, which it follows. Nothing where nothing is traced or --search is 0."""
+        changed lines (``left``: only those of them), and t's own lines, which it follows. Nothing where nothing is
+        traced or --search is 0."""
         goals = sorted(set(self._regions_of(t).values())) if lines and self.o.search > 0 else []
+        if left is not None:
+            goals = [g for g in goals if g in left]
         if not goals or t.key not in self.bodies:
             return {}
         return {"search": self.o.search, "goals": [list(g) for g in goals], "body": self.bodies[t.key]}
@@ -1846,16 +1868,21 @@ class _Run:
             self.regions[t.key] = _regions(fn, t.changed) if fn is not None and fn.body else {}
             if fn is not None and fn.body:
                 self.bodies[t.key] = [fn.body[0].lineno, fn.end_lineno or fn.body[-1].lineno]
+                self.spans[t.key] = [min([d.lineno for d in fn.decorator_list] + [fn.lineno]),
+                                     fn.end_lineno or fn.lineno]
         return self.regions[t.key]
+
+    def _missed(self, t: Target) -> set:
+        """The statements of t's changed lines (their first and last lines) that none of its inputs has run."""
+        ran = set(self.reach.get(t.key, {}).get("by_line", ()))
+        return {(first, last) for first, last in self._regions_of(t).values() if ran.isdisjoint(range(first, last + 1))}
 
     def _note_unreached(self) -> None:
         """Say which changed lines none of llmproof's inputs ran: there, a function that held was never tried."""
         missed = []
         for t in self.targets:
             if t.key in self.current:
-                ran = set(self.reach.get(t.key, {}).get("by_line", ()))
-                missed += [(t, first) for first in sorted({first for first, last in self._regions_of(t).values()
-                                                           if ran.isdisjoint(range(first, last + 1))})]
+                missed += [(t, first) for first in sorted({first for first, last in self._missed(t)})]
         self.result.stats.unreached = len(missed)
         if not missed:
             return
@@ -2495,20 +2522,95 @@ class _Run:
                                             [p for p in env["PYTHONPATH"].split(os.pathsep)[1:] if p])
         return env
 
-    def _tests_phase(self) -> None:
+    def _first_tests(self) -> None:
+        """Make the small bugs to plant in the changed lines, and run your tests once with the line recorder on
+        (_baseline), before the old code runs: the calls they make to the changed functions, recorded in that run,
+        become inputs of llmproof's own (_captured_round)."""
         with self.clock("making bugs"):
-            mutants = self._mutants() if self.o.mutants else []
-        if self.o.mutants and not mutants:
+            self.planted = self._mutants() if self.o.mutants else []
+        if self.o.mutants and not self.planted:
             self.note("no bugs were planted: llmproof knows no small edit to make in the changed lines")
-        if not mutants and not self.new_tests:
+        if not self.planted and not self.new_tests:
             return
-        if mutants:
-            self.say(f"Planting {plural(len(mutants), 'small bug')} in the changed lines, one at a time, "
+        if self.planted:
+            self.say(f"Planting {plural(len(self.planted), 'small bug')} in the changed lines, one at a time, "
                      "and running your tests against each")
         lines = {str(self.root / c.path): sorted(c.lines) for c in self.changes
                  if c.lines and not is_test_file(c.path)}
         with self.clock("baseline"):
-            suite = self._baseline(lines, None if mutants else self.new_tests)
+            self.suite = self._baseline(lines, None if self.planted else self.new_tests)
+        if self.suite and self.suite.get("captured") and not self._out_of_time():
+            with self.clock("inputs"):
+                self._captured_round(self.suite["captured"])
+
+    def _capture_spec(self) -> dict | None:
+        """Which calls the baseline run records the arguments of (see _plugin._LineRecorder._capture): those of the
+        changed functions and methods llmproof ran, each found by its file, its name and its lines; up to
+        --test-calls different calls each. None when there are none, or --test-calls is 0."""
+        functions = []
+        for t in self.targets:
+            entry = self.current.get(t.key)
+            if self.o.test_calls <= 0 or entry is None or entry.get("kind") not in ("function", "method", "static") \
+                    or not t.rel.endswith(".py"):
+                continue
+            self._regions_of(t)
+            if t.key in self.spans:
+                first, last = self.spans[t.key]
+                functions.append({"key": t.key, "file": str(self.root / t.rel), "name": t.qualname.rsplit(".", 1)[-1],
+                                  "first": first, "last": last})
+        return {"functions": functions, "limit": self.o.test_calls} if functions else None
+
+    def _captured_round(self, captured: dict) -> None:
+        """Run the calls your tests make to the changed functions, recorded in the baseline (_capture_spec), as inputs
+        of llmproof's own: on your code now, and then, with every other input, on the old code. They are as real as
+        your tests, so they get past the checks at the top of a function that made-up inputs rarely pass; and the
+        search (see --search) starts from them for the changed lines no input has run yet. A function whose
+        recorded calls give different results for the same input gets none of them."""
+        traced: dict[str, list | None] = {}
+        for _, group in self._groups(self.targets):
+            lines = self._lines_to_trace(group)
+            traced.update((t.key, lines) for t in group)
+        by_key = {t.key: t for t in self.targets}
+        groups: dict[tuple, list] = {}
+        for key, got in captured.items():
+            t, cur = by_key.get(key), self.current.get(key)
+            if t is None or cur is None or got.get("names") != [p["name"] for p in cur.get("params") or []]:
+                continue  # its parameters are laid out otherwise than the harness lays them
+            rows = [row for row in got.get("rows") or [] if row not in cur["inputs"]][: self.o.test_calls]
+            if rows:
+                groups.setdefault((t.module, t.import_root), []).append((t, rows))
+        added = 0
+        for (module, import_root), group in groups.items():
+            specs = [self._spec(t, inputs=rows, repeat=len(rows), trace_lines=traced.get(t.key), search_given=True,
+                                **self._search_for(t, traced.get(t.key), self._missed(t))) for t, rows in group]
+            out = self._harness(self._job(module, self._paths(self.root, import_root), specs))
+            if out.get("error"):
+                continue  # the module imported for the first inputs: what stopped it here, a recorded value can't build
+            for (t, rows), spec in zip(group, specs):
+                entry = out["targets"].get(t.qualname)
+                if not entry or entry["status"] != "ran" or entry.get("nondeterministic") or entry.get("unfinished"):
+                    continue
+                cur = self.current[t.key]
+                start = len(cur["inputs"])
+                for i, (row, outcome) in enumerate(zip(entry["inputs"], entry["outcomes"])):
+                    if outcome is None or row in cur["inputs"]:
+                        continue
+                    cur["inputs"].append(row)
+                    cur["outcomes"].append(outcome)
+                    if outcome["k"] != "skip":
+                        self.result.stats.inputs += 1
+                        added += i < len(rows)  # the rest, the search found from them
+                self._count_search(entry.get("searched"), "search" in spec, again=True)
+                self._index_reach(t, cur, traced.get(t.key), start)
+        self.result.stats.captured += added
+        if added:
+            self.note(f"llmproof ran {plural(added, 'call')} your tests make to the changed functions, recorded as "
+                      "they ran, as inputs of its own (see --test-calls); the old code ran on each too")
+
+    def _tests_phase(self) -> None:
+        """What the baseline run of your tests (_first_tests) shows: the tests the change breaks, how its new tests
+        tell the versions apart, and the planted bugs no test catches."""
+        suite, mutants = self.suite, self.planted
         if suite is None:
             return
         if self.failing:
@@ -2639,7 +2741,8 @@ class _Run:
         if reach is not None and not reach:  # every one of them has a result that still holds
             run, data = sandbox.Run(0, "", 0.0), None
         else:
-            run, data = self._traced(args, env, {"files": lines, "root": os.path.abspath(self.root)},
+            run, data = self._traced(args, env, {"files": lines, "root": os.path.abspath(self.root),
+                                                 "capture": self._capture_spec()},
                                      select if select is not None else reach)
         if turn is not None and reused and run.code in (0, 1, 5):
             fresh, data = data, turn.merged(data, reused)  # as one run of all of them would give
@@ -2664,7 +2767,7 @@ class _Run:
             if select is None:
                 self.note("no tests were found, so every planted bug goes unnoticed; llmproof wrote tests that "
                           "catch some")
-            return {"passed": set(), "hits": {}, "seconds": {}, "by_test": {}}
+            return {"passed": set(), "hits": {}, "seconds": {}, "by_test": {}, "captured": {}}
         if run.code not in (0, 1) or data is None:
             if "No module named pytest" in run.output:  # pytest never ran: its "exit code" would mislead
                 self.note(f"pytest isn't installed in {self.python}, so your tests didn't run and no bugs were planted: "
@@ -2695,7 +2798,8 @@ class _Run:
                     hits.setdefault((name, line), set()).add(nodeid)
                     by_test.setdefault(nodeid, set()).add((name, line))
         seconds = {nodeid: t["seconds"] for nodeid, t in data["tests"].items()}
-        return {"passed": passed, "hits": hits, "seconds": seconds, "by_test": by_test}
+        return {"passed": passed, "hits": hits, "seconds": seconds, "by_test": by_test,
+                "captured": data.get("captured") or {}}
 
     def _traced(self, args: list, env: dict, spec: dict, chosen: list | None) -> tuple[sandbox.Run, dict | None]:
         """A run of your tests with the line recorder on: the run, and what it recorded (None if nothing).
@@ -2730,12 +2834,17 @@ class _Run:
             return (wrong or [parts[0][0]])[0], None
         merged: dict = {"tests": {}, "broken": {}, "reached": {}, "deps": {}}
         hits: dict[tuple, set] = {}
+        captured: dict = {}  # function -> the calls each share recorded, each once
         for _, data in parts:
             for key in merged:
                 merged[key].update(data.get(key) or {})
             for name, line, ids in data.get("hits") or []:
                 hits.setdefault((name, line), set()).update(ids)
+            for key, got in (data.get("captured") or {}).items():
+                kept = captured.setdefault(key, {"names": got.get("names") or [], "rows": []})
+                kept["rows"] += [row for row in got.get("rows") or [] if row not in kept["rows"]]
         merged["hits"] = [[name, line, sorted(ids)] for (name, line), ids in hits.items()]
+        merged["captured"] = captured
         code = 1 if any(run.code == 1 for run, _ in parts) else 0
         return sandbox.Run(code, "".join(run.output for run, _ in parts)[-20000:], max(run.seconds for run, _ in parts)), merged
 
@@ -3318,13 +3427,15 @@ class _Run:
                 found[t.key] = (t, {i: pairs[i] for i in differ})
         return found or None
 
-    def _index_reach(self, t: Target, entry: dict, lines: list | None) -> None:
-        """Which changed lines each input ran, taken out of its outcome into {line: the inputs that ran it}."""
-        by_line: dict[int, list] = {}
-        for i, outcome in enumerate(entry["outcomes"]):
-            for line in (outcome or {}).pop("lines", None) or ():
+    def _index_reach(self, t: Target, entry: dict, lines: list | None, start: int = 0) -> None:
+        """Which changed lines each input ran, taken out of its outcome into {line: the inputs that ran it}: the
+        inputs from ``start`` on, added to what the ones before them ran."""
+        known = self.reach.get(t.key) if start else None
+        by_line: dict[int, list] = known["by_line"] if known else {}
+        for i in range(start, len(entry["outcomes"])):
+            for line in (entry["outcomes"][i] or {}).pop("lines", None) or ():
                 by_line.setdefault(line, []).append(i)
-        if lines:
+        if lines and not known:
             self.reach[t.key] = {"traced": set(lines), "by_line": by_line}
 
     def _reaching(self, t: Target, m: mutate.Mutant) -> list[int] | None:

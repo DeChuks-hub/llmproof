@@ -41,7 +41,8 @@ import time
 
 import pytest
 
-from llmproof_harness import SWITCH, Watchdog, block_network, install_override, limit_memory, limit_processes, pick_bug
+from llmproof_harness import (SWITCH, Watchdog, block_network, capture_recipe, install_override, limit_memory,
+                               limit_processes, pick_bug)
 
 _write_json = json.dump  # taken now: a check that swaps json.dump for something else can't spoil the record
 _TRACE = os.environ.get("LLMPROOF_TRACE")
@@ -237,13 +238,17 @@ if _GUARDED:
     sys.addaudithook(_task_guard)
 
 
+_CALLS_LOOKED = 400  # of one changed function's calls, how many the recorder looks at for arguments to record
+
+
 class _LineRecorder:
     """Remembers which test was running each time a changed line ran, which of the project's files each test
     reached at all (so the next run can start with only the tests that matter), and what else of the project
     each test depended on: the files it opened and the folders it listed while it ran, and whether it started
-    a process (so the next run can reuse its result only while all of that is unchanged)."""
+    a process (so the next run can reuse its result only while all of that is unchanged). With ``capture``, it
+    also records the arguments of the calls the tests make to the changed functions it names (see _capture)."""
 
-    def __init__(self, files: dict, root: str | None = None):
+    def __init__(self, files: dict, root: str | None = None, capture: dict | None = None):
         self.files = {_norm(f): set(lines) for f, lines in files.items()}
         self.root = _norm(root) + os.sep if root else None
         self.current = None
@@ -257,6 +262,15 @@ class _LineRecorder:
         # module and a vendored copy of it, would share one entry: the changed file's lines went unrecorded.
         self._by_file: dict = {}
         self._tool: int | None = None  # the sys.monitoring tool id taken, on Python 3.12+
+        self.wanted: dict = {}  # (file, function name) -> [(first line, last line, key)]: the calls to record
+        for f in (capture or {}).get("functions") or []:
+            self.wanted.setdefault((_norm(f["file"]), f["name"]), []).append((f["first"], f["last"], f["key"]))
+        self.names = frozenset(name for _, name in self.wanted)  # checked first: most calls are of other functions
+        self.limit = int((capture or {}).get("limit") or 0)  # different calls recorded for each function, at most
+        self.captured: dict = {}  # key -> {"names": its parameters, "rows": [the recipes of one call's arguments]}
+        self._looked: dict = {}  # key -> how many of its calls were looked at
+        self._texts: dict = {}  # key -> the rows recorded, as text
+        self._keys: dict = {}  # (file, name, first line) of a function seen -> its key, or None
 
     def begin(self, nodeid) -> None:
         self.current, self._seen = nodeid, set()
@@ -321,6 +335,42 @@ class _LineRecorder:
         if self.current is not None:
             self.hits.setdefault((name, line), set()).add(self.current)
 
+    def _capture(self, code, frame) -> bool:  # pragma: no cover - only called from the monitoring callbacks and the trace functions
+        """Record the arguments of one call a test makes to a changed function, if code is one of those named; each
+        as a recipe the harness rebuilds it from (capture_recipe), and a call only when it can write down every one.
+        Whether this function's calls are still wanted: not once it has ``limit`` different ones, nor past
+        _CALLS_LOOKED calls. Recording runs code (a value is rebuilt to check it), so no line is recorded meanwhile:
+        a line only that ran would otherwise count as one the test runs."""
+        place = (code.co_filename, code.co_name, code.co_firstlineno)
+        key = self._keys.get(place, False)
+        if key is False:
+            key = self._keys[place] = next((k for first, last, k in self.wanted.get((_norm(code.co_filename),
+                                                                                     code.co_name), ())
+                                            if first <= code.co_firstlineno <= last), None)
+        if key is None or self.current is None:
+            return key is not None
+        looked = self._looked[key] = self._looked.get(key, 0) + 1
+        kept = self.captured.setdefault(key, {"names": [], "rows": []})
+        if looked > _CALLS_LOOKED or len(kept["rows"]) >= self.limit:
+            return False
+        test, self.current = self.current, None
+        try:
+            count = code.co_argcount + code.co_kwonlyargcount + bool(code.co_flags & 4) + bool(code.co_flags & 8)
+            names = list(code.co_varnames[:count])  # positional, keyword-only, then *args and **kwargs
+            values = frame.f_locals
+            row = [capture_recipe(values[name]) for name in names]
+            text = json.dumps(row, sort_keys=True) if all(r is not None for r in row) else None
+        except Exception:
+            text = None
+        finally:
+            self.current = test
+        seen = self._texts.setdefault(key, set())
+        if text is not None and text not in seen:
+            seen.add(text)
+            kept["names"] = names
+            kept["rows"].append(row)
+        return len(kept["rows"]) < self.limit
+
     def start(self) -> None:
         sys.addaudithook(self._audit)  # for good: a hook can't be taken out again, so it does nothing between tests
         monitoring = getattr(sys, "monitoring", None)
@@ -340,6 +390,8 @@ class _LineRecorder:
                 def on_start(code, offset):  # pragma: no cover - a monitoring callback
                     if self.current is not None:
                         self._seen.add(code.co_filename)
+                    if code.co_name in self.names and self._capture(code, sys._getframe(1)):
+                        return None  # a changed function whose next calls are recorded too
                     return monitoring.DISABLE  # once per function per test: begin() turns it back on
 
                 monitoring.register_callback(tool, monitoring.events.LINE, on_line)
@@ -358,6 +410,8 @@ class _LineRecorder:
         def global_trace(frame, event, arg):  # pragma: no cover - a trace function
             if self.current is not None:
                 self._seen.add(frame.f_code.co_filename)
+                if frame.f_code.co_name in self.names:
+                    self._capture(frame.f_code, frame)
             return local if self._info(frame.f_code) is not None else None
 
         threading.settrace(global_trace)  # pragma: no cover - before Python 3.12 only
@@ -392,7 +446,7 @@ def pytest_configure(config):
     if _TRACE:
         with open(_TRACE, encoding="utf-8") as fh:
             spec = json.load(fh)
-        _recorder = _LineRecorder(spec["files"], spec.get("root"))
+        _recorder = _LineRecorder(spec["files"], spec.get("root"), spec.get("capture"))
         _recorder.start()
 
 
@@ -654,7 +708,9 @@ def pytest_sessionfinish(session, exitstatus):
         with open(_TRACE + ".out", "w", encoding="utf-8") as fh:
             deps = {nodeid: {"opened": sorted(d["opened"]), "listed": sorted(d["listed"]), "spawned": d["spawned"]}
                     for nodeid, d in _recorder.deps.items()}
-            json.dump({"tests": tests, "hits": hits, "broken": _broken, "reached": _recorder.reached, "deps": deps}, fh)
+            captured = {key: got for key, got in _recorder.captured.items() if got["rows"]}
+            json.dump({"tests": tests, "hits": hits, "broken": _broken, "reached": _recorder.reached, "deps": deps,
+                       "captured": captured}, fh)
     _status.append(int(exitstatus))
 
 

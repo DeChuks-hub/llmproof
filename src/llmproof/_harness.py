@@ -20,6 +20,7 @@ import builtins
 import collections
 import collections.abc as cabc
 import contextlib
+import copyreg
 import dataclasses
 import datetime
 import decimal
@@ -921,6 +922,77 @@ def to_recipe(value):
     if "dc" in recipe or "nt" in recipe:
         return None
     return recipe if _buildable(recipe) else None
+
+
+def capture_recipe(value, depth: int = 0):
+    """A recipe that rebuilds an argument your tests passed to a changed function, recorded as they ran (see
+    _plugin), or None. As to_recipe writes it, without reading an iterator in it, which the call would then find
+    empty; and, for an object to_recipe can't write down, as the call its pickling says rebuilds it (sympy's
+    ``x + 1``: Add(Integer(1), Symbol('x'))), kept only where the value that call makes is equal to the one passed."""
+    if depth == 0:
+        _UNREAD[0] = True
+    try:
+        recipe = to_recipe(value)
+        if recipe is not None or depth > 4:
+            return recipe
+        kind = _CONTAINERS.get(type(value))
+        if kind == "d":
+            pairs = [[capture_recipe(k, depth + 1), capture_recipe(v, depth + 1)] for k, v in value.items()]
+            return None if any(r is None for pair in pairs for r in pair) else {"d": pairs}
+        if kind is not None:
+            items = [capture_recipe(v, depth + 1) for v in value]
+            if any(r is None for r in items):
+                return None
+            return {kind: sorted(items, key=_sort_key) if kind in ("s", "fs") else items}
+        return _dataclass_recipe(value, depth) if dataclasses.is_dataclass(value) else _reduced(value, depth)
+    except Exception:
+        return None
+    finally:
+        if depth == 0:
+            _UNREAD[0] = False
+
+
+_CONTAINERS: dict[type, str] = {list: "l", tuple: "t", set: "s", frozenset: "fs", dict: "d"}  # item by item
+
+
+def _dataclass_recipe(value, depth: int):
+    """{"new": ...} for a dataclass made from its fields (each one __init__ takes), when it equals the one passed."""
+    if isinstance(value, type) or not all(f.init for f in dataclasses.fields(value)):
+        return None
+    named = _named(type(value))
+    fields = {f.name: capture_recipe(getattr(value, f.name), depth + 1) for f in dataclasses.fields(value)}
+    if named is None or any(r is None for r in fields.values()):
+        return None
+    recipe = {"new": [named[0], named[1], fields]}
+    rebuilt = build(recipe)
+    return recipe if type(rebuilt) is type(value) and (rebuilt == value) is True else None
+
+
+def _reduced(value, depth: int):
+    """{"newp": ...} for an object its pickling rebuilds by calling a class (or a function a test can import) with
+    arguments capture_recipe writes down, and nothing else: no state to set, no items to add. None for any other."""
+    if isinstance(value, (type, types.ModuleType, types.FunctionType, types.MethodType, cabc.Iterator)):
+        return None
+    made = value.__reduce_ex__(2)
+    if not isinstance(made, tuple) or len(made) < 2 or not isinstance(made[1], tuple):
+        return None
+    maker, args, kwargs = made[0], made[1], typing.cast(dict, {})
+    if any(rest not in (None, {}, ()) for rest in made[2:]):  # state, or items: not a call's arguments
+        return None
+    if maker is getattr(copyreg, "__newobj__", None) and args:  # cls.__new__(cls, *args): from __getnewargs__
+        maker, args = args[0], args[1:]
+    elif maker is getattr(copyreg, "__newobj_ex__", None) and len(args) == 3:  # from __getnewargs_ex__
+        maker, args, kwargs = args
+    named = _named(maker)
+    if named is None or not isinstance(args, tuple) or not isinstance(kwargs, dict):
+        return None
+    parts = [capture_recipe(a, depth + 1) for a in args]
+    named_parts = {k: capture_recipe(v, depth + 1) for k, v in kwargs.items() if isinstance(k, str)}
+    if len(named_parts) != len(kwargs) or any(p is None for p in [*parts, *named_parts.values()]):
+        return None
+    recipe = {"newp": [named[0], named[1], parts, named_parts]}
+    rebuilt = build(recipe)
+    return recipe if type(rebuilt) is type(value) and (rebuilt == value) is True else None
 
 
 def canon(x, depth: int = 0, budget=None):
@@ -2867,8 +2939,10 @@ def main(job_path: str) -> None:
         save()
         # Changed lines no input ran: a search for inputs that do (see search), after the inputs above are saved.
         # Never in a run that resumes this function after a call that hung: it would run the same search again.
-        if spec.get("search") and spec.get("goals") and trace and spec.get("inputs") is None and not \
-                entry.get("budget_hit") and not entry.get("nondeterministic") and not spec.get("skip"):
+        # Or from inputs given, the calls your tests make (search_given), laid out as this version takes them.
+        if spec.get("search") and spec.get("goals") and trace and not entry.get("budget_hit") and \
+                (spec.get("inputs") is None or spec.get("search_given") and back is None and not spec.get("start")) \
+                and not entry.get("nondeterministic") and not spec.get("skip"):
             until = min(stop_at, time.monotonic() + spec["search"])  # past its inputs, a search that ends the run
             # (see engine._harness) costs only itself: the inputs above, saved, are kept
 

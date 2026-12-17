@@ -81,6 +81,15 @@
   old code is compared on it like any other. Behind `if amount >= 1000 and code.startswith("vip-")`, where no first
   input had both, the search found the change and proved it. A note says how many changed lines it found inputs
   for, and `stats.searched` counts them.
+- **The calls your tests make to the changed functions are inputs too.** As your tests run (the run that finds which
+  test runs each changed line), llmproof records the arguments of up to `--test-calls` different calls to each changed
+  function (default 30; `0` turns it off), then runs them on both versions like its own inputs. A call is kept when
+  each argument can be written down as a recipe that rebuilds an equal value: plain values and collections,
+  dataclasses, and objects whose pickling is a call with such arguments (sympy's `x + 1` is `Add(Integer(1),
+  Symbol('x'))`). Behind `if is_valid(order.get("coupon"))`, with the coupon made at run time, no input llmproof made
+  up or searched for ran the changed line; the test that passes one did, and the proof shows its call, coupon and
+  all. The search starts from these calls too, for the changed lines they still miss. A note says how many ran, and
+  `stats.captured` counts them.
 - **Task checks close the pipes to your agent once it has answered.** They were left for Python's garbage
   collector, which, where warnings are errors, failed whatever ran when it got to them.
 - **`--isolate` on Windows works with Python 3.9.** In the sandbox on GitHub's Windows runners, Windows won't give

@@ -357,6 +357,46 @@ def test_a_changed_line_the_first_inputs_missed_is_searched_for_and_the_change_t
     assert unsearched.stats.search_goals == unsearched.stats.search_tries == unsearched.stats.search_skipped == 0
 
 
+COUPON_SHOP = """from coupons import is_valid
+
+
+def total(order: dict) -> int:
+    items = order["items"]
+    if is_valid(order.get("coupon")):
+        return sum(items) - 5
+    return sum(items)
+"""
+COUPONS = """_CODES = {"SPRING" + "-" + str(6 * 4)}  # made when it runs: written nowhere
+
+
+def is_valid(code):
+    return code in _CODES
+"""
+COUPON_TEST = """from coupons import _CODES
+from shop import total
+
+
+def test_a_valid_coupon_takes_money_off():
+    order = {"coupon": next(iter(_CODES)), "items": [10, 20, 30]}
+    assert total(order) < 60
+"""
+
+
+def test_a_changed_line_only_a_call_in_your_tests_runs_is_run_on_both_versions_and_the_change_proven(make_repo):
+    # The coupon is made at run time, so neither llmproof's inputs nor its search can know it, and the test that passes
+    # one writes no call out for llmproof to read. Recorded as the test runs, its call is an input like any other.
+    files = {"shop.py": COUPON_SHOP, "coupons.py": COUPONS, "test_shop.py": COUPON_TEST}
+    changed = {"shop.py": COUPON_SHOP.replace("- 5", "- 6")}
+    result = check(Options(path=str(make_repo(files, changed)), python=sys.executable, examples=10, jobs=1))
+    assert "changed" in [f.kind for f in result.findings] and result.stats.captured == 1, result.notes
+    assert result.stats.unreached == 0 and any(n.startswith("llmproof ran 1 call your tests make") for n in result.notes)
+    assert "SPRING-24" in next(f for f in result.findings if f.kind == "changed").test_source
+    unrecorded = check(Options(path=str(make_repo(files, changed, "other")), python=sys.executable, examples=10,
+                               jobs=1, test_calls=0))
+    assert "changed" not in [f.kind for f in unrecorded.findings] and unrecorded.stats.unreached == 1
+    assert unrecorded.stats.captured == 0
+
+
 def test_a_proof_runs_on_the_old_code_even_where_a_plugin_imported_yours_first(make_repo, monkeypatch):
     # pytest loads plugins before any conftest.py, and astropy's import astropy: the run of astropy-14508's proof on
     # the old code ran the new code, which failed it as yours does, and the proof was left out

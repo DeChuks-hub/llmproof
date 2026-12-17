@@ -1246,3 +1246,63 @@ def test_out_of_time_the_search_ends_and_gives_back_the_place_it_took():
                                    stop_after=3)
     assert [at for at, _ in calls] == [None, 1, 1, 1] and entry["inputs"] == [[{"v": "abc"}, {"v": 5}]] and len(entry["outcomes"]) == 1
     assert done["reached"] == 0
+
+
+# ------------------------------------------------------------------ the calls your tests make (capture_recipe)
+
+class Money:
+    """Pickled as the call that makes it, as sympy's expressions are."""
+
+    def __init__(self, cents: int, currency: str = "EUR"):
+        self.cents, self.currency = cents, currency
+
+    def __reduce__(self):
+        return Money, (self.cents, self.currency)
+
+    def __eq__(self, other):
+        return isinstance(other, Money) and (self.cents, self.currency) == (other.cents, other.currency)
+
+
+class Tagged:
+    """Pickled with keyword arguments and no state, as sympy's Symbol is."""
+
+    __slots__ = ("name", "tags")
+
+    def __init__(self, name: str, *, tags=()):
+        self.name, self.tags = name, tuple(tags)
+
+    def __getnewargs_ex__(self):
+        return (self.name,), {"tags": self.tags}
+
+    def __getstate__(self):
+        return None
+
+    def __eq__(self, other):
+        return isinstance(other, Tagged) and (self.name, self.tags) == (other.name, other.tags)
+
+    __hash__ = None
+
+
+Pair = typing.NamedTuple("Pair", [("a", int), ("b", int)])
+
+
+def test_a_value_a_test_passes_is_written_down_as_a_recipe_that_builds_an_equal_one():
+    values = [5, "a", [1, (2, 3)], {"k": [1]}, Point(1, 2), Money(250), Tagged("x", tags=["t"]), Pair(1, 2),
+              [Point(3)], (Money(1, "USD"), 4), {"price": Money(9)}, {Pair(2, 1), Pair(1, 2)}, Point]
+    for value in values:
+        recipe = h.capture_recipe(value)
+        assert recipe is not None, value
+        json.dumps(recipe)  # it travels as JSON, from the run of your tests to the harness
+        rebuilt = h.build(recipe)
+        assert type(rebuilt) is type(value) and rebuilt == value, (value, recipe)
+    assert h.capture_recipe(Money(250)) == {"newp": [__name__, "Money", [{"v": 250}, {"v": "EUR"}], {}]}
+    assert h.capture_recipe(Tagged("x"))["newp"][2:] == [[{"v": "x"}], {"tags": {"t": []}}]
+
+
+def test_a_value_no_recipe_rebuilds_is_not_written_down_and_an_iterator_is_left_unread():
+    # an object whose pickling sets state after making it (most classes'), one equal only to itself, one inside a list
+    for value in (Counter(3), object(), [1, Counter(1)], {"k": object()}, lambda: 1):
+        assert h.capture_recipe(value) is None, value
+    items = iter([1, 2])
+    assert h.capture_recipe(items) is None and next(items) == 1 and h._UNREAD == [False]
+    assert h.capture_recipe([iter([3])]) is None and h._UNREAD == [False]

@@ -505,6 +505,7 @@ def _details(ran: list) -> list:
                          + (f", {stats['dropped']} dropped (their tests didn't behave as found)"
                             if stats.get("dropped") else "")
                          + (f", {stats['unreached']} changed lines no input ran" if stats.get("unreached") else "")
+                         + (f", {stats['captured']} inputs from its tests' calls" if stats.get("captured") else "")
                          + (f", search reached {stats.get('searched', 0)} of {stats['search_goals']} in "
                             f"{stats.get('search_tries', 0)} tries" if stats.get("search_goals") else "")
                          + (f", search not run in {stats['search_skipped']} functions" if stats.get("search_skipped")
