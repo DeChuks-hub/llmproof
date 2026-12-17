@@ -78,6 +78,8 @@
   a file's full name, and Python 3.9.13's `Path.resolve()` stopped there ("Access is denied"), so pytest loaded
   no proof's `conftest.py` and every proof was left out. There, it now goes on as `os.path.realpath` does, as
   `Path.resolve()` does from Python 3.10 on.
+- **`F: callable` is a callback.** A parameter typed with the built-in `callable` (Solverz writes `F: callable`)
+  is made as one typed `Callable`, where llmproof couldn't make values for it before.
 - **A function written with its module or class before its name is named.** An issue that says the root issue is
   `io.fits.Card._format_float()` (astropy.io.fits.card's `_format_float`) named nothing, because a name with dots
   before it never counted, so the accepted fix's change, which the issue asks for, counted as a behaviour change

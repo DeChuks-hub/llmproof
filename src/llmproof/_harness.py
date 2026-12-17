@@ -421,7 +421,8 @@ def describe(tp, depth: int = 0):
         if not _hashable(key):
             return None, False
         return ("dict", key, val), kok and vok
-    if origin is cabc.Callable or tp is cabc.Callable:  # a function your code calls back
+    # A function your code calls back; `f: callable` (the built-in function, written as a type) means the same
+    if origin is cabc.Callable or tp is cabc.Callable or tp is callable:
         return _callable(args)
     if _is_ndarray(origin or tp):  # numpy.ndarray, NDArray[numpy.float64]
         return _ndarray_spec(args)

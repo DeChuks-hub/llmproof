@@ -645,6 +645,7 @@ def test_a_parameter_that_takes_a_function_is_given_lambdas_a_test_can_show():
     assert h.describe(typing.Callable[..., None]) == (("callable", ("none",), False), True)
     assert h.describe(typing.Callable) == (("callable", h._ANY, True), False)  # what it returns: a guess
     assert h.describe(collections.abc.Callable) == (("callable", h._ANY, True), False)
+    assert h.describe(callable) == (("callable", h._ANY, True), False)  # `F: callable`, as Solverz writes it
     assert h.describe(collections.abc.Callable[[str], str]) == (("callable", ("str",), True), True)
     assert h.describe(typing.Callable[[int], memoryview]) == (None, False)  # a result llmproof can't make
     assert h.describe(typing.Optional[typing.Callable[[int], int]])[0] == ("union", [("callable", ("int",), True),
