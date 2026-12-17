@@ -54,10 +54,13 @@ class Intent:
             self.text = (self.text + "\n" + cleaned)[:MAX_CHARS]
             self.parts.append((source, (raw if raw is not None else text or "")[:MAX_CHARS]))
 
-    def mentions(self, qualname: str) -> str | None:
+    def mentions(self, qualname: str, module: str = "") -> str | None:
         """The words in the intent that ask for a change to this function, or None.
 
-        A sentence must name the function and must not say the behaviour stays the same.
+        A sentence must name the function and must not say the behaviour stays the same. A name with dots before
+        it counts only when every word before it is a part of the function's module or class, case aside: an issue's
+        "io.fits.Card._format_float()" names astropy.io.fits.card._format_float (SWE-bench astropy-14508), and
+        "os.path.join" never names a join of yours.
         """
         if not self:
             return None
@@ -65,14 +68,19 @@ class Intent:
         if name.startswith("__") and cls:
             name = cls  # Cart.__init__ is named by "Cart"
         candidates = sorted({qualname, name, name.replace("_", " ").strip()}, key=len, reverse=True)
+        places = {word.lower() for word in [*module.split("."), *cls.split(".")] if word}
         for sentence in _sentences(self.text):
             if _SAME_BEHAVIOUR.search(sentence):
                 continue
             lowered = sentence.lower()
             for phrase in candidates:
                 phrase = phrase.lower()
-                if len(phrase) >= 3 and re.search(r"(?<![\w.])" + re.escape(phrase) + r"(?:e?s)?(?!\w)", lowered):
-                    return phrase
+                if len(phrase) < 3:
+                    continue
+                for found in re.finditer(r"(?<![\w.])((?:[a-z_]\w*\.)*)" + re.escape(phrase) + r"(?:e?s)?(?!\w)",
+                                         lowered):
+                    if set(found.group(1).split(".")[:-1]) <= places:
+                        return phrase
         return None
 
     def names_value(self, value) -> str | None:

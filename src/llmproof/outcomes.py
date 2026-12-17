@@ -49,6 +49,11 @@ def same_value(a: dict, b: dict) -> bool:
         return va[:2] == vb[:2] and len(va[2]) == len(vb[2]) and all(same_value(x, y) for x, y in zip(va[2], vb[2]))
     if ka == "trunc":
         return True
+    if ka in ("nd", "ng"):  # [dtype, (shape,) values]: floats in an array as floats anywhere
+        return va[:-1] == vb[:-1] and same_value(va[-1], vb[-1])
+    if ka == "calls":  # a Mock's [count, [[args, kwargs], ...]]
+        return va[0] == vb[0] and len(va[1]) == len(vb[1]) and all(
+            same_value(x[0], y[0]) and same_value(x[1], y[1]) for x, y in zip(va[1], vb[1]))
     return va == vb
 
 
@@ -71,8 +76,8 @@ def same_outcome(a: dict | None, b: dict | None, declared: bool = True) -> bool 
         return None
     if a["k"] != b["k"]:
         return False
-    if a["k"] == "raise":
-        return a["x"] == b["x"]
+    if a["k"] == "raise":  # the same error, and the callbacks it was handed called alike before it (its retries)
+        return a["x"] == b["x"] and _same_mutations(a.get("m"), b.get("m"))
     return same_value(a["r"], b["r"]) and _same_mutations(a.get("m"), b.get("m"))
 
 

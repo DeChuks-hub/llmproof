@@ -654,10 +654,15 @@ def test_a_parameter_that_takes_a_function_is_given_lambdas_a_test_can_show():
     assert gen.typical(spec) == {"lam": ["arg"]}
     assert gen.typical(("callable", ("str",), False)) == {"lam": ["ret", {"v": "hello"}]}
     edges = gen.edges(spec)
-    assert edges[0] == {"lam": ["arg"]} and {"lam": ["ret", {"v": 0}]} in edges and len(edges) == 5
-    assert gen.edges(("callable", h._ANY, False)) == [{"lam": ["ret", r]} for r in h._CALLBACK_RESULTS]
+    failing = {"mock": {"raise": ["builtins", "RuntimeError", "callback failed"]}}
+    assert edges[:3] == [{"lam": ["arg"]}, {"mock": {"ret": {"v": 3}}}, failing] and len(edges) == 7
+    assert {"lam": ["ret", {"v": 0}]} in edges
+    assert gen.edges(("callable", h._ANY, False)) == [{"mock": {"ret": {"v": None}}}, failing,
+                                                     *({"lam": ["ret", r]} for r in h._CALLBACK_RESULTS)]
     assert all(h._buildable(gen.rand(spec)) for _ in range(30))
-    assert {gen.rand(("callable", h._ANY, True))["lam"][0] for _ in range(30)} == {"arg", "ret"}
+    drawn = [gen.rand(("callable", h._ANY, True)) for _ in range(40)]
+    assert {next(iter(r)) for r in drawn} == {"lam", "mock"} and {r["lam"][0] for r in drawn if "lam" in r} == \
+        {"arg", "ret"}
     # built as the test writes it: the same function, and a new value at each call
     given_back = h.build({"lam": ["arg"]})
     assert given_back(5, 6, x=7) == 5
@@ -681,6 +686,65 @@ def test_a_parameter_that_takes_a_function_is_given_lambdas_a_test_can_show():
     # a function as a default: it, and lambdas in its place
     assert h._spec_of_value(_double) == ("callable", h._ANY, True) and h._spec_of_value(len)[0] == "callable"
     assert h._hashable(spec)
+
+
+def test_a_callback_that_records_its_calls_is_compared_by_them():
+    # A lambda showed what your code did with what a callback returned, never whether it called it, how often, or
+    # with what: a retry loop that gives up one attempt early raised the same error as before
+    from unittest import mock
+
+    from llmproof import outcomes as oc
+
+    spy = h.build({"mock": {"ret": {"v": 7}}})
+    assert isinstance(spy, mock.Mock) and spy(1, key="a") == 7 and spy() == 7
+    assert h.canon(spy) == {"calls": [2, [[{"t": [{"v": 1}]}, {"d": [[{"v": "key"}, {"v": "a"}]]}], [{"t": []}, {"d": []}]]]}
+    failing = h.build({"mock": {"raise": ["builtins", "RuntimeError", "callback failed"]}})
+    with pytest.raises(RuntimeError, match="callback failed"):
+        failing()
+    many = mock.Mock()
+    for n in range(60):
+        many(n)
+    kept = h.canon(many)["calls"]
+    assert kept[0] == 60 and len(kept[1]) == h._CALLS_KEPT  # past 50, only how many
+    assert h._buildable({"mock": {"ret": {"v": 1}}}) and h._buildable({"mock": {"raise": ["builtins", "E", "m"]}})
+    assert not h._buildable({"mock": {"ret": {"o": ["m", "C", None]}}}) and not h._buildable({"mock": {"raise": []}})
+    assert not h._buildable({"mock": []})
+    # it changes as it is called, so what each version did with it is recorded, even where the call raised; the law
+    # that a function leaves its arguments alone is not about the callbacks it calls
+    target = h.resolve_target(_retrying_module(), "fetch")
+    row = [{"mock": {"raise": ["builtins", "RuntimeError", "callback failed"]}}, {"v": 3}]
+    outcome = _call(target, row)
+    assert outcome["k"] == "raise" and outcome["m"]["0"]["calls"][0] == 3
+    values = [h.build(r) for r in row]
+    assert h._passed_in(target, values) == []
+    calm = _call(target, [{"mock": {"ret": {"v": "x"}}}, {"v": 3}])
+    assert calm["k"] == "ok" and calm["m"]["0"]["calls"][0] == 1 and "law" not in calm
+    fewer = dict(outcome, m={"0": {"calls": [2, outcome["m"]["0"]["calls"][1][:2]]}})
+    assert oc.same_outcome(outcome, outcome) and oc.same_outcome(outcome, fewer) is False
+    from llmproof import engine
+    assert engine._arg_changes(outcome, fewer) == outcome["m"] and engine._arg_changes(outcome, calm) is None
+    assert oc.same_value({"calls": [1, [[{"t": [{"f": "0.1"}]}, {"d": []}]]]},
+                         {"calls": [1, [[{"t": [{"f": "0.10000000000000002"}]}, {"d": []}]]]})  # floats as floats
+    assert oc.same_value({"nd": ["float64", [1], {"l": [{"f": "0.1"}]}]},
+                         {"nd": ["float64", [1], {"l": [{"f": "0.10000000000000002"}]}]})
+    assert not oc.same_value({"nd": ["float64", [1], {"l": [{"f": "0.1"}]}]},
+                             {"nd": ["float32", [1], {"l": [{"f": "0.1"}]}]})
+
+
+def _retrying_module():
+    module = types.ModuleType("retrying")
+
+    def fetch(load: typing.Callable[[], str], attempts: int = 3) -> str:
+        for attempt in range(attempts):
+            try:
+                return load()
+            except RuntimeError:
+                if attempt == attempts - 1:
+                    raise
+        return ""
+
+    module.fetch = fetch
+    return module
 
 
 def _hang_env(ws, project: Path, swap: Path, limits: dict, **extra) -> dict:

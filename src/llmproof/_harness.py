@@ -855,7 +855,20 @@ def build(recipe):
         return importlib.import_module("numpy").array(build(val[2]), dtype=val[0]).reshape(val[1])
     if key == "ng":  # a NumPy number
         return importlib.import_module("numpy").dtype(val[0]).type(build(val[1]))
+    if key == "mock":
+        return _spy(val)
     raise ValueError(f"unknown recipe {key!r}")
+
+
+def _spy(val):
+    """A callback that records each call (a unittest.mock.Mock), so how your code calls it is compared too: whether,
+    how often, and with what. It returns a value (``{"ret": recipe}``), or raises an error (``{"raise": [module,
+    class, message]}``), the same error at each call, as a callback that keeps failing does: retries are counted."""
+    mock = importlib.import_module("unittest.mock")
+    if "raise" in val:
+        module, qualname, message = val["raise"]
+        return mock.Mock(side_effect=_resolve(module, qualname)(message))
+    return mock.Mock(return_value=build(val["ret"]))
 
 
 def _lambda(val):
@@ -874,7 +887,7 @@ def _lambda(val):
 
 
 _BUILDABLE = {"v", "f", "b", "l", "t", "s", "fs", "d", "it", "e", "new", "newp", "call", "dec", "frac", "date", "dt",
-              "td", "path", "ref", "lam", "nd", "ng"}
+              "td", "path", "ref", "lam", "nd", "ng", "mock"}
 
 
 def _buildable(recipe) -> bool:
@@ -891,6 +904,10 @@ def _buildable(recipe) -> bool:
         return val == ["arg"] or (len(val) == 2 and val[0] == "ret" and isinstance(val[1], dict) and _buildable(val[1]))
     if key in ("nd", "ng"):
         return isinstance(val[-1], dict) and _buildable(val[-1])
+    if key == "mock":
+        made = val.get("ret") if isinstance(val, dict) else None
+        return isinstance(made, dict) and _buildable(made) or \
+            isinstance(val, dict) and isinstance(val.get("raise"), list) and len(val["raise"]) == 3
     return True
 
 
@@ -943,6 +960,10 @@ def canon(x, depth: int = 0, budget=None):
     np = sys.modules.get("numpy")  # never imported here: only where your code uses NumPy
     if np is not None and (type(x) is np.ndarray or isinstance(x, np.generic)):
         return _numpy(np, x, sub, budget)
+    if _is_spy(x):  # a Mock: by the calls it got
+        calls = x.call_args_list
+        return {"calls": [len(calls), [[canon(tuple(c.args), sub, budget), canon(dict(c.kwargs), sub, budget)]
+                                      for c in calls[:_CALLS_KEPT]]]}
     if dataclasses.is_dataclass(x) and not isinstance(x, type):
         cls = type(x)
         return {"dc": [cls.__module__, cls.__qualname__,
@@ -983,6 +1004,13 @@ def canon(x, depth: int = 0, budget=None):
 
 
 _ARRAY_ITEMS = 1000  # a longer array is compared by a digest of its bytes, and can't be written in a test
+_CALLS_KEPT = 50  # the calls of a Mock recorded one by one; past them, only how many there were
+
+
+def _is_spy(value) -> bool:
+    """Whether a value is a unittest.mock Mock: a callback llmproof passed, or one your tests did."""
+    mock = sys.modules.get("unittest.mock")
+    return mock is not None and isinstance(value, mock.NonCallableMock)
 
 
 def _numpy(np, x, depth: int, budget):
@@ -1070,6 +1098,9 @@ def _safe_str(exc: BaseException) -> str:
 def _mutable(value) -> bool:
     if isinstance(value, (list, dict, set, bytearray)):
         return True
+    np = sys.modules.get("numpy")
+    if np is not None and type(value) is np.ndarray:  # no __dict__, yet `values *= 2` changes it
+        return True
     return hasattr(value, "__dict__") and not isinstance(value, (type, types.ModuleType, types.FunctionType, enum.Enum))
 
 
@@ -1091,6 +1122,7 @@ _PATH_EDGES = ("data.txt", "a/b/c.txt", "no_extension", "UPPER.TXT", ".hidden", 
 _ANY_POOL: tuple[dict, ...] = ({"v": 0}, {"v": 1}, {"v": -1}, {"f": "2.5"}, {"v": ""}, {"v": "a"}, {"v": "abc"}, {"v": None},
              {"v": True}, {"l": []}, {"l": [{"v": 1}, {"v": 2}]}, {"d": [[{"v": "a"}, {"v": 1}]]})
 _CALLBACK_RESULTS = ({"v": None}, {"v": True}, {"v": False}, {"v": 0})  # what a callback of no declared type returns
+_CALLBACK_ERROR = ("builtins", "RuntimeError", "callback failed")  # what a callback that keeps failing raises
 _ANYKEY_POOL = ({"v": 0}, {"v": 1}, {"v": -1}, {"v": ""}, {"v": "a"}, {"v": "abc"}, {"v": None}, {"v": True})
 _LETTERS = "abcdefghijklmnopqrstuvwxyz"
 _CHARS = _LETTERS + _LETTERS.upper() + "0123456789 .,-_/:@#'\"éß"
@@ -1254,7 +1286,9 @@ class Gen:
             return list(spec[1])
         if kind == "callable":
             results = list(_CALLBACK_RESULTS) if spec[1] == _ANY else self.edges(spec[1], depth + 1)[:4]
-            return _dedupe(([{"lam": ["arg"]}] if spec[2] else []) + [{"lam": ["ret", r]} for r in results])
+            spies = [{"mock": {"ret": {"v": None} if spec[1] == _ANY else self.typical(spec[1], depth + 1)}},
+                     {"mock": {"raise": list(_CALLBACK_ERROR)}}]
+            return _dedupe(([{"lam": ["arg"]}] if spec[2] else []) + spies + [{"lam": ["ret", r]} for r in results])
         if kind == "ndarray":
             return [_nd(spec[1], values) for values in _ARRAY_EDGES[spec[2]]]
         if kind == "int":
@@ -2079,6 +2113,10 @@ def _call_with(target: Target, values: list, watchdog: Watchdog, timeout: float,
         verdict = _pure(found, changed)
         if verdict is not None:
             out["law"] = {"pure": verdict}
+    elif out["k"] == "raise" and state:  # how often it called a failing callback before it gave up: its retries
+        spies = {str(i): _state(v) for i, v in enumerate(values) if _is_spy(v)}
+        if spies:
+            out["m"] = spies
     return out
 
 
@@ -2155,7 +2193,7 @@ def _passed_in(target: Target, values: list) -> list[int]:
     """The arguments a caller hands the function that it could change: mutable ones, never a method's own object."""
     first = 1 if target.kind in ("method", "property") else 0
     loose = _loose(target)
-    return [i for i in range(first, len(values)) if _mutable(values[i]) and i not in loose]
+    return [i for i in range(first, len(values)) if _mutable(values[i]) and i not in loose and not _is_spy(values[i])]
 
 
 def _loose(target: Target) -> set[int]:

@@ -81,3 +81,21 @@ def test_a_function_on_arrays_is_proven_with_numpy_s_own_comparison(make_repo):
     assert "changed" in found, ([(f.kind, f.call) for f in result.findings], result.notes)
     source = found["changed"].test_source
     assert "numpy.array(" in source and "numpy.testing.assert_array_equal" in source, source
+
+
+INPLACE = """import numpy as np
+
+
+def halve(values: np.ndarray) -> None:
+    values /= 2
+"""
+
+
+def test_an_array_changed_in_place_is_compared_by_what_it_holds_after(make_repo):
+    # an array has no __dict__, so a function that changes one in place was never seen to change it
+    assert h._mutable(np.zeros(2)) and not h._mutable(np.float32(1.0))
+    repo = make_repo({"inplace.py": INPLACE}, {"inplace.py": INPLACE.replace("values /= 2", "values /= 3")})
+    result = check(Options(path=str(repo), python=sys.executable, examples=20, jobs=1, mutants=False))
+    found = {f.kind: f for f in result.findings}
+    assert "changed" in found, ([(f.kind, f.call) for f in result.findings], result.notes)
+    assert "numpy.testing.assert_array_equal(values" in found["changed"].test_source, found["changed"].test_source

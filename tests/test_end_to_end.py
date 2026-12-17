@@ -145,6 +145,19 @@ def test_a_test_file_that_said_nothing_is_missing_with_what_pytest_said():
     assert engine._telling_line("") == ""
 
 
+def test_where_two_outcomes_read_alike_what_differs_in_the_arguments_is_said():
+    from llmproof import engine
+
+    params = [{"name": "items"}, {"name": "load"}]
+    kept = {"k": "ok", "r": {"v": None}, "m": {"0": {"l": [{"v": 1}]}, "1": {"calls": [1, []]}}}
+    lost = {"k": "ok", "r": {"v": None}, "m": {"0": {"l": []}, "1": {"calls": [1, []]}}}
+    assert engine._describe_pair(kept, lost, params) == ("returned None and left items as [1]",
+                                                         "returned None and left items as []")
+    assert engine._describe_pair(kept, dict(lost, m={}), None) == (
+        "returned None and left argument 1 as [1] after calling argument 2 once", "returned None")
+    assert engine._describe_pair(kept, {"k": "ok", "r": {"v": 2}}, params) == ("returned None", "returned 2")
+
+
 def test_a_new_parameter_before_kwargs_is_compared_too(make_repo):
     # **kwargs is a parameter llmproof fills now (from your tests' calls): one added before it is no longer at the
     # end, yet each value reaches the old version by its name, so the versions are still compared
@@ -252,6 +265,31 @@ def test_a_function_that_takes_a_function_is_called_with_lambdas(make_repo):
     assert {kind for kind, _ in found} == {"changed", "law"} and all("lambda" in call for _, call in found), \
         (found, result.notes)
     assert all("lambda" in f.test_source for f in result.findings)
+
+
+RETRY = """from typing import Callable
+
+
+def fetch(load: Callable[[], str], attempts: int = 3) -> str:
+    for attempt in range(attempts):
+        try:
+            return load()
+        except RuntimeError:
+            if attempt == attempts - 1:
+                raise
+    return ""
+"""
+
+
+def test_a_retry_loop_that_gives_up_early_is_caught_by_the_calls_its_callback_got(make_repo):
+    # Both versions raise the same error when the callback keeps failing; only how often they called it differs
+    early = RETRY.replace("if attempt == attempts - 1:", "if attempt >= attempts - 2:")
+    result = check(Options(path=str(make_repo({"net.py": RETRY}, {"net.py": early})), python=sys.executable,
+                           examples=30, jobs=1, mutants=False))
+    found = [f for f in result.findings if f.kind == "changed"]
+    assert found, ([(f.kind, f.call) for f in result.findings], result.notes)
+    assert any("call_count" in f.test_source and "pytest.raises(RuntimeError)" in f.test_source and
+               "after calling load 3 times" in f.test_source for f in found), [f.test_source for f in found]
 
 
 def test_a_proof_runs_on_the_old_code_even_where_a_plugin_imported_yours_first(make_repo, monkeypatch):

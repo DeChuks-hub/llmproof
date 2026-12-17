@@ -62,6 +62,34 @@ def test_classes_functions_and_callbacks_are_written_by_name_and_as_lambdas():
     assert imp.lines() == ["from shop.pricing import Tax"]
 
 
+def test_a_callback_that_records_its_calls_is_written_as_a_mock_and_checked_by_its_calls():
+    imp = render.Imports()
+    assert render.value({"mock": {"ret": {"v": 7}}}, imp) == "unittest.mock.Mock(return_value=7)"
+    failing = {"mock": {"raise": ["builtins", "RuntimeError", "callback failed"]}}
+    assert render.value(failing, imp) == "unittest.mock.Mock(side_effect=RuntimeError('callback failed'))"
+    calls = {"calls": [2, [[{"t": [{"v": 1}]}, {"d": [[{"v": "key"}, {"v": "a"}]]}], [{"t": []}, {"d": []}]]]}
+    assert render.assertion("load", {"k": "ok", "r": calls}, imp) == [
+        "assert load.call_count == 2",
+        "assert load.call_args_list == [unittest.mock.call(1, key='a'), unittest.mock.call()]"]
+    assert render.assertion("load", {"k": "ok", "r": {"calls": [0, []]}}, imp) == ["assert load.call_count == 0"]
+    some = {"calls": [60, [[{"t": [{"v": 0}]}, {"d": []}]]]}  # past 50 calls, only the first were kept one by one
+    assert render.assertion("load", {"k": "ok", "r": some}, imp)[1] == \
+        "assert load.call_args_list[:1] == [unittest.mock.call(0)]"
+    odd = {"calls": [1, [[{"t": [{"o": ["m", "C", None]}]}, {"d": []}]]]}  # what it was given can't be written
+    assert render.assertion("load", {"k": "ok", "r": odd}, imp) == ["assert load.call_count == 1"]
+    assert render.assertion("load", {"k": "ok", "r": {"calls": [1, [[{"trunc": "tuple"}, {"d": []}]]]}}, imp) == \
+        ["assert load.call_count == 1"]
+    assert imp.lines() == ["import unittest.mock"]  # Python's own errors need no import
+    # it raised, as before, yet called the callback a different number of times: both are checked
+    meta = {"module": "shop.net", "qualname": "fetch", "kind": "function",
+            "params": [{"name": "load", "kind": "POSITIONAL_OR_KEYWORD", "default": None}]}
+    raised = {"k": "raise", "x": ["builtins", "RuntimeError"], "msg": "callback failed"}
+    lines, call_text = render.body(meta, [failing], raised, render.Imports(), {"0": {"calls": [3, []]}})
+    assert lines == ["load = unittest.mock.Mock(side_effect=RuntimeError('callback failed'))",
+                     "with pytest.raises(RuntimeError):", "    fetch(load)", "assert load.call_count == 3"], lines
+    assert call_text == "fetch(load)"
+
+
 def test_numpy_arrays_and_numbers_are_written_as_numpy_makes_them_and_compared_with_its_own_tools():
     imp = render.Imports()
     grid = {"nd": ["int64", [2, 2], {"l": [{"l": [{"v": 1}, {"v": 2}]}, {"l": [{"v": 3}, {"v": 4}]}]}]}

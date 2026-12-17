@@ -58,6 +58,21 @@
   to 8 digits, so a change in the middle went unseen; arrays are now compared by dtype, shape and every value (past
   1000 values, by a digest of their bytes) and NumPy numbers by type and value, and proofs check them with
   `numpy.testing.assert_array_equal`. llmproof never imports NumPy itself, only reads what your code made.
+- **A callback also records its calls, so a retry loop is checked by how often it tries.** A `Callable` parameter
+  also gets a `unittest.mock.Mock` that returns a value of the type the callback declares, and one that raises
+  `RuntimeError('callback failed')`. The calls each one got are part of the outcome, even where the function raises:
+  a `fetch(load)` that gives up after 2 tries, where the old code tried 3 times, raised the same error and looked
+  the same. The proof checks `load.call_count` and `load.call_args_list`. A mock is never counted as an argument the
+  function changed.
+- **An array the function changes in place is compared by what it holds afterwards,** as lists and dicts already
+  were: `values /= 2` against `values /= 3`.
+- **Where two outcomes read alike, the difference in the arguments is said:** "raises RuntimeError: callback failed
+  after calling load 3 times" against "... 2 times", or "and left items as [1]", not the same sentence twice.
+- **A function written with its module or class before its name is named.** An issue that says the root issue is
+  `io.fits.Card._format_float()` (astropy.io.fits.card's `_format_float`) named nothing, because a name with dots
+  before it never counted, so the accepted fix's change, which the issue asks for, counted as a behaviour change
+  (SWE-bench astropy-14508, once its proof ran on the old code). A dotted name now counts when every word before the
+  name is a part of the function's module or class, case aside; `os.path.join` still names no `join` of yours.
 - **Type aliases are read as what they stand for:** `type Grid = list[list[int]]` (Python 3.12), and NumPy 2.5's
   `NDArray[X]`, which is one.
 - **Classes and functions are recorded by name.** A class or function that a call in your tests passed, or that a

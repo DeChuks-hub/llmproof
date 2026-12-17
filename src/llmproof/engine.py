@@ -449,8 +449,8 @@ def _places(params: list) -> dict:
 
 def _arg_changes(ref: dict, other: dict | None) -> dict | None:
     """Arguments that ``ref`` left in a different state than ``other`` did (functions that change their inputs)."""
-    if other is None or ref["k"] != "ok" or other["k"] != "ok":
-        return None
+    if other is None or ref["k"] != other["k"] or ref["k"] not in ("ok", "raise"):
+        return None  # where both raised: the callbacks they were handed (a Mock's calls, its retries)
     a, b = ref.get("m") or {}, other.get("m") or {}
     changed = {k: a[k] for k in a if k not in b or not oc.same_value(a[k], b[k])}
     return changed or None
@@ -952,12 +952,36 @@ _ARGUMENT_ERROR = re.compile(r"missing \d+ required (?:positional|keyword-only) 
                              r"takes no (?:keyword )?arguments")
 
 
-def _describe_pair(a: dict | None, b: dict | None) -> tuple[str, str]:
-    """Two outcomes as text. Long values that start alike are shown from near where they differ."""
+def _describe_pair(a: dict | None, b: dict | None, params: list | None = None) -> tuple[str, str]:
+    """Two outcomes as text. Long values that start alike are shown from near where they differ. Where both say the
+    same (it raised the same error), what differs in its arguments is said too: how often it called a callback it
+    was handed, or how it left a list. ``params`` names them."""
     if a and b and a.get("k") == b.get("k") == "ok":
         text_a, text_b = render.contrast(a["r"], b["r"])
-        return oc.describe(a, lambda _r: text_a), oc.describe(b, lambda _r: text_b)
-    return (oc.describe(a, render.text) if a else "", oc.describe(b, render.text) if b else "")
+        before, now = oc.describe(a, lambda _r: text_a), oc.describe(b, lambda _r: text_b)
+    else:
+        before, now = (oc.describe(a, render.text) if a else "", oc.describe(b, render.text) if b else "")
+    if before != now or not (a and b):
+        return before, now
+    return before + _left(a, b, params), now + _left(b, a, params)
+
+
+def _left(outcome: dict, other: dict, params: list | None) -> str:
+    """What ``outcome`` left in the arguments where ``other`` left them otherwise: " after calling load 3 times"."""
+    mine, theirs = outcome.get("m") or {}, other.get("m") or {}
+    said = []
+    for key in sorted(set(mine) | set(theirs), key=int):
+        if key in mine and key in theirs and oc.same_value(mine[key], theirs[key]):
+            continue
+        name = params[int(key)]["name"] if params and int(key) < len(params) else f"argument {int(key) + 1}"
+        state = mine.get(key)
+        if isinstance(state, dict) and "calls" in state:
+            count = state["calls"][0]
+            said.append(f" after calling {name} " + ("once" if count == 1 else "twice" if count == 2 else
+                                                     plural(count, "time")))
+        elif state is not None:
+            said.append(f" and left {name} as {render.text(state)}")
+    return "".join(said)
 
 
 def _scalars(recipe):
@@ -2244,7 +2268,8 @@ class _Run:
             if c.kind == "law" and c.extra["law"] == "pure" and _IN_PLACE.search(self.intent.text):
                 continue  # the task asks for a change made in place: that it changes what it is handed is no regression
             if c.kind == "changed" and not c.extra.get("import"):
-                phrase = self.intent.mentions(c.target.qualname) or self._names_every_changed_input(c)
+                phrase = (self.intent.mentions(c.target.qualname, c.target.module)
+                          or self._names_every_changed_input(c))
                 if not phrase:
                     caller = self._named_caller(c.target)
                     if caller:
@@ -2279,8 +2304,8 @@ class _Run:
                           _writes_a_call(written, wanted, dispatch, lineage))
             reached += step
             wanted |= {w for w in (_wanted(qualname) for _, qualname in step) if w}
-        for _, qualname in reached:  # the closest callers first
-            phrase = self.intent.mentions(qualname)
+        for rel, qualname in reached:  # the closest callers first
+            phrase = self.intent.mentions(qualname, rel.rpartition(".")[0].replace("/", "."))
             if phrase:
                 return qualname, phrase
         return None
@@ -3490,7 +3515,7 @@ class _Run:
             return oc.describe(outcome, render.text)
 
         if c.kind == "changed":
-            before, now = _describe_pair(c.expect, c.other)
+            before, now = _describe_pair(c.expect, c.other, c.meta.get("params"))
             unit = c.extra.get("unit", "input")
             facts = [("input", call), ("before", before), ("now", now),
                      ("differs on", f"{c.extra['differs']} of {plural(c.extra['compared'], unit)} tried")]
@@ -3613,7 +3638,7 @@ class _Run:
                    "If you meant to change this, delete the test. If not, it shows the regression."]
         elif c.kind == "changed":
             lines, call_text = render.body(c.meta, c.row, c.expect, imp, c.check_args)
-            before, now = _describe_pair(c.expect, c.other)
+            before, now = _describe_pair(c.expect, c.other, c.meta.get("params"))
             doc = [f"llmproof: behaviour changed in {t.name}", "",
                    f"Before this change ({short}), {call_text} {before}.",
                    f"Now it {_present(now)}.", "",

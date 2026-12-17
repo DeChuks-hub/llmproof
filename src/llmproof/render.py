@@ -91,6 +91,12 @@ def value(recipe: dict, imp: Imports) -> str:
     if key == "nd":  # a NumPy array
         made = f"{imp.module('numpy')}.array({value(val[2], imp)}, dtype={val[0]!r})"
         return made if _nested_shape(val[2]) == list(val[1]) else f"{made}.reshape({tuple(val[1])!r})"
+    if key == "mock":  # a callback that records its calls
+        mock = imp.module("unittest.mock")
+        if "raise" in val:
+            module, qualname, message = val["raise"]
+            return f"{mock}.Mock(side_effect={imp.name(module, qualname)}({message!r}))"
+        return f"{mock}.Mock(return_value={value(val['ret'], imp)})"
     if key == "ng":  # a NumPy number; numpy.bool went from NumPy 1.24 to 2.0
         return f"{imp.module('numpy')}.{_name('bool_' if val[0] == 'bool' else val[0], dotted=False)}" \
                f"({value(val[1], imp)})"
@@ -250,6 +256,29 @@ def _spread(kind: str, recipe: dict, imp: Imports) -> list[str]:
     return plain + (["**{" + ", ".join(odd) + "}"] if odd else [])
 
 
+def _calls_check(expr: str, val: list, imp: Imports) -> list[str]:
+    """Lines asserting how a Mock was called: how many times, then each call's arguments, where they can be
+    written (only the first 50 were recorded one by one)."""
+    count, kept = val
+    lines = [f"assert {expr}.call_count == {count}"]
+    if not kept:
+        return lines
+    try:
+        listed = "[" + ", ".join(_mock_call(c, imp) for c in kept) + "]"
+    except NotRenderable:
+        return lines  # what it was given can't be written, but how often it was called can
+    return lines + [f"assert {expr}.call_args_list{'' if count == len(kept) else f'[:{len(kept)}]'} == {listed}"]
+
+
+def _mock_call(recorded: list, imp: Imports) -> str:
+    """One recorded call as unittest.mock.call(...)."""
+    args, kwargs = recorded
+    if "t" not in args or "d" not in kwargs:
+        raise NotRenderable("a call recorded in part")
+    given = [value(a, imp) for a in args["t"]] + _spread("VAR_KEYWORD", kwargs, imp)
+    return f"{imp.module('unittest.mock')}.call({', '.join(given)})"
+
+
 def _holds(recipe, key: str) -> bool:
     """Whether a recipe holds a value of kind ``key`` anywhere inside it."""
     if isinstance(recipe, dict):
@@ -283,6 +312,8 @@ def assertion(expr: str, outcome: dict, imp: Imports) -> list[str]:
         np, got = imp.module("numpy"), expr if expr.isidentifier() else "result"
         return ([] if got == expr else [f"result = {expr}"]) + [
             f"assert {got}.dtype == {np}.dtype({val[0]!r})", f"{np}.testing.assert_array_equal({got}, {value(result, imp)})"]
+    if key == "calls":  # a Mock it was handed: how many calls it got, then what each was given
+        return _calls_check(expr, val, imp)
     if _holds(result, "nd"):  # arrays in a list, tuple or dict, which == can't compare
         return [f"{imp.module('numpy')}.testing.assert_equal({expr}, {value(result, imp)})"]
     if _has_nan(result):
@@ -326,7 +357,10 @@ def body(meta: dict, row: list, expect: dict, imp: Imports, check_args: dict | N
     setup, expr, names = call(meta, row, imp, as_vars=set(positions) - own)
     if not positions:
         return setup + assertion(expr, expect, imp), expr
-    lines = setup + [f"result = {expr}"] + assertion("result", expect, imp)
+    if expect["k"] == "raise":  # it raised: then how it left what it was handed (how often it called a callback)
+        lines = setup + assertion(expr, expect, imp)
+    else:
+        lines = setup + [f"result = {expr}"] + assertion("result", expect, imp)
     for index, state in sorted(positions.items()):
         lines += assertion(names.get(index, "obj"), {"k": "ok", "r": state}, imp)
     return lines, expr

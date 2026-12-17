@@ -21,6 +21,21 @@ def test_intent_names_functions_by_their_words():
     assert Intent("New Cart class").mentions("Cart.__init__") == "cart"
 
 
+def test_a_name_written_with_its_module_or_class_before_it_is_named():
+    # SWE-bench astropy-14508: the issue says the root issue is "the `io.fits.Card._format_float()` function", which
+    # is the module astropy.io.fits.card's function _format_float. The accepted fix changes it, as asked.
+    issue = Intent("I've investigated the source code and the root issue is the `io.fits.Card._format_float()` "
+                   "function which creates a `value_str` of `0.009124999999999999`")
+    assert issue.mentions("_format_float", "astropy.io.fits.card") == "_format_float"
+    assert issue.mentions("Card._format_float", "astropy.io.fits.card") == "card._format_float"
+    assert issue.mentions("_format_float", "astropy.io.ascii.core") is None  # card is not a part of its module
+    assert issue.mentions("_format_float") is None  # nor of a function's that comes with no module
+    # Another library's function with the same name is never yours
+    assert Intent("Build the path with os.path.join").mentions("join", "shop.paths") is None
+    assert Intent("Build the path with os.path.join").mentions("join", "os.path") == "join"
+    assert Intent("Make shop.pricing.bulk_price round up").mentions("bulk_price", "shop.pricing") == "bulk_price"
+
+
 def test_a_task_that_keeps_behaviour_never_hides_a_change():
     # "Tidy up" asks for the same behaviour, so a change in shipping is a regression to report.
     assert Intent("Tidy up the shipping calculation").mentions("shipping") is None
