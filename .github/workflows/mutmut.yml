@@ -40,9 +40,9 @@ jobs:
         run: |
           # The tests that check each module and run in seconds: mutmut runs them once per planted bug.
           case "$MODULE" in
-            sandbox)  tests=(tests/test_temp_leak.py tests/test_hardening.py tests/test_intent_and_safety.py -k "(test_temp_leak and not many_quick and not killed_in_any_phase and not double_and_check) or proxy or flood or curl or python_a_test or node_fetch or junction or never_written_through or secret_looking_variables") ;;
-            redact)   tests=(tests/test_properties.py tests/test_hardening.py -k "redact or secret_looking or redacting") ;;
-            gitdiff)  tests=(tests/test_properties.py tests/test_targets.py) ;;
+            sandbox)  tests=(tests/test_sandbox.py tests/test_temp_leak.py tests/test_hardening.py tests/test_intent_and_safety.py -k "(test_sandbox and not never_answers and not windows_gives_no_job) or (test_temp_leak and not many_quick and not killed_in_any_phase and not double_and_check) or proxy or flood or curl or python_a_test or node_fetch or junction or never_written_through or secret_looking_variables") ;;
+            redact)   tests=(tests/test_properties.py tests/test_hardening.py tests/test_examples.py tests/test_task_checks.py -k "redact or secret_looking or redacting") ;;
+            gitdiff)  tests=(tests/test_gitdiff.py tests/test_properties.py tests/test_targets.py) ;;
             outcomes) tests=(tests/test_render.py tests/test_harness.py -k "not shared_session and not hang and not shares and not lingers and not baseline_run and not network and not writes_down") ;;
             render)   tests=(tests/test_render.py tests/test_comments.py tests/test_properties.py) ;;
             *)        echo "no tests named for $MODULE"; exit 1 ;;
@@ -59,10 +59,16 @@ jobs:
           echo "mutmut run ended with $code (non-zero when a planted bug survived)"
           mutmut results > "mutmut-$MODULE.txt" || true
           mutmut junitxml > "mutmut-$MODULE.xml" || true  # each survivor with its diff
+          mutmut show all > "mutmut-$MODULE-diffs.txt" 2>&1 || true  # the same diffs, to read on the run's page
+          counts=""
+          for status in killed survived timeout suspicious; do
+            counts="$counts $status $(mutmut result-ids "$status" 2>/dev/null | wc -w)"
+          done
           {
             echo "## Planted bugs in $MODULE"
-            echo '```'
-            cat "mutmut-$MODULE.txt"
+            echo "Counts:$counts"
+            echo '```diff'
+            cat "mutmut-$MODULE-diffs.txt"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
