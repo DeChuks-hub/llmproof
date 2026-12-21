@@ -181,6 +181,46 @@ def test_a_run_stopped_at_its_time_limit_keeps_the_outcomes_of_the_tests_that_en
         eng.ws.cleanup()
 
 
+def test_each_test_gets_its_line_as_it_ends_and_a_line_that_cannot_be_written_stops_them_not_the_run(monkeypatch):
+    import io
+    import sys
+
+    from llmproof import _harness
+
+    sys.modules.setdefault("llmproof_harness", _harness)  # the name the plugin imports the harness by, in a check's run
+    from llmproof import _plugin
+
+    def report(nodeid: str, when: str, failed: bool = False):
+        return types.SimpleNamespace(nodeid=nodeid, when=when, failed=failed, skipped=False, user_properties=[],
+                                     longreprtext="E   assert 7 == 6" if failed else "", duration=0.25)
+
+    for name, value in (("_outcomes", {}), ("_failures", {}), ("_seconds", {}), ("_failed", [False])):
+        monkeypatch.setattr(_plugin, name, value)
+    written = io.StringIO()
+    monkeypatch.setattr(_plugin, "_ended", [written])
+    for when in ("setup", "call"):
+        _plugin.pytest_runtest_logreport(report("t.py::passes", when))
+    assert written.getvalue() == ""  # passed, but it hasn't ended: its clean-up may yet fail
+    _plugin.pytest_runtest_logreport(report("t.py::passes", "teardown"))
+    _plugin.pytest_runtest_logreport(report("t.py::fails", "call", failed=True))  # failed for good: written at once
+    assert [json.loads(line) for line in written.getvalue().splitlines()] == [
+        {"test": "t.py::passes", "outcome": "passed", "failure": ""},
+        {"test": "t.py::fails", "outcome": "failed", "failure": "E   assert 7 == 6"}]
+
+    class Full(io.StringIO):
+        def write(self, text):
+            raise OSError(28, "No space left on device")
+
+    closed = io.StringIO()
+    closed.close()  # by a test of yours, say
+    for broken in (Full(), closed):
+        monkeypatch.setattr(_plugin, "_ended", [broken])
+        _plugin.pytest_runtest_logreport(report("t.py::later", "call", failed=True))
+        assert _plugin._ended == [] and _plugin._outcomes["t.py::later"] == "failed"  # the record at the end still comes
+        _plugin.pytest_runtest_logreport(report("t.py::last", "teardown"))
+        assert _plugin._outcomes["t.py::last"] == "passed"
+
+
 def test_a_stopped_runs_lines_give_each_tests_last_outcome_and_leave_out_a_line_cut_short(tmp_path):
     ended = tmp_path / "ended.json"
     ended.write_text('{"test": "t.py::a", "outcome": "failed", "failure": "E  assert 1"}\n[1]\n"t.py::c"\n'
