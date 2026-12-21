@@ -2022,7 +2022,9 @@ class _Run:
 
     def _import_regressions(self) -> None:
         """A changed module that no longer imports is a behaviour change: when its old version imports
-        here, or when what the import fails on is something the change deleted."""
+        here, or when what the import fails on is something the change deleted. Changed modules that fail on the same
+        line for the same reason (a package __init__ they all import) are one finding, the first: the notes name each."""
+        proven: set = set()
         for module, import_root, group, detail in self.import_errors:
             olds = [t for t in group if t.in_base]
             error = _last_line(detail)
@@ -2043,6 +2045,9 @@ class _Run:
                 continue
             where = _frame(detail, self.root)
             assert where is not None  # the innermost frame is in your project: checked above
+            if (error, where) in proven:
+                continue
+            proven.add((error, where))
             name, _, message = error.partition(": ")
             exc_module, _, exc_name = name.rpartition(".")
             self.candidates.append(_Candidate(

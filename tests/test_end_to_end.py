@@ -1145,6 +1145,25 @@ def test_a_deleted_name_is_proof_even_where_the_old_version_cannot_be_imported(m
     assert "the old version can't be imported here to compare" in finding.checked
 
 
+def test_changed_modules_that_a_deleted_name_stops_at_one_line_are_one_finding_and_each_has_its_note(make_repo):
+    # The package's __init__ imports what the change deleted, so every changed module of the package fails on its
+    # line: one cause, which was one finding for each module changed.
+    util = "def helper() -> int:\n    return 1\n\n\ndef scale(x: int) -> int:\n    return x * 2\n"
+    files = {"src/pkg/__init__.py": "from ._util import helper, scale\n", "src/pkg/_util.py": util,
+             "src/pkg/_app.py": "def run(x: int) -> int:\n    return x\n", "src/pkg/lake/__init__.py": "",
+             "src/pkg/lake/blobs.py": "def recover(x: int) -> int:\n    return x + 1\n"}
+    repo = make_repo(files, {"src/pkg/_util.py": "def scale(x: int) -> int:\n    return x * 2\n",
+                             "src/pkg/_app.py": "def run(x: int) -> int:\n    return x - 1\n",
+                             "src/pkg/lake/blobs.py": "def recover(x: int) -> int:\n    return x + 2\n"})
+    result = check(Options(path=str(repo), python=sys.executable, examples=20, mutants=False))
+    assert result.verdict == "proven", result.notes
+    finding, = result.findings
+    assert (finding.kind, finding.function, finding.call) == ("changed", "pkg._app", "import pkg._app")
+    assert finding.suspect == {"file": "src/pkg/__init__.py", "line": 1, "code": "from ._util import helper, scale"}
+    stopped = [note.split(":")[0] for note in result.notes if note.startswith("could not import ")]
+    assert stopped == ["could not import pkg._app", "could not import pkg.lake.blobs"]
+
+
 def test_code_broken_in_both_versions_stops_with_both_reasons_and_no_install_advice(make_repo):
     # Found on a real repository: the old helpers file had a syntax error, and the agent's fix deleted the
     # function while the package's __init__ still imported it. Neither version imports.
