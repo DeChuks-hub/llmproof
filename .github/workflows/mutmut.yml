@@ -21,7 +21,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read  # the checkout, and nothing else
-    timeout-minutes: 120
+    timeout-minutes: ${{ matrix.module == 'sandbox' && 350 || 120 }}  # sandbox: 522 planted bugs, about 22 s each
     strategy:
       fail-fast: false
       matrix:
@@ -53,20 +53,25 @@ jobs:
           # Without this, mutmut 2.4.5 stopped at once ("No .coverage file found") and planted nothing (run 50029500784).
           python -m coverage combine
           test -f .coverage
-          runner="python -m pytest -x -q -p no:randomly -o addopts= $(printf '%q ' "${tests[@]}")"  # mutmut splits it as a shell would
+          runner="bash .github/mutmut-run.sh $(printf '%q ' "${tests[@]}")"  # mutmut splits it as a shell would
+          # mutmut is stopped before the job's own limit, so what it found is still written down below
+          budget=100m
+          if [ "$MODULE" = sandbox ]; then budget=320m; fi
           code=0
-          mutmut run --paths-to-mutate "src/llmproof/$MODULE.py" --use-coverage --runner "$runner" || code=$?
-          echo "mutmut run ended with $code (non-zero when a planted bug survived)"
+          timeout --signal=INT --kill-after=120 "$budget" mutmut run --paths-to-mutate "src/llmproof/$MODULE.py" --use-coverage --runner "$runner" || code=$?
+          echo "mutmut run ended with $code (non-zero when a planted bug survived, 124 when its $budget ran out)"
+          git checkout -- "src/llmproof/$MODULE.py"  # as committed, had mutmut been stopped with a bug in place
           mutmut results > "mutmut-$MODULE.txt" || true
           mutmut junitxml > "mutmut-$MODULE.xml" || true  # each survivor with its diff
           mutmut show all > "mutmut-$MODULE-diffs.txt" 2>&1 || true  # the same diffs, to read on the run's page
           counts=""
-          for status in killed survived timeout suspicious; do
+          for status in killed survived timeout suspicious untested; do
             counts="$counts $status $(mutmut result-ids "$status" 2>/dev/null | wc -w)"
           done
           {
             echo "## Planted bugs in $MODULE"
             echo "Counts:$counts"
+            if [ "$code" = 124 ]; then echo "mutmut was stopped at its $budget: the untested bugs were not tried."; fi
             echo '```diff'
             cat "mutmut-$MODULE-diffs.txt"
             echo '```'
