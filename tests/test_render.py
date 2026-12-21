@@ -332,7 +332,8 @@ class Sealed:
 
 
 class Gauge:
-    """Pickled as sympy's Float is: __new__ is given its reading, and its unit is state of its own."""
+    """Pickled as Python's own __reduce_ex__ pickles sympy's Float: __new__ is given its reading, and its unit is
+    state of its own."""
 
     __slots__ = ("reading", "unit")
 
@@ -354,6 +355,19 @@ class Gauge:
         return type(other) is Gauge and (self.reading, self.unit) == (other.reading, other.unit)
 
 
+class Reading:
+    """Pickled as older sympy's own __reduce_ex__ pickles a Float: a call of its class, then its state."""
+
+    def __init__(self, digits, precision=15):
+        self.digits, self.precision = digits, precision
+
+    def __reduce_ex__(self, protocol):
+        return type(self), (self.digits,), {"precision": self.precision}
+
+    def __eq__(self, other):
+        return isinstance(other, Reading) and vars(self) == vars(other)
+
+
 TEXT = "quote ' and \" and \\ and" + chr(10) + "a new line"
 RECORDED = [None, True, 3, 2.5, -0.0, float("inf"), float("nan"), bytes([0, 255]), TEXT, [1, (2,)], (1,), (), {1, 2},
             set(), frozenset({1}), frozenset(), {"a": [1], 2: None}, Tier.GOLD, Cart("ann", [1]), Point(1, 2),
@@ -361,7 +375,7 @@ RECORDED = [None, True, 3, 2.5, -0.0, float("inf"), float("nan"), bytes([0, 255]
             datetime.datetime(2024, 3, 15, 10, 30), datetime.timedelta(minutes=1), pathlib.Path("data", "in.csv"),
             iter([1, 2]), slice(1, 2), Account("bob", limit=1)]
 MADE = [Account("ann", limit=3), Account("nobody"), Pair(1, "x"), Basket("ann").add(2).add(3), Sealed("k-1"),
-        Gauge(2.5, "km")]
+        Gauge(2.5, "km"), Reading("1.5", precision=53)]
 CLOSED = io.StringIO("gone")
 CLOSED.close()
 RECORDED += [io.StringIO("kept"), io.BytesIO(bytes([1, 2])), CLOSED, open(os.devnull, "w")]  # streams, never read
@@ -385,8 +399,9 @@ def test_every_kind_of_recorded_value_is_asserted_by_code_that_holds_against_it(
                 x.close()  # the null device among them: closed now, not whenever the garbage collector finds it
     made = [{"newp": ["render_samples", "Account", [{"v": "ann"}], {"limit": {"v": 3}}]},  # as your tests make one
             {"call": ["render_samples", "Account.empty"]}]  # a factory of yours that takes nothing
-    assert [recipe and list(recipe) for recipe in kept] == [["obj"]] * 4, kept
+    assert [recipe and list(recipe) for recipe in kept] == [["obj"]] * 5, kept
     assert len(kept[3]["obj"]) == 4  # what Gauge's __new__ is given, then its state
+    assert kept[4]["obj"][3:] == [[{"v": "1.5"}], "call"]  # a call of Reading, then its state
     made += kept
     lines += [f"assert MADE[{i}] == {render.value(recipe, imp)}" for i, recipe in enumerate(made)]
     source = render.module_text(["Every kind of value, asserted as a proof asserts it."], "test_values_hold", lines,

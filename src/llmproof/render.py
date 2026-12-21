@@ -29,10 +29,9 @@ def _name(text, dotted: bool = True) -> str:
     return text
 
 
-# Written into a test that passes an object made from its state (a recorded {"obj": ...}): pickle's way of making it.
-RESTORED = '''def _restored(cls, state, *made_with):
-    """An object as your test passed it, made as pickle makes it: by cls.__new__, then given its state."""
-    obj = cls.__new__(cls, *made_with)
+# Written into a test that passes an object made from its state (a recorded {"obj": ...}): pickle's way of making it,
+# by cls.__new__ (_restored) or by a call (_given_state), then given its state.
+_GIVEN = '''
     if hasattr(obj, "__setstate__"):
         obj.__setstate__(state)
         return obj
@@ -42,6 +41,12 @@ RESTORED = '''def _restored(cls, state, *made_with):
     for name, value in (slots or {}).items():
         setattr(obj, name, value)
     return obj'''
+RESTORED = '''def _restored(cls, state, *made_with):
+    """An object as your test passed it, made as pickle makes it: by cls.__new__, then given its state."""
+    obj = cls.__new__(cls, *made_with)''' + _GIVEN
+GIVEN_STATE = '''def _given_state(obj, state):
+    """An object as your test passed it, made as pickle makes it: by the call that made obj, then given its state."""''' \
+    + _GIVEN
 
 
 class Imports:
@@ -121,10 +126,16 @@ def value(recipe: dict, imp: Imports) -> str:
         return f"{imp.name(val[0], val[1])}({args})"
     if key == "nt":
         return f"{imp.name(val[0], val[1])}(" + ", ".join(value(x, imp) for x in val[2]) + ")"
-    if key == "obj":  # an object your test passed, made from its state
+    if key == "obj":  # an object your test passed, made from its state: by cls.__new__, or by a call ("call")
+        if val[4:] not in ([], ["call"]):
+            raise NotRenderable(f"an object made by {val[4:]!r}")
+        given = [value(a, imp) for a in (val[3] if len(val) > 3 else [])]
+        made, state = imp.name(val[0], val[1]), value(val[2], imp)
+        if val[4:]:
+            imp.helpers["_given_state"] = GIVEN_STATE
+            return f"_given_state({made}({', '.join(given)}), {state})"
         imp.helpers["_restored"] = RESTORED
-        made_with = "".join(f", {value(a, imp)}" for a in (val[3] if len(val) > 3 else []))
-        return f"_restored({imp.name(val[0], val[1])}, {value(val[2], imp)}{made_with})"
+        return f"_restored({made}, {state}{''.join(', ' + g for g in given)})"
     if key == "newp":  # a call to the class, as your tests make one
         given = [value(a, imp) for a in val[2]] + [f"{_name(k, dotted=False)}={value(v, imp)}"
                                                    for k, v in val[3].items()]

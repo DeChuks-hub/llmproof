@@ -836,7 +836,8 @@ def build(recipe):
     if key == "newp":
         return _resolve(val[0], val[1])(*[build(a) for a in val[2]], **{k: build(v) for k, v in val[3].items()})
     if key == "obj":  # an object your tests passed, made from the state its pickling records (see _reduced)
-        return _restore(_resolve(val[0], val[1]), build(val[2]), [build(a) for a in val[3]] if len(val) > 3 else [])
+        given = [build(a) for a in val[3]] if len(val) > 3 else []
+        return _restore(_resolve(val[0], val[1]), build(val[2]), given, called=val[4:] == ["call"])
     if key == "call":
         return _resolve(val[0], val[1])()
     if key == "dec":
@@ -904,7 +905,7 @@ def _buildable(recipe) -> bool:
         return all(_buildable(a) for a in val[2]) and all(_buildable(v) for v in val[3].values())
     if key == "obj":
         given = val[3] if len(val) > 3 else []
-        return isinstance(val[2], dict) and _buildable(val[2]) and len(val) <= 4 and isinstance(given, list) and \
+        return isinstance(val[2], dict) and _buildable(val[2]) and val[4:] in ([], ["call"]) and isinstance(given, list) and \
             all(isinstance(a, dict) and _buildable(a) for a in given)
     if key == "d":
         return all(_buildable(k) and _buildable(v) for k, v in val)
@@ -980,11 +981,12 @@ def _dataclass_recipe(value, depth: int):
 def _reduced(value, depth: int):
     """For an object to_recipe can't write down, what its pickling says makes it: {"newp": ...}, a call of a class (or
     of a function a test can import) with arguments capture_recipe writes down, and nothing else; or {"obj": ...}, its
-    class's __new__, given what __getnewargs__ names if anything (sympy's Float: its digits, then its precision as
-    state), and then the state it records, as pickle makes most classes' objects (see _restore). Each is
-    kept only when what it makes is the same as the one passed: equal by its class's ==, or, for an object made from
-    its state whose class compares by identity, by what canon records of it, as llmproof compares results. None for
-    any other: one with items to add (a list's or a dict's), or state set on what a call made."""
+    class's __new__, given what __getnewargs__ names if anything (sympy's Float: its digits), and then the state it
+    records (its precision), as pickle makes most classes' objects; or, marked "call", such a call and then the state
+    it records, as older sympy's own __reduce_ex__ makes a Float (see _restore). Each is kept only when what it makes
+    is the same as the one passed: equal by its class's ==, or, for an object made from its state whose class compares
+    by identity, by what canon records of it, as llmproof compares results. None for any other: one with items to add
+    (a list's or a dict's), or with state and arguments by name (__getnewargs_ex__)."""
     if isinstance(value, (type, types.ModuleType, types.FunctionType, types.MethodType, cabc.Iterator)):
         return None
     made = value.__reduce_ex__(2)
@@ -1003,13 +1005,17 @@ def _reduced(value, depth: int):
     if named is None or not isinstance(args, tuple) or not isinstance(kwargs, dict):
         return None
     if state not in (None, {}, ()):
-        if made[0] is not newobj or not isinstance(maker, type):
+        if made[0] is newobj and isinstance(maker, type):  # cls.__new__(cls, *args), then the state
+            how = []
+        elif made[0] is maker and maker is not newobj:  # a call, then the state: (Float, (digits,), {"_prec": 53})
+            how = ["call"]
+        else:
             return None
         held = capture_recipe(state, depth + 1)
         given = [capture_recipe(a, depth + 1) for a in args]
         if held is None or any(a is None for a in given):
             return None
-        recipe: dict | None = {"obj": [named[0], named[1], held, given] if given else [named[0], named[1], held]}
+        recipe: dict | None = {"obj": [named[0], named[1], held, *([given] if given or how else []), *how]}
     else:
         parts = [capture_recipe(a, depth + 1) for a in args]
         named_parts = {k: capture_recipe(v, depth + 1) for k, v in kwargs.items() if isinstance(k, str)}
@@ -1025,11 +1031,11 @@ def _reduced(value, depth: int):
     return recipe if "obj" in recipe and canon(rebuilt) == canon(value) else None
 
 
-def _restore(cls, state, given=()):
-    """An object of cls made as pickle makes it: by cls.__new__, with what __getnewargs__ named if anything, then given
-    its recorded state, through its class's __setstate__ if it has one; else its attributes, and the values of its
-    __slots__ (pickle's (attributes, slots))."""
-    obj = cls.__new__(cls, *given)
+def _restore(cls, state, given=(), called: bool = False):
+    """An object of cls made as pickle makes it: by cls.__new__, with what __getnewargs__ named if anything (or,
+    ``called``, by a call of cls with them); then given its recorded state, through its class's __setstate__ if it has
+    one; else its attributes, and the values of its __slots__ (pickle's (attributes, slots))."""
+    obj = cls(*given) if called else cls.__new__(cls, *given)
     setstate = getattr(obj, "__setstate__", None)
     if setstate is not None:
         setstate(state)

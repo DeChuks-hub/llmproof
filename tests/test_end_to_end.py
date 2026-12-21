@@ -554,8 +554,9 @@ def test_a_dollar_fee_is_charged():
 
 
 def test_an_object_made_with_arguments_and_given_state_is_made_again_as_pickle_makes_it_and_the_change_proven(make_repo):
-    # sympy's Float is pickled so: Float.__new__ is given its digits, then its precision is state. Such objects were
-    # left out, and every call that passed one (SWE-bench run 50817209567, sympy-20801: "Float 639"). llmproof's own
+    # Python's own __reduce_ex__ pickles sympy's Float so: Float.__new__ is given its digits, then its precision is
+    # state. Such objects were left out, and every call that passed one (SWE-bench run 50817209567, sympy-20801:
+    # "Float 639"). llmproof's own
     # amounts, made by calling Amount, are all in euros: only the one the test converted runs the changed line.
     changed = {"money.py": AMOUNT.replace("cents // 50", "cents // 40")}
     result = check(Options(path=str(make_repo({"money.py": AMOUNT, "test_money.py": AMOUNT_TEST}, changed)),
@@ -563,6 +564,50 @@ def test_an_object_made_with_arguments_and_given_state_is_made_again_as_pickle_m
     proof = next(f for f in result.findings if f.kind == "changed").test_source
     assert result.stats.captured == 1 and result.stats.unwritten == {}, result.notes
     assert "fee(_restored(Amount, {'currency': 'USD'}, 1000)) == 20" in proof
+
+
+READING = """class Reading:
+    def __init__(self, digits: str):
+        self.digits, self.precision = digits, 15
+
+    def __reduce_ex__(self, protocol):  # as older sympy pickles a Float: a call of its class, then its state
+        return type(self), (self.digits,), {"precision": self.precision}
+
+    def __eq__(self, other):
+        return isinstance(other, Reading) and vars(self) == vars(other)
+
+    __hash__ = None
+
+    def finer(self) -> "Reading":
+        made = Reading(self.digits)
+        made.precision = 53
+        return made
+
+
+def shown(reading: Reading) -> int:
+    if reading.precision > 15:
+        return len(reading.digits) * 3
+    return len(reading.digits)
+"""
+READING_TEST = """from gauge import Reading, shown
+
+
+def test_a_finer_reading_shows_more():
+    assert shown(Reading("1.5").finer()) > 3
+"""
+
+
+def test_an_object_made_by_a_call_and_given_state_is_made_again_so_and_the_change_proven(make_repo):
+    # older sympy's own __reduce_ex__ pickles a Float so: Float(digits), then its precision as state. Only __new__
+    # given arguments was written down, and sympy-20801's calls to Float.__eq__ were still left out (SWE-bench run
+    # 50826071042: "Float 414"). llmproof's own readings, made by calling Reading, all have a precision of 15.
+    changed = {"gauge.py": READING.replace("* 3", "* 2")}
+    result = check(Options(path=str(make_repo({"gauge.py": READING, "test_gauge.py": READING_TEST}, changed)),
+                           python=sys.executable, examples=10, jobs=1))
+    proof = next(f for f in result.findings if f.kind == "changed").test_source
+    assert result.stats.captured == 1 and result.stats.unwritten == {}, result.notes
+    assert "shown(_given_state(Reading('1.5'), {'precision': 53})) == 9" in proof
+    assert "def _given_state(obj, state):" in proof and "_restored" not in proof
 
 
 def test_a_proof_runs_on_the_old_code_even_where_a_plugin_imported_yours_first(make_repo, monkeypatch):

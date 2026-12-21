@@ -1309,7 +1309,8 @@ class Kept:
 
 
 class Gauge:
-    """Pickled as sympy's Float is: __new__ is given its reading (__getnewargs__), and its unit is state of its own."""
+    """Pickled as Python's own __reduce_ex__ pickles sympy's Float: __new__ is given its reading (__getnewargs__), and
+    its unit is state of its own."""
 
     __slots__ = ("reading", "unit")
 
@@ -1329,6 +1330,25 @@ class Gauge:
 
     def __eq__(self, other):
         return isinstance(other, Gauge) and (self.reading, self.unit) == (other.reading, other.unit)
+
+    __hash__ = None
+
+
+class Reading:
+    """Pickled as older sympy's own __reduce_ex__ pickles a Float: a call of its class with its digits, then its
+    precision, as state its __setstate__ sets."""
+
+    def __init__(self, digits: str, precision: int = 15):
+        self.digits, self.precision = digits, precision
+
+    def __reduce_ex__(self, protocol):
+        return type(self), (self.digits,), {"precision": self.precision}
+
+    def __setstate__(self, state):
+        self.precision = state["precision"]
+
+    def __eq__(self, other):
+        return isinstance(other, Reading) and (self.digits, self.precision) == (other.digits, other.precision)
 
     __hash__ = None
 
@@ -1363,8 +1383,9 @@ def test_an_object_with_state_is_written_down_as_pickle_makes_it_and_kept_when_i
         recipe = h.capture_recipe(value)
         assert recipe is not None and same(h.build(recipe)), value
         assert h.canon(h.build(recipe)) == h.canon(value)  # the same, as llmproof compares results
-    # sympy's Float: __new__ is given its digits, and its precision is state; written down, its calls were left out
-    # (SWE-bench run 50817209567, sympy-20801: "tests' calls not written down, by argument type: Float 639")
+    # sympy's Float, as Python pickles it: __new__ is given its digits, and its precision is state; not written down,
+    # its calls were left out (SWE-bench run 50817209567, sympy-20801: "tests' calls not written down, by argument
+    # type: Float 639")
     recipe = h.capture_recipe([Gauge(2.5, "km"), Gauge(1.0)])
     assert recipe == {"l": [{"obj": [__name__, "Gauge", {"d": [[{"v": "unit"}, {"v": unit}]]}, [h.capture_recipe(n)]]}
                             for n, unit in ((2.5, "km"), (1.0, "m"))]}
@@ -1373,6 +1394,14 @@ def test_an_object_with_state_is_written_down_as_pickle_makes_it_and_kept_when_i
     gauge = recipe["l"][0]["obj"]
     assert not h._buildable({"obj": [*gauge[:3], [{"zz": 1}]]}) and not h._buildable({"obj": [*gauge[:3], {"v": 1}]})
     assert not h._buildable({"obj": [*gauge, []]}) and not h._buildable({"obj": [*gauge[:3], [5]]})
+    # as older sympy pickles a Float: a call, Float(digits), then its precision; still left out after that (SWE-bench
+    # run 50826071042, sympy-20801: "Float 414")
+    recipe = h.capture_recipe(Reading("1.5", precision=53))
+    assert recipe == {"obj": [__name__, "Reading", {"d": [[{"v": "precision"}, {"v": 53}]]}, [{"v": "1.5"}], "call"]}
+    assert h.build(recipe) == Reading("1.5", precision=53) and h._buildable(recipe)
+    assert h.build({"obj": recipe["obj"][:4]}).__dict__ == {"precision": 53}  # by __new__, Reading's digits are missing
+    assert not h._buildable({"obj": [*recipe["obj"][:4], "new"]})
+    assert not h._buildable({"obj": [*recipe["obj"], "call"]})
 
 
 def test_a_value_no_recipe_rebuilds_is_not_written_down_and_an_iterator_is_left_unread():
