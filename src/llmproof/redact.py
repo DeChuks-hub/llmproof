@@ -22,8 +22,7 @@ _VALUE = r"(?=[^\s\"',;]{0,63}\d)(?=[^\s\"',;]{0,63}[A-Za-z])[^\s\"',;<>]{6,512}
 
 # Group "v", where a pattern has one, is the only part replaced; otherwise the whole match is.
 _PATTERNS = [re.compile(p) for p in (
-    r"\bsk-ant-[A-Za-z0-9_\-]{20,}",  # Anthropic
-    r"\bsk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_\-]{20,}",  # OpenAI and others
+    r"\bsk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_\-]{20,}",  # OpenAI, Anthropic (sk-ant-...) and others
     r"\bgh[pousr]_[A-Za-z0-9]{30,}",  # GitHub
     r"\bgithub_pat_[A-Za-z0-9_]{40,}",
     r"\bxox[abprs]-[A-Za-z0-9-]{10,}",  # Slack

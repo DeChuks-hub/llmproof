@@ -54,6 +54,51 @@ def test_redacting_twice_changes_nothing_more_and_empty_values_pass_through():
     assert redact.text("") == ("", 0) and redact.text(None) == (None, 0)  # None: a field a JSON report left empty
 
 
+SECRETS = {  # one of each kind, built at run time
+    "OpenAI": "sk-" + "proj-" + "A1b2C3d4" * 3,
+    "Anthropic": "sk-" + "ant-" + "api03-" + "A1b2C3d4" * 3,
+    "Google": "AI" + "za" + "A1b2C3d4" * 4 + "xyz",
+    "a JSON web token": "ey" + "J" + "a1b2c3d4e5f6" + "." + "b" * 12 + "." + "c" * 12,
+    "GitLab": "glpat" + "-" + "A1b2C3d4" * 3,
+    "Hugging Face": "hf" + "_" + "A1b2C3d4" * 3,
+    "Stripe": "sk" + "_live_" + "A1b2C3d4" * 2,
+    "AWS": "AK" + "IA" + "A1B2C3D4E5F6G7H8",
+    "a private key": "-----BEGIN " + "RSA PRIVATE KEY-----\nMIIabc123\n-----END RSA PRIVATE KEY-----",
+}
+
+
+@pytest.mark.parametrize("kind", sorted(SECRETS))
+def test_each_kind_of_secret_is_redacted_on_its_own_after_other_text(kind):
+    # mutmut (run 50044407077): seven of the patterns could match nothing and no test noticed. Each kind stands alone
+    # here, with no setting's name before it, so only its own pattern can take it out.
+    assert redact.text(f"it said {SECRETS[kind]} and stopped") == ("it said <redacted> and stopped", 1)
+
+
+def test_every_secret_redacted_is_counted_and_a_value_keeps_the_text_around_it():
+    # mutmut: the count set to 1 at each secret (in both kinds of pattern) survived, as did a value's end counted from
+    # the text's start, not the match's: no text held two secrets, nor a password in a URL after other text
+    assert redact.text(f"{FAKE_TOKEN} then {FAKE_TOKEN}") == ("<redacted> then <redacted>", 2)
+    urls = "see postgres://bob:" + "s3cret" + "Pass9@db.example/app and mysql://amy:" + "0ther" + "Pass1@db/x"
+    assert redact.text(urls) == ("see postgres://bob:<redacted>@db.example/app and mysql://amy:<redacted>@db/x", 2)
+
+
+def test_only_text_is_redacted_and_one_secret_is_enough_to_look_secret():
+    # mutmut: `or` read as `and` sent a number on to the patterns; `> 0` read as `>= 0` or `> 1` survived
+    assert redact.text(12345) == (12345, 0) and redact.text(["x"]) == (["x"], 0)
+    assert redact.looks_secret(FAKE_TOKEN) is True and redact.looks_secret("hello world") is False
+
+
+def test_a_result_is_redacted_in_every_field_it_reports():
+    # mutmut: the reason a check stopped, and the changes the intent asked for, could be dropped from the report
+    # (set to None) without a test noticing
+    from llmproof.engine import Result
+
+    res = Result(stopped=f"could not import calc: KeyError: '{FAKE_TOKEN}'", notes=[f"note {FAKE_TOKEN}"],
+                 intended=[{"call": f"login('{FAKE_TOKEN}')", "matched": "login"}])
+    assert redact.result(res) == 3 and res.stopped == "could not import calc: KeyError: '<redacted>'"
+    assert res.intended == [{"call": "login('<redacted>')", "matched": "login"}] and res.notes == ["note <redacted>"]
+
+
 def test_a_secret_the_code_returns_is_redacted_in_reports_and_kept_in_the_local_test(make_repo):
     # Found by the review: a function that returns its settings would put the token it read into the
     # pull-request comment, the uploaded report, and the agent's context.
