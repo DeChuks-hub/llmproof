@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import io
 import json
 import pathlib
+import urllib.error
 
 import pytest
 
@@ -138,6 +140,48 @@ def test_a_pull_that_fails_twice_says_both_reasons_and_the_mirrors(swebench, mon
     assert pulled.returncode == 1
     assert pulled.stderr == "failed to resolve ref | with no login: denied | mirrors: []"
     assert calls[-1][0][:2] == ["docker", "info"]
+
+
+class _Answers:
+    """urlopen's stand-in: each call gives the next answer, an error to raise or a body to read."""
+
+    def __init__(self, answers):
+        self.answers, self.urls = list(answers), []
+
+    def __call__(self, url, timeout):
+        self.urls.append(url)
+        answer = self.answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return io.BytesIO(answer)
+
+
+def test_a_download_a_server_fails_is_tried_again_and_a_missing_file_is_not(swebench, monkeypatch, tmp_path):
+    def refused(code):
+        return urllib.error.HTTPError("https://zenodo.org/f?download=1", code, "no", {}, None)
+
+    waits: list = []
+    monkeypatch.setattr(swebench.time, "sleep", waits.append)
+    answers = _Answers([refused(504), ConnectionResetError("reset"), b"the archive"])
+    monkeypatch.setattr(swebench.urllib.request, "urlopen", answers)
+    assert swebench._get("https://zenodo.org/f?download=1", tmp_path / "a" / "f.7z").read_bytes() == b"the archive"
+    assert waits == [30, 120] and len(answers.urls) == 3  # a 504, then a reset, then the file
+
+    waits.clear()
+    monkeypatch.setattr(swebench.urllib.request, "urlopen", _Answers([refused(429), b'{"rows": []}']))
+    assert swebench._get_json("https://datasets-server.huggingface.co/rows") == {"rows": []}
+    assert waits == [30]  # too many requests: worth another try
+
+    waits.clear()
+    monkeypatch.setattr(swebench.urllib.request, "urlopen", _Answers([refused(404)]))
+    with pytest.raises(urllib.error.HTTPError):
+        swebench._get("https://zenodo.org/f?download=1", tmp_path / "b.7z")
+    assert waits == []  # a missing file stays missing
+
+    monkeypatch.setattr(swebench.urllib.request, "urlopen", _Answers([refused(503)] * 3))
+    with pytest.raises(urllib.error.HTTPError):  # three tries, then the error
+        swebench._get("https://zenodo.org/f?download=1", tmp_path / "c.7z")
+    assert waits == [30, 120]
 
 
 def test_a_pull_that_works_is_not_repeated(swebench, monkeypatch):

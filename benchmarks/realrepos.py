@@ -393,8 +393,10 @@ def _text(value, limit: int = 160) -> str:
 
 
 def _cell(value, limit: int = 160) -> str:
+    """Plain text that GitHub shows as it is: no HTML, link, mention or code span, and safe in a table cell."""
     text = _text(value, limit)
-    for raw, safe in (("&", "&amp;"), ("<", "&lt;"), (">", "&gt;"), ("|", "\\|"), ("`", "'"), ("@", "@​")):
+    for raw, safe in (("&", "&amp;"), ("<", "&lt;"), (">", "&gt;"), ("|", "\\|"), ("`", "'"), ("@", "@\u200b"),
+                      ("[", "\\["), ("]", "\\]"), ("://", ":/\u200b/"), ("www.", "www\u200b.")):
         text = text.replace(raw, safe)
     return text
 
@@ -481,19 +483,52 @@ def gallery(records: list[dict]) -> str:
         repo, commit = _text(record.get("repo"), 120), _text(record.get("commit"), 40)
         if not findings or not _REPO.fullmatch(repo) or not _SHA.fullmatch(commit):
             continue
+        seconds = record.get("seconds")
+        took = f", in {seconds}s" if isinstance(seconds, (int, float)) and not isinstance(seconds, bool) else ""
         lines += [f"## {repo}", "", f"Commit [{commit[:9]}](https://github.com/{repo}/commit/{commit}) "
-                  f"({_text(record.get('tool'), 40)}): {_span(record.get('title'), 160)}. "
-                  f"{len(findings)} finding{'s' if len(findings) != 1 else ''}, in {record.get('seconds', '?')}s.", ""]
+                  f"({_cell(record.get('tool'), 40)}): {_span(record.get('title'), 160)}. "
+                  f"{len(findings)} finding{'s' if len(findings) != 1 else ''}{took}.", ""]
         for number, f in enumerate(findings, 1):
             test = _table(f.get("test"))
-            lines += [f"### {number}. {_text(f.get('title'), 80)}: {_span(f.get('function'), 160)}", "",
+            lines += [f"### {number}. {_cell(f.get('title'), 80)}: {_span(f.get('function'), 160)}", "",
                       f"- Input: {_span(f.get('input'))}"]
             if f.get("expected") or f.get("actual"):
                 first, then = _PAIR_WORDS.get(f.get("kind"), ("Expected", "got"))
                 lines.append(f"- {first} {_span(f.get('expected'))}; {then} {_span(f.get('actual'))}")
-            lines += [f"- Checked: {_text(f.get('checked'), 200)}", f"- Run: {_span(test.get('command'), 400)}", "",
+            lines += [f"- Checked: {_cell(f.get('checked'), 200)}", f"- Run: {_span(test.get('command'), 400)}", "",
                       _fence(test.get("source") if isinstance(test.get("source"), str) else ""), ""]
     return "\n".join(lines) + "\n" if lines else "No findings.\n"
+
+
+# Bytes of findings on the run's page: GitHub drops a step's summary over 1 MiB, and the table comes first.
+FINDINGS_LIMIT = 900_000
+
+
+def findings_section(records: list[dict], limit: int = FINDINGS_LIMIT, path: Path = CASES) -> str:
+    """Every finding, with its input and the test that proves it, in a section of the run's page that opens
+    on a click, so a proof can be read there without downloading the results. Only a record of a
+    repository and commit in real-repos.json is shown, since the job that wrote it ran strangers' code. A
+    repository whose findings would take the section past the limit is named instead."""
+    known = {(entry["repo"], entry["commit"]) for entry in load(path)}
+    parts, left_out, size = [], [], 0
+    for record in records:
+        if (record.get("repo"), record.get("commit")) not in known:
+            continue
+        text = gallery([record])
+        if text == "No findings.\n":
+            continue
+        if size + len(text.encode("utf-8")) > limit:
+            left_out.append(_cell(record.get("repo"), 120))
+            continue
+        parts.append(text)
+        size += len(text.encode("utf-8"))
+    if not parts and not left_out:
+        return ""
+    lines = ["", "<details><summary>Every finding, with its input and the test that proves it</summary>", "", *parts]
+    if left_out:
+        lines += [f"Left out, to keep this page under GitHub's limit: {', '.join(left_out)}. "
+                  "Their findings are in their result-* artifacts.", ""]
+    return "\n".join([*lines, "</details>", ""])
 
 
 def _read_records(folder: Path) -> list[dict]:
@@ -535,6 +570,8 @@ def main(argv=None) -> int:
     t = sub.add_parser("summary", help="a Markdown table of every record in a folder")
     t.add_argument("folder", type=Path)
     t.add_argument("--json", type=Path, help="also write the rows as JSON")
+    t.add_argument("--findings", action="store_true",
+                   help="then every finding, with its input and test, in a section that opens on a click")
     g = sub.add_parser("gallery", help="every finding in a folder of records, with its test, as Markdown")
     g.add_argument("folder", type=Path)
     args = parser.parse_args(argv)
@@ -559,8 +596,11 @@ def main(argv=None) -> int:
     elif args.command == "gallery":
         sys.stdout.write(gallery(_read_records(args.folder)))
     else:
-        rows = [row(r) for r in _read_records(args.folder)]
+        records = _read_records(args.folder)
+        rows = [row(r) for r in records]
         sys.stdout.write(summary(rows))
+        if args.findings:
+            sys.stdout.write(findings_section(records))
         if args.json:
             args.json.write_text(json.dumps(rows, indent=1), encoding="utf-8")
     return 0

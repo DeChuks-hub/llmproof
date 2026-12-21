@@ -27,6 +27,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -38,12 +39,40 @@ ROWS = ("https://datasets-server.huggingface.co/rows?dataset=princeton-nlp%2FSWE
         "&split=test&offset={offset}&length=100")
 
 
+RETRY_WAITS = (30, 120)  # seconds before a download's second and third tries
+
+
+def _tried(download, url: str):
+    """download(), tried again after a server error, a refusal to serve more now, or a dropped connection:
+    Zenodo and Hugging Face sometimes answer 502 to 504, and run 50876019604 ended on one. Any other
+    refusal (a 404, say) ends the run at once."""
+    for wait in RETRY_WAITS:
+        try:
+            return download()
+        except OSError as err:  # HTTPError and URLError are OSErrors, and so are timeouts and resets
+            if isinstance(err, urllib.error.HTTPError) and err.code < 500 and err.code != 429:
+                raise
+            print(f"{url.split('?')[0]}: {err}; trying again in {wait} s", file=sys.stderr, flush=True)
+            time.sleep(wait)
+    return download()
+
+
 def _get(url: str, dest: Path) -> Path:
     dest.parent.mkdir(parents=True, exist_ok=True)
-    with urllib.request.urlopen(url, timeout=300) as response, open(dest, "wb") as fh:  # noqa: S310 (fixed URLs)
-        while chunk := response.read(1 << 20):
-            fh.write(chunk)
-    return dest
+
+    def download() -> Path:
+        with urllib.request.urlopen(url, timeout=300) as response, open(dest, "wb") as fh:  # noqa: S310 (fixed URLs)
+            while chunk := response.read(1 << 20):
+                fh.write(chunk)
+        return dest
+    return _tried(download, url)
+
+
+def _get_json(url: str):
+    def download():
+        with urllib.request.urlopen(url, timeout=120) as response:  # noqa: S310 (fixed URLs)
+            return json.load(response)
+    return _tried(download, url)
 
 
 def fetch(folder: Path) -> None:
@@ -55,8 +84,7 @@ def fetch(folder: Path) -> None:
         _get(PREDS.format(tool=tool), folder / "preds" / f"{tool}.jsonl")
     rows = []
     for offset in range(0, 500, 100):
-        with urllib.request.urlopen(ROWS.format(offset=offset), timeout=120) as response:  # noqa: S310
-            rows += [r["row"] for r in json.load(response)["rows"]]
+        rows += [r["row"] for r in _get_json(ROWS.format(offset=offset))["rows"]]
     (folder / "verified.json").write_text(json.dumps(rows), encoding="utf-8")
     print(f"fetched {len(rows)} SWE-bench Verified instances and the PatchDiff results")
 

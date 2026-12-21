@@ -43,7 +43,7 @@ How they were picked on 2026-10-28, by rules applied in order, so the set isn't 
 3. **The commit:** the newest one an AI tool is credited with (a co-author line, or an agent's pull request) that changes the code of an existing function or method in a non-test Python file, not just its docstring. This is judged by parsing both versions of the file; nothing from the repository is run to pick it.
 4. **The 20 with the most stars**, in four batches of five.
 
-**Running them.** The repositories run in GitHub Actions, never on your machine, because their setup scripts and tests are strangers' code. In the repository's **Actions** tab, choose **real-repos**, then **Run workflow**, and pick a batch. `.github/workflows/real-repos.yml` gives each repository its own throwaway machine, with a token that has no permissions and no secrets. The batch's table appears on the run's summary page, and `summary.json` is attached to the run.
+**Running them.** The repositories run in GitHub Actions, never on your machine, because their setup scripts and tests are strangers' code. In the repository's **Actions** tab, choose **real-repos**, then **Run workflow**, and pick a batch. `.github/workflows/real-repos.yml` gives each repository its own throwaway machine, with a token that has no permissions and no secrets. The batch's table appears on the run's summary page, then every finding with its input and the test that proves it, in a section that opens on a click, and `summary.json` is attached to the run.
 
 Each check uses the settings of llmproof's Claude Code hook: 150 inputs per function, at most 20 planted bugs, and five minutes for the test suite.
 

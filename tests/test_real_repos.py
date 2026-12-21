@@ -182,6 +182,56 @@ def test_the_gallery_shows_each_test_and_nothing_can_break_out_of_its_code(realr
     assert realrepos.gallery([]) == "No findings.\n"
 
 
+def _found(repo, commit, **finding):
+    return {"repo": repo, "commit": commit, "tool": "claude", "title": "Fix f", "seconds": 9.5,
+            "result": {"findings": [dict({"kind": "changed", "title": "Behaviour changed", "function": "m.f",
+                                          "input": "f(1)", "expected": "1", "actual": "2", "checked": "twice",
+                                          "test": {"command": "python -m pytest t.py", "source": "x = 1\n"}},
+                                         **finding)]}}
+
+
+def test_the_runs_page_lists_every_finding_in_a_section_no_record_can_break_out_of(realrepos, tmp_path):
+    cases = tmp_path / "real-repos.json"
+    known = [{"id": f"o--r{i}", "repo": f"o/r{i}", "commit": str(i) * 40, "python": "3.13", "batch": 1}
+             for i in range(1, 6)]
+    cases.write_text(json.dumps({"repos": known}), encoding="utf-8")
+    forged = dict(_found("o/r1", "1" * 40, title="</details>[click](https://evil.example) @team",
+                         checked="<script>x</script> www.evil.example"),
+                  tool="<b>@someone</b>", seconds="</details><img src=x>")
+    quiet = {"repo": "o/r2", "commit": "2" * 40, "result": {"findings": []}}
+    stranger = _found("www.evil.example/x", "3" * 40)  # a repository real-repos.json doesn't hold
+    text = realrepos.findings_section([forged, quiet, stranger], path=cases)
+    assert text.count("<details>") == 1 and text.count("</details>") == 1 and text.rstrip().endswith("</details>")
+    assert not any(bad in text for bad in ("<b>", "<img", "<script>", "@someone", "@team", "](https://evil",
+                                           "https://evil", "www.evil", "in </"))
+    assert [line for line in text.splitlines() if line.startswith("## ")] == ["## o/r1"]
+    assert realrepos.findings_section([quiet, stranger], path=cases) == ""
+
+    big = [_found(f"o/r{i}", str(i) * 40, test={"command": "pytest", "source": "x = 1\n" * 2000}) for i in (3, 4, 5)]
+    one = len(realrepos.gallery([big[0]]).encode("utf-8"))
+    text = realrepos.findings_section(big, limit=2 * one + 10, path=cases)
+    assert [line for line in text.splitlines() if line.startswith("## ")] == ["## o/r3", "## o/r4"]
+    assert "Left out, to keep this page under GitHub's limit: o/r5. Their findings are in their result-* artifacts." \
+        in text
+
+
+def test_the_summary_command_adds_every_finding_when_asked(realrepos, tmp_path, capsys):
+    entry = realrepos.load()[0]
+    (tmp_path / "a.json").write_text(json.dumps(_found(entry["repo"], entry["commit"])), encoding="utf-8")
+    realrepos.main(["summary", str(tmp_path)])
+    assert "<details>" not in capsys.readouterr().out
+    realrepos.main(["summary", str(tmp_path), "--findings"])
+    out = capsys.readouterr().out
+    assert out.index("| repository |") < out.index("<details>") < out.index(f"## {entry['repo']}")
+
+
+def test_a_table_cell_holds_no_link_a_stranger_wrote(realrepos):
+    cell = realrepos._cell("see [here](https://evil.example) or www.evil.example, @x <i>")
+    assert "\\[here\\]" in cell and "://" not in cell and "www." not in cell and "@x" not in cell and "<i>" not in cell
+    assert cell.replace("\u200b", "").replace("\\", "") == "see [here](https://evil.example) or " \
+        "www.evil.example, @x &lt;i&gt;"
+
+
 @pytest.fixture
 def pickrepos(realrepos):
     import pickrepos

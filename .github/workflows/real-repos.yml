@@ -132,8 +132,8 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.12"
-      - name: One table for the batch (the results are read as data)
-        run: python -I bundle/realrepos.py summary results --json summary.json >> "$GITHUB_STEP_SUMMARY"
+      - name: One table for the batch, then every finding with its test (the results are read as data)
+        run: python -I bundle/realrepos.py summary results --findings --json summary.json >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: summary
