@@ -92,7 +92,7 @@ def test_read_only_files_are_removed_without_waiting(tmp_path):
     # git makes the files of its object store read-only. On Windows each one refused the first try, and the
     # second came 0.1 s later: a run of llmshift's tests left 1,536 files (750 of them git's), and removing them
     # took 38 s, while the next planted bug waited. A read-only flag needs no waiting, only clearing.
-    folder = tmp_path / "run"
+    folder = tmp_path / "llmproof-for_test" / "run"  # named as llmproof's own: it removes nothing else
     objects = folder / "repo" / ".git" / "objects" / "ab"
     objects.mkdir(parents=True)
     for i in range(40):

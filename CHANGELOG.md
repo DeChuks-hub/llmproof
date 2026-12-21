@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **llmproof removes nothing that is not inside a folder it made.** One bug planted in the code that removes a
+  check's folder (`top = None`, by mutmut) made it list the current folder instead, as Python's `os.scandir(None)`
+  does, and remove all it held: on GitHub's runner, a checkout's `.git` and source. Each removal now checks first
+  that the folder, given in full, is or lies inside one named as llmproof names its own (`llmproof-` and eight
+  letters, digits or underscores), and a folder is listed only when given in full. A wrong path fails at once,
+  and nothing is touched.
 - **Your tests run when no bug can be planted in the changed lines.** A change whose lines hold nothing to plant a bug in (a call swapped for another, a new name) left your tests unrun, unless it added some: no test it breaks was looked for, in your tests or your other test files, and the calls your tests make were never recorded as inputs. On SWE-bench, three wrong patches were checked that way. `--no-mutants` and `watch` still run only your new tests, as before.
 - **Objects made with arguments and given state are written down too.** Pickled by Python's own `__reduce_ex__`,
   sympy's `Float` is `Float.__new__` given its digits, then its precision as state; older sympy's own

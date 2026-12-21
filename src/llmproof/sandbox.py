@@ -513,6 +513,27 @@ def _shown(path: str) -> str:
     return path[len(_EXTENDED):] if path.startswith(_EXTENDED) else path
 
 
+def _made_here(folder: str | Path) -> bool:
+    """Whether ``folder``, given in full, is a folder llmproof made for a check or lies inside one: a folder named
+    as mkdtemp names a workspace is on the way to it. llmproof removes nothing else, so no wrong path (a bug, an
+    empty setting) can take your files with it."""
+    given = str(folder)
+    return os.path.isabs(given) and any(_NAME.fullmatch(part) for part in Path(os.path.normpath(_shown(given))).parts)
+
+
+def _refusal(folder: str | Path) -> str:
+    return f"{_shown(str(folder))}: not a folder llmproof made; llmproof removes nothing else"
+
+
+def _list(path: str) -> list[os.DirEntry[str]]:
+    """The entries of the folder at ``path``, given in full. Given None, os.scandir lists the current folder: one
+    bug planted in _remove_workspace (``top = None``) did, and the cleanup removed all the current folder held, a
+    checkout's .git and source among it (mutmut runs 50044407077 and 50800189864)."""
+    if not os.path.isabs(path):
+        raise ValueError(f"llmproof lists only a folder given in full, never the current one: {path!r}")
+    return list(os.scandir(path))
+
+
 _REPARSE_POINT = 0x400  # stat.FILE_ATTRIBUTE_REPARSE_POINT: Python has it everywhere, its type stubs on Windows only
 _CLOUD, _CLOUD_FAMILY = 0x9000001A, 0xFFFF0FFF  # IO_REPARSE_TAG_CLOUD, and CLOUD_1 to CLOUD_F with it
 _ONLINE_ONLY = 0x400000 | 0x40000  # FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, RECALL_ON_OPEN: the contents aren't here
@@ -572,11 +593,11 @@ def _remove(path: str, problems: list[str], info: os.stat_result | None = None) 
         _retry(os.unlink, path, problems)
         return
     try:
-        entries = list(os.scandir(path))
+        entries = _list(path)
     except OSError:
         try:  # a folder that can't be read: make it readable, then try once more
             os.chmod(path, stat.S_IRWXU)
-            entries = list(os.scandir(path))
+            entries = _list(path)
         except OSError as exc:
             problems.append(f"{_shown(path)}: {exc.strerror or exc}")
             return
@@ -593,7 +614,10 @@ def _remove(path: str, problems: list[str], info: os.stat_result | None = None) 
 
 def remove_tree(folder: Path) -> list[str]:
     """Remove a folder llmproof made, and everything in it, never following a link or junction out of
-    it, and clearing read-only flags as it goes. Returns what could not be removed, as "path: why"."""
+    it, and clearing read-only flags as it goes. Returns what could not be removed, as "path: why". A folder that
+    is not one llmproof made, nor inside one, is refused, and nothing in it is touched."""
+    if not _made_here(folder):
+        return [_refusal(folder)]
     problems: list[str] = []
     _remove(_long(str(folder)), problems)
     return problems
@@ -602,10 +626,12 @@ def remove_tree(folder: Path) -> list[str]:
 def _remove_workspace(folder: Path) -> list[str]:
     """Remove a workspace, the files that mark it as one (its lock file, its harness) last: a workspace that
     could not all be removed (a file another program holds) still says what it is, so a later sweep finishes it."""
+    if not _made_here(folder):
+        return [_refusal(folder)]
     top = _long(str(folder))
     problems: list[str] = []
     try:
-        entries = list(os.scandir(top))
+        entries = _list(top)
     except FileNotFoundError:
         return problems
     except OSError as exc:
@@ -754,7 +780,7 @@ class Workspace:
 
     def __init__(self, keep: bool = False, keep_env=(), parent: Path | None = None, memory_mb: int = 0,
                  isolate_runs: bool = False, project: Path | None = None):
-        self.dir = Path(tempfile.mkdtemp(prefix=PREFIX, dir=parent))
+        self.dir = Path(os.path.abspath(tempfile.mkdtemp(prefix=PREFIX, dir=parent)))  # in full before Python 3.12 too
         # --isolate: every run of this workspace goes in the system's sandbox, which may read ``project``. Made
         # first, so that on Windows all the workspace holds (the harness, the old code) can be read in it.
         self.box: isolate.Box | None = None

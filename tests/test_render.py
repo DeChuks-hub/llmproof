@@ -639,9 +639,13 @@ def test_each_kind_of_value_is_written_as_the_code_that_makes_it():
         "_given_state(Float((0, '1', 0, 1)), {'_prec': 53})": {"obj": [
             "sympy", "Float", {"d": [[{"v": "_prec"}, {"v": 53}]]},
             [{"t": [{"v": 0}, {"v": "1"}, {"v": 0}, {"v": 1}]}], "call"]},
+        # made with two values or more: each one in its place, a comma between them
+        "_restored(Gauge, {}, 1, 'x')": {"obj": ["shop", "Gauge", {"d": []}, [{"v": 1}, {"v": "x"}]]},
+        "_given_state(Reading('1.5', 2), {'precision': 53})": {"obj": [
+            "shop", "Reading", {"d": [[{"v": "precision"}, {"v": 53}]]}, [{"v": "1.5"}, {"v": 2}], "call"]},
     }
     assert {code: render.value(recipe, imp) for code, recipe in written.items()} == {code: code for code in written}
-    assert imp.lines() == ["import numpy", "from io import BytesIO, StringIO", "from shop import Cart",
+    assert imp.lines() == ["import numpy", "from io import BytesIO, StringIO", "from shop import Cart, Gauge, Reading",
                            "from sympy import Float"]
     assert imp.helpers == {"_restored": render.RESTORED, "_given_state": render.GIVEN_STATE}  # each written once
 

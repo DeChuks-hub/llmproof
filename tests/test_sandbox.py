@@ -6,6 +6,7 @@ ends quietly, without a traceback and without leaving anything behind."""
 from __future__ import annotations
 
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -31,6 +32,13 @@ def _link(target: Path, link: Path) -> None:
         _winapi.CreateJunction(str(target), str(link))
     else:
         os.symlink(target, link, target_is_directory=True)
+
+
+def _made(tmp_path: Path) -> Path:
+    """A folder named as llmproof names those it makes for a check: it removes nothing that is not inside one."""
+    folder = tmp_path / "llmproof-for_test"
+    folder.mkdir(exist_ok=True)
+    return folder
 
 
 def _abandoned(folder: Path, hours: float) -> Path:
@@ -311,12 +319,12 @@ def test_a_lock_that_cannot_be_opened_counts_as_in_use_and_a_missing_one_as_free
 def test_a_file_that_went_by_itself_is_no_problem(tmp_path):
     problems: list[str] = []
     sandbox._retry(os.unlink, str(tmp_path / "gone.txt"), problems)
-    assert problems == [] and sandbox.remove_tree(tmp_path / "gone") == []
+    assert problems == [] and sandbox.remove_tree(_made(tmp_path) / "gone") == []
 
 
 @pytest.mark.skipif(os.name != "nt", reason="the extended-length form is Windows's")
 def test_a_folder_given_in_windows_long_form_is_removed_without_a_second_prefix(tmp_path):
-    folder = tmp_path / "deep"
+    folder = _made(tmp_path) / "deep"
     (folder / "inner").mkdir(parents=True)
     assert sandbox._long(sandbox._EXTENDED + str(folder)) == sandbox._EXTENDED + str(folder)
     assert sandbox.remove_tree(Path(sandbox._EXTENDED + str(folder))) == [] and not folder.exists()
@@ -337,7 +345,7 @@ def test_a_file_that_cannot_be_removed_is_reported_after_a_short_wait(tmp_path, 
 
 
 def test_an_entry_that_cannot_be_looked_at_is_reported_and_left(tmp_path, monkeypatch):
-    folder = tmp_path / "private"
+    folder = _made(tmp_path) / "private"
     folder.mkdir()
     real = os.lstat
 
@@ -367,7 +375,7 @@ def _refuse_listing(monkeypatch, name: str, times: int) -> list[str]:
 
 
 def test_a_folder_that_cannot_be_listed_is_made_readable_and_removed(tmp_path, monkeypatch):
-    folder = tmp_path / "unreadable"
+    folder = _made(tmp_path) / "unreadable"
     (folder / "inner").mkdir(parents=True)
     (folder / "inner" / "data.json").write_text("{}", encoding="utf-8")
     refused = _refuse_listing(monkeypatch, "unreadable", 1)  # as a folder without read permission is, until given it
@@ -375,7 +383,7 @@ def test_a_folder_that_cannot_be_listed_is_made_readable_and_removed(tmp_path, m
 
 
 def test_a_folder_that_can_never_be_listed_is_reported_and_left(tmp_path, monkeypatch):
-    folder = tmp_path / "unreadable"
+    folder = _made(tmp_path) / "unreadable"
     folder.mkdir()
     _refuse_listing(monkeypatch, "unreadable", 2)
     problems = sandbox.remove_tree(folder)
@@ -384,7 +392,7 @@ def test_a_folder_that_can_never_be_listed_is_reported_and_left(tmp_path, monkey
 
 
 def test_entries_that_go_or_cannot_be_looked_at_after_the_listing_are_still_dealt_with(tmp_path, monkeypatch):
-    folder = tmp_path / "run-1"
+    folder = _made(tmp_path) / "run-1"
     folder.mkdir()
     for name in ("goes.json", "hidden.json", "plain.json"):
         (folder / name).write_text("{}", encoding="utf-8")
@@ -400,6 +408,31 @@ def test_a_workspace_whose_entries_change_mid_removal_is_still_removed(tmp_path,
         (ws.dir / name).write_text("{}", encoding="utf-8")
     _listings_change(monkeypatch, {"goes.json": "goes", "hidden.json": "denied"})
     assert ws.cleanup() == [] and not ws.dir.exists()
+
+
+def test_llmproof_removes_nothing_that_is_not_inside_a_folder_it_made(tmp_path, monkeypatch):
+    # One bug planted in _remove_workspace, `top = None`, made it list the current folder (os.scandir(None) does),
+    # and the cleanup removed all a checkout held, .git among it (mutmut runs 50044407077 and 50800189864).
+    # Only this test's folder counts as llmproof's: run by llmproof, its tmp_path is inside a workspace already.
+    monkeypatch.setattr(sandbox, "_NAME", re.compile("llmproof-for_test"))
+    mine = tmp_path / "mine"
+    (mine / "src").mkdir(parents=True)
+    (mine / "src" / "app.py").write_text("x = 1\n", encoding="utf-8")
+    not_made = [mine,  # a folder of yours
+                Path("llmproof-for_test"),  # named as llmproof's own, but not given in full
+                _made(tmp_path) / ".." / "mine"]  # given through one of llmproof's own, then out of it again
+    for folder in not_made:
+        refusal = f"{folder}: not a folder llmproof made; llmproof removes nothing else"
+        assert sandbox.remove_tree(folder) == [refusal] and sandbox._remove_workspace(folder) == [refusal]
+    assert (mine / "src" / "app.py").read_text(encoding="utf-8") == "x = 1\n"
+    for path in (None, "llmproof-for_test"):  # never the current folder, which os.scandir lists when given None
+        with pytest.raises((TypeError, ValueError)) as refused:
+            sandbox._list(path)
+    assert str(refused.value) == "llmproof lists only a folder given in full, never the current one: 'llmproof-for_test'"
+    inside = _made(tmp_path) / "run-1" / "tmp"
+    inside.mkdir(parents=True)
+    assert sandbox._made_here(inside) and sandbox.remove_tree(inside) == [] and not inside.exists()
+    assert sandbox._made_here(sandbox._EXTENDED + str(inside)) is (os.name == "nt")  # Windows's long form, in full there
 
 
 def test_a_workspace_that_is_gone_or_cannot_be_listed(tmp_path, monkeypatch):
