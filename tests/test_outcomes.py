@@ -36,6 +36,25 @@ def test_an_error_raised_on_purpose_of_another_kind_or_from_installed_code_is_no
     assert not outcomes.is_crash(OK, tmp_path) and not outcomes.is_crash(None, tmp_path)
 
 
+def test_a_new_version_raising_on_purpose_where_the_old_one_raised_too_or_by_another_error_is_no_new_crash(tmp_path):
+    # mutmut (run 50817364487): each of these could read as a crash where the old version returned
+    index = ("builtins", "IndexError")
+    assert not outcomes.crashes_where_it_returned(OK, _raised(index, tmp_path, deliberate=True), tmp_path)
+    assert not outcomes.crashes_where_it_returned(_raised(index, tmp_path), _raised(index, tmp_path), tmp_path)
+    assert not outcomes.crashes_where_it_returned(None, _raised(index, tmp_path), tmp_path)
+    assert not outcomes.crashes_where_it_returned(OK, _raised(("builtins", "LookupError"), tmp_path), tmp_path)
+    assert not outcomes.crashes_where_it_returned(OK, dict(_raised(index, tmp_path), at=None), tmp_path)
+    assert not outcomes.crashes_where_it_returned(OK, OK, tmp_path)
+    assert not outcomes.crashes_where_it_returned(OK, None, tmp_path)
+
+
+@pytest.mark.parametrize("folder", [".venv", "venv", "env", "lib/site-packages", "node_modules/left-pad"])
+def test_an_error_from_installed_code_inside_the_project_folder_is_not_the_projects(folder, tmp_path):
+    raised = _raised(("builtins", "IndexError"), tmp_path / folder)
+    assert not outcomes.is_crash(raised, tmp_path)
+    assert not outcomes.crashes_where_it_returned(OK, raised, tmp_path)
+
+
 @pytest.mark.parametrize("name", ["ValueError", "OverflowError", "RecursionError"])
 def test_a_new_version_raising_where_the_old_one_returned_counts_errors_that_may_be_on_purpose_elsewhere(name, tmp_path):
     error = ("builtins", name)
@@ -111,6 +130,8 @@ def test_what_each_run_did_is_said_in_words_and_a_long_message_is_cut_at_ninety_
     long = {"k": "raise", "x": ["decimal", "InvalidOperation"], "msg": "x" * 100}
     assert outcomes.describe(long, text) == "raised decimal.InvalidOperation: " + "x" * 87 + "..."
     assert outcomes.describe(dict(long, msg="y" * 90), text) == "raised decimal.InvalidOperation: " + "y" * 90
+    assert outcomes.describe({"k": "raise", "x": ["builtins", "ValueError"]}, text) == "raised ValueError"
+    assert outcomes.describe({"k": "raise", "x": ["builtins", "ValueError"], "msg": ""}, text) == "raised ValueError"
     assert outcomes.describe({"k": "timeout"}, text) == "did not finish within the time limit"
     assert outcomes.describe({"k": "skip", "why": "needs a GPU"}, text) == "needs a GPU"
     assert outcomes.describe(None, text) == "was not run"

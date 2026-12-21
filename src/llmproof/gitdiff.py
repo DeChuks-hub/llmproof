@@ -40,7 +40,8 @@ def _commit(root: Path, ref: str) -> str:
 
 # Folders that hold installed packages, not the project's code: if a project forgot to
 # gitignore its virtualenv, thousands of site-packages files must not count as "new".
-_TOP_LEVEL_EXCLUDES = (".venv", "venv", "env", ".tox", ".nox", "node_modules", "__pypackages__")
+# node_modules is left out at any depth, below.
+_TOP_LEVEL_EXCLUDES = (".venv", "venv", "env", ".tox", ".nox", "__pypackages__")
 
 
 SOURCE_SUFFIXES = (".py", ".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".go")

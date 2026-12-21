@@ -194,7 +194,7 @@ def test_a_name_windows_reads_as_a_device_a_drive_a_stream_or_a_climb_is_written
     assert gitdiff.safe_parts(("src", name), windows=False) is True
 
 
-@pytest.mark.parametrize("name", ["app.py", "COMX.py", "com10.py", "console.py", "nul_handler.py", "MAX"])
+@pytest.mark.parametrize("name", ["app.py", "COMX.py", "CONX.py", "com10.py", "console.py", "nul_handler.py", "MAX"])
 def test_a_name_windows_reads_as_a_file_is_written_there(name):
     assert gitdiff.safe_parts(("src", name), windows=True) is True
 
