@@ -5,6 +5,8 @@ ends quietly, without a traceback and without leaving anything behind."""
 
 from __future__ import annotations
 
+import io
+import json
 import os
 import re
 import socket
@@ -108,7 +110,7 @@ def test_no_process_starts_once_llmproof_is_being_stopped(tmp_path, monkeypatch)
 
     monkeypatch.setattr(subprocess, "Popen", no_process)
     run = sandbox.run([sys.executable, "--version"], tmp_path, dict(os.environ), 30)
-    assert run.timed_out and run.output == "llmproof was stopped"
+    assert run == sandbox.Run(None, "llmproof was stopped", 0.0)  # nothing ran, for no time
 
 
 def test_no_agent_is_asked_once_llmproof_is_being_stopped(tmp_path, monkeypatch):
@@ -121,7 +123,7 @@ def test_no_agent_is_asked_once_llmproof_is_being_stopped(tmp_path, monkeypatch)
 
     monkeypatch.setattr(subprocess, "Popen", no_process)
     run = sandbox.ask([sys.executable, "--version"], tmp_path, dict(os.environ), "write checks", 30)
-    assert run.timed_out and run.output == "llmproof was stopped"
+    assert run == sandbox.Run(None, "llmproof was stopped", 0.0)  # nothing ran, for no time
 
 
 def test_an_agent_reads_its_prompt_on_stdin_and_one_that_never_answers_is_stopped(tmp_path):
@@ -561,8 +563,8 @@ def test_a_proxy_with_no_thread_to_spare_closes_the_connection_at_once(monkeypat
 
 def test_the_old_version_reaches_your_packages_through_links_that_never_take_them_along(tmp_path):
     project = tmp_path / "project"
-    for rel in ("node_modules/left-pad", "web/node_modules/react", "apps/admin/node_modules/vue",
-                "node_modules/left-pad/node_modules/inner"):
+    for rel in ("node_modules/left-pad", "web/node_modules/react", "apps/admin/node_modules/vue", "api/node_modules/x",
+                "node_modules/left-pad/node_modules/inner", "web/node_modules/node_modules"):
         (project / rel).mkdir(parents=True)
     (project / "node_modules" / "left-pad" / "index.js").write_text("module.exports = 1\n", encoding="utf-8")
     (project / "lib").mkdir()
@@ -570,9 +572,11 @@ def test_the_old_version_reaches_your_packages_through_links_that_never_take_the
     ws = sandbox.Workspace(parent=tmp_path)
     try:
         (ws.base / "web" / "node_modules").mkdir(parents=True)  # the old version has its own already
-        ws.link_packages(project, ws.base)
-        assert sorted(link.relative_to(ws.base).as_posix() for link in ws.links) == ["apps/admin/node_modules",
+        ws.link_packages(project, ws.base)  # and nothing goes inside one, its own or a linked one
+        assert sorted(link.relative_to(ws.base).as_posix() for link in ws.links) == ["api/node_modules",
+                                                                                    "apps/admin/node_modules",
                                                                                     "node_modules"]
+        assert not any((ws.base / "web" / "node_modules").iterdir())
         assert (ws.base / "node_modules" / "left-pad" / "index.js").read_text(encoding="utf-8") == "module.exports = 1\n"
         assert sandbox.is_link(ws.base / "node_modules") and not sandbox.is_link(ws.base / "web" / "node_modules")
     finally:
@@ -585,20 +589,26 @@ def test_the_old_version_reaches_your_packages_through_links_that_never_take_the
 def test_a_link_that_cannot_be_made_is_left_out(tmp_path, monkeypatch):
     project = tmp_path / "project"
     (project / "node_modules" / "left-pad").mkdir(parents=True)
-
-    def refuse(*args, **kwargs):
-        raise OSError(1, "Operation not permitted")
-
+    (project / "web" / "node_modules" / "react").mkdir(parents=True)
     if os.name == "nt":
-        import _winapi
+        import _winapi as where
 
-        monkeypatch.setattr(_winapi, "CreateJunction", refuse)
+        name = "CreateJunction"
     else:
-        monkeypatch.setattr(os, "symlink", refuse)
+        where, name = os, "symlink"
+    real, refused = getattr(where, name), []
+
+    def refuse_the_first(*args, **kwargs):
+        if not refused:
+            refused.append(args)
+            raise OSError(1, "Operation not permitted")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(where, name, refuse_the_first)
     ws = sandbox.Workspace(parent=tmp_path)
     try:
-        ws.link_packages(project, ws.base)
-        assert ws.links == [] and not (ws.base / "node_modules").exists()
+        ws.link_packages(project, ws.base)  # the others are still linked
+        assert ws.links == [ws.base / "web" / "node_modules"] and not (ws.base / "node_modules").exists()
     finally:
         assert ws.cleanup() == []
 
@@ -610,3 +620,261 @@ def test_a_link_already_gone_when_the_workspace_goes_is_no_problem(tmp_path):
     ws.link_packages(project, ws.base)
     (os.rmdir if os.name == "nt" else os.unlink)(ws.links[0])  # removed by something else first
     assert ws.cleanup() == [] and not ws.dir.exists() and (project / "node_modules" / "left-pad").is_dir()
+
+
+# Exactly what a run gives back, and what each of its processes gets. mutmut's run 50870264145 planted bugs in
+# sandbox.py that no test caught: a different limit, a flag turned off, a variable left out. Each test below
+# pins one of those down.
+
+
+def _kept_popen(monkeypatch) -> list:
+    started: list = []
+    popen = subprocess.Popen
+
+    def kept(*args, **kwargs):
+        started.append(popen(*args, **kwargs))
+        return started[-1]
+
+    monkeypatch.setattr(sandbox.subprocess, "Popen", kept)
+    return started
+
+
+# A child that prints its run's token, whether it leads a session of its own (POSIX), and its temporary folder.
+_TALK = ("import os\nimport sys\n\n"
+         "session = os.getsid(0) == os.getpid() if hasattr(os, 'getsid') else True\n"
+         "sys.stdout.write(PAD + '|'.join([os.environ['LLMPROOF_RUN'], str(session), os.environ.get('TMP', '')]))\n")
+
+
+def test_a_run_gives_back_its_exit_code_its_last_20000_characters_and_its_time(tmp_path, monkeypatch):
+    started = _kept_popen(monkeypatch)
+    (tmp_path / "talk.py").write_text("PAD = 'x' * 30000\n" + _TALK + "sys.exit(3)\n", encoding="utf-8")
+    ws = sandbox.Workspace(parent=tmp_path)
+    try:
+        before = time.monotonic()
+        run = sandbox.run([sys.executable, "talk.py"], tmp_path, ws.env(), 60)
+        took = time.monotonic() - before
+        talks = [p for p in started if p.args == [sys.executable, "talk.py"]]  # on macOS, ps too: see _marked
+        assert run.code == 3 and not run.timed_out and 0 <= run.seconds <= took
+        assert len(run.output) == 20000 and run.output.startswith("x")
+        token, session, scratch = run.output.lstrip("x").split("|")
+        assert re.fullmatch(r"[0-9a-f]{16}", token) and session == "True"  # a session of its own: killpg reaches all
+        assert scratch == str(ws.tmp / token) and not (ws.tmp / token).exists()  # its temporary files went with it
+        assert len(talks) == 1 and talks[0].stdout.closed and not sandbox._live
+    finally:
+        assert ws.cleanup() == []
+
+
+def test_an_agent_gives_back_the_last_64_kib_it_printed_then_the_end_of_its_stderr(tmp_path):
+    (tmp_path / "agent.py").write_text("PAD = 'o' * 100000 + input().upper()\n" + _TALK +
+                                       "sys.stderr.write('e' * 3000 + 'signed in')\n", encoding="utf-8")
+    before = time.monotonic()
+    run = sandbox.ask([sys.executable, "agent.py"], tmp_path, dict(os.environ), "write checks\n", 60)
+    took = time.monotonic() - before
+    out, marker, err = run.output.partition("\n--- stderr ---\n")
+    assert run.code == 0 and not run.timed_out and marker and 0 <= run.seconds <= took
+    assert len(out) == 64 * 1024 and out.startswith("o")
+    prompt_token, session, _ = out.lstrip("o").split("|")
+    assert prompt_token[:12] == "WRITE CHECKS" and re.fullmatch(r"[0-9a-f]{16}", prompt_token[12:])
+    assert session == "True" and err == ("e" * 3000 + "signed in")[-2000:] and not sandbox._live
+
+
+_SLEEPER = ("import os\nimport sys\nimport time\n\n"
+            "with open(sys.argv[1], 'w') as fh:\n    fh.write(str(os.getpid()))\ntime.sleep(300)\n")
+# Starts the sleeper, waits until it is running, then ends ("ends"), ends after starting it in a session of its
+# own, out of reach of the run's process group ("escapes"), or never ends ("hangs").
+_PARENT = ("import os\nimport subprocess\nimport sys\nimport time\n\n\n"
+           "def written(path):\n    try:\n        with open(path) as fh:\n            return fh.read().strip()\n"
+           "    except OSError:\n        return ''\n\n\n"
+           "away = {'start_new_session': True} if sys.argv[2] == 'escapes' and os.name != 'nt' else {}\n"
+           "subprocess.Popen([sys.executable, 'sleeper.py', sys.argv[1]], **away)\n"
+           "while not written(sys.argv[1]):\n    time.sleep(0.05)\n"
+           "if sys.argv[2] == 'hangs':\n    time.sleep(300)\n")
+
+
+@pytest.mark.parametrize("way", ["run", "ask"])
+def test_whatever_way_a_run_ends_nothing_it_started_outlives_it(tmp_path, way):
+    (tmp_path / "sleeper.py").write_text(_SLEEPER, encoding="utf-8")
+    (tmp_path / "parent.py").write_text(_PARENT, encoding="utf-8")
+    # On Windows an agent has no job object, so only one stopped for its time is stopped with all it started.
+    ways = ("hangs",) if way == "ask" and os.name == "nt" else ("ends", "escapes", "hangs")
+    for how in ways:
+        pid_file = tmp_path / f"{how}.pid"
+        cmd, limit = [sys.executable, "parent.py", str(pid_file), how], 3 if how == "hangs" else 60
+        done = sandbox.run(cmd, tmp_path, dict(os.environ), limit) if way == "run" else \
+            sandbox.ask(cmd, tmp_path, dict(os.environ), "", limit)
+        assert (done.code is None, done.timed_out) == (how == "hangs", how == "hangs"), (how, done.output)
+        assert _gone(int(pid_file.read_text(encoding="utf-8"))), how
+    assert not sandbox._live
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="/proc: what Linux finds a run's processes in")
+def test_a_process_never_takes_itself_for_one_of_a_runs(tmp_path):
+    (tmp_path / "me.py").write_text("import os\n\nfrom llmproof import sandbox\n\n"
+                                    "print(sandbox._marked(os.environ['LLMPROOF_RUN']))\n", encoding="utf-8")
+    env = dict(os.environ, LLMPROOF_RUN="feedfacefeedface", PYTHONPATH=str(Path(sandbox.__file__).parents[1]))
+    done = subprocess.run([sys.executable, "me.py"], cwd=tmp_path, env=env, capture_output=True, text=True,
+                          timeout=60)
+    assert done.stdout.strip() == "[]", done.stderr
+
+
+class _Parts:
+    """A pipe that gives its output in the parts given, then ends."""
+
+    def __init__(self, parts: list):
+        self.parts = list(parts)
+
+    def read1(self, size: int = -1) -> bytes:
+        return self.parts.pop(0) if self.parts else b""
+
+
+def test_a_runs_output_keeps_its_last_64_kib_and_no_more_and_shows_bytes_that_are_not_text():
+    whole = sandbox._Tail(io.BytesIO(b"a" * 65536 + b"b" * 65536))
+    whole.join(timeout=5)
+    assert whole.text() == "b" * 65536 and whole.size == 65536 == sum(map(len, whole.chunks))
+    tail = sandbox._Tail(io.BytesIO(b"a" * 150000 + b"\xff" + b"z" * 49999))
+    tail.join(timeout=5)
+    assert tail.text() == "a" * 15536 + "\ufffd" + "z" * 49999
+    assert tail.size == sum(map(len, tail.chunks)) and tail.size - len(tail.chunks[0]) < 65536 <= tail.size
+    uneven = sandbox._Tail(_Parts([b"a" * 70000, b"b" * 10, b"c" * 70000, b"d" * 5]))  # as a pipe gives them
+    uneven.join(timeout=5)
+    assert uneven.text() == "c" * 65531 + "d" * 5 and uneven.size == 70005 == sum(map(len, uneven.chunks))
+
+
+def test_each_process_a_check_starts_gets_exactly_this_environment(tmp_path, monkeypatch):
+    # Whatever the parent holds: llmproof's own controls go, secrets go, your pytest options go, and the check's
+    # settings and its refusing proxy come in.
+    for name in list(os.environ):
+        if name.upper() not in ("SYSTEMROOT", "WINDIR"):  # what Windows' own libraries may look for
+            monkeypatch.delenv(name)
+    parent = {"PATH": "/bin", "HOME": "/home/u", "PYTHONPATH": "lib", "PYTEST_ADDOPTS": "-n 4",
+              "LLMPROOF_SELECT": "t", "llmproof_quiet": "1", "MY_TOKEN": "a", "SENTRY_DSN": "b",
+              "SSH_AUTH_SOCK": "/tmp/agent", "HTTP_PROXY": "http://proxy.example:3128", "NO_PROXY": "example.org"}
+    for name, value in parent.items():
+        monkeypatch.setenv(name, value)
+    system = {name: value for name, value in os.environ.items() if name.upper() in ("SYSTEMROOT", "WINDIR")}
+    ws = sandbox.Workspace(parent=tmp_path, memory_mb=512)
+    try:
+        tmp, refuser = str(ws.tmp), ws.proxy.url
+        assert ws.hidden == ["MY_TOKEN", "SENTRY_DSN", "SSH_AUTH_SOCK"] and ws.box is None
+        assert ws.env({"EXTRA": "1"}) == {
+            **system, "PATH": "/bin", "HOME": "/home/u", "PYTHONPATH": str(ws.bin) + os.pathsep + "lib",
+            "PYTHONDONTWRITEBYTECODE": "1", "PYTHONHASHSEED": "0", "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1",
+            "LLMPROOF_NO_NETWORK": "1", "LLMPROOF_MEMORY_MB": "512", "TEMP": tmp, "TMP": tmp, "TMPDIR": tmp,
+            "LLMPROOF_TMP": tmp, **dict.fromkeys(("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy",
+                                                  "all_proxy"), refuser),
+            "NO_PROXY": "localhost,127.0.0.1,::1", "no_proxy": "localhost,127.0.0.1,::1", "NODE_USE_ENV_PROXY": "1",
+            "EXTRA": "1"}
+        del ws._environ["PYTHONPATH"]
+        assert ws.env()["PYTHONPATH"] == str(ws.bin) and "EXTRA" not in ws.env()
+    finally:
+        assert ws.cleanup() == []
+    shown = sandbox.Workspace(parent=tmp_path, keep_env=["my_token"])
+    try:  # --keep-env shows one; the memory cap left at 0 is decided where it's used
+        assert shown.hidden == ["SENTRY_DSN", "SSH_AUTH_SOCK"] and shown.env()["MY_TOKEN"] == "a"
+        assert shown.env()["LLMPROOF_MEMORY_MB"] == "0"
+    finally:
+        assert shown.cleanup() == []
+
+
+def test_a_workspace_holds_the_harness_the_plugin_a_bare_pytest_ini_and_a_temporary_folder(tmp_path):
+    ws = sandbox.Workspace(parent=tmp_path)
+    kept = sandbox.Workspace(parent=tmp_path, keep=True)
+    try:
+        here = Path(sandbox.__file__).parent
+        assert ws.dir.parent == tmp_path and ws.dir.is_absolute() and sandbox._NAME.fullmatch(ws.dir.name)
+        assert sorted(p.name for p in ws.dir.iterdir()) == [sandbox._LOCK, "bin", "pytest.ini", "tmp"]
+        assert sorted(p.name for p in ws.bin.iterdir()) == ["llmproof_harness.mjs", "llmproof_harness.py",
+                                                            "llmproof_plugin.py"]
+        for copy, original in (("llmproof_harness.py", "_harness.py"), ("llmproof_plugin.py", "_plugin.py"),
+                               ("llmproof_harness.mjs", "_jsharness.mjs")):
+            assert (ws.bin / copy).read_bytes() == (here / original).read_bytes(), copy
+        assert (ws.harness, ws.js_harness) == (ws.bin / "llmproof_harness.py", ws.bin / "llmproof_harness.mjs")
+        assert (ws.dir / "pytest.ini").read_text(encoding="utf-8") == "[pytest]\n"
+        assert (ws.tmp, ws.bin, ws.base) == (ws.dir / "tmp", ws.dir / "bin", ws.dir / "base") and not ws.base.exists()
+        assert ws.links == [] and ws.keep is False and ws.box is None and ws._box_key == ""
+        first, second = ws.scratch(), ws.scratch()
+        assert (first, second) == (ws.dir / "run-1", ws.dir / "run-2") and not any(first.iterdir())
+        job = ws.file("job", {"a": [1]})
+        assert job == ws.dir / "job-3.json" and json.loads(job.read_text(encoding="utf-8")) == {"a": [1]}
+        assert ws.file("out") == ws.dir / "out-4.json" and not (ws.dir / "out-4.json").exists()
+        assert sandbox._workspace(ws.dir) and not sandbox._workspace(kept.dir)
+        assert (kept.dir / sandbox._KEPT).read_text(encoding="utf-8") == \
+            "Kept by --keep: llmproof never removes this folder.\n"
+        older = tmp_path / "llmproof-older123"  # a workspace from before the lock: known by its harness
+        (older / "bin").mkdir(parents=True)
+        assert not sandbox._workspace(older)
+        (older / "bin" / "llmproof_harness.py").write_bytes(b"")
+        assert sandbox._workspace(older)
+    finally:
+        assert ws.cleanup() == [] and not ws.dir.exists()
+        assert kept.cleanup() == [] and kept.dir.is_dir()
+
+
+def test_a_workspace_that_cannot_all_go_keeps_what_says_it_is_one(tmp_path, monkeypatch):
+    ws = sandbox.Workspace(parent=tmp_path)
+    (ws.dir / "held.txt").write_bytes(b"x")
+    real = sandbox._retry
+
+    def held(remove, path, problems):
+        if os.path.basename(path) == "held.txt":
+            problems.append("held.txt: in use")
+        else:
+            real(remove, path, problems)
+
+    monkeypatch.setattr(sandbox, "_retry", held)
+    assert ws.cleanup() == ["held.txt: in use"]
+    assert sorted(p.name for p in ws.dir.iterdir()) == [sandbox._LOCK, "bin", "held.txt"]
+    assert sandbox._workspace(ws.dir)  # so a later sweep finishes it
+    monkeypatch.setattr(sandbox, "_retry", real)
+    assert sandbox._remove_workspace(ws.dir) == [] and not ws.dir.exists()
+
+
+def test_llmproofs_folder_comes_with_its_parents_and_a_gitignore_that_keeps_it_out_of_commits(tmp_path):
+    folder = sandbox.own_folder(tmp_path, "a/b/.llmproof")
+    assert folder == tmp_path / "a" / "b" / ".llmproof" and folder.is_dir()
+    assert (folder / ".gitignore").read_bytes() == b"# Written by llmproof: nothing in this folder belongs in a " \
+        b"commit.\n*\n"
+    (folder / ".gitignore").write_bytes(b"mine\n")
+    assert sandbox.own_folder(tmp_path, "a/b/.llmproof") == folder and (folder / ".gitignore").read_bytes() == b"mine\n"
+    sandbox.write_own(tmp_path / "c" / "d" / "f.txt", "data")
+    assert (tmp_path / "c" / "d" / "f.txt").read_bytes() == b"data"
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    _link(elsewhere, tmp_path / "linked")
+    refused = f"{tmp_path / 'linked'} is a symbolic link or a junction; llmproof writes only to real "
+    with pytest.raises(OSError, match="^" + re.escape(refused + "files and folders inside your project") + "$"):
+        sandbox.own_folder(tmp_path, "linked")
+    with pytest.raises(OSError, match="^" + re.escape(refused + "folders") + "$"):
+        sandbox.write_own(tmp_path / "linked" / "f.txt", "data")
+    assert not any(elsewhere.iterdir())
+
+
+def test_a_projects_venv_or_env_folder_holds_the_python_its_tests_run_with(tmp_path, monkeypatch):
+    monkeypatch.delenv("VIRTUAL_ENV", raising=False)
+    exe = Path("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    for name in ("env", "venv"):  # then venv, which comes before env
+        (tmp_path / name / exe).parent.mkdir(parents=True)
+        (tmp_path / name / exe).write_bytes(b"")
+        assert sandbox.find_python(tmp_path) == str(tmp_path / name / exe)
+
+
+def test_the_proxys_refusal_says_exactly_how_long_its_body_is():
+    proxy = sandbox.Refuser()
+    try:
+        with socket.create_connection(("127.0.0.1", int(proxy.url.rsplit(":", 1)[1])), timeout=10) as conn:
+            conn.sendall(b"GET http://example.invalid/ HTTP/1.1\r\nHost: example.invalid\r\n\r\n")
+            answer = b""
+            while chunk := conn.recv(65536):
+                answer += chunk
+    finally:
+        proxy.close()
+    head, _, body = answer.partition(b"\r\n\r\n")
+    length = re.search(rb"\r\nContent-Length: (\d+)(\r\n|$)", head)
+    assert head.startswith(b"HTTP/1.1 403 network blocked by llmproof\r\n") and body == b"network blocked by llmproof\n"
+    assert length is not None and int(length.group(1)) == len(body)
+
+
+def test_the_sweep_leaves_what_a_run_touched_within_a_day(tmp_path):
+    recent = _abandoned(tmp_path, 24 - 1 / 60)  # 23 hours 59 minutes ago
+    old = _abandoned(tmp_path, 24 + 10 / 3600)  # a day and 10 seconds ago
+    assert sandbox.sweep(tmp_path) == [old] and recent.is_dir()
