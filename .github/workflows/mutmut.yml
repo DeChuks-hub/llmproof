@@ -21,7 +21,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read  # the checkout, and nothing else
-    timeout-minutes: ${{ matrix.module == 'sandbox' && 350 || 120 }}  # sandbox: 522 planted bugs, about 22 s each
+    # sandbox: 522 planted bugs, about 22 s each; render: 833 (run 50800189864)
+    timeout-minutes: ${{ (matrix.module == 'sandbox' || matrix.module == 'render') && 350 || 120 }}
     strategy:
       fail-fast: false
       matrix:
@@ -44,7 +45,7 @@ jobs:
             redact)   tests=(tests/test_properties.py tests/test_hardening.py tests/test_examples.py tests/test_task_checks.py -k "redact or secret_looking or redacting") ;;
             gitdiff)  tests=(tests/test_gitdiff.py tests/test_properties.py tests/test_targets.py) ;;
             outcomes) tests=(tests/test_render.py tests/test_harness.py -k "not shared_session and not hang and not shares and not lingers and not baseline_run and not network and not writes_down") ;;
-            render)   tests=(tests/test_render.py tests/test_comments.py tests/test_properties.py) ;;
+            render)   tests=(tests/test_render.py tests/test_properties.py -k "test_render or test_the_code_a_test_is_written_with_means_exactly_the_recorded_value") ;;
             *)        echo "no tests named for $MODULE"; exit 1 ;;
           esac
           # Bugs are planted only in lines those tests run (--use-coverage): the rest are Windows' or macOS's.
@@ -54,11 +55,14 @@ jobs:
           python -m coverage combine
           test -f .coverage
           runner="bash .github/mutmut-run.sh $(printf '%q ' "${tests[@]}")"  # mutmut splits it as a shell would
-          # mutmut is stopped before the job's own limit, so what it found is still written down below
-          budget=100m
-          if [ "$MODULE" = sandbox ]; then budget=320m; fi
+          # mutmut is stopped in time for what it found to be written down below: at the job's limit less 13 minutes
+          # (about 3 for the steps before this one, 10 for the results) and less what this step has used so far (bash's
+          # SECONDS: render's coverage run took 18 minutes in run 50800189864). Its cache keeps each verdict as found.
+          limit=120
+          if [ "$MODULE" = sandbox ] || [ "$MODULE" = render ]; then limit=350; fi
+          budget="$(( (limit - 13) * 60 - SECONDS ))s"
           code=0
-          timeout --signal=INT --kill-after=120 "$budget" mutmut run --paths-to-mutate "src/llmproof/$MODULE.py" --use-coverage --runner "$runner" || code=$?
+          timeout --kill-after=60 "$budget" mutmut run --paths-to-mutate "src/llmproof/$MODULE.py" --use-coverage --runner "$runner" || code=$?
           echo "mutmut run ended with $code (non-zero when a planted bug survived, 124 when its $budget ran out)"
           git checkout -- "src/llmproof/$MODULE.py"  # as committed, had mutmut been stopped with a bug in place
           mutmut results > "mutmut-$MODULE.txt" || true
