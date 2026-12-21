@@ -73,7 +73,8 @@ def test_other_test_files_get_twice_the_chosen_tests_time_a_minute_at_least_and_
         eng._ran_files, eng._related_files = lambda: set(), lambda ran: ["tests/test_other.py"]
         eng._out_of_time, eng.note = lambda: False, lambda text: None
         eng.ws = types.SimpleNamespace(file=lambda kind, data: Path(kind))
-        eng._outcomes = lambda files, selection, extra, timeout: given.append(timeout) or {}
+        eng._outcomes = lambda files, selection, extra, timeout: \
+            given.append(timeout) or {"tests/test_other.py::test_x": {"outcome": "passed"}}
         eng._related_round()
         assert eng.related_rank == {"tests/test_other.py": 1}
         return given[0]
@@ -107,9 +108,92 @@ def test_other_test_files_run_side_by_side_as_jobs_allows_and_keep_the_order_the
     # A batch whose turn comes when the time is up is not run, nor counted.
     ran: list = []
     eng.o = engine.Options(jobs=1)
-    eng._outcomes = lambda batch, selection, extra, timeout: ran.append(batch) or {}
+    eng._outcomes = lambda batch, selection, extra, timeout: \
+        ran.append(batch) or {f"{rel}::test_x": {"outcome": "passed"} for rel in batch}
     eng._out_of_time = lambda: bool(ran)  # up once the first batch has run
     assert eng._related_round() == [] and ran == [files[:4]] and list(eng.related_rank) == files[:4]
+
+
+def test_another_test_file_counts_as_run_once_a_test_of_its_ended_and_a_batch_the_time_cut_short_keeps_its_failures():
+    # SWE-bench, 21 December: a batch of xarray-7393's other test files that the time cut short lost every result in
+    # it, the failures that proved the wrong patch wrong among them, and still counted its four files as run (run
+    # 50872329251 found 6 broken tests in files 5 to 8 of 12; run 50882807125, 2 more in files 2 and 4)
+    files = [f"tests/test_{name}.py" for name in "abcdef"]
+
+    def outcomes(batch, selection, extra, timeout):
+        if batch == files[:4]:  # stopped in its third file: what had ended by then
+            return {f"{files[1]}::test_a": {"outcome": "failed"}, f"{files[0]}::test_a": {"outcome": "passed"}}
+        return {f"{files[5]}::test_b": {"outcome": "skipped"}}  # none of files[4]'s tests ran: it can't be imported
+
+    eng = engine._Run.__new__(engine._Run)
+    eng.o, eng.deadline, eng.result = engine.Options(jobs=1), None, Result()
+    eng._ran_files, eng._related_files = lambda: set(), lambda ran: files
+    eng._out_of_time, eng.note = lambda: False, lambda text: None
+    eng.ws = types.SimpleNamespace(file=lambda kind, data: Path(kind))
+    eng._outcomes = outcomes
+    assert eng._related_round() == [f"{files[1]}::test_a"]
+    assert eng.related_rank == {files[0]: 1, files[1]: 2, files[5]: 3} and eng.result.stats.related == 3
+
+
+def test_a_run_stopped_at_its_time_limit_keeps_the_outcomes_of_the_tests_that_ended_before(tmp_path, monkeypatch):
+    import sys
+
+    read: list = []
+    lines = engine._ended_tests
+    monkeypatch.setattr(engine, "_ended_tests", lambda path: read.append(path) or lines(path))
+    tests = ("import os\nimport time\n\nimport pytest\n\n\n@pytest.fixture\ndef cleans_up_forever():\n    yield\n"
+             "    time.sleep(600)\n\n\n@pytest.fixture\ndef ends_the_process():\n    yield\n    os._exit(3)\n\n\n"
+             "def test_not_chosen():\n    assert 0\n\n\ndef test_passes():\n    pass\n\n\n"
+             "def test_fails():\n    assert 7 == 6\n\n\ndef test_skips():\n    pytest.skip('not here')\n\n\n")
+    (tmp_path / "test_some.py").write_text(tests, encoding="utf-8")
+    eng = engine._Run.__new__(engine._Run)
+    eng.root, eng.targets, eng.python, eng.pytest_options = tmp_path, [], sys.executable, []
+    eng.o, eng.ws = engine.Options(), sandbox.Workspace()
+    every = {"test_some.py::test_passes": "passed", "test_some.py::test_fails": "failed",
+             "test_some.py::test_skips": "skipped"}
+    chosen = eng.ws.file("select", [*every, "test_some.py::test_fails_then_cleans_up_forever",
+                                    "test_some.py::test_passes_then_ends_the_process", "test_some.py::test_never_reached"])
+
+    def outcomes(last: str, timeout: float) -> dict:
+        (tmp_path / "test_some.py").write_text(tests + last + "\n\n\ndef test_never_reached():\n    pass\n",
+                                               encoding="utf-8")
+        found = eng._outcomes(["test_some.py"], chosen, {}, timeout)
+        return {nodeid: test["outcome"] for nodeid, test in found.items()}
+
+    try:
+        started = time.monotonic()  # a run that ends writes its record, the one read
+        whole = eng._outcomes(["test_some.py"], chosen, {}, 120.0)
+        took = time.monotonic() - started
+        assert {nodeid: test["outcome"] for nodeid, test in whole.items()} == every and read == []
+        assert "assert 7 == 6" in whole["test_some.py::test_fails"]["failure"]
+        # Stopped at its time limit as a test that failed cleans up: that test failed, whatever its clean-up does
+        started = time.monotonic()
+        cut = outcomes("def test_fails_then_cleans_up_forever(cleans_up_forever):\n    assert 8 == 9", 2 * took + 3.0)
+        assert time.monotonic() - started < 2 * took + 60.0  # stopped, not waited for
+        assert cut == dict(every, **{"test_some.py::test_fails_then_cleans_up_forever": "failed"}) and len(read) == 1
+        ended = lines(read[0])
+        assert "assert 8 == 9" in ended.pop("test_some.py::test_fails_then_cleans_up_forever")["failure"]
+        assert ended == {nodeid: {"outcome": test["outcome"], "failure": test["failure"]} for nodeid, test in whole.items()}
+        # A test that passed hasn't ended until its clean-up has: it may yet fail there
+        assert outcomes("def test_passes_then_ends_the_process(ends_the_process):\n    pass", 120.0) == every
+        assert len(read) == 2
+    finally:
+        eng.ws.cleanup()
+
+
+def test_a_stopped_runs_lines_give_each_tests_last_outcome_and_leave_out_a_line_cut_short(tmp_path):
+    ended = tmp_path / "ended.json"
+    ended.write_text('{"test": "t.py::a", "outcome": "failed", "failure": "E  assert 1"}\n[1]\n"t.py::c"\n'
+                     '{"outcome": "passed"}\n{"test": "t.py::b", "outcome": "passed", "failure": ""}\n'
+                     '{"test": "t.py::d", "outcome": "skipped"}\n'
+                     '{"test": "t.py::a", "outcome": "failed", "failure": "E  assert 2"}\n'
+                     '{"test": "t.py::e", "outcome": "pass', encoding="utf-8")
+    assert engine._ended_tests(ended) == {"t.py::a": {"outcome": "failed", "failure": "E  assert 2"},
+                                          "t.py::b": {"outcome": "passed", "failure": ""},
+                                          "t.py::d": {"outcome": "skipped", "failure": ""}}
+    assert engine._ended_tests(tmp_path / "missing.json") == {}
+    ended.write_bytes(b'{"test": "t.py::a", "outcome": "\xff"}\n')
+    assert engine._ended_tests(ended) == {}
 
 
 def test_a_run_of_your_tests_ends_before_the_budgets_reserve_and_never_takes_more_than_a_suite_timeout():

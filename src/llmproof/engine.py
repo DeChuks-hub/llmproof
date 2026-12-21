@@ -909,6 +909,23 @@ def _failure_line(text: str) -> str:
     return (errors[0] if errors else lines[-1] if lines else "it fails")[:300]
 
 
+def _ended_tests(path: Path) -> dict:
+    """The tests of a run stopped before its end, from the line the plugin added as each one ended (LLMPROOF_ENDED):
+    {test id: {"outcome", "failure"}}, a test's last line its outcome. A line the stop cut short is left out."""
+    tests: dict = {}
+    try:
+        lines = path.read_text(encoding="utf-8").split("\n")
+    except (OSError, ValueError):  # ValueError: bytes that aren't UTF-8, which the plugin never writes
+        return tests
+    for line in lines:
+        try:
+            test = json.loads(line)
+            tests[str(test["test"])] = {"outcome": str(test["outcome"]), "failure": str(test.get("failure") or "")}
+        except (ValueError, KeyError, TypeError):
+            continue
+    return tests
+
+
 def _why_pytest_stopped(output: str) -> str:
     """The line that says why a pytest run failed to start. Its last line is often noise from the
     interpreter shutting down, so pytest's own summary of the first error comes first."""
@@ -3174,7 +3191,8 @@ class _Run:
         if batches:  # each starts in its turn, the likeliest files first, whichever ends first
             with ThreadPoolExecutor(max_workers=min(len(batches), self._workers())) as pool:
                 results = list(pool.map(run, batches))
-        ran = [rel for batch, outcomes in zip(batches, results) if outcomes is not None for rel in batch]
+        ended = {nodeid.split("::")[0] for outcomes in results if outcomes for nodeid in outcomes}
+        ran = [rel for batch in batches for rel in batch if rel in ended]  # a file none of whose tests ended didn't run
         failed = [nodeid for outcomes in results if outcomes
                   for nodeid in sorted(n for n, test in outcomes.items() if test.get("outcome") == "failed")]
         self.result.stats.related = len(ran)
@@ -3307,15 +3325,20 @@ class _Run:
         return None
 
     def _outcomes(self, files: list[str], selection: Path, extra: dict, timeout: float | None = None) -> dict:
-        """The selected tests of yours, run once in a fresh process: {test id: {"outcome", "failure", ...}}."""
-        record = self.ws.file("outcomes")
+        """The selected tests of yours, run once in a fresh process: {test id: {"outcome", "failure", ...}}. A run
+        stopped at its time limit writes no record at its end, so each test's outcome also goes to a file the moment
+        the test ends, and the tests that ended before the stop keep theirs. Found on SWE-bench: a batch of
+        xarray-7393's other test files that _related_round's time cut short lost every result in it, the failures
+        that proved the wrong patch wrong among them (run 50872329251 against 50882807125)."""
+        record, ended = self.ws.file("outcomes"), self.ws.file("ended")
         sandbox.run(self._pytest(files), self.root,
-                    self._suite_env(dict(extra, LLMPROOF_SELECT=str(selection), LLMPROOF_OUTCOMES=str(record))),
+                    self._suite_env(dict(extra, LLMPROOF_SELECT=str(selection), LLMPROOF_OUTCOMES=str(record),
+                                         LLMPROOF_ENDED=str(ended))),
                     self.o.suite_timeout if timeout is None else timeout)
         try:
             return json.loads(record.read_text(encoding="utf-8"))["tests"]
         except (OSError, ValueError, KeyError, TypeError):
-            return {}
+            return _ended_tests(ended)
 
     # ---------------------------------------------------------------- mutation testing
 

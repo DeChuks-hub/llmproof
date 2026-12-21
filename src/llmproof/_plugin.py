@@ -5,7 +5,9 @@ llmproof copies this file next to its harness and runs pytest with
 
 LLMPROOF_TRACE        JSON file naming the changed lines; records which tests run each one
 LLMPROOF_OUTCOMES     file to write each test's outcome to
-LLMPROOF_MUTANT       JSON file naming a module, its real file, and a replacement file
+LLMPROOF_ENDED        file to add each test's outcome to, a line the moment the test ends: what a
+                      run stopped at its time limit, which never writes LLMPROOF_OUTCOMES, leaves
+LLMPROOF_MUTANT      JSON file naming a module, its real file, and a replacement file
                       (or a list of them); each module loads from its replacement, which
                       holds a mutant or the old version, and the real files are never touched
 LLMPROOF_SELECT       JSON list of test ids; every other test is deselected (an id also
@@ -45,8 +47,11 @@ from llmproof_harness import (SWITCH, Watchdog, block_network, capture_recipe, i
                                limit_processes, pick_bug)
 
 _write_json = json.dump  # taken now: a check that swaps json.dump for something else can't spoil the record
+_line = json.dumps
 _TRACE = os.environ.get("LLMPROOF_TRACE")
 _OUTCOMES = os.environ.get("LLMPROOF_OUTCOMES")
+# Opened now, before any test of yours runs; empty once writing to it fails (the disk is full, say)
+_ended = [open(os.environ["LLMPROOF_ENDED"], "a", encoding="utf-8")] if os.environ.get("LLMPROOF_ENDED") else []
 # The run's temporary folder, taken as pytest starts: a guarded run writes only there, and what runs later can't
 # move it by changing the environment (an example given your module's os.environ, say)
 _TMP = os.environ.get("LLMPROOF_TMP") or ""
@@ -686,6 +691,13 @@ def pytest_runtest_logreport(report):
         _properties.setdefault(report.nodeid, {}).update(
             (str(name)[:20], str(value)[-4000:]) for name, value in list(report.user_properties)[:200])
     _seconds[report.nodeid] = _seconds.get(report.nodeid, 0.0) + report.duration
+    if _ended and (report.failed or report.when == "teardown"):  # a test that fails stays failed: no need to wait
+        try:
+            _ended[0].write(_line({"test": report.nodeid, "outcome": state,
+                                   "failure": _failures.get(report.nodeid, "")}) + "\n")
+            _ended[0].flush()
+        except (OSError, ValueError):  # ValueError: a test of yours closed it; the record at the end still comes
+            _ended.clear()
 
 
 def pytest_collectreport(report):
