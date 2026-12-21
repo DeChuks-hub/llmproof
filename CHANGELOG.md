@@ -9,7 +9,10 @@
   recorded as pickle makes it, `_restored(Float, {'_prec': 53}, (0, '1', 0, 1))` or
   `_given_state(Float((0, '1', 0, 1)), {'_prec': 53})` in a proof, and kept only when it comes back equal. On
   SWE-bench, 639 calls sympy-20801's tests make to `Float.__eq__` were left out for that, and expressions holding
-  such numbers with them.
+  such numbers with them. Recording never sets state on an object the class hands back again for the same
+  arguments, as a cache does, nor state that comes back as other kinds than it was: on SWE-bench, `Symbol('x')`,
+  made again to record a call, was the `x` sympy-19346's tests held, and the assumptions set on it, a dict of their
+  own written down as a dict, broke two of them.
 - **A changed helper's tests are run first.** A test rarely names a private function (`Dataset._stack_once`): it
   calls the public one that does (`Dataset.stack`). Among your other test files (`--related-tests`), those that name
   a public function calling a changed private one, in the same file, now count as naming the change, so they run

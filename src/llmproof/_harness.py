@@ -1015,15 +1015,19 @@ def _reduced(value, depth: int):
         given = [capture_recipe(a, depth + 1) for a in args]
         if held is None or any(a is None for a in given):
             return None
-        recipe: dict | None = {"obj": [named[0], named[1], held, *([given] if given or how else []), *how]}
+        kept = build(held)
+        if not _same_kinds(kept, state):  # set on the object, it would change it: sympy's assumptions, a dict of their own
+            return None
+        recipe: dict = {"obj": [named[0], named[1], held, *([given] if given or how else []), *how]}
+        rebuilt = _restore(maker, kept, [build(a) for a in given], called=bool(how))
     else:
         parts = [capture_recipe(a, depth + 1) for a in args]
         named_parts = {k: capture_recipe(v, depth + 1) for k, v in kwargs.items() if isinstance(k, str)}
         ok = len(named_parts) == len(kwargs) and all(p is not None for p in [*parts, *named_parts.values()])
-        recipe = {"newp": [named[0], named[1], parts, named_parts]} if ok else None
-    if recipe is None:
-        return None
-    rebuilt = build(recipe)
+        if not ok:
+            return None
+        recipe = {"newp": [named[0], named[1], parts, named_parts]}
+        rebuilt = build(recipe)
     if type(rebuilt) is not type(value):
         return None
     if type(value).__eq__ is not object.__eq__:
@@ -1034,8 +1038,15 @@ def _reduced(value, depth: int):
 def _restore(cls, state, given=(), called: bool = False):
     """An object of cls made as pickle makes it: by cls.__new__, with what __getnewargs__ named if anything (or,
     ``called``, by a call of cls with them); then given its recorded state, through its class's __setstate__ if it has
-    one; else its attributes, and the values of its __slots__ (pickle's (attributes, slots))."""
-    obj = cls(*given) if called else cls.__new__(cls, *given)
+    one; else its attributes, and the values of its __slots__ (pickle's (attributes, slots)). Never one that cls hands
+    back again for the same arguments, as a cache does: sympy's Symbol('x') is the x a test holds, and setting the
+    state recorded for another x on it changed the test's (SWE-bench run 50857832228, sympy-19346)."""
+    def make():
+        return cls(*given) if called else cls.__new__(cls, *given)
+
+    obj = make()
+    if obj is make():
+        raise ValueError(f"{cls!r} hands back the same object for the same arguments: its state is not llmproof's")
     setstate = getattr(obj, "__setstate__", None)
     if setstate is not None:
         setstate(state)
@@ -1046,6 +1057,19 @@ def _restore(cls, state, given=(), called: bool = False):
     for name, item in (slots or {}).items():
         setattr(obj, name, item)
     return obj
+
+
+def _same_kinds(made, kept) -> bool:
+    """Whether a value built from a recipe is of the kinds the recorded one was, into its lists, tuples and dicts. A
+    recipe writes a dict of a class of its own as a dict, which compares equal; set on an object as its state, it is
+    not the same (sympy's assumptions about a Symbol, a StdFactKB, lost what srepr reads)."""
+    if type(made) is not type(kept):
+        return False
+    if isinstance(kept, dict):
+        return made.keys() == kept.keys() and all(_same_kinds(made[k], v) for k, v in kept.items())
+    if isinstance(kept, (list, tuple)):
+        return len(made) == len(kept) and all(_same_kinds(m, k) for m, k in zip(made, kept))
+    return True
 
 
 def canon(x, depth: int = 0, budget=None):

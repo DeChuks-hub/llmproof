@@ -1353,6 +1353,47 @@ class Reading:
     __hash__ = None
 
 
+class Facts(dict):
+    """A dict with more to it, as sympy's assumptions about a Symbol are (a StdFactKB)."""
+
+    def __init__(self, *args, source: str = ""):
+        super().__init__(*args)
+        self.source = source
+
+
+class Assumed:
+    """Pickled as older sympy pickles a Symbol: a call with its name, then its assumptions as state, a dict of their
+    own kind."""
+
+    def __init__(self, name: str):
+        self.name, self.facts = name, Facts({"real": True}, source="given")
+
+    def __reduce_ex__(self, protocol):
+        return type(self), (self.name,), {"facts": self.facts}
+
+    def __eq__(self, other):
+        return isinstance(other, Assumed) and (self.name, self.facts) == (other.name, other.facts)
+
+    __hash__ = None
+
+
+INTERNED: dict = {}
+
+
+class Interned:
+    """One object for each name and level, as sympy keeps one Symbol for each name and assumptions; pickled as older
+    sympy pickles a Symbol: a call with its name alone, then its level as state."""
+
+    def __new__(cls, name: str, level: int = 0):
+        if (name, level) not in INTERNED:
+            made = INTERNED[(name, level)] = super().__new__(cls)
+            made.name, made.level = name, level
+        return INTERNED[(name, level)]
+
+    def __reduce_ex__(self, protocol):
+        return type(self), (self.name,), {"level": self.level}
+
+
 class Bag(list):
     pass
 
@@ -1402,6 +1443,23 @@ def test_an_object_with_state_is_written_down_as_pickle_makes_it_and_kept_when_i
     assert h.build({"obj": recipe["obj"][:4]}).__dict__ == {"precision": 53}  # by __new__, Reading's digits are missing
     assert not h._buildable({"obj": [*recipe["obj"][:4], "new"]})
     assert not h._buildable({"obj": [*recipe["obj"], "call"]})
+
+
+def test_recording_a_value_never_changes_an_object_the_test_holds():
+    # SWE-bench run 50857832228, sympy-19346's fix: to record {x: y}, Symbol('x') was made again by a call and given
+    # its recorded state. The call handed back the x the test held, and the state, a StdFactKB written down as a
+    # dict, replaced its assumptions: srepr(x) failed, so did test_dict and test_set, and what they test was reported
+    # untested. A value is now left out where its state comes back as other kinds than it was
+    assert h.capture_recipe(Assumed("x")) is None
+    # or its class hands back one object for the same arguments: Interned("x") is plain, whose level was set to 2
+    plain, high = Interned("x"), Interned("x", 2)
+    assert h.capture_recipe(high) is None and plain.level == 0 and Interned("x") is plain
+    with pytest.raises(ValueError, match="hands back the same object"):
+        h.build({"obj": [__name__, "Interned", {"d": [[{"v": "level"}, {"v": 2}]]}, [{"v": "x"}], "call"]})
+    assert plain.level == 0
+    assert h._same_kinds({"a": [1, (2,)]}, {"a": [1, (2,)]}) and not h._same_kinds({"a": [1, [2]]}, {"a": [1, (2,)]})
+    assert not h._same_kinds({"a": 1}, {"b": 1}) and not h._same_kinds([1], [1, 2])
+    assert not h._same_kinds({"f": {}}, {"f": Facts()})
 
 
 def test_a_value_no_recipe_rebuilds_is_not_written_down_and_an_iterator_is_left_unread():

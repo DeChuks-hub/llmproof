@@ -610,6 +610,45 @@ def test_an_object_made_by_a_call_and_given_state_is_made_again_so_and_the_chang
     assert "def _given_state(obj, state):" in proof and "_restored" not in proof
 
 
+TAGS = """_MADE = {}
+
+
+class Tag:
+    def __new__(cls, name: str, level: int = 0):  # one object for each name and level, as sympy keeps one Symbol
+        made = _MADE.get((name, level))
+        if made is None:
+            made = _MADE[(name, level)] = super().__new__(cls)
+            made.name, made.level = name, level
+        return made
+
+    def __reduce_ex__(self, protocol):  # as older sympy pickles a Symbol: a call with its name, then its level
+        return type(self), (self.name,), {"level": self.level}
+
+
+def shown(tag: Tag) -> str:
+    return f"{tag.name}:{tag.level}"
+"""
+TAGS_TEST = """from tags import Tag, shown
+
+
+def test_a_tag_is_shown_with_its_level():
+    assert shown(Tag("x", 2)) == "x:2"
+    assert Tag("x").level == 0
+"""
+
+
+def test_recording_a_call_never_changes_an_object_your_test_holds(make_repo):
+    # SWE-bench run 50857832228, sympy-19346's fix: made again to record a call, Symbol('x') was the x the test held,
+    # and the state set on it broke it; test_dict and test_set failed under llmproof alone, were left out, and the
+    # functions they test were reported untested. Tag("x", 2) is pickled as a call of Tag("x"), which is this x.
+    changed = {"tags.py": TAGS.replace('return f"{tag.name}:{tag.level}"',
+                                       'return f"{tag.name}:{tag.level}" if tag.level < 9 else tag.name')}
+    result = check(Options(path=str(make_repo({"tags.py": TAGS, "test_tags.py": TAGS_TEST}, changed)),
+                           python=sys.executable, examples=10, jobs=1))
+    assert not any("already fail" in note for note in result.notes), result.notes
+    assert result.stats.captured == 0 and "Tag" in result.stats.unwritten, (result.stats.unwritten, result.notes)
+
+
 def test_a_proof_runs_on_the_old_code_even_where_a_plugin_imported_yours_first(make_repo, monkeypatch):
     # pytest loads plugins before any conftest.py, and astropy's import astropy: the run of astropy-14508's proof on
     # the old code ran the new code, which failed it as yours does, and the proof was left out
