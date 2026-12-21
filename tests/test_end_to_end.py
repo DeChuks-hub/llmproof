@@ -843,6 +843,20 @@ def test_a_new_test_that_checks_only_what_was_true_is_no_finding_beside_one_that
     assert not [f for f in result.findings if f.kind == "cant-fail"], [(f.kind, f.call) for f in result.findings]
 
 
+TIDY = "def tidy(name):\n    text = name.strip()\n    return text\n"
+TIDY_TESTS = 'from tidy import tidy\n\n\ndef test_tidy_strips_the_spaces():\n    assert tidy("  ada ") == "ada"\n'
+
+
+def test_a_test_the_change_breaks_is_found_when_no_bug_can_be_planted_in_the_changed_lines(make_repo):
+    # sympy-22456's, sympy-24443's and requests-2317's wrong patches (SWE-bench run 50817209567): llmproof knew no small
+    # edit to make in their changed lines, so it never ran their tests, and missed the tests each change breaks
+    repo = make_repo({"tidy.py": TIDY, "test_tidy.py": TIDY_TESTS}, {"tidy.py": TIDY.replace("strip()", "casefold()")})
+    result = check(Options(path=str(repo), python=sys.executable, examples=5, jobs=1))
+    assert not result.stats.mutants and "no bugs were planted: llmproof knows no small edit to make in the changed " \
+                                       "lines" in result.notes
+    assert [f.call for f in result.findings if f.kind == "breaks"] == ["test_tidy.py::test_tidy_strips_the_spaces"]
+
+
 def test_a_flaky_test_proves_nothing(make_repo, tmp_path, monkeypatch):
     # It fails the first time it runs (the baseline, on the change) and passes ever after.
     flaky = ("import os\nfrom pathlib import Path\n\nfrom calc import double\n\n\ndef test_double():\n"

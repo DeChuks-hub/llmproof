@@ -1088,6 +1088,33 @@ def _named_in_tests(t: Target) -> tuple[set[str], set[str]]:
     return own, ({cls.rsplit(".", 1)[-1]} if cls else set())
 
 
+def _public_callers(text: str, helpers: set[str]) -> set[str]:
+    """The public functions and methods in a file's source that call one of these private functions by name, or call
+    a private one that does: the names a test writes to reach a helper it never names (Dataset.stack, for
+    Dataset._stack_once). Each at least 4 letters long, as _named_in_tests asks of a function's own name."""
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError):
+        return set()
+    calls: dict[str, set[str]] = {}  # each function's name: the names it calls
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            called = calls.setdefault(node.name, set())
+            for inner in ast.walk(node):
+                if isinstance(inner, ast.Call):
+                    func = inner.func
+                    called.add(func.attr if isinstance(func, ast.Attribute) else func.id if isinstance(func, ast.Name)
+                               else "")
+    found: set[str] = set()
+    wanted, seen = set(helpers), set(helpers)
+    for _ in range(2):  # a helper's callers, and the callers of a private one among them
+        callers = {name for name, called in calls.items() if called & wanted}
+        found |= {name for name in callers if not name.startswith("_") and len(name) >= 4}
+        wanted = {name for name in callers if name.startswith("_") and name not in seen}
+        seen |= wanted
+    return found
+
+
 def _nearness(rel: str, homes: list[str]) -> int:
     """2 for a test file in a changed file's folder or below it; 1 for one in a tests folder of a folder above it
     (xarray/tests for xarray/core); 0 for any other."""
@@ -2591,20 +2618,23 @@ class _Run:
     def _first_tests(self) -> None:
         """Make the small bugs to plant in the changed lines, and run your tests once with the line recorder on
         (_baseline), before the old code runs: the calls they make to the changed functions, recorded in that run,
-        become inputs of llmproof's own (_captured_round)."""
+        become inputs of llmproof's own (_captured_round). Your tests run when no bug can be planted too, as a test
+        the change breaks needs none; with planted bugs off (--no-mutants, or watch), only your new tests run."""
         with self.clock("making bugs"):
             self.planted = self._mutants() if self.o.mutants else []
         if self.o.mutants and not self.planted:
             self.note("no bugs were planted: llmproof knows no small edit to make in the changed lines")
-        if not self.planted and not self.new_tests:
+        if not self.o.mutants and not self.new_tests:
             return
         if self.planted:
             self.say(f"Planting {plural(len(self.planted), 'small bug')} in the changed lines, one at a time, "
                      "and running your tests against each")
+        elif self.o.mutants:
+            self.say("Running your tests, for any your change breaks")
         lines = {str(self.root / c.path): sorted(c.lines) for c in self.changes
                  if c.lines and not is_test_file(c.path)}
         with self.clock("baseline"):
-            self.suite = self._baseline(lines, None if self.planted else self.new_tests)
+            self.suite = self._baseline(lines, None if self.o.mutants else self.new_tests)
         if self.suite and self.suite.get("captured") and not self._out_of_time():
             with self.clock("inputs"):
                 self._captured_round(self.suite["captured"])
@@ -3166,9 +3196,10 @@ class _Run:
 
     def _related_files(self, ran: set[str]) -> list[str]:
         """Your test files the baseline didn't run, likeliest first to use the changed code, at most --related-tests
-        of them. Each scores for importing a changed module; for naming a changed function, or a setting the intent
-        names (rst_prolog), and less for naming a changed method's class; and for sitting beside a changed file, in
-        its folder or below it, or in a tests folder above it. A file that scores nothing is left out."""
+        of them. Each scores for importing a changed module; for naming a changed function, a public function that
+        calls a changed private one (_public_callers), or a setting the intent names (rst_prolog), and less for naming
+        a changed method's class; and for sitting beside a changed file, in its folder or below it, or in a tests
+        folder above it. A file that scores nothing is left out."""
         every = [rel for rel in seeds_mod.test_files(self.root) if rel not in ran]
         if not every or not self.targets:
             return []
@@ -3176,6 +3207,16 @@ class _Run:
         importing = re.compile(r"^\s*(?:from\s+[\w.]+\s+import\s+[^\n]*\b(?:{0})\b|(?:from|import)\s+(?:[\w.]+\.)?(?:{0})\b)"
                                .format("|".join(re.escape(n) for n in last)), re.M) if last else None
         names = {name for t in self.targets for name in _named_in_tests(t)[0]} | set(self._settings_named().values())
+        helpers: dict[str, set[str]] = {}  # each changed file: its changed private functions
+        for t in self.targets:
+            own = t.qualname.rsplit(".", 1)[-1]
+            if own.startswith("_") and not own.endswith("__"):
+                helpers.setdefault(t.rel, set()).add(own)
+        for rel, private in sorted(helpers.items()):
+            try:
+                names |= _public_callers((self.root / rel).read_text(encoding="utf-8", errors="replace"), private)
+            except OSError:
+                continue
         classes = {name for t in self.targets for name in _named_in_tests(t)[1]} - names
         naming = _words_pattern(names)
         classing = _words_pattern(classes)

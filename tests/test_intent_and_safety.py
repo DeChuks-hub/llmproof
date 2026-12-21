@@ -104,6 +104,31 @@ def test_test_files_beside_a_changed_file_or_in_a_tests_folder_above_it_are_near
     assert engine._nearness("tests/test_intl.py", ["."]) == 2  # a module at the root: every test is beside it
 
 
+def test_a_changed_helper_ranks_the_test_files_that_name_a_function_calling_it_first(tmp_path):
+    # xarray-7393's wrong patch (SWE-bench run 50817209567) changed Dataset._stack_once, which no test names: the other
+    # test files that ran first were test_plot.py, test_plugins.py and test_backends.py, not those calling .stack()
+    core = ("class Dataset:\n    def stack(self, dims):\n        return self._stack(dims)\n\n"
+            "    def _stack(self, dims):\n        return self._stack_once(dims)\n\n"
+            "    def _stack_once(self, dims):\n        return dims\n\n"
+            "    def plot(self):\n        return self\n\n\ndef top(ds):\n    return ds._stack_once(1)\n")
+    files = {"pkg/core.py": core,
+             "tests/test_a_plot.py": "from pkg.core import Dataset\n\n\ndef test_plot():\n    assert Dataset().plot()\n",
+             "tests/test_b_dataset.py": ("from pkg.core import Dataset\n\n\ndef test_stack():\n"
+                                         "    assert Dataset().stack(1) == 1\n"),
+             "tests/test_c_misc.py": "def test_misc():\n    assert stack_trace() is None\n"}
+    for rel, text in files.items():
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_text(text, encoding="utf-8")
+    git(tmp_path, "init", "-q")
+    assert engine._public_callers(core, {"_stack_once"}) == {"stack"}  # through _stack; top is 3 letters
+    assert engine._public_callers(core, {"_plot"}) == set() and engine._public_callers("def (:", {"_x"}) == set()
+    eng = engine._Run.__new__(engine._Run)
+    eng.root, eng.o, eng.intent, eng.setting_words = tmp_path, engine.Options(related_tests=25), None, None
+    eng.targets = [types.SimpleNamespace(module="pkg.core", rel="pkg/core.py", qualname="Dataset._stack_once")]
+    # test_c is near, and only near: stack_trace is not stack
+    assert eng._related_files(set()) == ["tests/test_b_dataset.py", "tests/test_a_plot.py", "tests/test_c_misc.py"]
+
+
 def test_the_intent_names_a_value_only_as_a_whole_word():
     # Found on a real repository: "Add IMX500 Converter 3.19 test badges" was the change on input '3.19'.
     intent = Intent("Add IMX500 Converter 3.19 test badges.\nRefactor the 3.20 loader.")

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Your tests run when no bug can be planted in the changed lines.** A change whose lines hold nothing to plant a bug in (a call swapped for another, a new name) left your tests unrun, unless it added some: no test it breaks was looked for, in your tests or your other test files, and the calls your tests make were never recorded as inputs. On SWE-bench, three wrong patches were checked that way. `--no-mutants` and `watch` still run only your new tests, as before.
+- **A changed helper's tests are run first.** A test rarely names a private function (`Dataset._stack_once`): it
+  calls the public one that does (`Dataset.stack`). Among your other test files (`--related-tests`), those that name
+  a public function calling a changed private one, in the same file, now count as naming the change, so they run
+  first. On SWE-bench, xarray-7393's wrong patch changed `_stack_once`, and the minute those files get went on
+  test_plot.py, test_plugins.py and test_backends.py, while every test file that names `Dataset` ranked alike.
 - **A test your change breaks is found among many that fail on both versions.** Only the first 10 failing tests were
   run on the base commit, four times each; when more fail, one run there now picks out those that pass on it, and
   only those are checked. On SWE-bench, 215 of xarray's other tests failed on both versions in its image (packages it
