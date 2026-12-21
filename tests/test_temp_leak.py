@@ -174,13 +174,16 @@ def test_the_sweep_removes_only_old_abandoned_llmproof_folders(tmp_path):
     other = tmp_path / "someone-elses"
     other.mkdir()
     _age(other, 48)
+    first = tmp_path / "a-folder-of-yours"  # its name comes before every workspace's
+    first.mkdir()
+    _age(first, 48)
     busy = sandbox.Workspace(parent=tmp_path)  # a run going on now, made long ago
     try:
         when = time.time() - 48 * 3600
         os.utime(busy.dir, (when, when))
         removed = sandbox.sweep(tmp_path, older_than=DAY)
         assert removed == [old] and not old.exists()
-        assert fresh.exists() and other.exists() and busy.dir.exists()
+        assert fresh.exists() and other.exists() and busy.dir.exists() and first.exists()
     finally:
         busy.cleanup()
 
@@ -203,6 +206,30 @@ def test_the_sweep_never_follows_a_link_out_of_a_folder_it_removes(tmp_path):
     os.utime(old, (when, when))
     assert sandbox.sweep(temp, older_than=DAY) == [old] and not old.exists()
     assert (precious / "pkg" / "index.js").read_text(encoding="utf-8") == "module.exports = 1\n"
+
+
+@pytest.mark.parametrize("kind", ["symlink", "junction"])
+def test_the_sweep_never_follows_a_link_named_as_a_workspace_to_one_somewhere_else(tmp_path, kind):
+    # mutmut #13 (run 50888882923): a sweep that looked through such a link, and removed what it found there,
+    # went unseen. Looking through a junction takes more than that: a symbolic link shows it.
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    old = _abandoned(elsewhere, 48)
+    temp = tmp_path / "temp"
+    temp.mkdir()
+    link = temp / "llmproof-linkedto"  # named as mkdtemp names a workspace
+    if kind == "junction":
+        if os.name != "nt":
+            pytest.skip("junctions are Windows' own")
+        import _winapi
+        _winapi.CreateJunction(str(old), str(link))
+    else:
+        try:
+            os.symlink(old, link, target_is_directory=True)
+        except OSError as exc:  # Windows, for a user without the right to make one
+            pytest.skip(f"no symbolic links here: {exc}")
+    assert sandbox.sweep(temp, older_than=DAY) == []
+    assert (old / "run-1" / "x.json").read_text(encoding="utf-8") == "{}" and os.path.lexists(link)
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX owners; on Windows only the user's own temporary folder is swept")

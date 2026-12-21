@@ -874,6 +874,110 @@ def test_the_proxys_refusal_says_exactly_how_long_its_body_is():
     assert length is not None and int(length.group(1)) == len(body)
 
 
+def _answer_to(conn: socket.socket) -> bytes:
+    answer = b""
+    while chunk := conn.recv(65536):
+        answer += chunk
+    return answer
+
+
+def test_a_request_is_answered_once_its_first_lines_are_in_and_not_before_whatever_its_parts(monkeypatch):
+    # mutmut #13 (run 50888882923): a reader that kept only the last part it got, or answered after the first, went
+    # unseen. Answered too soon, a client still sending can find the connection reset instead of the refusal.
+    monkeypatch.setattr(sandbox.Refuser, "WAIT", 30.0)  # so only the request's own end brings the answer
+    proxy = sandbox.Refuser()
+    try:
+        with socket.create_connection(proxy.address, timeout=10) as conn:
+            conn.sendall(b"GET http://example.invalid/ HTTP/1.1\r\nHost: example.invalid\r\n")
+            conn.settimeout(0.5)
+            with pytest.raises(socket.timeout):  # its first lines haven't ended: no answer yet
+                conn.recv(65536)
+            conn.settimeout(10)
+            started = time.monotonic()
+            conn.sendall(b"\r\n")  # the empty line that ends them, in a part of its own
+            answer = _answer_to(conn)
+        assert answer.startswith(b"HTTP/1.1 403 network blocked by llmproof\r\n") and time.monotonic() - started < 5
+    finally:
+        proxy.close()
+
+
+def test_a_client_that_stops_sending_halfway_through_its_first_lines_is_answered_at_once(monkeypatch):
+    monkeypatch.setattr(sandbox.Refuser, "WAIT", 30.0)
+    proxy = sandbox.Refuser()
+    try:
+        with socket.create_connection(proxy.address, timeout=10) as conn:
+            started = time.monotonic()
+            conn.sendall(b"GET http://example.invalid/ HTTP/1.1\r\n")
+            conn.shutdown(socket.SHUT_WR)  # and sends nothing more: its first lines will never end
+            answer = _answer_to(conn)
+        assert answer.startswith(b"HTTP/1.1 403 network blocked by llmproof\r\n") and time.monotonic() - started < 5
+    finally:
+        proxy.close()
+
+
+def test_a_client_that_sends_nothing_is_answered_once_the_proxys_own_wait_is_over():
+    proxy = sandbox.Refuser()  # its own WAIT, 2 seconds: never a connection held open for good
+    try:
+        started = time.monotonic()
+        with socket.create_connection(proxy.address, timeout=15) as conn:
+            answer = _answer_to(conn)
+        assert answer.startswith(b"HTTP/1.1 403 network blocked by llmproof\r\n")
+        assert 1.5 < time.monotonic() - started < 10
+    finally:
+        proxy.close()
+
+
+def test_a_link_that_cannot_go_at_first_never_has_what_it_points_to_made_writable(tmp_path):
+    # mutmut #13 (run 50888882923) left the change of mode before a second try unchecked. Given a link, it followed
+    # it on Linux and macOS, and gave the file outside the folder being removed the link's own mode: 777.
+    outside = tmp_path / "yours.txt"
+    outside.write_text("keep\n", encoding="utf-8")
+    outside.chmod(0o444)
+    top = _made(tmp_path)
+    locked = top / "locked"
+    locked.mkdir()
+    link = locked / "link"
+    try:
+        link.symlink_to(outside)
+    except OSError:  # Windows, without Developer Mode or the right to make links
+        pytest.skip("this account can't make symbolic links")
+    if os.name == "nt":  # a folder's read-only flag keeps nothing in it: the link's own flag is what stops it
+        getattr(os, "lchmod", os.chmod)(link, 0o444)  # lchmod from Python 3.13; chmod follows no link there either
+        assert os.lstat(link).st_file_attributes & 1  # FILE_ATTRIBUTE_READONLY
+    else:
+        if os.geteuid() == 0:
+            pytest.skip("root removes from a folder that can't be written at the first try")
+        locked.chmod(0o555)  # a folder that can't be written: the link can't go until it can
+    try:
+        assert sandbox.remove_tree(top) == [] and not top.exists()
+        assert outside.stat().st_mode & 0o777 == 0o444 and outside.read_text(encoding="utf-8") == "keep\n"
+    finally:
+        if locked.exists():
+            locked.chmod(0o755)
+
+
+def test_a_folder_or_entry_that_cannot_be_looked_at_never_hides_the_links_listed_after_it(tmp_path, monkeypatch):
+    # own_folder refuses a .llmproof that holds a link anywhere. mutmut #13 (run 50888882923) found nothing checking
+    # that the search goes on past a folder it can't list, or an entry it can't look at.
+    top = _made(tmp_path) / "found"
+    (top / "a-denied").mkdir(parents=True)
+    (top / "b-real").mkdir()
+    (top / "b-real" / "a-hidden.json").write_text("{}", encoding="utf-8")
+    _link(tmp_path, top / "b-real" / "z-link")
+    real = os.scandir
+
+    def scandir(path="."):
+        if os.path.basename(path) == "a-denied":
+            raise PermissionError(13, "Permission denied", path)
+        # the search takes the folder it found last first: so a-denied comes before b-real, and in b-real the
+        # entry that can't be looked at comes before the link
+        entries = sorted(real(path), key=lambda entry: entry.name, reverse=os.path.basename(path) == "found")
+        return [_Entry(entry, "denied") if entry.name == "a-hidden.json" else entry for entry in entries]
+
+    monkeypatch.setattr(os, "scandir", scandir)
+    assert sandbox._links_in(top) == [top / "b-real" / "z-link"]
+
+
 def test_the_sweep_leaves_what_a_run_touched_within_a_day(tmp_path):
     recent = _abandoned(tmp_path, 24 - 1 / 60)  # 23 hours 59 minutes ago
     old = _abandoned(tmp_path, 24 + 10 / 3600)  # a day and 10 seconds ago

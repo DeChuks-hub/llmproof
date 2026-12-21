@@ -14,6 +14,12 @@
   that the folder, given in full, is or lies inside one named as llmproof names its own (`llmproof-` and eight
   letters, digits or underscores), and a folder is listed only when given in full. A wrong path fails at once,
   and nothing is touched.
+- **What a link in a check's folder points to is never changed.** When an entry in a check's folder couldn't be
+  removed at first (in a folder that can't be written, say), llmproof made it and its folder writable and tried
+  again. On Linux and macOS, given a link, that went through the link: the file it pointed to, outside the
+  check's folder, got the link's own mode, 777, which lets any user on the machine write to it. Code in
+  `--isolate`'s sandbox could set that up for llmproof to finish. A link's own mode is now changed only on
+  Windows, where its read-only flag stops its removal and changing it follows no link.
 - **Your tests run when no bug can be planted in the changed lines.** A change whose lines hold nothing to plant a bug in (a call swapped for another, a new name) left your tests unrun, unless it added some: no test it breaks was looked for, in your tests or your other test files, and the calls your tests make were never recorded as inputs. On SWE-bench, three wrong patches were checked that way. `--no-mutants` and `watch` still run only your new tests, as before.
 - **Objects made with arguments and given state are written down too.** Pickled by Python's own `__reduce_ex__`,
   sympy's `Float` is `Float.__new__` given its digits, then its precision as state; older sympy's own

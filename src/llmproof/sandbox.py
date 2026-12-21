@@ -553,6 +553,18 @@ def _is_link(info) -> bool:
     return stat.S_ISLNK(info.st_mode) or bool(reparse) and not _cloud(info)
 
 
+def _writable(path: str) -> None:
+    """Let the owner read and write the entry at ``path``, and open it if it is a folder. What a link points to is
+    never changed: on Linux and macOS os.chmod follows a link, and gave the file that a link in a read-only folder
+    pointed to the link's own mode, 777, which lets any user write to it. There a link's own mode never stops its
+    removal, only its folder's; on Windows its own read-only flag does, and chmod clears that flag, following
+    nothing (its follow_symlinks is False by default there, and before Python 3.13 it could only be)."""
+    info = os.stat(path, follow_symlinks=False)
+    mode = info.st_mode | stat.S_IWRITE | stat.S_IREAD | (stat.S_IEXEC if stat.S_ISDIR(info.st_mode) else 0)
+    if not _is_link(info) or os.name == "nt":
+        os.chmod(path, mode)
+
+
 def _retry(remove, path: str, problems: list[str]) -> None:
     """Remove one entry, clearing a read-only flag and waiting briefly for another program to let go. The try
     after clearing the flag comes at once: git makes its objects read-only, and waiting before each of them
@@ -569,8 +581,7 @@ def _retry(remove, path: str, problems: list[str]) -> None:
             error = exc
             for target in (path, os.path.dirname(path)):  # a read-only file, or a folder that can't be written
                 try:
-                    os.chmod(target, os.stat(target, follow_symlinks=False).st_mode | stat.S_IWRITE | stat.S_IREAD
-                             | (stat.S_IEXEC if os.path.isdir(target) else 0))
+                    _writable(target)
                 except OSError:
                     pass
     problems.append(f"{_shown(path)}: {error.strerror or error}")
