@@ -327,12 +327,7 @@ def _llmproof(task: dict, case: str, base: str, tests: list, out: Path) -> dict:
     found = {"seconds": round(time.monotonic() - started, 1), "exit": run.returncode}
     if report.exists():
         data = json.loads(report.read_text(encoding="utf-8"))
-        found.update(verdict=data.get("verdict"), stats=data.get("stats"), notes=data.get("notes", [])[:8],
-                     changed=data.get("changed", []), flagged=bool(data.get("findings")),
-                     findings=[{k: f.get(k) for k in ("kind", "function", "input", "expected", "actual")}
-                               for f in data.get("findings", [])],
-                     intended=[{k: i.get(k) for k in ("function", "call", "before", "now", "matched", "via", "setting")}
-                               for i in data.get("intended", [])][:10])
+        found.update(_kept(data))
         shown = data.get("task_examples") or {}  # the issue's own example on both versions: reported, never counted
         found["examples"] = {"state": shown.get("state"), "why": shown.get("why"), "leaves_it": shown.get("leaves_it"),
                              "blocked": shown.get("blocked"), "stopped": shown.get("stopped"),
@@ -341,6 +336,19 @@ def _llmproof(task: dict, case: str, base: str, tests: list, out: Path) -> dict:
     else:
         found["stopped"] = (run.stderr or run.stdout).strip()[-500:]
     return found
+
+
+def _kept(data: dict) -> dict:
+    """What a case's result keeps of llmproof's JSON report: its verdict, stats and first notes, and each finding's
+    kind, function and input, with the place of a test it breaks among the other test files llmproof ran (its "found
+    in" fact), which the case-by-case details show. The facts were left out, and so was that place (run 50823457562)."""
+    return {"verdict": data.get("verdict"), "stats": data.get("stats"), "notes": data.get("notes", [])[:8],
+            "changed": data.get("changed", []), "flagged": bool(data.get("findings")),
+            "findings": [{**{k: f.get(k) for k in ("kind", "function", "input", "expected", "actual")},
+                          "facts": [x for x in f.get("facts") or [] if isinstance(x, dict) and x.get("label") == "found in"]}
+                         for f in data.get("findings", [])],
+            "intended": [{k: i.get(k) for k in ("function", "call", "before", "now", "matched", "via", "setting")}
+                         for i in data.get("intended", [])][:10]}
 
 
 def _in_group(argv: list, limit: int) -> tuple[str, bool]:

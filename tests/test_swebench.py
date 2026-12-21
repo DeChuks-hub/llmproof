@@ -63,6 +63,26 @@ def test_the_summary_reports_the_issues_examples_apart_from_the_counts(swebench,
     assert swebench._examples_summary([]) == []
 
 
+def test_a_test_a_change_breaks_keeps_the_place_it_was_found_in_the_cases_result(swebench):
+    # run 50823457562 named the tests xarray-7393's wrong patch breaks among its other test files, without the place
+    # of each one's file: a case's result kept each finding's kind, function and input, and none of its facts
+    where = {"label": "found in", "text": "t.py, file 2 of the 8 other test files llmproof ran (see --related-tests)"}
+    report = {"verdict": "proven", "notes": [str(n) for n in range(10)],
+              "findings": [{"kind": "breaks", "function": "m.f", "input": "t.py::test_g", "line": 3,
+                            "facts": [{"label": "your test", "text": "t.py::test_g"}, where, "odd"]},
+                           {"kind": "changed", "function": "m.f", "input": "f(1)", "facts": [{"label": "input"}]}],
+              "intended": [{"function": "m.h", "call": f"h({n})", "extra": 1} for n in range(12)]}
+    kept = swebench._kept(report)
+    assert kept["findings"] == [{"kind": "breaks", "function": "m.f", "input": "t.py::test_g", "expected": None,
+                                 "actual": None, "facts": [where]},
+                                {"kind": "changed", "function": "m.f", "input": "f(1)", "expected": None,
+                                 "actual": None, "facts": []}]
+    assert swebench._found(kept["findings"][0]) == "breaks `m.f` (`t.py::test_g`, file 2 of 8)"
+    assert kept["verdict"] == "proven" and kept["flagged"] is True and len(kept["notes"]) == 8
+    assert len(kept["intended"]) == 10 and "extra" not in kept["intended"][0]
+    assert swebench._kept({})["flagged"] is False
+
+
 def _docker(calls: list, answers: list):
     """A stand-in for subprocess.run that records each docker command and the DOCKER_CONFIG it ran with."""
     import subprocess
