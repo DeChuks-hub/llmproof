@@ -835,6 +835,8 @@ def build(recipe):
         return _resolve(val[0], val[1])(**{k: build(v) for k, v in val[2].items()})
     if key == "newp":
         return _resolve(val[0], val[1])(*[build(a) for a in val[2]], **{k: build(v) for k, v in val[3].items()})
+    if key == "obj":  # an object your tests passed, made from the state its pickling records (see _reduced)
+        return _restore(_resolve(val[0], val[1]), build(val[2]))
     if key == "call":
         return _resolve(val[0], val[1])()
     if key == "dec":
@@ -889,7 +891,7 @@ def _lambda(val):
 
 
 _BUILDABLE = {"v", "f", "b", "l", "t", "s", "fs", "d", "it", "e", "new", "newp", "call", "dec", "frac", "date", "dt",
-              "td", "path", "ref", "lam", "nd", "ng", "mock"}
+              "td", "path", "ref", "lam", "nd", "ng", "mock", "obj"}
 
 
 def _buildable(recipe) -> bool:
@@ -900,6 +902,8 @@ def _buildable(recipe) -> bool:
         return all(_buildable(x) for x in val)
     if key == "newp":
         return all(_buildable(a) for a in val[2]) and all(_buildable(v) for v in val[3].values())
+    if key == "obj":
+        return isinstance(val[2], dict) and _buildable(val[2])
     if key == "d":
         return all(_buildable(k) and _buildable(v) for k, v in val)
     if key == "lam":
@@ -933,6 +937,8 @@ def capture_recipe(value, depth: int = 0):
         _UNREAD[0] = True
     try:
         recipe = to_recipe(value)
+        if recipe is not None and type(value) not in _PLAIN and type(build(recipe)) is not type(value):
+            recipe = None  # a subclass written down as its base (a list's, NumPy's array): try what keeps its type
         if recipe is not None or depth > 4:
             return recipe
         kind = _CONTAINERS.get(type(value))
@@ -953,6 +959,7 @@ def capture_recipe(value, depth: int = 0):
 
 
 _CONTAINERS: dict[type, str] = {list: "l", tuple: "t", set: "s", frozenset: "fs", dict: "d"}  # item by item
+_PLAIN = (type(None), bool, int, float, complex, str, bytes, list, tuple, dict, set, frozenset)  # to_recipe keeps these
 
 
 def _dataclass_recipe(value, depth: int):
@@ -969,30 +976,63 @@ def _dataclass_recipe(value, depth: int):
 
 
 def _reduced(value, depth: int):
-    """{"newp": ...} for an object its pickling rebuilds by calling a class (or a function a test can import) with
-    arguments capture_recipe writes down, and nothing else: no state to set, no items to add. None for any other."""
+    """For an object to_recipe can't write down, what its pickling says makes it: {"newp": ...}, a call of a class (or
+    of a function a test can import) with arguments capture_recipe writes down, and nothing else; or {"obj": ...}, its
+    class's __new__ alone and then the state it records, as pickle makes most classes' objects (see _restore). Each is
+    kept only when what it makes is the same as the one passed: equal by its class's ==, or, for an object made from
+    its state whose class compares by identity, by what canon records of it, as llmproof compares results. None for
+    any other: one with items to add (a list's or a dict's), or state set on what a call made."""
     if isinstance(value, (type, types.ModuleType, types.FunctionType, types.MethodType, cabc.Iterator)):
         return None
     made = value.__reduce_ex__(2)
     if not isinstance(made, tuple) or len(made) < 2 or not isinstance(made[1], tuple):
         return None
     maker, args, kwargs = made[0], made[1], typing.cast(dict, {})
-    if any(rest not in (None, {}, ()) for rest in made[2:]):  # state, or items: not a call's arguments
+    state = made[2] if len(made) > 2 else None
+    if any(rest is not None for rest in made[3:]):
         return None
-    if maker is getattr(copyreg, "__newobj__", None) and args:  # cls.__new__(cls, *args): from __getnewargs__
+    newobj = getattr(copyreg, "__newobj__", None)
+    if maker is newobj and args:  # cls.__new__(cls, *args): from __getnewargs__
         maker, args = args[0], args[1:]
     elif maker is getattr(copyreg, "__newobj_ex__", None) and len(args) == 3:  # from __getnewargs_ex__
         maker, args, kwargs = args
     named = _named(maker)
     if named is None or not isinstance(args, tuple) or not isinstance(kwargs, dict):
         return None
-    parts = [capture_recipe(a, depth + 1) for a in args]
-    named_parts = {k: capture_recipe(v, depth + 1) for k, v in kwargs.items() if isinstance(k, str)}
-    if len(named_parts) != len(kwargs) or any(p is None for p in [*parts, *named_parts.values()]):
+    if state not in (None, {}, ()):
+        if made[0] is not newobj or args or not isinstance(maker, type):
+            return None
+        held = capture_recipe(state, depth + 1)
+        recipe = None if held is None else {"obj": [named[0], named[1], held]}
+    else:
+        parts = [capture_recipe(a, depth + 1) for a in args]
+        named_parts = {k: capture_recipe(v, depth + 1) for k, v in kwargs.items() if isinstance(k, str)}
+        ok = len(named_parts) == len(kwargs) and all(p is not None for p in [*parts, *named_parts.values()])
+        recipe = {"newp": [named[0], named[1], parts, named_parts]} if ok else None
+    if recipe is None:
         return None
-    recipe = {"newp": [named[0], named[1], parts, named_parts]}
     rebuilt = build(recipe)
-    return recipe if type(rebuilt) is type(value) and (rebuilt == value) is True else None
+    if type(rebuilt) is not type(value):
+        return None
+    if type(value).__eq__ is not object.__eq__:
+        return recipe if (rebuilt == value) is True else None
+    return recipe if "obj" in recipe and canon(rebuilt) == canon(value) else None
+
+
+def _restore(cls, state):
+    """An object of cls made as pickle makes it: by cls.__new__, then given its recorded state, through its class's
+    __setstate__ if it has one; else its attributes, and the values of its __slots__ (pickle's (attributes, slots))."""
+    obj = cls.__new__(cls)
+    setstate = getattr(obj, "__setstate__", None)
+    if setstate is not None:
+        setstate(state)
+        return obj
+    attributes, slots = state if isinstance(state, tuple) and len(state) == 2 else (state, None)
+    if attributes:
+        obj.__dict__.update(attributes)
+    for name, item in (slots or {}).items():
+        setattr(obj, name, item)
+    return obj
 
 
 def canon(x, depth: int = 0, budget=None):

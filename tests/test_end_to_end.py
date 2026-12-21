@@ -405,6 +405,41 @@ def test_a_changed_line_only_a_call_in_your_tests_runs_is_run_on_both_versions_a
     assert unrecorded.stats.captured == 0
 
 
+CART = """class Cart:
+    def __init__(self, owner: str):
+        self.owner = owner
+        self.items = []
+
+    def add(self, price: int) -> "Cart":
+        self.items.append(price)
+        return self
+
+
+def total(cart: Cart) -> int:
+    if cart.owner.startswith("staff-") and len(cart.items) >= 2:
+        return sum(cart.items) * 9 // 10
+    return sum(cart.items)
+"""
+CART_TEST = """from cart import Cart, total
+
+
+def test_staff_pay_less_for_two_things():
+    assert total(Cart("staff-ada").add(10).add(20)) < 30
+"""
+
+
+def test_an_object_a_test_built_step_by_step_is_made_again_from_its_state_and_the_change_proven(make_repo):
+    # llmproof makes a Cart by calling Cart(owner), so its carts are empty: only one a test filled runs the changed
+    # line. Its state written down, the proof makes it as pickle does, and runs on both versions as written.
+    changed = {"cart.py": CART.replace("* 9 // 10", "* 8 // 10")}
+    result = check(Options(path=str(make_repo({"cart.py": CART, "test_cart.py": CART_TEST}, changed)),
+                           python=sys.executable, examples=10, jobs=1))
+    proof = next(f for f in result.findings if f.kind == "changed").test_source
+    assert result.stats.captured == 1 and result.stats.unwritten == {}, result.notes
+    assert "total(_restored(Cart, {'items': [10, 20], 'owner': 'staff-ada'})) == 27" in proof
+    assert "def _restored(cls, state):" in proof
+
+
 def test_a_proof_runs_on_the_old_code_even_where_a_plugin_imported_yours_first(make_repo, monkeypatch):
     # pytest loads plugins before any conftest.py, and astropy's import astropy: the run of astropy-14508's proof on
     # the old code ran the new code, which failed it as yours does, and the proof was left out
@@ -772,7 +807,8 @@ WITHIN = ("import os\nfrom pathlib import Path\n\n\ndef within(path: Path, folde
 
 def test_a_planted_bug_that_changes_nothing_on_this_system_costs_no_test_run(make_repo, monkeypatch):
     # From the llmshift run (m8): rstrip -> lstrip on a folder name. Windows paths never start with a separator,
-    # so there it changed nothing, yet cost a full 173-test run. On Linux, llmshift's own tests catch it.
+    # so there it changed nothing, yet cost a full 173-test run. On Linux and macOS the test's own call, recorded as it
+    # ran (--test-calls), passes paths that start with one: there the bug shows, and the test catches it.
     test = ("from pathlib import Path\n\nfrom paths import within\n\n\n"
             "def test_within():\n    assert within(Path.cwd() / 'a', Path.cwd())\n")
     repo = make_repo({"paths.py": WITHIN.replace(".rstrip('\\\\/')", ""), "test_paths.py": test},
@@ -793,8 +829,11 @@ def test_a_planted_bug_that_changes_nothing_on_this_system_costs_no_test_run(mak
     monkeypatch.setattr(engine._Run, "_run_mutants", run)
     result = check(Options(path=str(repo), python=sys.executable, examples=20, jobs=1))
     assert [a for a in planted if ".lstrip(" in a], planted
-    assert not [a for a in ran if ".lstrip(" in a], ran  # no input it can be replayed on shows it
-    assert result.stats.skipped >= 1
+    if os.name == "nt":
+        assert not [a for a in ran if ".lstrip(" in a], ran  # no input it can be replayed on shows it
+        assert result.stats.skipped >= 1
+    else:
+        assert [a for a in ran if ".lstrip(" in a] and result.stats.killed >= 1, (ran, result.planted)
 
 
 def test_a_test_for_code_that_asks_which_system_it_runs_on_runs_only_there(make_repo):

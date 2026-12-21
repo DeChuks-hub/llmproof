@@ -11,6 +11,7 @@ import json
 import os
 import socket
 import sys
+import threading
 import time
 import types
 import typing
@@ -1287,6 +1288,35 @@ class Tagged:
 Pair = typing.NamedTuple("Pair", [("a", int), ("b", int)])
 
 
+class Slots:
+    __slots__ = ("x", "y")
+
+    def __init__(self, x: int):
+        self.x, self.y = x, [x]
+
+
+class Kept:
+    """Pickled through state of its own making."""
+
+    def __init__(self, n: int):
+        self.n = n
+
+    def __getstate__(self):
+        return {"twice": self.n * 2}
+
+    def __setstate__(self, state):
+        self.n = state["twice"] // 2
+
+
+class Bag(list):
+    pass
+
+
+class Locked:
+    def __init__(self):
+        self.lock = threading.Lock()
+
+
 def test_a_value_a_test_passes_is_written_down_as_a_recipe_that_builds_an_equal_one():
     values = [5, "a", [1, (2, 3)], {"k": [1]}, Point(1, 2), Money(250), Tagged("x", tags=["t"]), Pair(1, 2),
               [Point(3)], (Money(1, "USD"), 4), {"price": Money(9)}, {Pair(2, 1), Pair(1, 2)}, Point]
@@ -1300,9 +1330,20 @@ def test_a_value_a_test_passes_is_written_down_as_a_recipe_that_builds_an_equal_
     assert h.capture_recipe(Tagged("x"))["newp"][2:] == [[{"v": "x"}], {"tags": {"t": []}}]
 
 
+def test_an_object_with_state_is_written_down_as_pickle_makes_it_and_kept_when_it_comes_back_the_same():
+    # most classes: made by __new__, then given their attributes; their slots; or the state their own methods keep
+    assert h.capture_recipe(Counter(3)) == {"obj": [__name__, "Counter", {"d": [[{"v": "value"}, {"v": 3}]]}]}
+    for value, same in ((Counter(3), lambda a: a.value == 3), ([Counter(1), Counter(2)], lambda a: a[1].value == 2),
+                        (Slots(4), lambda a: (a.x, a.y) == (4, [4])), (Kept(5), lambda a: a.n == 5)):
+        recipe = h.capture_recipe(value)
+        assert recipe is not None and same(h.build(recipe)), value
+        assert h.canon(h.build(recipe)) == h.canon(value)  # the same, as llmproof compares results
+
+
 def test_a_value_no_recipe_rebuilds_is_not_written_down_and_an_iterator_is_left_unread():
-    # an object whose pickling sets state after making it (most classes'), one equal only to itself, one inside a list
-    for value in (Counter(3), object(), [1, Counter(1)], {"k": object()}, lambda: 1):
+    # one equal only to itself, inside a list or a dict too; state no recipe holds (a lock); a list subclass, which
+    # to_recipe would write down as a plain list
+    for value in (object(), [1, object()], {"k": object()}, lambda: 1, Locked(), Counter(threading.Lock()), Bag([1])):
         assert h.capture_recipe(value) is None, value
     items = iter([1, 2])
     assert h.capture_recipe(items) is None and next(items) == 1 and h._UNREAD == [False]
