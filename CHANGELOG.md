@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **A new test that checks only what was already true is no finding when another new test catches the change.**
+  "Your new test can't fail" now needs every new test that runs the function to pass on the old code too. On
+  SWE-bench, sphinx-11445's accepted fix was flagged: one of its three new tests passes on the old code, while the
+  other two fail there and catch the change the issue asked for.
+- **git ending while the old version is written out is said in words.** It ended in `BrokenPipeError`, from the
+  write to `git cat-file` and again from closing the pipe; it now reads "git cat-file could not read <file> at
+  <commit>", as for an object git can't read.
+
 - **Tests your change breaks in files the check wasn't given are found.** When only some of your tests run
   (`--tests`, or the test files that import the changed modules when your whole suite is too slow), llmproof also
   runs up to `--related-tests` (default 25) of your other test files, the likeliest first to use the changed code:

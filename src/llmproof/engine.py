@@ -3031,12 +3031,20 @@ class _Run:
                                                                      "LLMPROOF_OUTCOMES": str(record)}),
                         self.o.suite_timeout)
             results.append(json.loads(record.read_text(encoding="utf-8"))["tests"] if record.exists() else {})
+        caught: set = set()
+        loose: dict = {}  # each function's new tests that pass on the old code too
         for test_id, lines in sorted(runs.items()):
             ids = [nodeid for nodeid in results[0] if nodeid.split("[", 1)[0] == test_id]
-            if not ids or not all(r.get(n, {}).get("outcome") == "passed" for r in results for n in ids):
-                continue  # it fails on the old code (or could not run there): it can catch the change
+            fails = not ids or not all(r.get(n, {}).get("outcome") == "passed" for r in results for n in ids)
             for t in self._functions_at(lines):
-                self._cant_fail(test_id, t)
+                if fails:  # it fails on the old code (or could not run there): it catches the change
+                    caught.add(t.key)
+                else:
+                    loose.setdefault(t.key, (t, []))[1].append(test_id)
+        for key, (t, tests) in loose.items():
+            if key not in caught:  # a new test that only checks what was already true sits beside one that catches it
+                for test_id in tests:
+                    self._cant_fail(test_id, t)
 
     def _cant_fail(self, test_id: str, t: Target) -> None:
         for c in self.candidates:

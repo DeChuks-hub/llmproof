@@ -16,7 +16,7 @@ class GitError(RuntimeError):
 def git(root: Path, *args: str) -> str:
     try:
         proc = subprocess.run(["git", "-c", "core.quotePath=false", *args], cwd=str(root), capture_output=True,
-                              stdin=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace")
+                              stdin=subprocess.DEVNULL, encoding="utf-8", errors="replace")  # text, as encoding= says
     except FileNotFoundError:
         raise GitError("git is not installed or not on PATH") from None
     if proc.returncode != 0:
@@ -216,7 +216,7 @@ def export_tree(root: Path, sha: str, dest: Path, max_bytes: int = 20_000_000) -
         if len(fields) != 4 or fields[1] != "blob" or fields[0] not in ("100644", "100755") or not fields[3].isdigit():
             continue
         parts = PurePosixPath(name).parts
-        if int(fields[3]) <= max_bytes and not name.startswith("/") and safe_parts(parts):
+        if int(fields[3]) <= max_bytes and safe_parts(parts):  # a name from / has the part "/", never safe
             wanted.append((fields[2], parts, fields[0] == "100755"))
     if not wanted:
         return
@@ -228,9 +228,12 @@ def export_tree(root: Path, sha: str, dest: Path, max_bytes: int = 20_000_000) -
     assert proc.stdin is not None and proc.stdout is not None  # both are pipes: asked for above
     try:
         for blob, parts, executable in wanted:  # one object at a time, so neither pipe can fill up
-            proc.stdin.write(blob.encode("ascii") + b"\n")
-            proc.stdin.flush()
-            header = proc.stdout.readline().split()
+            try:
+                proc.stdin.write(blob.encode("ascii") + b"\n")
+                proc.stdin.flush()
+                header = proc.stdout.readline().split()
+            except OSError:  # git ended before it answered: said below, as for an object it can't read
+                header = []
             if len(header) != 3 or header[1] != b"blob":
                 raise GitError(f"git cat-file could not read {'/'.join(parts)} at {sha[:7]}")
             data = proc.stdout.read(int(header[2]))
@@ -246,6 +249,9 @@ def export_tree(root: Path, sha: str, dest: Path, max_bytes: int = 20_000_000) -
             except OSError:
                 continue  # a name this file system can't hold, such as aux.py on Windows
     finally:
-        proc.stdin.close()
+        try:
+            proc.stdin.close()  # what git never read is written again here, and fails again
+        except OSError:
+            pass
         proc.stdout.close()
         proc.wait(timeout=60)

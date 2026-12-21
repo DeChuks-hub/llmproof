@@ -802,6 +802,30 @@ def test_a_test_the_change_edits_is_never_called_broken(make_repo):
     assert not [f for f in result.findings if f.kind == "breaks"]
 
 
+LABEL = 'def label(name: str) -> str:\n    return name.title()\n'
+LABEL_TESTS = """from label import label
+
+
+def test_a_label_has_no_spaces_around_it():
+    assert label("  ada ") == "Ada"
+
+
+def test_a_label_starts_with_a_capital():
+    assert label("ada") == "Ada"
+"""
+
+
+def test_a_new_test_that_checks_only_what_was_true_is_no_finding_beside_one_that_catches_the_change(make_repo):
+    # sphinx-11445's fix (SWE-bench run 50805849269): one of its three new tests passes on the old code too, and the
+    # fix was flagged as if none of them could catch the change it was asked for
+    stripped = LABEL.replace("name.title()", "name.strip().title()")
+    repo = make_repo({"label.py": LABEL}, {"label.py": stripped, "test_label.py": LABEL_TESTS})
+    result = check(Options(path=str(repo), python=sys.executable, examples=5, jobs=1,
+                           intent="label: strip the spaces around a name"))
+    assert [i["function"] for i in result.intended] == ["label.label"]
+    assert not [f for f in result.findings if f.kind == "cant-fail"], [(f.kind, f.call) for f in result.findings]
+
+
 def test_a_flaky_test_proves_nothing(make_repo, tmp_path, monkeypatch):
     # It fails the first time it runs (the baseline, on the change) and passes ever after.
     flaky = ("import os\nfrom pathlib import Path\n\nfrom calc import double\n\n\ndef test_double():\n"
