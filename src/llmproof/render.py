@@ -171,21 +171,26 @@ def _nested_shape(recipe) -> list:
     return shape
 
 
-def text(recipe: dict, limit: int = 80) -> str:
-    """A value as short readable text for reports."""
+def _whole(recipe: dict) -> str:
+    """A value as readable text for reports, however long."""
     try:
-        out = value(recipe, Imports())
+        return value(recipe, Imports())
     except NotRenderable:
         (key, val), = recipe.items()
-        out = f"<{val[1]} object>" if key == "o" else f"<{val[1]}, {val[2]}>" if key == "io" else \
+        return f"<{val[1]} object>" if key == "o" else f"<{val[1]}, {val[2]}>" if key == "io" else \
             f"<{val[0]} array of shape {tuple(val[1])}>" if key == "ndh" else val if key == "r" else "<value>"
+
+
+def text(recipe: dict, limit: int = 80) -> str:
+    """A value as short readable text for reports."""
+    out = _whole(recipe)
     return out if len(out) <= limit else out[: limit - 3] + "..."
 
 
 def contrast(a: dict, b: dict, limit: int = 80) -> tuple[str, str]:
     """Two values as short text. If they start alike for longer than ``limit`` allows, each is shown
     from near the first place they differ, so the reader sees the difference instead of a shared start."""
-    full_a, full_b = text(a, 10**9), text(b, 10**9)
+    full_a, full_b = _whole(a), _whole(b)
     same = next((i for i, (x, y) in enumerate(zip(full_a, full_b)) if x != y), min(len(full_a), len(full_b)))
     if (len(full_a) <= limit and len(full_b) <= limit) or same < limit - 20:
         return text(a, limit), text(b, limit)
@@ -220,12 +225,12 @@ def call(meta: dict, row: list, imp: Imports, as_vars=(), given=None) -> tuple[l
     taken = {"obj", "result", "pytest", "math", "once", "decoded"}
     start = 0
     if kind in ("method", "property"):
-        cls, method = qualname.split(".")
+        cls, method = qualname.split(".")  # one name each: the harness skips the functions of nested classes
         if 0 in given:  # called on a value the test worked out, not on a new object
-            callee, start = f"{given[0]}.{_name(method, dotted=False)}", 1
+            callee, start = f"{given[0]}.{_name(method)}", 1
         else:
             setup.append(f"obj = {value(row[0], imp)}")
-            names[0], callee, start = "obj", f"obj.{_name(method, dotted=False)}", 1
+            names[0], callee, start = "obj", f"obj.{_name(method)}", 1
         imp.name(module, cls)
         if kind == "property":  # read, not called
             return setup, callee, names
@@ -262,7 +267,7 @@ def call(meta: dict, row: list, imp: Imports, as_vars=(), given=None) -> tuple[l
             continue
         else:
             source = value(recipe, imp)
-        if param["kind"] == "KEYWORD_ONLY" or (by_name and param["kind"] != "POSITIONAL_ONLY"):
+        if param["kind"] == "KEYWORD_ONLY" or by_name:  # a signature lists positional-only parameters first
             args.append(f"{_name(param['name'], dotted=False)}={source}")
         else:
             args.append(source)
@@ -270,16 +275,21 @@ def call(meta: dict, row: list, imp: Imports, as_vars=(), given=None) -> tuple[l
 
 
 def _spread(kind: str, recipe: dict, imp: Imports) -> list[str]:
-    """What a call passes in ``*args`` (each value by place) or ``**kwargs`` (each by its name, or in a dict where a
-    name is no identifier)."""
+    """What a call passes in ``*args``, each value by place, or in ``**kwargs`` (see _keywords)."""
     (key, val), = recipe.items()
     if kind == "VAR_POSITIONAL":
         return [value(x, imp) for x in val] if key == "t" else [f"*{value(recipe, imp)}"]
+    return _keywords(recipe, imp)
+
+
+def _keywords(recipe: dict, imp: Imports) -> list[str]:
+    """What a call passes in ``**kwargs``: each value by its name, or in a dict where a name is no identifier."""
+    (key, val), = recipe.items()
     if key != "d":
         return [f"**{value(recipe, imp)}"]
     plain, odd = [], []
     for name, item in val:
-        word = name.get("v") if isinstance(name, dict) and len(name) == 1 else None
+        word = name.get("v")  # a key recorded as a plain value: a name if it is text that is one
         if isinstance(word, str) and word.isidentifier() and not keyword.iskeyword(word):
             plain.append(f"{word}={value(item, imp)}")
         else:
@@ -306,7 +316,7 @@ def _mock_call(recorded: list, imp: Imports) -> str:
     args, kwargs = recorded
     if "t" not in args or "d" not in kwargs:
         raise NotRenderable("a call recorded in part")
-    given = [value(a, imp) for a in args["t"]] + _spread("VAR_KEYWORD", kwargs, imp)
+    given = [value(a, imp) for a in args["t"]] + _keywords(kwargs, imp)
     return f"{imp.module('unittest.mock')}.call({', '.join(given)})"
 
 
@@ -384,8 +394,7 @@ def body(meta: dict, row: list, expect: dict, imp: Imports, check_args: dict | N
     for functions whose behaviour is a change to their arguments.
     """
     positions = {int(k): v for k, v in (check_args or {}).items()}
-    own = {0} if meta["kind"] in ("method", "property") else set()  # a method's first argument is its object, `obj`
-    setup, expr, names = call(meta, row, imp, as_vars=set(positions) - own)
+    setup, expr, names = call(meta, row, imp, as_vars=set(positions))  # a method's own object is `obj` (see call)
     if not positions:
         return setup + assertion(expr, expect, imp), expr
     if expect["k"] == "raise":  # it raised: then how it left what it was handed (how often it called a callback)
@@ -393,7 +402,7 @@ def body(meta: dict, row: list, expect: dict, imp: Imports, check_args: dict | N
     else:
         lines = setup + [f"result = {expr}"] + assertion("result", expect, imp)
     for index, state in sorted(positions.items()):
-        lines += assertion(names.get(index, "obj"), {"k": "ok", "r": state}, imp)
+        lines += assertion(names[index], {"k": "ok", "r": state}, imp)
     return lines, expr
 
 
@@ -499,7 +508,7 @@ def contract_lines(meta: dict, row: list, wrong: dict, declared: str, imp: Impor
 
 
 def name_for_test(qualname: str, suffix: str) -> str:
-    slug = re.sub(r"[^0-9a-zA-Z_]+", "_", qualname.replace(".", "_")).strip("_").lower()
+    slug = re.sub(r"[^0-9a-zA-Z_]+", "_", qualname).strip("_").lower()
     return f"test_{slug}_{suffix}"
 
 

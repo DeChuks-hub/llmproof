@@ -570,3 +570,221 @@ def test_a_property_is_read_not_called():
     assert text == "obj.total" and lines[0] == "obj = Order(price=2.5)"
     assert any(line.startswith("assert obj.total == ") for line in lines), lines
     assert "from shop import Order" in "\n".join(imp.lines())
+
+
+# What a reader sees, word for word: why a value is refused, each value's code, a report's short text, a test file
+
+
+def _refusal(make) -> str:
+    with pytest.raises(render.NotRenderable) as refused:
+        make()
+    return str(refused.value)
+
+
+def _fn(*params) -> dict:
+    return {"module": "shop", "qualname": "f", "kind": "function",
+            "params": [{"name": name, "kind": kind, "default": default} for name, kind, default in params]}
+
+
+ORDER = {"module": "shop", "qualname": "Order.total", "kind": "property",
+         "params": [{"name": "self", "kind": "SELF", "default": None}]}
+REFUSED = [
+    (lambda imp: render.value({"e": ["shop", "Tier", "a b"]}, imp), "'a b' is not a Python name"),
+    (lambda imp: render.value({"ng": ["float64.real", {"f": "1.0"}]}, imp), "'float64.real' is not a Python name"),
+    (lambda imp: render.value({"new": ["shop", "Cart", {"os.system": {"v": 1}}]}, imp),
+     "'os.system' is not a Python name"),  # one name, where a keyword goes: not a path
+    (lambda imp: render.value({"newp": ["shop", "Cart", [], {"os.system": {"v": 1}}]}, imp),
+     "'os.system' is not a Python name"),
+    (lambda imp: render.call(_fn(("a", "POSITIONAL_OR_KEYWORD", None), ("os.system", "KEYWORD_ONLY", None)),
+                             [{"v": 1}, {"v": 2}], imp), "'os.system' is not a Python name"),
+    (lambda imp: render.law_lines(_fn(("text", "POSITIONAL_OR_KEYWORD", None)), [{"v": "a"}], "undo",
+                                  {"partner": "os.system", "does": True, "on": "module", "at": 0}, imp),
+     "'os.system' is not a Python name"),
+    (lambda imp: render.value({"e": ["shop", "make.<locals>.Tier", "GOLD"]}, imp),
+     "shop.make.<locals>.Tier cannot be imported by a test"),
+    (lambda imp: render.value({"call": ["__main__", "make"]}, imp), "__main__.make cannot be imported by a test"),
+    (lambda imp: render.value({"f": "1e"}, imp), "'1e' is not a number"),
+    (lambda imp: render.value({"o": ["shop", "Cart", None]}, imp), "a recorded 'o' value cannot be written as code"),
+    (lambda imp: render.value({"obj": ["shop", "Cart", {"d": []}, [], "new"]}, imp), "an object made by ['new']"),
+    (lambda imp: render._mock_call([{"l": []}, {"d": []}], imp), "a call recorded in part"),
+    (lambda imp: render.assertion("f()", {"k": "timeout"}, imp), "a timeout outcome cannot be asserted"),
+    (lambda imp: render.assertion("f()", {"k": "ok", "r": {"l": [{"f": "nan"}]}}, imp),
+     "NaN inside a container never equals itself"),
+    (lambda imp: render.assertion("f()", {"k": "ok", "r": {"o": ["shop", "Cart", None]}}, imp),
+     "an object without readable attributes"),
+    (lambda imp: render.assertion("f()", {"k": "ok", "r": {"io": ["shop", "Pipe", "trunc"]}}, imp),
+     "a stream recorded without its mode or what it holds"),  # cut short: neither a mode nor what it held
+    (lambda imp: render.law_lines(ORDER, [_made("Order")], "pure", {}, imp, {"0": _made("Order")}),
+     "the new version changes no argument it is handed"),  # what a property does to its own object is its own
+    (lambda imp: render.law_lines(ORDER, [_made("Order")], "gravity", {}, imp), "no law named 'gravity'"),
+]
+
+
+@pytest.mark.parametrize("make, reason", REFUSED, ids=[reason for _, reason in REFUSED])
+def test_each_value_llmproof_will_not_write_into_a_test_is_refused_with_its_reason(make, reason):
+    assert _refusal(lambda: make(render.Imports())) == reason
+
+
+def test_each_kind_of_value_is_written_as_the_code_that_makes_it():
+    imp = render.Imports()
+    written = {
+        "type(None)": {"ref": ["builtins", "NoneType"]},  # a class with no name to import
+        'float("-inf")': {"f": "-inf"},
+        "iter([1, 2])": {"it": [{"v": 1}, {"v": 2}]},
+        "frozenset({1, 2})": {"fs": [{"v": 1}, {"v": 2}]},
+        "StringIO('kept')": {"io": ["io", "StringIO", {"v": "kept"}]},  # the module io names, as well as _io
+        "BytesIO(b'\\x01\\x02')": {"io": ["_io", "BytesIO", {"b": "0102"}]},
+        "numpy.array([[1, 2]], dtype='int64')": {"nd": ["int64", [1, 2], {"l": [{"l": [{"v": 1}, {"v": 2}]}]}]},
+        "_restored(Cart, {})": {"obj": ["shop", "Cart", {"d": []}]},
+        "_given_state(Float((0, '1', 0, 1)), {'_prec': 53})": {"obj": [
+            "sympy", "Float", {"d": [[{"v": "_prec"}, {"v": 53}]]},
+            [{"t": [{"v": 0}, {"v": "1"}, {"v": 0}, {"v": 1}]}], "call"]},
+    }
+    assert {code: render.value(recipe, imp) for code, recipe in written.items()} == {code: code for code in written}
+    assert imp.lines() == ["import numpy", "from io import BytesIO, StringIO", "from shop import Cart",
+                           "from sympy import Float"]
+    assert imp.helpers == {"_restored": render.RESTORED, "_given_state": render.GIVEN_STATE}  # each written once
+
+
+def test_a_long_value_is_cut_to_the_limit_and_ends_in_dots():
+    assert render.text({"v": "x" * 78}) == "'" + "x" * 78 + "'"  # 80 characters: shown whole
+    assert render.text({"v": "x" * 79}) == "'" + "x" * 76 + "..."  # 81: cut to 80, the dots among them
+    assert render.text({"v": "abcdef"}, limit=5) == "'a..."
+
+
+def test_two_values_alike_for_long_are_shown_from_near_where_they_part():
+    def shown(a: str, b: str) -> tuple[str, str]:
+        return render.contrast({"v": a}, {"v": b})
+
+    x26 = "x" * 26
+    # 80 characters each: shown whole, though alike for 78 of them
+    assert shown("x" * 77 + "a", "x" * 77 + "b") == ("'" + "x" * 77 + "a'", "'" + "x" * 77 + "b'")
+    # one is longer than 80, and they are alike for 71: each is shown from 26 before they part, to its end
+    assert shown("x" * 70 + "a", "x" * 70 + "b" + "y" * 30) == ("..." + x26 + "a'", "..." + x26 + "b" + "y" * 30 + "'")
+    # alike for 60, 20 short of the limit: cut, and the 74 characters shown reach each one's end exactly
+    assert shown("x" * 59 + "a" + "y" * 46, "x" * 59 + "b" + "y" * 46) == (
+        "..." + x26 + "a" + "y" * 46 + "'", "..." + x26 + "b" + "y" * 46 + "'")
+    # or stop short of it, which the dots say
+    assert shown("x" * 59 + "a" + "y" * 100, "x" * 59 + "b" + "y" * 100) == (
+        "..." + x26 + "a" + "y" * 47 + "...", "..." + x26 + "b" + "y" * 47 + "...")
+    # alike for 59, or for 5: they part soon enough to be shown from the start, cut at the limit
+    assert shown("x" * 58 + "a" + "y" * 40, "x" * 58 + "b" + "y" * 40) == (
+        "'" + "x" * 58 + "a" + "y" * 17 + "...", "'" + "x" * 58 + "b" + "y" * 17 + "...")
+    assert shown("abcd" + "1" * 100, "abcd" + "2" * 100) == ("'abcd" + "1" * 72 + "...", "'abcd" + "2" * 72 + "...")
+
+
+def test_an_argument_left_at_its_default_is_seen_so_whatever_order_its_fields_were_recorded_in():
+    def config(*order: str) -> dict:
+        fields = {"mode": {"v": "fast"}, "retries": {"v": 3}}
+        return {"new": ["shop", "Config", {name: fields[name] for name in order}]}
+
+    for passed, default in ((config("retries", "mode"), config("mode", "retries")),
+                            (config("mode", "retries"), config("retries", "mode"))):
+        meta = _fn(("job", "POSITIONAL_OR_KEYWORD", None), ("config", "POSITIONAL_OR_KEYWORD", default))
+        assert render.call(meta, [{"v": 1}, passed], render.Imports())[1] == "f(1)"
+
+
+def test_arguments_go_by_place_until_one_is_left_at_its_default_and_by_name_after_it():
+    one, two, five = {"v": 1}, {"v": 2}, {"v": 5}
+    after = _fn(("a", "POSITIONAL_OR_KEYWORD", None), ("b", "POSITIONAL_OR_KEYWORD", two),
+                ("c", "POSITIONAL_OR_KEYWORD", {"v": 3}))
+    assert render.call(after, [one, two, five], render.Imports())[1] == "f(1, c=5)"
+    only = _fn(("a", "POSITIONAL_ONLY", None), ("b", "POSITIONAL_ONLY", two), ("c", "POSITIONAL_OR_KEYWORD", {"v": 3}))
+    assert render.call(only, [one, two, five], render.Imports())[1] == "f(1, 2, 5)"  # b can't be passed by name
+    keyword = _fn(("a", "POSITIONAL_OR_KEYWORD", None), ("b", "KEYWORD_ONLY", None))
+    assert render.call(keyword, [one, five], render.Imports())[1] == "f(1, b=5)"
+
+
+def test_a_taken_name_gets_the_next_free_number():
+    taken = {"x", "x2"}
+    assert render._var("x", taken) == "x3" and taken == {"x", "x2", "x3"}
+
+
+def test_argument_variables_never_take_a_name_a_proof_uses_for_something_else():
+    # obj is a method's object; pytest and math, modules a proof imports; once and decoded, what a law's check works out
+    names = ("obj", "pytest", "math", "once", "decoded")
+    meta = _fn(*[(name, "POSITIONAL_OR_KEYWORD", None) for name in names])
+    _, expr = render.body(meta, [{"l": []}] * 5, {"k": "ok", "r": {"v": None}}, render.Imports(),
+                          {str(i): {"l": []} for i in range(5)})
+    assert expr == "f(obj2, pytest2, math2, once2, decoded2)"
+
+
+def test_a_method_that_changes_its_object_and_an_argument_is_checked_through_obj_and_a_variable():
+    meta = {"module": "shop.cart", "qualname": "Cart.add", "kind": "method",
+            "params": [{"name": "self", "kind": "SELF", "default": None},
+                       {"name": "items", "kind": "POSITIONAL_OR_KEYWORD", "default": None}]}
+    lines, expr = render.body(meta, [_made("Cart"), {"l": [{"v": 2}]}], {"k": "ok", "r": {"v": None}},
+                              render.Imports(), {"0": _made("Cart", n=1), "1": {"l": []}})
+    assert lines == ["obj = Cart()", "items = [2]", "result = obj.add(items)", "assert result is None",
+                     "assert obj == Cart(n=1)", "assert items == []"]
+    assert expr == "obj.add(items)"
+
+
+def test_a_law_that_swaps_two_arguments_keeps_the_rest_in_place():
+    lines, _ = render.law_lines(_law_meta("gap", "function", "a", "b", "scale"), [{"v": 1}, {"v": 3}, {"v": 2}],
+                                "comm", {}, render.Imports())
+    assert lines == ["assert gap(1, 3, 2) == gap(3, 1, 2)"]
+
+
+def test_a_crash_is_noted_by_its_error_and_the_start_of_its_message():
+    meta = {"module": "shop.cart", "qualname": "Cart.__init__", "kind": "init",
+            "params": [{"name": "owner", "kind": "POSITIONAL_OR_KEYWORD", "default": None}]}
+    crash = {"k": "raise", "x": ["builtins", "ValueError"]}
+    assert render.crash_lines(meta, [{"v": "ann"}], crash, render.Imports())[0] == ["Cart('ann')  # raises ValueError"]
+    assert render.crash_lines(meta, [{"v": "ann"}], dict(crash, msg="x" * 75), render.Imports())[0] == [
+        "Cart('ann')  # raises ValueError: " + "x" * 70]
+
+
+def test_a_test_is_named_for_the_function_it_checks():
+    assert render.name_for_test("Xml.parse", "changed") == "test_xml_parse_changed"
+
+
+def test_the_findings_conftest_is_written_word_for_word():
+    # Its first line is how llmproof knows a file of its own (replay), the files earlier versions wrote included.
+    # Only plain dotted names are imported first: not a keyword, not text that is no name.
+    text = render.conftest("..\\..", ["src", "."], preload=["shop.models", "os", "class.x", "a-b", "shop..x"])
+    assert text == "\n".join([
+        '"""Written by llmproof. Lets these tests import your project when you run them on their own.',
+        "",
+        "LLMPROOF_PROJECT_ROOT points them at another copy of the project: llmproof uses",
+        "it to check each test against the old version of your code.",
+        '"""',
+        "",
+        "import os",
+        "import sys",
+        "from pathlib import Path",
+        "",
+        "ROOT = Path(os.environ.get(\"LLMPROOF_PROJECT_ROOT\") or Path(__file__).resolve().parent / '../..')",
+        "",
+        "for folder in reversed(['.', 'src']):",
+        "    path = str((ROOT / folder).resolve())",
+        "    if path in sys.path:",
+        "        sys.path.remove(path)",
+        "    sys.path.insert(0, path)",
+        "",
+        "try:",
+        "    import os  # noqa: F401",
+        "except Exception:  # the check that imports it says why",
+        "    pass",
+        "",
+        "try:",
+        "    import shop.models  # noqa: F401",
+        "except Exception:  # the check that imports it says why",
+        "    pass",
+        "",
+    ])
+
+
+def test_a_test_file_is_its_doc_then_its_imports_then_its_helpers_then_the_test():
+    imp = render.Imports()
+    made = render.value({"obj": ["shop", "Cart", {"d": []}]}, imp)
+    # a doc's own triple quotes would end it, and a last backslash would escape the quotes that do
+    source = render.module_text(['Shows """this""",', "up to X\\"], "test_it", [f"assert {made}", "", "done = 1"],
+                                imp, ["@pytest.mark.slow"])
+    assert source == "\n".join([
+        'r"""Shows ' + "'" * 3 + "this" + "'" * 3 + ",", "up to X", '"""', "",
+        "from shop import Cart", "", "",
+        render.RESTORED, "", "",
+        "@pytest.mark.slow", "def test_it():", "    assert _restored(Cart, {})", "", "    done = 1"]) + "\n"
+    with pytest.raises(render.NotRenderable, match=r"^the generated test would not parse: "):
+        render.module_text(["doc"], "test_broken", ["assert f(1 2)"], render.Imports())
