@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import ast
 import json
+import time
+import types
+from pathlib import Path
 
 from conftest import git
 from llmproof import engine, report, sandbox
@@ -56,6 +59,28 @@ def test_a_setting_is_a_name_written_with_an_underscore_in_a_sentence_that_asks_
     eng.intent, eng.setting_words = Intent(), None
     eng.intent.add("task", "Fix rst_prolog headings.\nTidy the docs for html_theme.")
     assert eng._settings_named() == {"rst_prolog": "rst_prolog"}  # a tidying sentence asks for no change
+
+
+def test_other_test_files_get_twice_the_chosen_tests_time_a_minute_at_least_and_half_the_budget_left():
+    def first_timeout(baseline: float, suite_timeout: float = 600.0, budget_left: float | None = None) -> float:
+        eng = engine._Run.__new__(engine._Run)
+        eng.o = engine.Options(suite_timeout=suite_timeout, budget=0.0 if budget_left is None else 300.0)
+        eng.result = Result()
+        eng.result.stats.phases["baseline"] = baseline
+        eng.deadline = None if budget_left is None else time.monotonic() + budget_left
+        given: list = []
+        eng._ran_files, eng._related_files = lambda: set(), lambda ran: ["tests/test_other.py"]
+        eng._out_of_time, eng.note = lambda: False, lambda text: None
+        eng.ws = types.SimpleNamespace(file=lambda kind, data: Path(kind))
+        eng._outcomes = lambda files, selection, extra, timeout: given.append(timeout) or {}
+        eng._related_round()
+        assert eng.related_rank == {"tests/test_other.py": 1}
+        return given[0]
+
+    assert 199 < first_timeout(100.0) <= 200  # twice the 100 seconds your chosen tests took
+    assert 59 < first_timeout(5.0) <= 60  # a minute at least
+    assert 29 < first_timeout(100.0, suite_timeout=30.0) <= 30  # one --suite-timeout at most
+    assert 44 < first_timeout(100.0, budget_left=100.0) <= 45  # half what --budget leaves, less its 10-second reserve
 
 
 def test_test_files_beside_a_changed_file_or_in_a_tests_folder_above_it_are_near():

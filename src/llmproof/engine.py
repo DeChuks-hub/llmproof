@@ -112,6 +112,7 @@ LAW_MIN_CHANGED = 2  # on this many of which the function changed something: not
 _IN_PLACE = re.compile(r"\bin[- ]?place\b|\bmutat", re.IGNORECASE)
 BROKEN_LIMIT = 10  # of your failing tests, the most checked against the old code: each runs four times
 RELATED_BATCH = 4  # test files to a process in _related_round: a file that runs past the time left costs only its own
+RELATED_SECONDS = 60.0  # the least time _related_round gets: twice what your chosen tests took, when that is longer
 # Until a run on real projects shows each with no false alarm, these languages are a preview (README: What it finds).
 PREVIEW = ("{} checks are a preview: they have not yet been run on enough real projects to promise no false "
            "alarms. Tell us about any finding that isn't a bug")
@@ -1598,6 +1599,7 @@ class _Run:
         self.killers: dict[str, str] = {}  # planted bug -> the test that failed with it (unknown after a hang)
         self.failing: list[str] = []  # your tests that failed on the change, in the baseline
         self.chosen_tests: list[str] | None = None  # the tests the baseline ran, when not all of yours (_related_round)
+        self.related_rank: dict[str, int] = {}  # each other test file _related_round ran: 1 for the likeliest
         self.setting_words: dict[str, str] | None = None  # names with an underscore the intent asks about (_settings_named)
         self.setting_files: list[tuple[str, str]] | None = None  # your files that write one of them
         self.broken: list[Finding] = []  # those that pass on the old code: proof in themselves (_broken)
@@ -2684,10 +2686,8 @@ class _Run:
         if self.new_tests:
             with self.clock("new tests"):
                 self._discriminate(suite)
-        if mutants:
-            with self.clock("planted bugs"):
-                self._mutation(mutants, suite)
-        # last, in the time left: your other test files, for tests the change breaks there
+        # your other test files, for tests the change breaks there: before planted bugs, as a test the change breaks
+        # is proof of what it changed, and a planted bug no test catches is a gap in your tests
         if self.o.related_tests > 0 and self.chosen_tests is not None and not self._out_of_time():
             with self.clock("related tests"):
                 swept = self._related_round()
@@ -2698,6 +2698,9 @@ class _Run:
                     self._broken(suite, swept)
                 self.failing += swept
                 self._note_failing(swept)
+        if mutants:
+            with self.clock("planted bugs"):
+                self._mutation(mutants, suite)
 
     def _note_failing(self, among: list[str] | None = None) -> None:
         """Name your failing tests that _broken left out: a function only these tests run is otherwise reported as one
@@ -3072,11 +3075,19 @@ class _Run:
     def _broken(self, suite: dict, failing: list[str]) -> None:
         """Your tests that pass on the old code and fail on the change: each is proof in itself, checked as every
         proof is, twice in fresh processes on each side. Tests the change wrote or edited are its own, not yours."""
-        candidates = [n for n in failing if n.split("[", 1)[0] not in self.new_tests][:BROKEN_LIMIT]
+        candidates = [n for n in failing if n.split("[", 1)[0] not in self.new_tests]
         swaps = self._old_source_swaps() if candidates and self.base_dir is not None else []
         if not swaps or self._out_of_time():
             return
-        selection, job = self.ws.file("select", candidates), str(self.ws.file("old-source", swaps))
+        job = str(self.ws.file("old-source", swaps))
+        if len(candidates) > BROKEN_LIMIT:  # most fail on the old code too (a package missing, say): one run there tells
+            screen = self._outcomes(sorted({nodeid.split("::")[0] for nodeid in candidates}),
+                                    self.ws.file("select", candidates), {"LLMPROOF_MUTANT": job})
+            candidates = [nodeid for nodeid in candidates if screen.get(nodeid, {}).get("outcome") == "passed"]
+        candidates = candidates[:BROKEN_LIMIT]
+        if not candidates:
+            return
+        selection = self.ws.file("select", candidates)
         files = sorted({nodeid.split("::")[0] for nodeid in candidates})
         now, before = [], []
         for _ in range(2):  # fresh processes each time: a flaky test proves nothing either way
@@ -3092,24 +3103,28 @@ class _Run:
             failure = _failure_line(str(now[0][nodeid].get("failure") or ""))
             test_file, _, test_name = nodeid.partition("::")
             command = "python -m pytest " + (f'"{nodeid}"' if re.search(r"[\s\[\]]", nodeid) else nodeid)
+            facts = [("your test", nodeid), ("on the old code", f"it passes ({short})"), ("on your code", failure)]
+            if test_file in self.related_rank:
+                facts.append(("found in", f"{test_file}, file {self.related_rank[test_file]} of the "
+                                          f"{len(self.related_rank)} other test files llmproof ran (see --related-tests)"))
             self.broken.append(Finding(
-                "breaks", t.name, t.rel, t.lineno, TITLES["breaks"], nodeid,
-                [("your test", nodeid), ("on the old code", f"it passes ({short})"), ("on your code", failure)],
+                "breaks", t.name, t.rel, t.lineno, TITLES["breaks"], nodeid, facts,
                 f"passes, as on {short}", failure, None, test_file, test_name, "", command,
                 f"fails on your code (2 fresh runs), passes on {short} (2 fresh runs)"))
 
     def _related_round(self) -> list[str]:
-        """Your other test files likeliest to use the changed code (_related_files), run a few to a process while
-        --budget lasts, and for one --suite-timeout in all: a test that fails there joins your failing tests, and
-        _broken proves the change broke it, or leaves it out. Found on SWE-bench: PatchDiff judged most of the wrong
-        patches here wrong by a developer test they fail in a file the fix's own tests never touch, which the check
-        didn't run."""
+        """Your other test files likeliest to use the changed code (_related_files), run a few to a process for twice
+        the time your chosen tests took (a minute at least, one --suite-timeout at most), and half the --budget left:
+        a test that fails there joins your failing tests, and _broken proves the change broke it, or leaves it out.
+        Found on SWE-bench: PatchDiff judged most of the wrong patches here wrong by a developer test they fail in a
+        file the fix's own tests never touch, which the check didn't run."""
         files = self._related_files(self._ran_files())
         ran: list[str] = []
         failed: list[str] = []
-        ends = time.monotonic() + self.o.suite_timeout
-        if self.deadline is not None:
-            ends = min(ends, self.deadline - min(10.0, 0.2 * self.o.budget))
+        now = time.monotonic()
+        ends = now + min(self.o.suite_timeout, max(RELATED_SECONDS, 2 * self.result.stats.phases.get("baseline", 0.0)))
+        if self.deadline is not None:  # planted bugs come next, and get the other half
+            ends = min(ends, now + (self.deadline - min(10.0, 0.2 * self.o.budget) - now) / 2)
         for start in range(0, len(files), RELATED_BATCH):
             left = ends - time.monotonic()
             if left < 1.0 or self._out_of_time():
@@ -3119,6 +3134,7 @@ class _Run:
             ran += batch
             failed += sorted(nodeid for nodeid, test in outcomes.items() if test.get("outcome") == "failed")
         self.result.stats.related = len(ran)
+        self.related_rank = {rel: rank for rank, rel in enumerate(ran, 1)}
         if ran:
             names = ", ".join(ran[:3]) + (", ..." if len(ran) > 3 else "")
             self.note(f"llmproof also ran {plural(len(ran), 'other test file')} of yours likeliest to use the changed "

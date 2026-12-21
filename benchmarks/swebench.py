@@ -507,6 +507,17 @@ def _kinds_summary(ran: list) -> list:
                 "accepted fixes."]
 
 
+def _found(f: dict) -> str:
+    """One finding in the case-by-case details. A test the change breaks is named, with the place of its file among
+    the other test files llmproof ran (--related-tests), if it was found there."""
+    text = f"{f.get('kind')} `{_plain(f.get('function', ''), 80)}`"
+    if f.get("kind") != "breaks":
+        return text
+    where = " ".join(str(x.get("text", "")) for x in f.get("facts") or [] if isinstance(x, dict) and x.get("label") == "found in")
+    rank = re.search(r"file (\d+) of the (\d+) other test files", where)
+    return text + f" (`{_plain(f.get('input', ''), 120)}`" + (f", file {rank[1]} of {rank[2]}" if rank else "") + ")"
+
+
 def _details(ran: list) -> list:
     """Each case's llmproof findings and first notes, folded away under the table: what to read when a case
     is missed or flagged, without downloading the run's results."""
@@ -515,7 +526,8 @@ def _details(ran: list) -> list:
         for case in ("wrong", "fix"):
             c = r["cases"][case].get("llmproof") or {}
             stats = c.get("stats") or {}
-            found = "; ".join(f"{f.get('kind')} `{_plain(f.get('function', ''), 80)}`" for f in c.get("findings") or [])
+            found = "; ".join(_found(f) for f in c.get("findings") or [])
+            swept = (stats.get("phases") or {}).get("related tests")
             notes = "; ".join(f"`{_plain(n, 220)}`" for n in (c.get("notes") or [])[:4])
             asked = "; ".join(f"`{_plain(i.get('call', ''), 80)}` (the intent names `{_plain(i.get('matched', ''), 40)}`)"
                               for i in (c.get("intended") or [])[:3])
@@ -525,7 +537,8 @@ def _details(ran: list) -> list:
                             if stats.get("dropped") else "")
                          + (f", {stats['unreached']} changed lines no input ran" if stats.get("unreached") else "")
                          + (f", {stats['captured']} inputs from its tests' calls" if stats.get("captured") else "")
-                         + (f", {stats['related']} other test files run" if stats.get("related") else "")
+                         + (f", {stats['related']} other test files run" + (f" in {swept:.0f} s" if swept else "")
+                            if stats.get("related") else "")
                          + (", tests' calls not written down, by argument type: " + ", ".join(
                              f"{_plain(name, 30)} {count}" for name, count in sorted(
                                  stats["unwritten"].items(), key=lambda item: (-item[1], item[0]))[:4])

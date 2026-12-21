@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **A test your change breaks is found among many that fail on both versions.** Only the first 10 failing tests were
+  run on the base commit, four times each; when more fail, one run there now picks out those that pass on it, and
+  only those are checked. On SWE-bench, 215 of xarray's other tests failed on both versions in its image (packages it
+  lacks), so a test a wrong patch broke could be the eleventh, and never checked.
 - **A new test that checks only what was already true is no finding when another new test catches the change.**
   "Your new test can't fail" now needs every new test that runs the function to pass on the old code too. On
   SWE-bench, sphinx-11445's accepted fix was flagged: one of its three new tests passes on the old code, while the
@@ -14,9 +18,10 @@
   (`--tests`, or the test files that import the changed modules when your whole suite is too slow), llmproof also
   runs up to `--related-tests` (default 25) of your other test files, the likeliest first to use the changed code:
   one that imports a changed module, one that names a changed function or a setting the intent names, one beside the
-  changed file or in a tests folder above it. They run a few to a process while `--budget` lasts, and for one
-  `--suite-timeout` in all. A test there that fails on your code and passes on the base commit, twice each way, is a
-  finding, as is any test of yours the change breaks. On SWE-bench, PatchDiff judged most of the wrong patches here
+  changed file or in a tests folder above it. They run a few to a process before llmproof plants bugs, for twice the
+  time your chosen tests took (a minute at least, one `--suite-timeout` at most) and half the `--budget` left. A test
+  there that fails on your code and passes on the base commit, twice each way, is a finding, as is any test of yours
+  the change breaks, and it says which of those files it was found in. On SWE-bench, PatchDiff judged most of the wrong patches here
   wrong by a developer test they fail in a file the fix's own tests never touch, and the check, which ran only those,
   never saw it. `stats.related` counts the files run.
 - **A setting the intent names asks for changes in the functions it is handed to.** The task "Using `rst_prolog`

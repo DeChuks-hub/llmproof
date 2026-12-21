@@ -431,6 +431,9 @@ def test_a_test_the_change_breaks_in_a_file_the_check_was_not_given_is_found_and
     broken = [f for f in result.findings if f.kind == "breaks"]
     assert [f.call for f in broken] == ["tests/test_labels.py::test_a_label_shows_the_doubled_amount"], result.notes
     assert result.stats.related == 2 and any(n.startswith("llmproof also ran 2 other test files") for n in result.notes)
+    where = dict(broken[0].facts)["found in"]
+    assert where.startswith("tests/test_labels.py, file ")
+    assert where.endswith(" of the 2 other test files llmproof ran (see --related-tests)")
     unswept = check(Options(path=str(make_repo(SHOP_FILES, changed, "other")), python=sys.executable, examples=10,
                             jobs=1, tests=given, related_tests=0))
     assert "breaks" not in [f.kind for f in unswept.findings] and unswept.stats.related == 0
@@ -791,6 +794,20 @@ def test_a_test_that_fails_before_the_change_too_proves_nothing(make_repo):
     result = check(Options(path=str(repo), python=sys.executable, examples=5, jobs=1))
     assert [f.call for f in result.findings if f.kind == "breaks"] == ["test_calc.py::test_double"]
     assert "1 of your tests already fails; llmproof left it out (test_calc.py::test_wrong)" in result.notes
+
+
+def test_a_test_the_change_breaks_is_found_among_more_failing_tests_than_are_checked_four_times(make_repo):
+    # SWE-bench: 215 of xarray's other tests failed on both versions (packages its image lacks), and only the first
+    # ten failing tests were run on the old code, so the one a wrong patch broke never was
+    many = engine.BROKEN_LIMIT + 2
+    tests = "from calc import double\n" + "".join(f"\n\ndef test_a_missing_package_{n:02}():\n    assert False\n"
+                                                  for n in range(many))
+    tests += "\n\ndef test_zz_double():\n    assert double(3) == 6\n"
+    repo = make_repo({"calc.py": DOUBLE, "test_calc.py": tests}, {"calc.py": DOUBLE_BROKEN})
+    result = check(Options(path=str(repo), python=sys.executable, examples=5, jobs=1))
+    assert [f.call for f in result.findings if f.kind == "breaks"] == ["test_calc.py::test_zz_double"]
+    assert f"{many} of your tests already fail; llmproof left them out (test_calc.py::test_a_missing_package_00, " \
+           "test_calc.py::test_a_missing_package_01, test_calc.py::test_a_missing_package_02, ...)" in result.notes
 
 
 def test_a_test_the_change_edits_is_never_called_broken(make_repo):

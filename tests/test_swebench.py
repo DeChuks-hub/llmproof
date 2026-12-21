@@ -27,9 +27,12 @@ def _task(folder, task: str, wrong: dict, fix: dict) -> None:
 
 
 def test_the_summary_reports_the_issues_examples_apart_from_the_counts(swebench, tmp_path):
-    flagged = {"flagged": True, "findings": [{"kind": "changed", "function": "m.f"}, {"kind": "breaks", "function": "m|g`x"}],
+    where = {"label": "found in", "text": "t.py, file 2 of the 25 other test files llmproof ran (see --related-tests)"}
+    flagged = {"flagged": True, "findings": [{"kind": "changed", "function": "m.f"},
+                                             {"kind": "breaks", "function": "m|g`x", "input": "t.py::test_g", "facts": [where]}],
                "seconds": 20, "examples": {"state": "ran", "leaves_it": True}, "verdict": "held",
-               "stats": {"functions": 2, "inputs": 50, "unreached": 3, "captured": 2, "searched": 1,
+               "stats": {"functions": 2, "inputs": 50, "unreached": 3, "captured": 2, "searched": 1, "related": 25,
+                         "phases": {"baseline": 3.0, "related tests": 41.6},
                          "unwritten": {"Node": 1, "Quantity": 3, "a|b": 1, "C": 1, "D": 1},
                          "search_goals": 4, "search_tries": 120, "search_skipped": 1}, "notes": ["one", "a | b"]}
     quiet = {"flagged": False, "findings": [], "seconds": 10, "examples": {"state": "ran", "confirmed": True},
@@ -50,9 +53,9 @@ def test_the_summary_reports_the_issues_examples_apart_from_the_counts(swebench,
                           "| b | it reads the wrong field | - / - |"]
     # each case's findings and first notes, folded under the table, with the text made safe for Markdown
     assert ("- **a** (wrong): held, 2 functions, 50 inputs, 3 changed lines no input ran, 2 inputs from its tests' "
-            "calls, tests' calls not written down, by argument type: Quantity 3, C 1, D 1, Node 1, search reached 1 of "
-            "4 in 120 tries, search not run in 1 functions; found changed `m.f`; breaks `m/g'x`; notes `one`; "
-            "`a / b`") in text
+            "calls, 25 other test files run in 42 s, tests' calls not written down, by argument type: Quantity 3, C 1, "
+            "D 1, Node 1, search reached 1 of 4 in 120 tries, search not run in 1 functions; found changed `m.f`; "
+            "breaks `m/g'x` (`t.py::test_g`, file 2 of 25); notes `one`; `a / b`") in text
     assert "- **a** (fix): stopped, 0 functions, 0 inputs; asked for, not counted: `h(1)` (the intent names `h'`)" in text
     assert text.rstrip().endswith("</details>")
     _task(tmp_path / "plain", "a", dict(flagged, examples={}), dict(quiet, examples={}))  # a run without the option
