@@ -48,6 +48,25 @@ def test_a_task_that_keeps_behaviour_never_hides_a_change():
     assert Intent("Reformat format_float").mentions("format_float") is None
 
 
+def test_a_setting_is_a_name_written_with_an_underscore_in_a_sentence_that_asks_for_a_change():
+    found = engine._UNDERSCORED.findall("If `rst_prolog` is set, merge(combine_attrs='override') and app.config.locale_dirs")
+    assert found == ["rst_prolog", "combine_attrs", "locale_dirs"]
+    assert engine._UNDERSCORED.findall("a _private name, __dunder__, snake_ and a plain word") == []
+    eng = engine._Run.__new__(engine._Run)
+    eng.intent, eng.setting_words = Intent(), None
+    eng.intent.add("task", "Fix rst_prolog headings.\nTidy the docs for html_theme.")
+    assert eng._settings_named() == {"rst_prolog": "rst_prolog"}  # a tidying sentence asks for no change
+
+
+def test_test_files_beside_a_changed_file_or_in_a_tests_folder_above_it_are_near():
+    homes = ["xarray/core", "sympy/core"]
+    assert engine._nearness("sympy/core/tests/test_evalf.py", homes) == 2
+    assert engine._nearness("xarray/tests/test_dataset.py", homes) == 1  # xarray keeps its tests above core
+    assert engine._nearness("tests/test_misc.py", homes) == 1
+    assert engine._nearness("sympy/printing/tests/test_latex.py", homes) == 0
+    assert engine._nearness("tests/test_intl.py", ["."]) == 2  # a module at the root: every test is beside it
+
+
 def test_the_intent_names_a_value_only_as_a_whole_word():
     # Found on a real repository: "Add IMX500 Converter 3.19 test badges" was the change on input '3.19'.
     intent = Intent("Add IMX500 Converter 3.19 test badges.\nRefactor the 3.20 loader.")

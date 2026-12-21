@@ -405,6 +405,75 @@ def test_a_changed_line_only_a_call_in_your_tests_runs_is_run_on_both_versions_a
     assert unrecorded.stats.captured == 0
 
 
+PRICES = """def price(amount: int) -> int:
+    return amount * 2
+"""
+SHOP_FILES = {
+    "shop/__init__.py": "",
+    "shop/prices.py": PRICES,
+    "shop/labels.py": "from shop.prices import price\n\n\ndef label(amount: int) -> str:\n"
+                      "    return f\"{price(amount)} EUR\"\n",
+    "tests/test_prices.py": "from shop.prices import price\n\n\ndef test_a_price_is_positive():\n"
+                            "    assert price(3) > 0\n",
+    "tests/test_labels.py": "from shop.labels import label\n\n\ndef test_a_label_shows_the_doubled_amount():\n"
+                            "    assert label(3) == \"6 EUR\"\n",
+    "tests/test_misc.py": "def test_nothing_of_the_shop():\n    assert 1 + 1 == 2\n",
+}
+
+
+def test_a_test_the_change_breaks_in_a_file_the_check_was_not_given_is_found_and_proven(make_repo):
+    # As on SWE-bench, where the check ran only the fix's own test files: the test that catches the change is in
+    # another file, which imports neither the changed module nor its function, beside the changed package.
+    changed = {"shop/prices.py": PRICES.replace("* 2", "* 3")}
+    given = ["tests/test_prices.py"]
+    result = check(Options(path=str(make_repo(SHOP_FILES, changed)), python=sys.executable, examples=10, jobs=1,
+                           tests=given))
+    broken = [f for f in result.findings if f.kind == "breaks"]
+    assert [f.call for f in broken] == ["tests/test_labels.py::test_a_label_shows_the_doubled_amount"], result.notes
+    assert result.stats.related == 2 and any(n.startswith("llmproof also ran 2 other test files") for n in result.notes)
+    unswept = check(Options(path=str(make_repo(SHOP_FILES, changed, "other")), python=sys.executable, examples=10,
+                            jobs=1, tests=given, related_tests=0))
+    assert "breaks" not in [f.kind for f in unswept.findings] and unswept.stats.related == 0
+
+
+PROLOG = """def prepend(lines: list, prolog: str) -> list:
+    if prolog:
+        return [prolog, *lines]
+    return lines
+"""
+PARSER = """from prolog import prepend
+
+
+class Config:
+    rst_prolog = ".. |psf| replace:: Python Software Foundation"
+
+
+class Parser:
+    def __init__(self):
+        self.config = Config()
+
+    def decorate(self, lines):
+        return prepend(lines, self.config.rst_prolog)
+"""
+
+
+def test_a_change_in_a_function_handed_a_setting_the_intent_names_is_asked_for(make_repo):
+    # SWE-bench sphinx-11445: the issue named the rst_prolog setting, and the accepted fix changed prepend_prolog,
+    # which a parser hands it to. Named only in prose ("the prolog"), the setting asks for nothing.
+    files = {"prolog.py": PROLOG, "parser.py": PARSER}
+    changed = {"prolog.py": PROLOG.replace("[prolog, *lines]", "[prolog, '', *lines]")}
+    intent = "Using rst_prolog removes the first heading of a document: keep the heading."
+    asked = check(Options(path=str(make_repo(files, changed)), python=sys.executable, examples=20, jobs=1,
+                          mutants=False, intent=intent))
+    assert "changed" not in [f.kind for f in asked.findings], asked.notes
+    assert [(i["via"], i["setting"]) for i in asked.intended][:1] == [("Parser.decorate", "rst_prolog")]
+    shown = report.text(asked)
+    assert "(Parser.decorate hands it rst_prolog, which the intent names)" in shown
+    unnamed = check(Options(path=str(make_repo(files, changed, "other")), python=sys.executable, examples=20, jobs=1,
+                            mutants=False, intent="Using the prolog removes the first heading: keep the heading."))
+    assert "changed" in [f.kind for f in unnamed.findings] and not unnamed.intended
+
+
 CART = """class Cart:
     def __init__(self, owner: str):
         self.owner = owner

@@ -67,6 +67,10 @@ def _check_options(p: argparse.ArgumentParser) -> None:
     p.add_argument("--test-calls", type=int, default=30, metavar="N",
                    help="of the calls your tests make to each changed function, how many different ones llmproof "
                         "records as they run and runs as inputs of its own, on both versions (default: 30; 0: none)")
+    p.add_argument("--related-tests", type=int, default=25, metavar="N",
+                   help="when only some of your tests run (--tests), how many of your other test files, those likeliest "
+                        "to use the changed code, llmproof also runs for tests your change breaks there "
+                        "(default: 25; 0: none)")
     p.add_argument("--deep", action="store_true",
                    help="let CrossHair search for the inputs that reach each path of the changed functions "
                         "(needs pip install crosshair-tool where your tests run; slower)")
@@ -267,7 +271,8 @@ def _options(args) -> Options:
                    memory_mb=args.memory, node=args.node, go=args.go, budget=args.budget, fresh=args.fresh,
                    deep=args.deep, task_checks=args.task_checks, count_task_checks=args.count_task_checks,
                    task_checks_timeout=args.task_checks_timeout, task_examples=args.task_examples,
-                   isolate=args.isolate, search=args.search, test_calls=args.test_calls)
+                   isolate=args.isolate, search=args.search, test_calls=args.test_calls,
+                   related_tests=args.related_tests)
 
 
 def main(argv=None) -> int:

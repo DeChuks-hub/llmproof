@@ -61,6 +61,9 @@ class Options:
     function_budget: float = 15.0  # seconds of calls per function and version
     search: float = 5.0  # seconds to search for inputs that run a function's changed lines no input ran; 0: none
     test_calls: int = 30  # different calls your tests make to each changed function, recorded and run as inputs; 0: none
+    # where the check ran only some of your tests: how many of your other test files, those likeliest to use the
+    # changed code, it also runs for tests your change breaks there; 0: none
+    related_tests: int = 25
     mutants: bool = True
     max_mutants: int = 40
     mutants_per_function: int = 12
@@ -108,6 +111,7 @@ LAW_MIN_CHANGED = 2  # on this many of which the function changed something: not
 # Words of an intent that ask for a function to change what it is handed: then breaking "pure" is what was asked for
 _IN_PLACE = re.compile(r"\bin[- ]?place\b|\bmutat", re.IGNORECASE)
 BROKEN_LIMIT = 10  # of your failing tests, the most checked against the old code: each runs four times
+RELATED_BATCH = 4  # test files to a process in _related_round: a file that runs past the time left costs only its own
 # Until a run on real projects shows each with no false alarm, these languages are a preview (README: What it finds).
 PREVIEW = ("{} checks are a preview: they have not yet been run on enough real projects to promise no false "
            "alarms. Tell us about any finding that isn't a bug")
@@ -161,6 +165,7 @@ class Stats:
     captured: int = 0  # inputs taken from the calls your tests make to the changed functions, recorded as they ran
     # the type of an argument of such a call that could not be written down to run again -> how many calls held one
     unwritten: dict = field(default_factory=dict)
+    related: int = 0  # your other test files run for tests the change breaks there (--related-tests)
     cached: int = 0  # planted-bug results reused from the cache
     skipped: int = 0  # planted bugs that changed no result on any input, so no test run could make them a finding
     unchecked: int = 0  # planted bugs left unchecked when --budget ran out, or llmproof already had enough proofs
@@ -1045,7 +1050,7 @@ class _Clock:
                 self.open[-1][1] = now
 
 
-PHASES = ("setup", "inputs", "sequences", "faults", "making bugs", "baseline", "new tests", "replay", "planted bugs", "shrinking", "checks", "task checks",
+PHASES = ("setup", "inputs", "sequences", "faults", "making bugs", "baseline", "related tests", "new tests", "replay", "planted bugs", "shrinking", "checks", "task checks",
           "task examples", "javascript", "go", "cleanup")
 OLD_IN_PLACE = "<the old version, in place>"  # a replay against the old code, run where your package is installed
 # Decorators that make a method run without its name being written where it is used.
@@ -1064,6 +1069,48 @@ def _called_as(qualname: str) -> str | None:
     if name in ("__init__", "__new__"):
         name = cls.rpartition(".")[2]
     return None if not name or name.startswith("__") or name in _BUILTIN_METHODS else name
+
+
+_UNDERSCORED = re.compile(r"(?<![\w])([A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)+)(?!\w)")  # rst_prolog, combine_attrs
+
+
+def _words_pattern(words: set[str]):
+    """A pattern that finds any of these words whole, or None for none."""
+    return re.compile(r"(?<!\w)(?:{0})(?!\w)".format("|".join(re.escape(w) for w in sorted(words)))) if words else None
+
+
+def _named_in_tests(t: Target) -> tuple[set[str], set[str]]:
+    """The names a test that uses t is likely to write: its own name (not a dunder, at least 4 letters), and its
+    class's, for a method."""
+    cls, _, name = t.qualname.rpartition(".")
+    own = {name} if not (name.startswith("__") and name.endswith("__")) and len(name.strip("_")) >= 4 else set()
+    return own, ({cls.rsplit(".", 1)[-1]} if cls else set())
+
+
+def _nearness(rel: str, homes: list[str]) -> int:
+    """2 for a test file in a changed file's folder or below it; 1 for one in a tests folder of a folder above it
+    (xarray/tests for xarray/core); 0 for any other."""
+    folder = str(PurePosixPath(rel).parent)
+    best = 0
+    for home in homes:
+        if home in ("", ".") or folder == home or folder.startswith(home + "/"):
+            return 2
+        parts = home.split("/")
+        for depth in range(len(parts)):
+            above = "/".join(parts[:depth])
+            for name in ("tests", "test", "testing"):
+                place = f"{above}/{name}" if above else name
+                if folder == place or folder.startswith(place + "/"):
+                    best = 1
+    return best
+
+
+def _calls_by_name(func: ast.expr, name: str, owner: str) -> bool:
+    """Whether a call's function is written as this name: a function's or a class's bare or after a dot, a method's
+    after a dot only."""
+    if isinstance(func, ast.Attribute):
+        return func.attr == name
+    return not owner and isinstance(func, ast.Name) and func.id == name
 
 
 def _wanted(qualname: str) -> tuple[str, str, bool] | None:
@@ -1550,6 +1597,9 @@ class _Run:
         self.reused: set[str] = set()  # the tests whose baseline results came from it
         self.killers: dict[str, str] = {}  # planted bug -> the test that failed with it (unknown after a hang)
         self.failing: list[str] = []  # your tests that failed on the change, in the baseline
+        self.chosen_tests: list[str] | None = None  # the tests the baseline ran, when not all of yours (_related_round)
+        self.setting_words: dict[str, str] | None = None  # names with an underscore the intent asks about (_settings_named)
+        self.setting_files: list[tuple[str, str]] | None = None  # your files that write one of them
         self.broken: list[Finding] = []  # those that pass on the old code: proof in themselves (_broken)
         # The tests behind "no test runs this line", when they are not all of yours.
         self.tests_run = "the tests you named (--tests)" if options.tests else None
@@ -2409,6 +2459,11 @@ class _Run:
                     caller = self._named_caller(c.target)
                     if caller:
                         c.extra["via"], phrase = caller
+                if not phrase:
+                    passed = self._named_setting(c.target)
+                    if passed:  # a function of yours hands it a setting the intent names
+                        c.extra["via"], phrase = passed
+                        c.extra["setting"] = phrase
                 if phrase and c.extra.get("crash"):  # the task asks for a change here, not for a crash
                     c.extra["asked"], phrase = phrase, None
             if phrase:
@@ -2624,19 +2679,36 @@ class _Run:
             return
         if self.failing:
             with self.clock("broken tests"):
-                self._broken(suite)
-            proven = {f.call for f in self.broken}
-            left = [nodeid for nodeid in self.failing if nodeid not in proven]
-            if left:  # named: a function only these tests run is otherwise reported as one no test covers
-                names = ", ".join(left[:3]) + (", ..." if len(left) > 3 else "")
-                self.note(f"{len(left)} of your tests already fail{'s' if len(left) == 1 else ''}; llmproof left "
-                          f"{'it' if len(left) == 1 else 'them'} out ({names})")
+                self._broken(suite, self.failing)
+            self._note_failing()
         if self.new_tests:
             with self.clock("new tests"):
                 self._discriminate(suite)
         if mutants:
             with self.clock("planted bugs"):
                 self._mutation(mutants, suite)
+        # last, in the time left: your other test files, for tests the change breaks there
+        if self.o.related_tests > 0 and self.chosen_tests is not None and not self._out_of_time():
+            with self.clock("related tests"):
+                swept = self._related_round()
+            known = set(self.failing)
+            swept = [nodeid for nodeid in swept if nodeid not in known]
+            if swept:
+                with self.clock("broken tests"):
+                    self._broken(suite, swept)
+                self.failing += swept
+                self._note_failing(swept)
+
+    def _note_failing(self, among: list[str] | None = None) -> None:
+        """Name your failing tests that _broken left out: a function only these tests run is otherwise reported as one
+        no test covers."""
+        proven = {f.call for f in self.broken}
+        left = [nodeid for nodeid in (self.failing if among is None else among) if nodeid not in proven]
+        if left:
+            names = ", ".join(left[:3]) + (", ..." if len(left) > 3 else "")
+            self.note(f"{len(left)} of your {'other ' if among is not None else ''}tests already "
+                      f"fail{'s' if len(left) == 1 else ''}; llmproof left {'it' if len(left) == 1 else 'them'} out "
+                      f"({names})")
 
     def _reach_path(self) -> Path:
         return self.root / self.o.out / "cache" / "reach.json"
@@ -2747,6 +2819,8 @@ class _Run:
         if select is not None:
             env["LLMPROOF_SELECT"] = str(self.ws.file("select", select))
             args = sorted({s.split("::")[0] for s in select})
+        if select is None and (files or self.o.tests):
+            self.chosen_tests = list(files or self.o.tests)  # some of your tests, not all: _related_round runs more
         if reach is not None and not reach:  # every one of them has a result that still holds
             run, data = sandbox.Run(0, "", 0.0), None
         else:
@@ -2984,12 +3058,13 @@ class _Run:
         now, before = pairs[pick]
         self.candidates.append(_Candidate("cant-fail", t, meta, rows[pick], now, before, _arg_changes(now, before),
                                           line=t.lineno, extra={"tests": [test_id], "phrase": phrase,
-                                                                "via": changed.extra.get("via", "")}))
+                                                                "via": changed.extra.get("via", ""),
+                                                                "setting": changed.extra.get("setting", "")}))
 
-    def _broken(self, suite: dict) -> None:
+    def _broken(self, suite: dict, failing: list[str]) -> None:
         """Your tests that pass on the old code and fail on the change: each is proof in itself, checked as every
         proof is, twice in fresh processes on each side. Tests the change wrote or edited are its own, not yours."""
-        candidates = [n for n in self.failing if n.split("[", 1)[0] not in self.new_tests][:BROKEN_LIMIT]
+        candidates = [n for n in failing if n.split("[", 1)[0] not in self.new_tests][:BROKEN_LIMIT]
         swaps = self._old_source_swaps() if candidates and self.base_dir is not None else []
         if not swaps or self._out_of_time():
             return
@@ -3015,12 +3090,149 @@ class _Run:
                 f"passes, as on {short}", failure, None, test_file, test_name, "", command,
                 f"fails on your code (2 fresh runs), passes on {short} (2 fresh runs)"))
 
-    def _outcomes(self, files: list[str], selection: Path, extra: dict) -> dict:
+    def _related_round(self) -> list[str]:
+        """Your other test files likeliest to use the changed code (_related_files), run a few to a process while
+        --budget lasts, and for one --suite-timeout in all: a test that fails there joins your failing tests, and
+        _broken proves the change broke it, or leaves it out. Found on SWE-bench: PatchDiff judged most of the wrong
+        patches here wrong by a developer test they fail in a file the fix's own tests never touch, which the check
+        didn't run."""
+        files = self._related_files(self._ran_files())
+        ran: list[str] = []
+        failed: list[str] = []
+        ends = time.monotonic() + self.o.suite_timeout
+        if self.deadline is not None:
+            ends = min(ends, self.deadline - min(10.0, 0.2 * self.o.budget))
+        for start in range(0, len(files), RELATED_BATCH):
+            left = ends - time.monotonic()
+            if left < 1.0 or self._out_of_time():
+                break
+            batch = files[start:start + RELATED_BATCH]
+            outcomes = self._outcomes(batch, self.ws.file("select", batch), {}, left)
+            ran += batch
+            failed += sorted(nodeid for nodeid, test in outcomes.items() if test.get("outcome") == "failed")
+        self.result.stats.related = len(ran)
+        if ran:
+            names = ", ".join(ran[:3]) + (", ..." if len(ran) > 3 else "")
+            self.note(f"llmproof also ran {plural(len(ran), 'other test file')} of yours likeliest to use the changed "
+                      f"code ({names}), for tests your change breaks there (see --related-tests)")
+        return failed
+
+    def _ran_files(self) -> set[str]:
+        """Your test files the baseline ran: those it was given, and those in the folders it was given."""
+        every = seeds_mod.test_files(self.root)
+        chosen = []
+        for arg in self.chosen_tests or []:
+            path = Path(str(arg).split("::", 1)[0])
+            if path.is_absolute():
+                try:
+                    path = path.resolve().relative_to(self.root.resolve())
+                except ValueError:
+                    continue
+            chosen.append(os.path.normpath(str(path)).replace("\\", "/"))
+        if "." in chosen:
+            return set(every)
+        return {rel for rel in every if any(rel == c or rel.startswith(c.rstrip("/") + "/") for c in chosen)}
+
+    def _related_files(self, ran: set[str]) -> list[str]:
+        """Your test files the baseline didn't run, likeliest first to use the changed code, at most --related-tests
+        of them. Each scores for importing a changed module; for naming a changed function, or a setting the intent
+        names (rst_prolog), and less for naming a changed method's class; and for sitting beside a changed file, in
+        its folder or below it, or in a tests folder above it. A file that scores nothing is left out."""
+        every = [rel for rel in seeds_mod.test_files(self.root) if rel not in ran]
+        if not every or not self.targets:
+            return []
+        last = sorted({t.module.rsplit(".", 1)[-1] for t in self.targets if t.module})
+        importing = re.compile(r"^\s*(?:from\s+[\w.]+\s+import\s+[^\n]*\b(?:{0})\b|(?:from|import)\s+(?:[\w.]+\.)?(?:{0})\b)"
+                               .format("|".join(re.escape(n) for n in last)), re.M) if last else None
+        names = {name for t in self.targets for name in _named_in_tests(t)[0]} | set(self._settings_named().values())
+        classes = {name for t in self.targets for name in _named_in_tests(t)[1]} - names
+        naming = _words_pattern(names)
+        classing = _words_pattern(classes)
+        homes = sorted({str(PurePosixPath(t.rel).parent) for t in self.targets})
+        scored = []
+        for rel in every:
+            try:
+                text = (self.root / rel).read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            score = 4 * bool(importing is not None and importing.search(text)) + _nearness(rel, homes)
+            if naming is not None:
+                score += 2 * min(2, len(set(naming.findall(text))))
+            if classing is not None and classing.search(text):
+                score += 1
+            if score:
+                scored.append((-score, rel))
+        return [rel for _, rel in sorted(scored)][: self.o.related_tests]
+
+    def _settings_named(self) -> dict[str, str]:
+        """{lowercased: as written}: the names with an underscore in the intent's sentences that ask for a change, as
+        code writes a setting or a function (rst_prolog, combine_attrs). Words of prose name nothing here."""
+        if self.setting_words is None:
+            self.setting_words = {}
+            for sentence in intent_mod._sentences(self.intent.text) if self.intent else []:
+                if intent_mod._SAME_BEHAVIOUR.search(sentence):
+                    continue
+                for word in _UNDERSCORED.findall(sentence):
+                    self.setting_words.setdefault(word.lower(), word)
+        return self.setting_words
+
+    def _files_with_settings(self) -> list[tuple[str, str]]:
+        """(path, text) for your Python files, tests aside, that write a name _settings_named found: read once a run."""
+        if self.setting_files is None:
+            self.setting_files = []
+            pattern = _words_pattern(set(self._settings_named().values()))
+            if pattern is not None:
+                try:
+                    listed = gitdiff.git(self.root, "ls-files", "-z", "--cached", "--others", "--exclude-standard",
+                                         "--", "*.py").split("\0")
+                except gitdiff.GitError:
+                    listed = []
+                for rel in listed[:_MAX_SCANNED]:
+                    if not rel or is_test_file(rel) or "site-packages/" in rel:
+                        continue
+                    try:
+                        text = (self.root / rel).read_text(encoding="utf-8")
+                    except (OSError, UnicodeDecodeError):
+                        continue
+                    if pattern.search(text):
+                        self.setting_files.append((rel, text))
+        return self.setting_files
+
+    def _named_setting(self, t: Target) -> tuple[str, str] | None:
+        """A function of yours that hands t a setting the intent names, and that setting as the intent writes it; or
+        None. Found on SWE-bench (sphinx-11445): the issue named rst_prolog, and the accepted fix changed
+        prepend_prolog, which RSTParser.decorate calls as prepend_prolog(content, self.config.rst_prolog)."""
+        wanted, words = _wanted(t.qualname), self._settings_named()
+        if wanted is None or not words:
+            return None
+        name, owner, _ = wanted
+        for rel, text in self._files_with_settings():
+            if name not in text:
+                continue
+            try:
+                tree = ast.parse(text)
+            except (SyntaxError, ValueError):
+                continue
+            for qualname, fn in mutate.functions_in(tree):
+                if (rel, qualname) == (t.rel, t.qualname):
+                    continue
+                for node in ast.walk(fn):
+                    if not (isinstance(node, ast.Call) and _calls_by_name(node.func, name, owner)):
+                        continue
+                    for arg in [*node.args, *(k.value for k in node.keywords)]:
+                        for part in ast.walk(arg):
+                            word = part.attr if isinstance(part, ast.Attribute) else \
+                                part.id if isinstance(part, ast.Name) else ""
+                            if word.lower() in words:
+                                return qualname, words[word.lower()]
+        return None
+
+    def _outcomes(self, files: list[str], selection: Path, extra: dict, timeout: float | None = None) -> dict:
         """The selected tests of yours, run once in a fresh process: {test id: {"outcome", "failure", ...}}."""
         record = self.ws.file("outcomes")
         sandbox.run(self._pytest(files), self.root,
                     self._suite_env(dict(extra, LLMPROOF_SELECT=str(selection), LLMPROOF_OUTCOMES=str(record))),
-                    self.o.suite_timeout)
+                    self.o.suite_timeout if timeout is None else timeout)
         try:
             return json.loads(record.read_text(encoding="utf-8"))["tests"]
         except (OSError, ValueError, KeyError, TypeError):
@@ -3781,7 +3993,8 @@ class _Run:
             return [("your test", tests[0] + more), ("old code", "it passes there too, so it cannot catch this change"),
                     ("input", call), ("before", before), ("now", now),
                     ("asked for", f"the intent names {c.extra['phrase']!r}"
-                                   + (f" ({c.extra['via']}, which calls this function)" if c.extra.get("via") else ""))]
+                                   + (f" ({c.extra['via']} hands it to this function)" if c.extra.get("setting") else
+                                      f" ({c.extra['via']}, which calls this function)" if c.extra.get("via") else ""))]
         if c.kind == "crash":
             where = c.suspect or {}
             return [("input", call), ("now", say(c.expect)),
@@ -3938,7 +4151,8 @@ class _Run:
         for c, phrase in self.intended:
             before, now = _describe_pair(c.expect, c.other)
             self.result.intended.append({"function": c.target.name, "call": self._call_text(c), "before": before,
-                                         "now": now, "matched": phrase, "via": c.extra.get("via", "")})
+                                         "now": now, "matched": phrase, "via": c.extra.get("via", ""),
+                                         "setting": c.extra.get("setting", "")})
         _clear(self.findings_dir)
         self.result.findings += self.broken  # your own tests, already proven: they come first (KIND_ORDER)
         ordered = sorted(self.candidates, key=lambda c: (KIND_ORDER.index(c.kind), c.target.rel, c.line))

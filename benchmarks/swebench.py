@@ -331,7 +331,7 @@ def _llmproof(task: dict, case: str, base: str, tests: list, out: Path) -> dict:
                      changed=data.get("changed", []), flagged=bool(data.get("findings")),
                      findings=[{k: f.get(k) for k in ("kind", "function", "input", "expected", "actual")}
                                for f in data.get("findings", [])],
-                     intended=[{k: i.get(k) for k in ("function", "call", "before", "now", "matched", "via")}
+                     intended=[{k: i.get(k) for k in ("function", "call", "before", "now", "matched", "via", "setting")}
                                for i in data.get("intended", [])][:10])
         shown = data.get("task_examples") or {}  # the issue's own example on both versions: reported, never counted
         found["examples"] = {"state": shown.get("state"), "why": shown.get("why"), "leaves_it": shown.get("leaves_it"),
@@ -525,6 +525,7 @@ def _details(ran: list) -> list:
                             if stats.get("dropped") else "")
                          + (f", {stats['unreached']} changed lines no input ran" if stats.get("unreached") else "")
                          + (f", {stats['captured']} inputs from its tests' calls" if stats.get("captured") else "")
+                         + (f", {stats['related']} other test files run" if stats.get("related") else "")
                          + (", tests' calls not written down, by argument type: " + ", ".join(
                              f"{_plain(name, 30)} {count}" for name, count in sorted(
                                  stats["unwritten"].items(), key=lambda item: (-item[1], item[0]))[:4])

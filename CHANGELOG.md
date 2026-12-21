@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- **Tests your change breaks in files the check wasn't given are found.** When only some of your tests run
+  (`--tests`, or the test files that import the changed modules when your whole suite is too slow), llmproof also
+  runs up to `--related-tests` (default 25) of your other test files, the likeliest first to use the changed code:
+  one that imports a changed module, one that names a changed function or a setting the intent names, one beside the
+  changed file or in a tests folder above it. They run a few to a process while `--budget` lasts, and for one
+  `--suite-timeout` in all. A test there that fails on your code and passes on the base commit, twice each way, is a
+  finding, as is any test of yours the change breaks. On SWE-bench, PatchDiff judged most of the wrong patches here
+  wrong by a developer test they fail in a file the fix's own tests never touch, and the check, which ran only those,
+  never saw it. `stats.related` counts the files run.
+- **A setting the intent names asks for changes in the functions it is handed to.** The task "Using `rst_prolog`
+  removes top level headings" asks for a change in `prepend_prolog`, which a parser calls as
+  `prepend_prolog(content, self.config.rst_prolog)` (SWE-bench sphinx-11445); that change was reported as one the
+  task didn't ask for, on the accepted fix too. A setting counts when the intent writes it as code does, with an
+  underscore, in a sentence that asks for a change. The report says which function hands it over.
 - **`--isolate`: your code in the system's own sandbox.** Every process that runs the code a check runs, and every
   process it starts, gets no network at all (not even this machine's other programs), writes only in llmproof's
   temporary folder, and has an empty home folder of its own, so SSH keys and cloud credentials are out of its reach.

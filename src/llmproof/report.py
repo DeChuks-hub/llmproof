@@ -195,7 +195,10 @@ def _cut(value, limit: int = 80) -> str:
 
 
 def _via(item: dict, quote=str) -> str:
-    """Why a change in a function the intent doesn't name was asked for: a function it names calls it."""
+    """Why a change in a function the intent doesn't name was asked for: a function it names calls it, or a function
+    of yours hands it a setting the intent names."""
+    if item.get("setting"):
+        return f" ({quote(item['via'])} hands it {quote(item['setting'])}, which the intent names)"
     return f" (through {quote(item['via'])}, which the intent names)" if item.get("via") else ""
 
 
@@ -337,7 +340,7 @@ def from_json(data) -> Result:
     for item in list(data.get("intended") or [])[:20]:
         if isinstance(item, dict):
             result.intended.append({k: _text(item.get(k), 500)
-                                    for k in ("function", "call", "before", "now", "matched", "via")})
+                                    for k in ("function", "call", "before", "now", "matched", "via", "setting")})
     if isinstance(data.get("task_checks"), dict):
         result.task_checks = _task_checks(data["task_checks"])
     if isinstance(data.get("task_examples"), dict):
