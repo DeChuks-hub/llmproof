@@ -13,11 +13,9 @@ ACCIDENTAL_ERRORS = {("builtins", n) for n in ("IndexError", "KeyError", "ZeroDi
 
 
 def _close(x: float, y: float) -> bool:
-    if math.isnan(x) or math.isnan(y):
-        return math.isnan(x) and math.isnan(y)
-    if math.isinf(x) or math.isinf(y):
-        return x == y
-    return math.isclose(x, y, rel_tol=1e-9, abs_tol=1e-12)
+    if math.isnan(x) and math.isnan(y):  # nan is close to nothing, itself included; both nan is one result
+        return True
+    return math.isclose(x, y, rel_tol=1e-9, abs_tol=1e-12)  # an infinity is close only to itself
 
 
 def same_value(a: dict, b: dict) -> bool:
