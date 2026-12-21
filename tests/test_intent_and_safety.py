@@ -83,6 +83,18 @@ def test_other_test_files_get_twice_the_chosen_tests_time_a_minute_at_least_and_
     assert 44 < first_timeout(100.0, budget_left=100.0) <= 45  # half what --budget leaves, less its 10-second reserve
 
 
+def test_a_run_of_your_tests_ends_before_the_budgets_reserve_and_never_takes_more_than_a_suite_timeout():
+    eng = engine._Run.__new__(engine._Run)
+    eng.o, eng.deadline = engine.Options(suite_timeout=240.0, budget=300.0), None
+    assert eng._run_limit() == 240.0  # no --budget: one --suite-timeout
+    eng.deadline = time.monotonic() + 100.0
+    assert 89 < eng._run_limit() <= 90  # the 100 seconds left, less the 10 kept to check and write what was found
+    eng.deadline = time.monotonic() + 1000.0
+    assert eng._run_limit() == 240.0
+    eng.deadline = time.monotonic() + 5.0
+    assert eng._run_limit() == 1.0  # past the reserve: a second, so the run ends at once and proves nothing
+
+
 def test_test_files_beside_a_changed_file_or_in_a_tests_folder_above_it_are_near():
     homes = ["xarray/core", "sympy/core"]
     assert engine._nearness("sympy/core/tests/test_evalf.py", homes) == 2

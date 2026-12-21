@@ -1626,6 +1626,13 @@ class _Run:
         reserve = min(10.0, 0.2 * self.o.budget)
         return time.monotonic() > self.deadline - reserve
 
+    def _run_limit(self) -> float:
+        """How long one run of your tests may take: one --suite-timeout, or less, to end before --budget's reserve."""
+        if self.deadline is None:
+            return self.o.suite_timeout
+        left = self.deadline - min(10.0, 0.2 * self.o.budget) - time.monotonic()
+        return max(1.0, min(self.o.suite_timeout, left))
+
     def _enough_proofs(self, survived: int) -> bool:
         """With --budget, stop once there are --max-findings proofs to show: a search, not an audit."""
         return self.deadline is not None and len(self.candidates) + survived >= self.o.max_findings
@@ -3082,7 +3089,7 @@ class _Run:
         job = str(self.ws.file("old-source", swaps))
         if len(candidates) > BROKEN_LIMIT:  # most fail on the old code too (a package missing, say): one run there tells
             screen = self._outcomes(sorted({nodeid.split("::")[0] for nodeid in candidates}),
-                                    self.ws.file("select", candidates), {"LLMPROOF_MUTANT": job})
+                                    self.ws.file("select", candidates), {"LLMPROOF_MUTANT": job}, self._run_limit())
             candidates = [nodeid for nodeid in candidates if screen.get(nodeid, {}).get("outcome") == "passed"]
         candidates = candidates[:BROKEN_LIMIT]
         if not candidates:
@@ -3091,8 +3098,8 @@ class _Run:
         files = sorted({nodeid.split("::")[0] for nodeid in candidates})
         now, before = [], []
         for _ in range(2):  # fresh processes each time: a flaky test proves nothing either way
-            now.append(self._outcomes(files, selection, {}))
-            before.append(self._outcomes(files, selection, {"LLMPROOF_MUTANT": job}))
+            now.append(self._outcomes(files, selection, {}, self._run_limit()))
+            before.append(self._outcomes(files, selection, {"LLMPROOF_MUTANT": job}, self._run_limit()))
         short = self.base.sha[:7]
         for nodeid in candidates:
             if not (all(run.get(nodeid, {}).get("outcome") == "failed" for run in now)
