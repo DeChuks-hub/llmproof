@@ -121,20 +121,28 @@ def _swebench(data: dict) -> dict:
 
 def test_the_swe_bench_figures_in_both_readmes_are_counted_from_the_recorded_results():
     # L6: every SWE-bench figure the READMEs quote is counted again from the record of the run it comes from:
-    # benchmarks/results/swebench.json, the latest, quoted in both READMEs; swebench-0.1.0rc1.json, the release
-    # candidate's, in its own section of benchmarks/README.md.
+    # benchmarks/results/swebench.json, the latest, quoted in both READMEs; swebench-2026-12-16.json and
+    # swebench-0.1.0rc1.json, earlier runs, each in its own section of benchmarks/README.md.
+    import statistics
+
     benchmarks = (README.parent / "benchmarks" / "README.md").read_text(encoding="utf-8") \
         if (README.parent / "benchmarks" / "README.md").exists() else ""
-    for name, heading in (("swebench.json", "### After 0.1.0, 16 December 2026"),
+    latest = "### After 0.1.0, 21 December 2026"
+    for name, heading in (("swebench.json", latest), ("swebench-2026-12-16.json", "### After 0.1.0, 16 December 2026"),
                           ("swebench-0.1.0rc1.json", "### At the release candidate, 14 December 2026")):
         run = _swebench(_results(name))
         section = _section(benchmarks, heading)
         for line in (*run["rows"], run["time"], f"{run['n']} ran"):
             assert line in section, (name, line)
+        examples = _results(name).get("task_examples")  # the issue's own examples: reported apart, never counted
+        if examples:
+            assert f"llmproof ran an example from the issue on {examples['ran_on']} of the {run['n']} tasks." in section
+            assert "No accepted fix gave what an issue shows, and no wrong patch left an example as it was" in section
+            assert examples["gives_what_the_issue_shows"]["fix"] == examples["left_as_it_was"]["wrong"] == 0, examples
     data = _results("swebench.json")
     run = _swebench(data)
     n, wrong, wrong_notes, fix, fix_notes = run["n"], run["wrong"], run["wrong_notes"], run["fix"], run["fix_notes"]
-    readme = README.read_text(encoding="utf-8")
+    readme, after = README.read_text(encoding="utf-8"), _section(benchmarks, latest)
     for row in run["rows"]:
         assert row in readme, row
     assert re.search(rf"^\| Flags: [^|]+\| {wrong} \| {fix} \|$", readme, re.M)
@@ -153,21 +161,70 @@ def test_the_swe_bench_figures_in_both_readmes_are_counted_from_the_recorded_res
     assert f"llmproof raised {words[fix]} flag{'' if fix == 1 else 's'} on the {n} accepted fixes" in readme
     assert f"mutmut flagged {run['mutmut'][0]} of the {n} wrong patches and {run['mutmut'][1]} of the {n} fixes" in readme
     assert f"CrossHair flagged {run['crosshair'][0]} and {run['crosshair'][1]}," in readme
-    # The cases the README's bullets name, as the record has them: the flags that show what was wrong, sphinx-8593's
-    # behaviour change and sympy-15017's change to the mutable array, whose wrong patches also break a test.
-    cases = {case["task"]: case["llmproof"] for case in run["ran"]}
-    shown = [task for task, found in cases.items() if "changed" in (found["wrong"] or ())]
-    assert shown == ["CodeStory/sympy__sympy-15017", "LearnByInteract/sympy__sympy-15017",
-                     "CodeStory/sphinx-doc__sphinx-8593"], shown
-    assert f"Only llmproof's flags showed what was wrong, in {len(shown)} patches." in readme
-    for agent in ("CodeStory", "LearnByInteract"):
-        found = cases[f"{agent}/sympy__sympy-15017"]
-        assert set(found["wrong"]) - set(data["note_kinds"]) == {"breaks", "changed"} and found["fix"] is None, found
-    # The issue's own examples (--task-examples): reported apart, never counted, and quoted as the record has them.
-    examples, after = data["task_examples"], _section(benchmarks, "### After 0.1.0, 16 December 2026")
-    assert f"llmproof ran an example from the issue on {examples['ran_on']} of the {n} tasks." in after
-    assert "No accepted fix gave what an issue shows, and no wrong patch left an example as it was" in after
-    assert examples["gives_what_the_issue_shows"]["fix"] == examples["left_as_it_was"]["wrong"] == 0, examples
+    # Each flag is a test of the project's that the patch breaks, as the record lists them: where llmproof found it
+    # (given: a file SWE-bench runs; file N of M: the Nth of the other test files it chose), and whether PatchDiff
+    # found the patch fails it too. A side lists the tests it breaks exactly when its kinds hold "breaks".
+    notes = set(data["note_kinds"])
+    flagged = [case for case in run["ran"] if set(case["llmproof"]["wrong"] or ()) - notes]
+    for case in run["ran"]:
+        for side in ("wrong", "fix"):
+            assert bool(case["llmproof"]["breaks"][side]) == ("breaks" in (case["llmproof"][side] or ())), case["task"]
+    assert flagged and all("breaks" in case["llmproof"]["wrong"] for case in flagged)
+
+    def developer(case, where=("given", "other")):
+        return {test for test, place in case.get("developer_tests", []) if place in where}
+
+    def broken(case, outside=False):
+        return [test for test, place in case["llmproof"]["breaks"]["wrong"] if not outside or place != "given"]
+
+    positions = [int(place.split()[1]) for case in flagged for _, place in case["llmproof"]["breaks"]["wrong"]
+                 if place != "given"]
+    elsewhere = sum(1 for case in flagged if broken(case, outside=True))
+    matched = [case for case in flagged if set(broken(case)) & developer(case)]
+    hidden = sum(1 for case in matched if set(broken(case, outside=True)) & developer(case))
+    changed = sum(1 for case in flagged if "changed" in case["llmproof"]["wrong"])
+    ordinals = ("", "first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth", "tenth")
+    for phrase in (f"Each of llmproof's {wrong} flags is a test the project already had, which the patch breaks.",
+                   f"For {len(matched)} of the {wrong}, it is one of the tests PatchDiff found the patch fails, and for "
+                   f"{hidden} of those it is in a file SWE-bench doesn't run",
+                   f"The other {n - wrong} wrong patches break no test llmproof ran",
+                   f"**{wrong} wrong patches break a test the project already had.**",
+                   f"For {elsewhere} of the {wrong}, a test it found is in one of those, and none further down the list "
+                   f"than the {ordinals[max(positions)]}.",
+                   f"**For {len(matched)} of the {wrong}, a test llmproof found is one PatchDiff found the patch fails",
+                   f"{hidden} of those {len(matched)} are in files SWE-bench doesn't run.",
+                   f"**{changed} of the {wrong} also change behaviour the issue doesn't ask about,**"):
+        assert phrase in readme, phrase
+    for agent in ("CodeStory", "LearnByInteract"):  # the bullet on sympy-15017's two wrong patches
+        found = next(case["llmproof"] for case in run["ran"] if case["task"] == f"{agent}/sympy__sympy-15017")
+        assert set(found["wrong"]) - notes == {"breaks", "changed"} and found["fix"] is None, found
+    for case in flagged:  # benchmarks/README.md's table: a row for each flag, showing a test PatchDiff found if any
+        agent, instance = case["task"].split("/")
+        breaks = [tuple(b) for b in case["llmproof"]["breaks"]["wrong"]]
+        test, place = ([b for b in breaks if b[0] in developer(case) and b[1] != "given"]
+                       or [b for b in breaks if b[0] in developer(case)] or breaks)[0]
+        folder, rest = test.split("::", 1)
+        more = f", and {len(breaks) - 1} more" if len(breaks) > 1 else ""
+        where = "a file SWE-bench runs" if place == "given" else place.replace(" of ", " of the ") + " it chose"
+        row = (f"| {instance.split('__', 1)[1]} ({agent}) | `{folder.rsplit('/', 1)[-1]}::{rest}`{more} | {where} | "
+               f"{'yes' if test in developer(case) else 'no'} |")
+        assert row in after, row
+    assert sum(1 for line in after.splitlines() if re.match(r"\| \S+ \((CodeStory|LearnByInteract|OpenHands)\) \|", line)) \
+        == len(flagged)
+    with_test = [case for case in run["ran"] if developer(case)]
+    out_of_sight = [case for case in with_test if developer(case, ("other",))]
+    seen = sum(1 for case in out_of_sight if set(broken(case)) & developer(case, ("other",)))
+    assert (f"Of the {n} that ran, PatchDiff found {len(with_test)} wrong by a developer test they fail and the accepted "
+            f"fix passes, and {len(out_of_sight)} of them by one in a file SWE-bench doesn't run") in after
+    assert f"llmproof found such a test for {seen} of those {len(out_of_sight)}." in after
+    # The time: the median check, and the median run of the other test files, among the checks that ran some.
+    had = [side["seconds"] for case in run["ran"] for side in case["llmproof"]["other_test_files"].values() if side]
+    sweep, seconds = statistics.median(had), data["median_seconds"]["llmproof"]
+    assert f"A check took a median of {seconds} s, and its run of the other test files a median of {sweep:g} s." \
+        in readme
+    assert (f"The other test files took a median of {sweep:g} s of a check, and a minute or more on "
+            f"{sum(1 for s in had if s >= 60)} of the {len(had)} checks that ran some,") in after
+    assert f"so a check took a median of {seconds} s, where it was " in after
 
 
 def test_the_real_repository_figures_in_both_readmes_are_counted_from_the_recorded_results():

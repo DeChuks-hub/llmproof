@@ -182,9 +182,49 @@ All 20 ran on llmproof at commit `fa79847`. The five repositories that later fix
 - Scripts an agent left at the repository's root (`reproduce.py`) are taken out of its patch.
 - The workflow follows `real-repos.yml`: the jobs that run the patched projects have a token with no permissions and no secrets.
 
+### After 0.1.0, 21 December 2026
+
+The same 30 wrong patches and their accepted fixes, in one run of all three tools: llmproof at `994082c` (after 0.1.0, not yet released), mutmut 2.4.5 and CrossHair 0.0.111, with 240 seconds per case, and each accepted fix with the test changes its pull request made. 27 ran; the same 3 as before didn't. Every case is in `results/swebench.json`, with the tests each patch breaks, where llmproof found them, and the developer tests PatchDiff found it fails; a test checks the figures quoted here and in the main README against it.
+
+| | llmproof | mutmut | CrossHair |
+|---|---|---|---|
+| Wrong patches flagged | 12 of 27, and 2 notes of a gap in the tests | 21 of 27 | 3 of 27 |
+| Accepted fixes flagged | 0 of 27, and 3 notes of a gap in the tests | 11 of 27 | 3 of 27 |
+| Median time per case | 78 s | 10 s | 1 s |
+
+**llmproof's 12 flags** are each a test of the project's that passes on the base commit and fails on the patch, twice each way in fresh processes. SWE-bench runs only the test files the task's tests are in. llmproof is handed those, and chooses up to 25 of the project's other test files, the likeliest first (`--related-tests`):
+
+| Wrong patch | A test it breaks | Where llmproof found it | One PatchDiff found it fails |
+|---|---|---|---|
+| astropy-14508 (LearnByInteract) | `test_diff.py::TestDiff::test_floating_point_atol` | file 9 of the 25 it chose | yes |
+| sphinx-11445 (LearnByInteract) | `test_markup.py::test_rst_prolog`, and 1 more | file 2 of the 25 it chose | yes |
+| xarray-7393 (LearnByInteract) | `test_dataset.py::TestDataset::test_stack_non_dim_coords`, and 5 more | file 6 of the 12 it chose | yes |
+| sympy-15017 (CodeStory) | `test_immutable_ndim_array.py::test_ndim_array_initiation` | a file SWE-bench runs | no |
+| sphinx-8120 (OpenHands) | `test_build_latex.py::test_babel_with_language_de`, and 4 more | file 2 of the 25 it chose | yes |
+| sympy-20801 (CodeStory) | `test_args.py::test_sympy__codegen__fnodes__Do` | file 1 of the 20 it chose | yes |
+| sympy-22456 (CodeStory) | `test_cnodes.py::test_sizeof`, and 4 more | file 1 of the 16 it chose | yes |
+| sympy-24443 (CodeStory) | `test_homomorphisms.py::test_check_homomorphism` | a file SWE-bench runs | yes |
+| sympy-12096 (LearnByInteract) | `test_evalf.py::test_implemented_function_evalf` | file 3 of the 25 it chose | yes |
+| sympy-15017 (LearnByInteract) | `test_immutable_ndim_array.py::test_ndim_array_initiation` | a file SWE-bench runs | no |
+| sphinx-8593 (CodeStory) | `test_util_docstrings.py::test_extract_metadata` | file 1 of the 25 it chose | yes |
+| sympy-12096 (CodeStory) | `test_evalf.py::test_implemented_function_evalf` | file 3 of the 25 it chose | yes |
+
+Of the 27 that ran, PatchDiff found 23 wrong by a developer test they fail and the accepted fix passes, and 19 of them by one in a file SWE-bench doesn't run (the benchmark's `explore` listing, run 50801209997, names up to 8 a patch). llmproof found such a test for 9 of those 19. Both of sympy-15017's patches fail PatchDiff's `test_tensor.py::test_TensExpr`, which llmproof didn't find failing.
+
+**Against 16 December:**
+- **12 wrong patches flagged, where there were 3, and still no accepted fix.** Three changes found the other 9:
+  - `a4497be`: when only some of a project's tests run, llmproof also runs up to 25 of its other test files, the likeliest first. 9 of the 12 flags have a test found there.
+  - `c3e5d13`: a test the change breaks is found even among many that fail on both versions. Only the first 10 failing tests used to be run on the base commit, and 215 of xarray's other tests fail on both versions in its image.
+  - `4d11db2`: a project's tests run even when the changed lines hold nothing to plant a bug in. Until then, sympy-22456's and sympy-24443's wrong patches (CodeStory) left them unrun, and with them the tests October found they break (`test_ast_replace`, `test_check_homomorphism`).
+- **The other test files took a median of 50 s of a check, and a minute or more on 23 of the 51 checks that ran some,** so a check took a median of 78 s, where it was 16 s. Since `994082c` they run side by side, two processes at once on GitHub's runners (`--jobs`). The run before it (`499febf`, run 50870420737) ran them one process at a time: it gave every case the same kinds of proof, and took a median of 83 s. Where all the files fit in their time, they now take about half of it (astropy-14508: 42 s, now 15 s); where they don't, more of them run (sympy-24443: 4 files, now 21).
+- **Which tests a run reaches in its time can differ, though no verdict did.** In the run before, xarray-7393's patch broke a test in file 2 and one in file 4 (`test_backends_api.py`, `test_dask.py`). In this one, the process with files 1 to 4 reported neither in its time, and six other tests in files 5 to 8 were found.
+- **Notes:** on wrong patches, 2 (sympy-19346, two agents), where there were 3: sympy-20801's (CodeStory) changed line that no test ran is now a test it breaks. On fixes, 3, where there were 2: astropy-14508's fix has none now, and the scikit-learn-25102 fix, in both agents' tasks, has one, a bug planted in `BaseEstimator._validate_data` that its tests miss.
+- **CrossHair flagged one more patch and one more fix,** sympy-22714's, with the same version.
+- **The issue's own examples** (`--task-examples`; reported apart, never counted): llmproof ran an example from the issue on 13 of the 27 tasks. No accepted fix gave what an issue shows, and no wrong patch left an example as it was.
+
 ### After 0.1.0, 16 December 2026
 
-The same 30 wrong patches and their accepted fixes, in one run of all three tools: llmproof at `99d1681` (after 0.1.0, not yet released), mutmut 2.4.5 and CrossHair 0.0.111, with 240 seconds per case, and each accepted fix with the test changes its pull request made. 27 ran; the same 3 as before didn't. Every case is in `results/swebench.json`, and a test checks the figures quoted here and in the main README against it.
+The same 30 wrong patches and their accepted fixes, in one run of all three tools: llmproof at `99d1681` (after 0.1.0, not yet released), mutmut 2.4.5 and CrossHair 0.0.111, with 240 seconds per case, and each accepted fix with the test changes its pull request made. 27 ran; the same 3 as before didn't. Every case is in `results/swebench-2026-12-16.json`, and a test checks the figures quoted here against it.
 
 | | llmproof | mutmut | CrossHair |
 |---|---|---|---|
@@ -274,7 +314,7 @@ To run it: Actions → swebench → Run workflow, with stage `run`. The `tools` 
 - **mutmut flags most patches, right or wrong** (78% of the wrong ones, 52% of the fixes). A surviving planted bug says the tests are weak where the patch changed code, which is true of wrong patches and fixes alike. mutmut doesn't separate the planted bugs that change no result, which no test could catch, from real test gaps, and it writes no tests.
 - **CrossHair's four flags are all on inputs the code never gets.** Three are a different exception for nonsense input (strings passed as matrices, `method=10` in requests). The fourth is an integer passed to astropy's float formatter. These projects have no type hints, so CrossHair can only guess what each argument is.
 
-**The projects' own tests catch two more.** On sympy-22456 and sympy-24443, an existing test (`test_ast_replace`, `test_check_homomorphism`) fails on the wrong patch and passes on the accepted fix. llmproof and mutmut both set such tests aside as already failing. A test that fails on the change and passes on the base is proof in itself, and llmproof doesn't report it yet.
+**The projects' own tests catch two more.** On sympy-22456 and sympy-24443, an existing test (`test_ast_replace`, `test_check_homomorphism`) fails on the wrong patch and passes on the accepted fix. llmproof and mutmut both set such tests aside as already failing. A test that fails on the change and passes on the base is proof in itself, and llmproof doesn't report it yet. (21 December: it reports both; see that run above.)
 
 **Getting mutmut to run took three of the four runs.** mutmut 2 stops unless it finds the tests in `./tests` or `./test`, while most of these projects keep theirs inside the package (pass `--tests-dir`). `--use-patch-file` needs the optional `whatthepatch` package. And it needs every test to pass before it plants anything. The four runs used 260 job-minutes.
 
