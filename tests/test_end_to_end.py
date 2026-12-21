@@ -509,7 +509,60 @@ def test_an_object_a_test_built_step_by_step_is_made_again_from_its_state_and_th
     proof = next(f for f in result.findings if f.kind == "changed").test_source
     assert result.stats.captured == 1 and result.stats.unwritten == {}, result.notes
     assert "total(_restored(Cart, {'items': [10, 20], 'owner': 'staff-ada'})) == 27" in proof
-    assert "def _restored(cls, state):" in proof
+    assert "def _restored(cls, state, *made_with):" in proof
+
+
+AMOUNT = """class Amount:
+    __slots__ = ("cents", "currency")
+
+    def __new__(cls, cents: int):
+        made = super().__new__(cls)
+        made.cents, made.currency = cents, "EUR"
+        return made
+
+    def __getnewargs__(self):
+        return (self.cents,)
+
+    def __getstate__(self):
+        return {"currency": self.currency}
+
+    def __setstate__(self, state):
+        self.currency = state["currency"]
+
+    def __eq__(self, other):
+        return isinstance(other, Amount) and (self.cents, self.currency) == (other.cents, other.currency)
+
+    __hash__ = None
+
+    def converted(self, currency: str) -> "Amount":
+        made = Amount(self.cents)
+        made.currency = currency
+        return made
+
+
+def fee(amount: Amount) -> int:
+    if amount.currency == "USD":
+        return amount.cents // 50
+    return amount.cents // 100
+"""
+AMOUNT_TEST = """from money import Amount, fee
+
+
+def test_a_dollar_fee_is_charged():
+    assert fee(Amount(1000).converted("USD")) > 10
+"""
+
+
+def test_an_object_made_with_arguments_and_given_state_is_made_again_as_pickle_makes_it_and_the_change_proven(make_repo):
+    # sympy's Float is pickled so: Float.__new__ is given its digits, then its precision is state. Such objects were
+    # left out, and every call that passed one (SWE-bench run 50817209567, sympy-20801: "Float 639"). llmproof's own
+    # amounts, made by calling Amount, are all in euros: only the one the test converted runs the changed line.
+    changed = {"money.py": AMOUNT.replace("cents // 50", "cents // 40")}
+    result = check(Options(path=str(make_repo({"money.py": AMOUNT, "test_money.py": AMOUNT_TEST}, changed)),
+                           python=sys.executable, examples=10, jobs=1))
+    proof = next(f for f in result.findings if f.kind == "changed").test_source
+    assert result.stats.captured == 1 and result.stats.unwritten == {}, result.notes
+    assert "fee(_restored(Amount, {'currency': 'USD'}, 1000)) == 20" in proof
 
 
 def test_a_proof_runs_on_the_old_code_even_where_a_plugin_imported_yours_first(make_repo, monkeypatch):

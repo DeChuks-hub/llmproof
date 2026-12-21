@@ -3,6 +3,11 @@
 ## Unreleased
 
 - **Your tests run when no bug can be planted in the changed lines.** A change whose lines hold nothing to plant a bug in (a call swapped for another, a new name) left your tests unrun, unless it added some: no test it breaks was looked for, in your tests or your other test files, and the calls your tests make were never recorded as inputs. On SWE-bench, three wrong patches were checked that way. `--no-mutants` and `watch` still run only your new tests, as before.
+- **Objects made with arguments and given state are written down too.** sympy's `Float` is pickled as
+  `Float.__new__` given its digits, then its precision as state; a value like that is now recorded as pickle makes
+  it, `_restored(Float, {'_prec': 53}, (0, '1', 0, 1))` in a proof, and kept only when it comes back equal. On
+  SWE-bench, 639 calls sympy-20801's tests make to `Float.__eq__` were left out for that, and expressions holding
+  such numbers with them.
 - **A changed helper's tests are run first.** A test rarely names a private function (`Dataset._stack_once`): it
   calls the public one that does (`Dataset.stack`). Among your other test files (`--related-tests`), those that name
   a public function calling a changed private one, in the same file, now count as naming the change, so they run

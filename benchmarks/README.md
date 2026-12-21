@@ -280,7 +280,9 @@ To run it: Actions → swebench → Run workflow, with stage `run`. The `tools` 
 
 **Still to do:**
 - Report an existing test that fails on the change and passes on the base, as a proof of its own (done on 16 November; see the December run above).
-- Inputs for objects like sympy's expressions, which untyped scientific code takes.
+- Inputs for objects like sympy's expressions, which untyped scientific code takes. Since December, those your tests
+  pass are recorded (`--test-calls`): first expressions made by a call, then objects made from their state, and on
+  21 December numbers like `Float`, made with arguments and then given state.
 - Show what differs between two objects whose text is the same, such as `<MutableDenseNDimArray object>` before and after.
 
 ## Speed

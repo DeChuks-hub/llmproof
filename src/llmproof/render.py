@@ -30,9 +30,9 @@ def _name(text, dotted: bool = True) -> str:
 
 
 # Written into a test that passes an object made from its state (a recorded {"obj": ...}): pickle's way of making it.
-RESTORED = '''def _restored(cls, state):
+RESTORED = '''def _restored(cls, state, *made_with):
     """An object as your test passed it, made as pickle makes it: by cls.__new__, then given its state."""
-    obj = cls.__new__(cls)
+    obj = cls.__new__(cls, *made_with)
     if hasattr(obj, "__setstate__"):
         obj.__setstate__(state)
         return obj
@@ -123,7 +123,8 @@ def value(recipe: dict, imp: Imports) -> str:
         return f"{imp.name(val[0], val[1])}(" + ", ".join(value(x, imp) for x in val[2]) + ")"
     if key == "obj":  # an object your test passed, made from its state
         imp.helpers["_restored"] = RESTORED
-        return f"_restored({imp.name(val[0], val[1])}, {value(val[2], imp)})"
+        made_with = "".join(f", {value(a, imp)}" for a in (val[3] if len(val) > 3 else []))
+        return f"_restored({imp.name(val[0], val[1])}, {value(val[2], imp)}{made_with})"
     if key == "newp":  # a call to the class, as your tests make one
         given = [value(a, imp) for a in val[2]] + [f"{_name(k, dotted=False)}={value(v, imp)}"
                                                    for k, v in val[3].items()]

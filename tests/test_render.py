@@ -331,13 +331,37 @@ class Sealed:
         return type(other) is Sealed and self.code == other.code
 
 
+class Gauge:
+    """Pickled as sympy's Float is: __new__ is given its reading, and its unit is state of its own."""
+
+    __slots__ = ("reading", "unit")
+
+    def __new__(cls, reading, unit="m"):
+        made = super().__new__(cls)
+        made.reading, made.unit = reading, unit
+        return made
+
+    def __getnewargs__(self):
+        return (self.reading,)
+
+    def __getstate__(self):
+        return {"unit": self.unit}
+
+    def __setstate__(self, state):
+        self.unit = state["unit"]
+
+    def __eq__(self, other):
+        return type(other) is Gauge and (self.reading, self.unit) == (other.reading, other.unit)
+
+
 TEXT = "quote ' and \" and \\ and" + chr(10) + "a new line"
 RECORDED = [None, True, 3, 2.5, -0.0, float("inf"), float("nan"), bytes([0, 255]), TEXT, [1, (2,)], (1,), (), {1, 2},
             set(), frozenset({1}), frozenset(), {"a": [1], 2: None}, Tier.GOLD, Cart("ann", [1]), Point(1, 2),
             decimal.Decimal("1.10"), fractions.Fraction(1, 3), datetime.date(2024, 2, 29),
             datetime.datetime(2024, 3, 15, 10, 30), datetime.timedelta(minutes=1), pathlib.Path("data", "in.csv"),
             iter([1, 2]), slice(1, 2), Account("bob", limit=1)]
-MADE = [Account("ann", limit=3), Account("nobody"), Pair(1, "x"), Basket("ann").add(2).add(3), Sealed("k-1")]
+MADE = [Account("ann", limit=3), Account("nobody"), Pair(1, "x"), Basket("ann").add(2).add(3), Sealed("k-1"),
+        Gauge(2.5, "km")]
 CLOSED = io.StringIO("gone")
 CLOSED.close()
 RECORDED += [io.StringIO("kept"), io.BytesIO(bytes([1, 2])), CLOSED, open(os.devnull, "w")]  # streams, never read
@@ -361,7 +385,8 @@ def test_every_kind_of_recorded_value_is_asserted_by_code_that_holds_against_it(
                 x.close()  # the null device among them: closed now, not whenever the garbage collector finds it
     made = [{"newp": ["render_samples", "Account", [{"v": "ann"}], {"limit": {"v": 3}}]},  # as your tests make one
             {"call": ["render_samples", "Account.empty"]}]  # a factory of yours that takes nothing
-    assert [recipe and list(recipe) for recipe in kept] == [["obj"]] * 3, kept
+    assert [recipe and list(recipe) for recipe in kept] == [["obj"]] * 4, kept
+    assert len(kept[3]["obj"]) == 4  # what Gauge's __new__ is given, then its state
     made += kept
     lines += [f"assert MADE[{i}] == {render.value(recipe, imp)}" for i, recipe in enumerate(made)]
     source = render.module_text(["Every kind of value, asserted as a proof asserts it."], "test_values_hold", lines,
