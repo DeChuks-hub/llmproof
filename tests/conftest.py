@@ -26,6 +26,17 @@ def _no_ci_event():
 
 
 @pytest.fixture(autouse=True, scope="session")
+def _no_line_listener_at_exit():
+    """The harness's line recorder, which tests that run the harness in this process start, is given back at the end
+    (LineTrace.release): left on, its callback ran while Python shut down, after the harness's globals were gone, and
+    wrote "Exception ignored in" with a traceback below the results."""
+    yield
+    from llmproof import _harness
+
+    _harness.LineTrace.release()
+
+
+@pytest.fixture(autouse=True, scope="session")
 def _own_temporary_folder(tmp_path_factory):
     """The tests' temporary files (llmproof's workspaces, nested runs') go to a folder of the session's, never
     the machine's, and no test may leave a workspace there: one test once left one behind on every run."""
