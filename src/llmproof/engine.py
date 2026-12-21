@@ -3150,26 +3150,33 @@ class _Run:
                 f"fails on your code (2 fresh runs), passes on {short} (2 fresh runs)"))
 
     def _related_round(self) -> list[str]:
-        """Your other test files likeliest to use the changed code (_related_files), run a few to a process for twice
-        the time your chosen tests took (a minute at least, one --suite-timeout at most), and half the --budget left:
-        a test that fails there joins your failing tests, and _broken proves the change broke it, or leaves it out.
-        Found on SWE-bench: PatchDiff judged most of the wrong patches here wrong by a developer test they fail in a
-        file the fix's own tests never touch, which the check didn't run."""
+        """Your other test files likeliest to use the changed code (_related_files), run a few to a process, as many
+        processes at once as --jobs allows, for twice the time your chosen tests took (a minute at least, one
+        --suite-timeout at most), and half the --budget left: a test that fails there joins your failing tests, and
+        _broken proves the change broke it, alone and in fresh processes, or leaves it out. Found on SWE-bench:
+        PatchDiff judged most of the wrong patches here wrong by a developer test they fail in a file the fix's own
+        tests never touch, which the check didn't run. Run one after another, these processes took 30 to 84 s of a
+        case there (run 50863729042)."""
         files = self._related_files(self._ran_files())
-        ran: list[str] = []
-        failed: list[str] = []
         now = time.monotonic()
         ends = now + min(self.o.suite_timeout, max(RELATED_SECONDS, 2 * self.result.stats.phases.get("baseline", 0.0)))
         if self.deadline is not None:  # planted bugs come next, and get the other half
             ends = min(ends, now + (self.deadline - min(10.0, 0.2 * self.o.budget) - now) / 2)
-        for start in range(0, len(files), RELATED_BATCH):
+        batches = [files[start:start + RELATED_BATCH] for start in range(0, len(files), RELATED_BATCH)]
+
+        def run(batch: list[str]) -> dict | None:
             left = ends - time.monotonic()
-            if left < 1.0 or self._out_of_time():
-                break
-            batch = files[start:start + RELATED_BATCH]
-            outcomes = self._outcomes(batch, self.ws.file("select", batch), {}, left)
-            ran += batch
-            failed += sorted(nodeid for nodeid, test in outcomes.items() if test.get("outcome") == "failed")
+            if left < 1.0 or self._out_of_time():  # its turn came when the time was up: not run
+                return None
+            return self._outcomes(batch, self.ws.file("select", batch), {}, left)
+
+        results: list[dict | None] = []
+        if batches:  # each starts in its turn, the likeliest files first, whichever ends first
+            with ThreadPoolExecutor(max_workers=min(len(batches), self._workers())) as pool:
+                results = list(pool.map(run, batches))
+        ran = [rel for batch, outcomes in zip(batches, results) if outcomes is not None for rel in batch]
+        failed = [nodeid for outcomes in results if outcomes
+                  for nodeid in sorted(n for n, test in outcomes.items() if test.get("outcome") == "failed")]
         self.result.stats.related = len(ran)
         self.related_rank = {rel: rank for rank, rel in enumerate(ran, 1)}
         if ran:

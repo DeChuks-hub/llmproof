@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import json
+import threading
 import time
 import types
 from pathlib import Path
@@ -81,6 +82,34 @@ def test_other_test_files_get_twice_the_chosen_tests_time_a_minute_at_least_and_
     assert 59 < first_timeout(5.0) <= 60  # a minute at least
     assert 29 < first_timeout(100.0, suite_timeout=30.0) <= 30  # one --suite-timeout at most
     assert 44 < first_timeout(100.0, budget_left=100.0) <= 45  # half what --budget leaves, less its 10-second reserve
+
+
+def test_other_test_files_run_side_by_side_as_jobs_allows_and_keep_the_order_they_were_chosen_in():
+    # One process after another, they took 30 to 84 s of a SWE-bench case, whose median was 82 s (run 50863729042).
+    files = [f"tests/test_{name}.py" for name in "hgfedcba"]  # the likeliest first: two batches of four
+    together = threading.Barrier(2, timeout=30)  # passed only when both batches run at once
+
+    def outcomes(batch, selection, extra, timeout):
+        together.wait()
+        if batch == files[:4]:
+            time.sleep(0.2)  # the likeliest files end last
+        found = {f"{rel}::test_x": {"outcome": "failed"} for rel in reversed(batch)}
+        return dict(found, **{f"{batch[0]}::test_y": {"outcome": "passed"}})
+
+    eng = engine._Run.__new__(engine._Run)
+    eng.o, eng.deadline, eng.result = engine.Options(jobs=2), None, Result()
+    eng._ran_files, eng._related_files = lambda: set(), lambda ran: files
+    eng._out_of_time, eng.note = lambda: False, lambda text: None
+    eng.ws = types.SimpleNamespace(file=lambda kind, data: Path(kind))
+    eng._outcomes = outcomes
+    assert eng._related_round() == [f"{rel}::test_x" for rel in sorted(files[:4]) + sorted(files[4:])]
+    assert eng.related_rank == {rel: rank for rank, rel in enumerate(files, 1)} and eng.result.stats.related == 8
+    # A batch whose turn comes when the time is up is not run, nor counted.
+    ran: list = []
+    eng.o = engine.Options(jobs=1)
+    eng._outcomes = lambda batch, selection, extra, timeout: ran.append(batch) or {}
+    eng._out_of_time = lambda: bool(ran)  # up once the first batch has run
+    assert eng._related_round() == [] and ran == [files[:4]] and list(eng.related_rank) == files[:4]
 
 
 def test_a_run_of_your_tests_ends_before_the_budgets_reserve_and_never_takes_more_than_a_suite_timeout():

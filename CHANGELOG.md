@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Your other test files run side by side.** The sweep of your other test files likeliest to use the changed
+  code (`--related-tests`) ran its processes one after another; it now runs as many at once as `--jobs` allows,
+  the likeliest files still first. On SWE-bench, they had taken 30 to 84 seconds of a case, whose median was 82.
+  A test that fails there is still proven broken alone, in fresh processes, or left out.
 - **llmproof removes nothing that is not inside a folder it made.** One bug planted in the code that removes a
   check's folder (`top = None`, by mutmut) made it list the current folder instead, as Python's `os.scandir(None)`
   does, and remove all it held: on GitHub's runner, a checkout's `.git` and source. Each removal now checks first
