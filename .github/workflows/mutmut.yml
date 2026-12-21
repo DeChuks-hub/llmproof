@@ -57,10 +57,15 @@ jobs:
           runner="bash .github/mutmut-run.sh $(printf '%q ' "${tests[@]}")"  # mutmut splits it as a shell would
           # mutmut is stopped in time for what it found to be written down below: at the job's limit less 13 minutes
           # (about 3 for the steps before this one, 10 for the results) and less what this step has used so far (bash's
-          # SECONDS: render's coverage run took 18 minutes in run 50800189864). Its cache keeps each verdict as found.
+          # SECONDS, the coverage run's included). Its cache keeps each verdict as found.
           limit=120
           if [ "$MODULE" = sandbox ] || [ "$MODULE" = render ]; then limit=350; fi
           budget="$(( (limit - 13) * 60 - SECONDS ))s"
+          # A planted bug can make a loop grow a list for good (render's _nested_shape, its break made a continue): the
+          # runner's memory ran out within minutes and GitHub stopped the job, "The operation was canceled", with no
+          # results (runs 50800189864 and 50817447346). Each process may use 4 GiB at most, so a bug like that fails
+          # its tests instead. Not sandbox's: its tests start Node.js, which reserves more address space than that.
+          if [ "$MODULE" != sandbox ]; then ulimit -v 4194304; fi
           code=0
           timeout --kill-after=60 "$budget" mutmut run --paths-to-mutate "src/llmproof/$MODULE.py" --use-coverage --runner "$runner" || code=$?
           echo "mutmut run ended with $code (non-zero when a planted bug survived, 124 when its $budget ran out)"
