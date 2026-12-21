@@ -75,6 +75,25 @@ def explore(folder: Path) -> None:
             shown += 1
             text = path.read_text(encoding="utf-8", errors="replace")
             print(f"\n=== {path.relative_to(base)} ({path.stat().st_size} bytes)\n{text[:600]}")
+    print("\n=== The developer tests each chosen wrong patch fails, and whether the check runs each one's file")
+    failing(folder)
+
+
+def failing(folder: Path, count: int = 30) -> None:
+    """For each wrong patch ``select`` chooses, the developer tests PatchDiff saw it fail that the accepted fix passes,
+    and whether each one's file is among the fix's own test files: the only tests the check hands llmproof (--tests).
+    A test it fails in another file is a test llmproof never runs, so the change it breaks there can't be shown."""
+    results = folder / "patchdiff" / "PatchDiff" / "results"
+    failed = {}
+    for tool in TOOL_NAMES:
+        for instance, entry in json.loads((results / f"RQ1_{tool}_runall.json").read_text(encoding="utf-8")).items():
+            failed[(tool, instance)] = list(entry.get("oracle_pass_model_fail") or [])
+    for task in select(folder, count):
+        tests = failed.get((task["tool"], task["instance"]), [])
+        inside = [name for name in tests if str(name).split("::")[0] in task["tests"]]
+        print(f"{task['id']}: fails {len(tests)}, {len(inside)} in the fix's test files {task['tests']}")
+        for name in tests[:8]:
+            print(f"    {'in ' if name in inside else 'out'} {name}")
 
 
 # ---------------------------------------------------------------- choosing the patches

@@ -71,6 +71,30 @@ def _docker(calls: list, answers: list):
     return run
 
 
+def test_each_wrong_patchs_failing_tests_are_listed_with_whether_the_check_runs_their_file(swebench, tmp_path, capsys):
+    results = tmp_path / "patchdiff" / "PatchDiff" / "results"
+    results.mkdir(parents=True)
+    fails = {"oracle_pass_model_fail": ["pkg/tests/test_a.py::test_kept", "pkg/tests/test_b.py::test_elsewhere"],
+             "difference": "functionality"}
+    for tool in swebench.TOOL_NAMES:
+        runall = {"o__p-1": fails} if tool == "CodeStory" else {}
+        (results / f"RQ1_{tool}_runall.json").write_text(json.dumps(runall), encoding="utf-8")
+    (results / "RQ34.csv").write_text("tool,instance,pattern,correctness\n", encoding="utf-8")
+    test_patch = "--- a/pkg/tests/test_a.py\n+++ b/pkg/tests/test_a.py\n@@ -1 +1,2 @@\n+x\n"
+    (tmp_path / "verified.json").write_text(json.dumps([{
+        "instance_id": "o__p-1", "repo": "o/p", "base_commit": "abc", "version": "1", "patch": "fix",
+        "test_patch": test_patch, "problem_statement": "the issue"}]), encoding="utf-8")
+    (tmp_path / "preds").mkdir()
+    for name in swebench.TOOL_NAMES.values():
+        pred = {"instance_id": "o__p-1", "model_patch": "diff --git a/pkg/m.py b/pkg/m.py\n"}
+        (tmp_path / "preds" / f"{name}.jsonl").write_text(json.dumps(pred) if name == swebench.TOOL_NAMES["CodeStory"]
+                                                           else "", encoding="utf-8")
+    swebench.failing(tmp_path)
+    out = capsys.readouterr().out
+    assert "CodeStory/o__p-1: fails 2, 1 in the fix's test files ['pkg/tests/test_a.py']" in out
+    assert "    in  pkg/tests/test_a.py::test_kept" in out and "    out pkg/tests/test_b.py::test_elsewhere" in out
+
+
 def test_a_pull_the_registry_refuses_is_tried_again_with_no_stored_login(swebench, monkeypatch):
     calls: list = []
     refused = "Error response from daemon: authentication required - incorrect username or password"
