@@ -1116,6 +1116,27 @@ def test_a_test_that_fails_before_the_change_too_proves_nothing(make_repo):
     assert result.stats.left_out == {"test_calc.py::test_wrong": "fails on the old code too"}  # the report says why
 
 
+# A change that only adds functions: llmproof copied the old commit out only to run changed functions it already had,
+# so a test of yours that a new one breaks had nothing to run on there, and was left out. Found on SWE-bench: both
+# sympy-19346 patches add ReprPrinter._print_set and _print_dict, which the printer finds by name, and each of their
+# failing tests was left out with "llmproof had no old version of the changed code to run it on" (run 51189064722).
+SHOW = """class Printer:
+    def show(self, value) -> str:
+        method = getattr(self, "_show_" + type(value).__name__, None)
+        return method(value) if method else repr(value)
+"""
+SHOW_TEST = 'from printer import Printer\n\n\ndef test_a_set_shows_as_python_shows_it():\n    assert Printer().show({1}) == "{1}"\n'
+
+
+def test_a_test_broken_by_a_change_that_only_adds_a_function_is_run_on_the_old_code_and_proves_it(make_repo):
+    added = SHOW + '\n    def _show_set(self, value) -> str:\n        return "set(" + repr(sorted(value)) + ")"\n'
+    repo = make_repo({"printer.py": SHOW, "test_printer.py": SHOW_TEST}, {"printer.py": added})
+    result = check(Options(path=str(repo), python=sys.executable, examples=5, jobs=1))
+    assert [f.call for f in result.findings if f.kind == "breaks"] == \
+        ["test_printer.py::test_a_set_shows_as_python_shows_it"], (result.stats.left_out, result.notes)
+    assert result.stats.left_out == {} and not any("left it out" in n for n in result.notes), result.notes
+
+
 # A package whose __init__ imports the changed module, and a pytest plugin of its own that your settings load: pytest
 # puts your addopts before llmproof's options, so the plugin imports your code before llmproof can swap any of it.
 # Found on SWE-bench: scikit-learn's setup.cfg has "-p sklearn.tests.random_seed" in addopts.

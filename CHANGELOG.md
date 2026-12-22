@@ -38,6 +38,10 @@
   those whose failure names a file the change made, the only ones the copy can prove, and those whose message names
   one come first. On SWE-bench, about 110 tests of sympy's `test_args.py` fail on both versions and took every
   place, so `test_code_quality.py::test_files`, which three wrong patches break, was left out as already failing.
+- **A test broken by a change that only adds functions is run on the old code.** llmproof copied the old commit
+  out only to run the changed functions it already had, so when every changed function was new, each failing test
+  of yours was left out with "no old version of the changed code to run it on". The copy is now made for those
+  tests too. On SWE-bench, both sympy-19346 patches add only new methods.
 
 ## 0.2.0 (22 December 2026)
 

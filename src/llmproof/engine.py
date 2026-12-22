@@ -3255,6 +3255,8 @@ class _Run:
         test that reads your files runs in a copy of the old commit first (_broken_readers)."""
         candidates = [n for n in failing if n.split("[", 1)[0] not in self.new_tests]
         self._leave_out([n for n in failing if n not in candidates], OWN_TEST)
+        if candidates:  # the old commit, copied out here should nothing have run on it yet: a change that only adds
+            self._export_base()  # functions has none to run there (sympy-19346's patches on SWE-bench)
         # Only a failure that names a file the change made can be proof in the copy (_broken_readers): those take its
         # places, the ones whose message names one first. Found on SWE-bench: about 110 tests of sympy's test_args.py,
         # which reads your files too, fail on both versions there; first by name, they took every place, and
