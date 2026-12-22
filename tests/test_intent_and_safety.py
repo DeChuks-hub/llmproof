@@ -345,6 +345,18 @@ def test_a_test_file_named_for_a_module_that_imports_the_changed_one_ranks_above
                                          "pkg/tests/test_accessor.py", "pkg/tests/test_plot.py"]
 
 
+def test_a_test_file_past_the_400th_by_name_can_be_chosen_among_your_other_test_files(tmp_path):
+    # SWE-bench, 22 December: the test files llmproof chose from were the first 400 by name, and sympy has hundreds
+    # more; sympy/utilities/tests/test_code_quality.py, which two wrong patches break, was never one to choose.
+    files = {f"tests/test_a{n:03}.py": "def test_x():\n    pass\n" for n in range(400)}
+    _repo(tmp_path, {**files, "pkg/m.py": "def go():\n    return 1\n",
+                     "tests/test_zz.py": "from pkg.m import go\n\n\ndef test_go():\n    assert go() == 1\n"})
+    eng = _ranker(tmp_path, ("pkg.m", "pkg/m.py", "go"))
+    assert eng._related_files(set())[0] == "tests/test_zz.py"
+    eng.chosen_tests = ["."]  # the whole suite ran: none is another test file, the 401st no more than the first
+    assert eng._ran_files() >= {"tests/test_zz.py", "tests/test_a000.py"} and eng._related_files(eng._ran_files()) == []
+
+
 def test_the_intent_names_a_value_only_as_a_whole_word():
     # Found on a real repository: "Add IMX500 Converter 3.19 test badges" was the change on input '3.19'.
     intent = Intent("Add IMX500 Converter 3.19 test badges.\nRefactor the 3.20 loader.")

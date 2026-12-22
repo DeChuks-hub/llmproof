@@ -3255,7 +3255,7 @@ class _Run:
 
     def _ran_files(self) -> set[str]:
         """Your test files the baseline ran: those it was given, and those in the folders it was given."""
-        every = seeds_mod.test_files(self.root)
+        every = seeds_mod.test_files(self.root, limit=_MAX_SCANNED)
         chosen = []
         for arg in self.chosen_tests or []:
             path = Path(str(arg).split("::", 1)[0])
@@ -3278,8 +3278,9 @@ class _Run:
         its folder or below it, or in a tests folder above it. A file that scores nothing is left out. Found on
         SWE-bench (sphinx-7440): every test file of sphinx sits in a tests folder above the change, so all scored the
         same, and the 25 run were the first by name; the 5 tests the wrong patch broke, test_text_glossary_term among
-        them, were in tests/test_intl.py."""
-        every = [rel for rel in seeds_mod.test_files(self.root) if rel not in ran]
+        them, were in tests/test_intl.py. Every test file of yours is one to choose from, the 401st by name too:
+        sympy's test_code_quality.py, which two wrong patches there break, was past the first 400."""
+        every = [rel for rel in seeds_mod.test_files(self.root, limit=_MAX_SCANNED) if rel not in ran]
         if not every or not self.targets:
             return []
         last = sorted({t.module.rsplit(".", 1)[-1] for t in self.targets if t.module})

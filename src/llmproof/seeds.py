@@ -75,9 +75,9 @@ def _seed(call: ast.Call) -> dict | None:
     return {"args": args, "kwargs": kwargs}
 
 
-def test_files(root: Path, also: str = "") -> list[str]:
+def test_files(root: Path, also: str = "", limit: int = _MAX_FILES) -> list[str]:
     """Repo-relative paths of the project's test modules (tracked or new, never ignored ones), and of
-    files named ``also`` (such as conftest.py)."""
+    files named ``also`` (such as conftest.py): the first ``limit`` by name."""
     try:
         listed = gitdiff.git(root, "ls-files", "--cached", "--others", "--exclude-standard", "--", "*.py").splitlines()
     except gitdiff.GitError:
@@ -87,7 +87,7 @@ def test_files(root: Path, also: str = "") -> list[str]:
         name = rel.rsplit("/", 1)[-1]
         return name.startswith("test_") or name.endswith("_test.py") or (bool(also) and name == also)
 
-    return [rel for rel in listed if wanted(rel) and not rel.startswith(".llmproof/")][:_MAX_FILES]
+    return [rel for rel in listed if wanted(rel) and not rel.startswith(".llmproof/")][:limit]
 
 
 def source_files(root: Path, limit: int = 20000) -> list[str]:
