@@ -71,10 +71,17 @@ function blockNetwork() {
 // ------------------------------------------------------------------ module resolution
 
 const EXTENSIONS = ['.ts', '.mts', '.js', '.mjs', '.cjs', '.cts', '/index.ts', '/index.js', '/index.mjs'];
+const TWINS = [[/\.js$/, '.ts'], [/\.mjs$/, '.mts'], [/\.cjs$/, '.cts']];
+
+function candidates(specifier) {
+  // './price' for price.ts, and './price.js' for price.ts: TypeScript's own name for the file it compiles
+  const twins = TWINS.filter(([ending]) => ending.test(specifier)).map(([ending, ts]) => specifier.replace(ending, ts));
+  return [...twins, ...EXTENSIONS.map((ending) => specifier + ending)];
+}
 
 function registerResolution(swaps) {
-  // TypeScript projects often import './price' for price.ts; Node needs the extension. A swap
-  // serves another file's text for one module: the old version, or a planted bug.
+  // TypeScript projects often import './price' or './price.js' for price.ts; Node needs the file's
+  // own name. A swap serves another file's text for one module: the old version, or a planted bug.
   if (typeof module.registerHooks !== 'function') return;
   module.registerHooks({
     resolve(specifier, context, nextResolve) {
@@ -82,11 +89,11 @@ function registerResolution(swaps) {
         return nextResolve(specifier, context);
       } catch (error) {
         if (error?.code !== 'ERR_MODULE_NOT_FOUND' || !/^\.\.?\//.test(specifier)) throw error;
-        for (const ending of EXTENSIONS) {
+        for (const candidate of candidates(specifier)) {
           try {
-            return nextResolve(specifier + ending, context);
+            return nextResolve(candidate, context);
           } catch {
-            // try the next ending
+            // try the next name
           }
         }
         throw error;

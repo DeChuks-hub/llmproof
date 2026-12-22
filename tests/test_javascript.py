@@ -137,6 +137,19 @@ def test_commonjs_classes_and_extensionless_imports_are_followed(make_repo):
     assert cart_finding.call.startswith("new Cart(") and ".total([" in cart_finding.call
 
 
+@needs_node
+@pytest.mark.parametrize("named, real", [(".js", ".ts"), (".mjs", ".mts")])
+def test_an_import_named_for_the_compiled_file_reaches_the_typescript_one(make_repo, named, real):
+    # TypeScript's ES-module style ("moduleResolution": "nodenext") imports './rate.js' for rate.ts: the
+    # harness follows it, and so does the hook the finding's test runs with
+    calc = f"import {{ RATE }} from './rate{named}';\n\nexport function triple(x: number): number {{\n  return x * RATE;\n}}\n"
+    repo = make_repo({"src/calc.ts": calc, f"src/rate{real}": "export const RATE = 3;\n"},
+                     {"src/calc.ts": calc.replace("x * RATE", "x * RATE + 1")})
+    result = _check(repo)
+    assert [f.function for f in result.findings] == ["src/calc.ts:triple"], (result.stopped, result.notes)
+    assert result.findings[0].checked.startswith("fails on your code (2 fresh runs), passes on")
+
+
 def test_literal_calls_in_tests_are_read_as_inputs():
     text = "expect(bulkPrice(2.5, 10, { vip: true, tags: ['a', \"b\"] }, -1n, undefined)).toBe(1)"
     at = text.index("bulkPrice(") + len("bulkPrice")

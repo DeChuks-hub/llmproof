@@ -87,9 +87,14 @@ jobs:
             3.12
             ${{ matrix.python }}
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
-        if: matrix.language == 'javascript'  # Go comes with GitHub's machines; llmproof runs TypeScript on Node 22.18+
+        if: matrix.language == 'javascript'  # llmproof runs TypeScript on Node 22.18+
         with:
           node-version: "24"
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
+        if: matrix.language == 'go'  # Go's newest release: a repository's go.mod may ask for more than the machine's Go
+        with:
+          go-version: stable
+          cache: false  # no workflow here uses a cache
       - name: Install llmproof in a virtualenv of its own
         run: |
           python -m venv "$RUNNER_TEMP/llmproof"

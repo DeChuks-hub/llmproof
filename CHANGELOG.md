@@ -8,6 +8,14 @@
   EDIT.`). A check names each one in a note. Checking one tested the tool that built it, not the change: the first
   JavaScript set picked for the real-repositories run (22 December) had a commit that changed nothing but a
   committed, minified bundle. The picker (benchmarks/pickrepos.py) now leaves such commits out too.
+- **A big Go file is read whole.** llmproof's Go reader printed what it found, and a run keeps only the last
+  20,000 characters of what a process prints, so a file with many functions came back cut short and the check
+  said "llmproof's Go reader failed". The reader now writes to a file. Two of the ten Go commits in the
+  real-repositories run (22 December) hit this.
+- **TypeScript's own import names are followed.** A TypeScript project written as ES modules imports
+  `./rate.js` for `rate.ts`, the name the compiled file will have. Node stops there; llmproof's harness, and
+  the hook a finding's test runs with, now try `rate.ts` (and `.mts` for `.mjs`, `.cts` for `.cjs`). One of the
+  ten JavaScript and TypeScript commits in the same run stopped on it.
 
 ## 0.2.0rc2 (22 December 2026)
 

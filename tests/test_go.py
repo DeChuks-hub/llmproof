@@ -100,3 +100,17 @@ def test_a_go_regression_and_a_new_crash_are_each_proven_with_a_go_test(make_rep
     overlay = json.loads((repo / ".llmproof" / "findings" / "go-overlay.json").read_text(encoding="utf-8"))
     assert len(overlay["Replace"]) == 2  # paths read from the module's folder: the file works wherever the project is
     assert not any(os.path.isabs(path) for pair in overlay["Replace"].items() for path in pair), overlay
+
+
+@pytest.mark.skipif(shutil.which("go") is None, reason="needs Go on PATH")
+def test_a_big_go_file_is_read_whole(make_repo):
+    # 300 functions: the reader's JSON (about 55,000 characters) is more than the end of a run's output that is kept
+    pad = "".join(f"\nfunc Pad{n}(alpha int, beta string) (int, error) {{ return alpha + len(beta), nil }}\n"
+                  for n in range(300))
+    old = "package big\n\n// Double doubles.\nfunc Double(n int) int {\n\treturn n * 2\n}\n" + pad
+    repo = make_repo({"go.mod": "module example.com/big\n\ngo 1.21\n", "big/big.go": old},
+                     {"big/big.go": old.replace("return n * 2", "return n + n + 1")})
+    result = check(Options(path=str(repo), python=sys.executable, examples=20, jobs=1))
+    assert not any("Go reader failed" in n for n in result.notes), result.notes
+    assert [f.kind for f in result.findings] == ["changed"] and result.findings[0].call.startswith("Double("), \
+        [(f.kind, f.call) for f in result.findings]

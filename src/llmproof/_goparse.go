@@ -1,6 +1,8 @@
 // llmproof's reader for Go: it parses the Go files named on its command line with the standard
-// library's go/parser and prints, as JSON, each file's package and the functions it declares: name,
+// library's go/parser and writes, as JSON, each file's package and the functions it declares: name,
 // receiver, type parameters, parameters, results and lines. It only reads; it runs nothing it reads.
+// Usage: goparse OUT FILE... (OUT, a file, not its output: a big package's JSON is more than a run's
+// output keeps).
 package main
 
 import (
@@ -61,8 +63,11 @@ func fields(fset *token.FileSet, list *ast.FieldList) []field {
 }
 
 func main() {
+	if len(os.Args) < 2 {
+		os.Exit(2)
+	}
 	out := map[string]file{}
-	for _, path := range os.Args[1:] {
+	for _, path := range os.Args[2:] {
 		fset := token.NewFileSet()
 		parsed, err := parser.ParseFile(fset, path, nil, parser.SkipObjectResolution)
 		if err != nil {
@@ -93,7 +98,12 @@ func main() {
 		}
 		out[path] = found
 	}
-	if err := json.NewEncoder(os.Stdout).Encode(out); err != nil {
+	data, err := json.Marshal(out)
+	if err == nil {
+		err = os.WriteFile(os.Args[1], data, 0o600)
+	}
+	if err != nil {
+		os.Stderr.WriteString(err.Error() + "\n")
 		os.Exit(1)
 	}
 }

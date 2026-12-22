@@ -181,11 +181,13 @@ class Reader:
             paths[name] = folder / f"{n}{Path(name).suffix}"  # the suffix tells the parser what it reads
             paths[name].write_text(text, encoding="utf-8")
         if self.language == "javascript":
-            cmd = ["node", str(HERE / "jsfunctions.mjs"), *map(str, paths.values())]
-        else:
-            cmd = [str(self._go()), *map(str, paths.values())]
-        done = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", timeout=120)
-        found = json.loads(done.stdout or "{}")
+            done = subprocess.run(["node", str(HERE / "jsfunctions.mjs"), *map(str, paths.values())],
+                                  capture_output=True, text=True, encoding="utf-8", timeout=120)
+            found = json.loads(done.stdout or "{}")
+        else:  # the Go reader writes its JSON to a file: goparse OUT FILE...
+            out = folder / "found.json"
+            subprocess.run([str(self._go()), str(out), *map(str, paths.values())], capture_output=True, timeout=120)
+            found = json.loads(out.read_text(encoding="utf-8")) if out.exists() else {}
         out: dict[str, dict[str, str] | None] = {}
         for name, path in paths.items():
             entry = found.get(str(path)) or {}

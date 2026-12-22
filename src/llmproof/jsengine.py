@@ -33,12 +33,13 @@ _GENERATED = re.compile(r"(^|/)(dist|build|out|coverage|vendor)/|\.min\.js$|\.d\
 MIN_NODE = (22, 18)
 HOOK_FILE = "llmproof-resolve.mjs"
 RESOLVE_HOOK = """\
-// Written by llmproof: lets the tests in this folder import './price' when the file is price.ts,
-// the way TypeScript projects write their imports. Run them with:
+// Written by llmproof: lets the tests in this folder import './price' or './price.js' when the file
+// is price.ts, the way TypeScript projects write their imports. Run them with:
 //   node --import ./.llmproof/findings/llmproof-resolve.mjs --test .llmproof/findings/<file>
 import module from 'node:module';
 
 const endings = ['.ts', '.mts', '.js', '.mjs', '.cjs', '.cts', '/index.ts', '/index.js', '/index.mjs'];
+const twins = [[/\\.js$/, '.ts'], [/\\.mjs$/, '.mts'], [/\\.cjs$/, '.cts']];
 
 module.registerHooks?.({
   resolve(specifier, context, nextResolve) {
@@ -46,11 +47,12 @@ module.registerHooks?.({
       return nextResolve(specifier, context);
     } catch (error) {
       if (error?.code !== 'ERR_MODULE_NOT_FOUND' || !/^\\.\\.?\\//.test(specifier)) throw error;
-      for (const ending of endings) {
+      const names = twins.filter(([ending]) => ending.test(specifier)).map(([ending, ts]) => specifier.replace(ending, ts));
+      for (const name of [...names, ...endings.map((ending) => specifier + ending)]) {
         try {
-          return nextResolve(specifier + ending, context);
+          return nextResolve(name, context);
         } catch {
-          // try the next ending
+          // try the next name
         }
       }
       throw error;

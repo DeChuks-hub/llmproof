@@ -277,11 +277,12 @@ class _GoRun:
         reader = self._reader()
         if reader is None or not rels:
             return {}
-        run = sandbox.run([str(reader), *[str(tree / rel) for rel in rels]], self.ws.dir, self._env(), 120)
+        out = self.ws.file("go-read")  # a file: a run keeps only the end of its output, too little for a big file's JSON
+        run = sandbox.run([str(reader), str(out), *[str(tree / rel) for rel in rels]], self.ws.dir, self._env(), 120)
         try:
-            found = json.loads(run.output)
-        except ValueError:
-            self.note(f"llmproof's Go reader failed: {_last_line(run.output)}")
+            found = json.loads(out.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            self.note(f"llmproof's Go reader failed: {'timed out' if run.timed_out else _last_line(run.output)}")
             return {}
         return {rel: found.get(str(tree / rel), {"error": "not read"}) for rel in rels}
 
