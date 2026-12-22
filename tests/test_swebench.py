@@ -192,13 +192,19 @@ def test_each_developer_test_runs_by_itself_on_the_patch_and_on_the_old_code(swe
     # patch and passes on the old code, as llmproof's proof that a change breaks a test needs
     gits: list = []
     runs: list = []
+    argvs: list = []
     said = {("patch", "a.py::test_x"): "FAILED a.py::test_x - assert 1 == 2", ("old", "a.py::test_x"): "PASSED a.py::test_x",
             ("patch", "b.py::test_y[1-2]"): "PASSED b.py::test_y[1-2]",
-            ("old", "b.py::test_y[1-2]"): "FAILED b.py::test_y[1-2] - KeyError"}
+            ("old", "b.py::test_y[1-2]"): "FAILED b.py::test_y[1-2] - KeyError",
+            # run 51157346418: scikit-learn's own settings turn colour on (addopts = --color=yes), and its tests all
+            # read "no result"
+            ("patch", "d.py::test_c"): "\x1b[31mFAILED\x1b[0m d.py::\x1b[1mtest_c\x1b[0m - assert 0",
+            ("old", "d.py::test_c"): "\x1b[32mPASSED\x1b[0m d.py::\x1b[1mtest_c\x1b[0m"}
 
     def in_group(argv, limit):
         tests = argv[argv.index("no:cacheprovider") + 1:]
         runs.append(tests)
+        argvs.append(argv)
         if "a.py::test_gone" in tests:  # a test the tree doesn't have: pytest stops before it runs any
             return "ERROR: not found: /testbed/a.py::test_gone\n", True
         if tests == ["c.py::test_z"]:
@@ -215,6 +221,10 @@ def test_each_developer_test_runs_by_itself_on_the_patch_and_on_the_old_code(swe
                      "c.py::test_z": {"patch": "error", "old": "error"}}
     assert gits == [("checkout", "-q", "abc", "--", "."), ("checkout", "-q", "HEAD", "--", ".")]
     assert runs[:3] == [["a.py::test_x", "a.py::test_gone"], ["a.py::test_x"], ["a.py::test_gone"]]
+    gits.clear()
+    assert swebench._developer_runs(["d.py::test_c"], "abc") == {"d.py::test_c": {"patch": "failed", "old": "passed"}}
+    assert argvs and all("--color=no" in argv for argv in argvs)  # and asked for none
+    gits.clear()
     monkeypatch.setattr(swebench.time, "monotonic", lambda: 1e9 if gits else 0.0)  # the time is up after one side
     gits.clear()
     found = swebench._developer_runs(["a.py::test_x"], "abc", limit=60)

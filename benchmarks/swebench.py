@@ -422,7 +422,11 @@ def _developer_runs(tests: list, base: str, limit: float = 300.0) -> dict:
         left = ends - time.monotonic()
         if left < 5:
             return {}, ""
-        said, _ = _in_group([TESTBED, "-m", "pytest", "-q", "-rA", "-p", "no:cacheprovider", *selected], int(left))
+        # --color=no: a project's own settings may turn colour on (scikit-learn's addopts), and its summary lines
+        # then start with escape codes (run 51157346418)
+        said, _ = _in_group([TESTBED, "-m", "pytest", "-q", "-rA", "--color=no", "-p", "no:cacheprovider", *selected],
+                            int(left))
+        said = re.sub(r"\x1b\[[0-9;]*m", "", said)
         return {nodeid: outcome.lower() for outcome, nodeid in _SUMMARY_LINE.findall(said)}, said
 
     for side in ("patch", "old"):
