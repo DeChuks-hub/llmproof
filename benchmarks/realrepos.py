@@ -46,6 +46,8 @@ _REPO = re.compile(r"[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}")
 _SHA = re.compile(r"[0-9a-f]{40}")
 _PYTHON = re.compile(r"3\.\d{1,2}")
 LANGUAGES = ("python", "javascript", "go")
+# Said at the top of every JavaScript, TypeScript or Go check: as a row's note it hid the one that said what happened
+_PREVIEW = re.compile(r"(?:JavaScript and TypeScript|Go) checks are a preview\b")
 
 
 def load(path: Path = CASES) -> list[dict]:
@@ -407,11 +409,12 @@ def row(record: dict) -> dict:
     stats = _table(result.get("stats"))
     findings = [f for f in result.get("findings", []) if isinstance(f, dict)][:20] \
         if isinstance(result.get("findings"), list) else []
-    notes = [n for n in _strings(result.get("notes")) if not n.startswith("hid ")]  # in CI: always the GITHUB_* names
+    notes = [n for n in _strings(result.get("notes"))  # "hid ...": in CI, always the GITHUB_* names
+             if not n.startswith("hid ") and not _PREVIEW.match(n)]
     failed = [s for s in record.get("setup", []) if isinstance(s, dict) and not s.get("ok")
               and not str(s.get("run", "")).startswith("(not kept)")] if isinstance(record.get("setup"), list) else []
     outcome = _text(record.get("outcome"), 20) or "no result"
-    detail = notes[0] if notes else ""
+    detail = _text(result.get("stopped"), 4000) or (notes[0] if notes else "")  # why a check stopped comes first
     if outcome in ("error", "setup failed", "timeout", "no result"):
         tail = _text(record.get("error"), 4000) or (_text(failed[0].get("tail"), 4000) if failed else "")
         detail = tail[-200:]

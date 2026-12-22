@@ -170,6 +170,19 @@ def test_the_summary_reads_what_the_checks_hand_back_as_data(realrepos):
     assert rows[2]["seconds"] is None and rows[2]["findings"] == []
 
 
+def test_a_row_says_why_a_check_stopped_and_the_preview_note_never_hides_the_rest(realrepos):
+    # 22 December: in run 50951620291 every JavaScript and Go row showed the preview note, which each such check
+    # gives first, and a stopped Python one (resilient-tech/india-compliance) a note instead of why it stopped
+    preview = "JavaScript and TypeScript checks are a preview: they have not yet been run on enough real projects"
+    stopped = {"id": "a", "outcome": "stopped", "result": {"verdict": "stopped", "stopped": "could not import x.ts",
+                                                          "notes": [preview, "83 functions changed"]}}
+    held = {"id": "b", "outcome": "held", "result": {"verdict": "held", "notes": [
+        "hid 1 secret-looking environment variable", preview.replace("JavaScript and TypeScript", "Go"),
+        "skipped kor.go:run: methods are not supported yet"]}}
+    assert [realrepos.row(r)["detail"] for r in (stopped, held)] == [
+        "could not import x.ts", "skipped kor.go:run: methods are not supported yet"]
+
+
 def test_the_gallery_shows_each_test_and_nothing_can_break_out_of_its_code(realrepos):
     source = 'def test_f():\n    assert f("```") == 1\n'
     found = {"repo": "o/r", "commit": "1" * 40, "tool": "claude", "title": "Fix `f`", "seconds": 9.5,
