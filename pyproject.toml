@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "llmproof"
-version = "0.1.0"
+version = "0.2.0rc1"
 description = "Proof, not opinions, for AI-written code: every finding is a failing test you can run."
 readme = "README.md"
 requires-python = ">=3.9"

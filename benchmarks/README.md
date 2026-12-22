@@ -184,7 +184,7 @@ All 20 ran on llmproof at commit `fa79847`. The five repositories that later fix
 
 ### After 0.1.0, 21 December 2026
 
-The same 30 wrong patches and their accepted fixes, in one run of all three tools: llmproof at `994082c` (after 0.1.0, not yet released), mutmut 2.4.5 and CrossHair 0.0.111, with 240 seconds per case, and each accepted fix with the test changes its pull request made. 27 ran; the same 3 as before didn't. Every case is in `results/swebench.json`, with the tests each patch breaks, where llmproof found them, and the developer tests PatchDiff found it fails; a test checks the figures quoted here and in the main README against it.
+The same 30 wrong patches and their accepted fixes, in one run of all three tools: llmproof at `994082c` (after 0.1.0, before 0.2.0), mutmut 2.4.5 and CrossHair 0.0.111, with 240 seconds per case, and each accepted fix with the test changes its pull request made. 27 ran; the same 3 as before didn't. Every case is in `results/swebench.json`, with the tests each patch breaks, where llmproof found them, and the developer tests PatchDiff found it fails; a test checks the figures quoted here and in the main README against it.
 
 | | llmproof | mutmut | CrossHair |
 |---|---|---|---|
@@ -224,7 +224,7 @@ Of the 27 that ran, PatchDiff found 23 wrong by a developer test they fail and t
 
 ### After 0.1.0, 16 December 2026
 
-The same 30 wrong patches and their accepted fixes, in one run of all three tools: llmproof at `99d1681` (after 0.1.0, not yet released), mutmut 2.4.5 and CrossHair 0.0.111, with 240 seconds per case, and each accepted fix with the test changes its pull request made. 27 ran; the same 3 as before didn't. Every case is in `results/swebench-2026-12-16.json`, and a test checks the figures quoted here against it.
+The same 30 wrong patches and their accepted fixes, in one run of all three tools: llmproof at `99d1681` (after 0.1.0, before 0.2.0), mutmut 2.4.5 and CrossHair 0.0.111, with 240 seconds per case, and each accepted fix with the test changes its pull request made. 27 ran; the same 3 as before didn't. Every case is in `results/swebench-2026-12-16.json`, and a test checks the figures quoted here against it.
 
 | | llmproof | mutmut | CrossHair |
 |---|---|---|---|

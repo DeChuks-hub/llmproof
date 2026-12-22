@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0rc1 (22 December 2026)
 
 - **Your other test files run side by side.** The sweep of your other test files likeliest to use the changed
   code (`--related-tests`) ran its processes one after another; it now runs as many at once as `--jobs` allows,
