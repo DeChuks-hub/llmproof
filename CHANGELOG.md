@@ -28,6 +28,11 @@
   old code: past the first 10, out of time, or one whose run gave no result. The notes now give the reason, and
   the JSON report lists every one (`stats.left_out`, test -> reason). A failing test the change wrote or edited
   is named as the change's own, which is for the agent to fix, not as one that already fails.
+- **A busy machine no longer makes a planted bug look caught.** A run that went past its time counted as one a
+  test the bug made hang, so on a slow or busy machine, a bug your tests let through could count as caught, and
+  its "Your tests miss a bug" finding was lost. A run that hangs now runs again with twice the time, and the bug
+  counts as caught only if it hangs again; a hang in a shared session is decided the same way, in a run of its
+  own. A full run of llmproof's own tests on a busy laptop counted 3 such bugs caught, whose runs take 3 s of 20.
 
 ## 0.2.0 (22 December 2026)
 

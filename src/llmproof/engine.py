@@ -1726,6 +1726,7 @@ class _Run:
         self.turn: TurnCache | None = None  # what the last check found that still holds (made with the baseline)
         self.reused: set[str] = set()  # the tests whose baseline results came from it
         self.killers: dict[str, str] = {}  # planted bug -> the test that failed with it (unknown after a hang)
+        self.hung: set[str] = set()  # planted bugs a test ran too long with in a shared session: its own run decides
         self.failing: list[str] = []  # your tests that failed on the change, in the baseline
         self.chosen_tests: list[str] | None = None  # the tests the baseline ran, when not all of yours (_related_round)
         self.related_rank: dict[str, int] = {}  # each other test file _related_round ran: 1 for the likeliest
@@ -3713,18 +3714,24 @@ class _Run:
             name = m.qualname.split(".")[-1].lower()
             return sorted(tests, key=lambda n: (name not in n.lower(), suite["seconds"].get(n, 1.0), n))
 
-        def run_chunk(m, tests):
+        def run_chunk(m, tests, again: bool = False):
             """One pytest run of ``tests`` with planted bug ``m`` in place: killed, survived or error; unchecked
             when --budget runs out first. A run of its own ends with the budget: on llmshift, two that started
-            just before it took the check 40 s past it."""
+            just before it took the check 40 s past it. A run that hangs (past its time, or a test past its own)
+            runs again with twice the time, and the bug counts as caught only if it hangs again, as a busy machine
+            makes every run slower: on one, a full run of llmproof's own tests counted 3 planted bugs caught whose
+            runs, about 3 s long, took more than their 20 s. A bug that hung a shared session (self.hung) starts
+            with twice the time."""
             if self._out_of_time():
                 return "unchecked"  # it waited for a worker until the budget was gone
+            again = again or m.id in self.hung
+            more = 2 if again else 1
             selection = self.ws.file("select", likeliest_first(m, tests))
             files = sorted({nodeid.split("::")[0] for nodeid in tests})
-            limit = 20 + 3 * sum(suite["seconds"].get(n, 1.0) for n in tests)
+            limit = (20 + 3 * sum(suite["seconds"].get(n, 1.0) for n in tests)) * more
             left = None if self.deadline is None else self.deadline - time.monotonic()
             cut = left is not None and left < limit
-            limits = self.ws.file("limits", _hang_limits(tests, suite["seconds"]))
+            limits = self.ws.file("limits", {n: s * more for n, s in _hang_limits(tests, suite["seconds"]).items()})
             record = self.ws.file("outcomes")
             run = sandbox.run(self._pytest(["-x", *files]), self.root,
                               self._suite_env({"LLMPROOF_MUTANT": self._mutant_job(m), "LLMPROOF_SELECT": str(selection),
@@ -3732,20 +3739,26 @@ class _Run:
                               max(1.0, left) if cut and left is not None else limit)
             if run.timed_out and cut:
                 return "unchecked"  # the budget ended it, not a hang: it says nothing about the bug
+            caught_by = None  # the test that failed, "" if none did: no record is a run the watchdog ended, as hung
             if run.code == 1 and not run.timed_out:
                 try:  # the test that caught it, so the next check can reuse the verdict while that test is unchanged
                     ran = json.loads(record.read_text(encoding="utf-8"))["tests"]
-                    self.killers.setdefault(m.id, next(n for n, t in ran.items() if t.get("outcome") == "failed"))
-                except (OSError, ValueError, KeyError, StopIteration, AttributeError):
+                    caught_by = next((n for n, t in ran.items() if t.get("outcome") == "failed"), "")
+                except (OSError, ValueError, KeyError, AttributeError):
                     pass
-            if run.timed_out or run.code == 1:
-                return "killed"  # a hang counts: your tests did not let the bug through
+            if caught_by:
+                self.killers.setdefault(m.id, caught_by)
+            elif run.timed_out or (run.code == 1 and caught_by is None):
+                # a hang counts, when it happens again with twice the time: your tests did not let the bug through
+                return "killed" if again else run_chunk(m, tests, again=True)
+            if run.code == 1:
+                return "killed"  # a test failed, or a test file failed to load with the bug in place
             return "survived" if run.code == 0 else "error"
 
         # First a few shared sessions, about one per worker, try every planted bug a switched module
         # holds: a bug they catch is settled. One that survives runs again on its own below, since
         # one session can carry state from one planted bug to the next, and so can't prove a miss; so
-        # does one they haven't caught within its share of time (_session_budget).
+        # does one they haven't caught within its share of time (_session_budget), and one a test hung with.
         verdict: dict[str, str] = self._switch_sessions(work, suite, likeliest_first)
         workers = self._workers()
         pending = collections.deque((m, t) for m, t in work if m.id not in verdict)
@@ -3840,8 +3853,8 @@ class _Run:
             except (OSError, ValueError):
                 return {}
             caught = {i: "killed" for i, status in done.items() if status == "killed"}
-            if isinstance(done.get("hung"), str):
-                caught[done["hung"]] = "killed"  # a hang counts: your tests did not let the bug through
+            if isinstance(done.get("hung"), str):  # a test ran past its limit: on a busy machine, any test may. The
+                self.hung.add(done["hung"])  # bug's own run decides, with twice the time (run_chunk)
             killers = done.get("killers")
             if isinstance(killers, dict):
                 self.killers.update({i: n for i, n in killers.items() if isinstance(n, str) and i in caught})

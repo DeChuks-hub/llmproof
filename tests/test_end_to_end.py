@@ -913,6 +913,99 @@ def test_planted_bugs_share_a_switched_module_and_agree_with_a_process_each(make
     assert runs[0] == runs[1] and len(alone) == runs[1][0][0] and shared[1] == {}
 
 
+# 11 planted bugs, of which test_price catches 2 (not (...), and -> or); 3 change nothing, and 3 are on a line no test
+# runs. The other 3 run test_price in a run of their own, in about 3 s of the 20 s it has, and survive.
+PRICE_TEST = "from calc import price\n\n\ndef test_price():\n    assert price(2, 1) == 2\n"
+PRICE_OLD = "def price(cost: int, n: int) -> int:\n    return cost * n\n"
+PRICE_NEW = ("def price(cost: int, n: int) -> int:\n    if n >= 10 and cost > 0:\n        return cost * n - n\n"
+             "    return cost * n\n")
+
+
+def _own_run(cmd, env) -> str:
+    """The planted bug a run of its own is for (its replacement file), or "" for any other run."""
+    if "-x" not in cmd or "LLMPROOF_SWITCH" in env or "LLMPROOF_TEST_LIMITS" not in env:
+        return ""
+    return json.loads(Path(env["LLMPROOF_MUTANT"]).read_text(encoding="utf-8"))["replacement"]
+
+
+@pytest.mark.parametrize("how", ["timed out", "ended by its watchdog"])
+def test_a_planted_bugs_run_that_hangs_once_runs_again_with_twice_the_time_before_it_counts_as_caught(
+        make_repo, monkeypatch, how):
+    # A full local run of these tests, on a busy machine, counted 5 of these planted bugs caught: the 3 that survive
+    # took their runs past the 20 s they had, and a run that hangs counted as caught, as a test the bug made hang.
+    # Each run here hangs the first time: by its time limit, or by the watchdog that ends a test that runs too long.
+    first: dict = {}
+    real = engine.sandbox.run
+
+    def slow_once(cmd, cwd, env, timeout):
+        bug = _own_run(cmd, env)
+        if bug and bug not in first:
+            first[bug] = timeout
+            return engine.sandbox.Run(None if how == "timed out" else 1, "", timeout)  # no record of any test
+        return real(cmd, cwd, env, timeout)
+
+    monkeypatch.setattr(engine.sandbox, "run", slow_once)
+    monkeypatch.setattr(engine.mutate, "switch", lambda text, mutants: (text, []))  # each bug in a run of its own
+    repo = make_repo({"calc.py": PRICE_OLD, "test_calc.py": PRICE_TEST}, {"calc.py": PRICE_NEW})
+    result = check(Options(path=str(repo), python=sys.executable, examples=20, jobs=2))
+    s = result.stats
+    assert (s.mutants, s.killed, s.survived, s.skipped) == (11, 2, 6, 3), result.planted
+    assert len(first) == 5  # each bug a test runs hung once, and its second run decided it
+
+
+def test_a_planted_bugs_run_that_hangs_again_with_twice_the_time_counts_as_caught(make_repo, monkeypatch):
+    # A bug that makes a test hang still counts as caught: your tests did not let it through
+    runs: dict = {}
+    real = engine.sandbox.run
+
+    def always_slow(cmd, cwd, env, timeout):
+        bug = _own_run(cmd, env)
+        if bug:
+            limits = json.loads(Path(env["LLMPROOF_TEST_LIMITS"]).read_text(encoding="utf-8"))
+            runs.setdefault(bug, []).append((timeout, limits["test_calc.py::test_price"]))
+            return engine.sandbox.Run(None, "", timeout)
+        return real(cmd, cwd, env, timeout)
+
+    monkeypatch.setattr(engine.sandbox, "run", always_slow)
+    monkeypatch.setattr(engine.mutate, "switch", lambda text, mutants: (text, []))
+    repo = make_repo({"calc.py": PRICE_OLD, "test_calc.py": PRICE_TEST}, {"calc.py": PRICE_NEW})
+    result = check(Options(path=str(repo), python=sys.executable, examples=20, jobs=2))
+    s = result.stats
+    assert (s.mutants, s.killed, s.survived, s.skipped) == (11, 5, 3, 3), result.planted
+    assert len(runs) == 5 and all(len(r) == 2 for r in runs.values()), runs
+    assert all(again == (2 * once[0], 2 * once[1]) for once, again in runs.values()), runs  # twice the time
+
+
+def test_a_planted_bug_that_hung_a_shared_session_runs_on_its_own_with_twice_the_time(make_repo, monkeypatch):
+    # A shared session counted a test that ran past its limit as a hang the bug caused, and so the bug as caught.
+    # Here a session says a bug it saw survive hung: its own run, with twice the time, says it survives.
+    hung: list = []
+    own: dict = {}
+    real = engine.sandbox.run
+
+    def one_hang(cmd, cwd, env, timeout):
+        run = real(cmd, cwd, env, timeout)
+        if "LLMPROOF_SWITCH" in env and not hung:
+            progress = Path(json.loads(Path(env["LLMPROOF_SWITCH"]).read_text(encoding="utf-8"))["progress"])
+            done = json.loads(progress.read_text(encoding="utf-8"))
+            survivor = next((i for i, status in done.items() if status == "survived"), None)
+            if survivor is not None:
+                hung.append(survivor)
+                del done[survivor]
+                progress.write_text(json.dumps(dict(done, hung=survivor)), encoding="utf-8")
+        elif _own_run(cmd, env):
+            own[_own_run(cmd, env)] = timeout
+        return run
+
+    monkeypatch.setattr(engine.sandbox, "run", one_hang)
+    repo = make_repo({"calc.py": PRICE_OLD, "test_calc.py": PRICE_TEST}, {"calc.py": PRICE_NEW})
+    result = check(Options(path=str(repo), python=sys.executable, examples=20, jobs=2))
+    s = result.stats
+    assert hung, "no shared session saw a bug survive"
+    assert (s.mutants, s.killed, s.survived, s.skipped) == (11, 2, 6, 3), result.planted
+    assert sorted(own.values())[-1] == 2 * sorted(own.values())[0], own  # the bug that "hung" had twice the time
+
+
 def test_tests_are_split_into_groups_of_about_the_same_time():
     groups = engine._split_tests(["a", "b", "c", "d"], {"a": 3.0, "b": 1.0, "c": 1.0, "d": 1.0}, 2)
     assert groups == [["a"], ["b", "c", "d"]]
