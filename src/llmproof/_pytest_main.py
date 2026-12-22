@@ -25,7 +25,13 @@ def main() -> int:
             swaps = json.load(fh)
         for swap in swaps if isinstance(swaps, list) else [swaps]:
             install_override(swap["module"], swap["file"], swap["replacement"])
-    import pytest
+    try:
+        import pytest
+    except ModuleNotFoundError as exc:
+        if exc.name != "pytest":  # pytest is there, and something it needs isn't: its traceback says what
+            raise
+        print(f"{sys.executable}: No module named pytest", file=sys.stderr)  # as python -m pytest says it, which
+        return 1  # llmproof reads: then it says pytest isn't installed, and how to install it
 
     sys.argv[0] = os.path.join(os.path.dirname(pytest.__file__), "__main__.py")  # as python -m pytest has it
     start = getattr(pytest, "console_main", None) or pytest.main  # console_main: pytest 6.2 and later
