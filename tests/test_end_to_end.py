@@ -489,7 +489,12 @@ def test_a_test_that_reads_your_files_runs_on_the_old_files_too_and_proves_what_
     ignored = check(Options(path=str(_lf_repo(tmp_path / "other", files, junk)), python=sys.executable, examples=10,
                             jobs=1, tests=["tests/test_prices.py"]))
     assert "breaks" not in [f.kind for f in ignored.findings], ignored.notes
-    assert any("tests/test_quality.py::test_no_file_ends_with_a_blank_line" in n for n in ignored.notes)  # left out
+    # left out, and why: it passed on the old commit, so it isn't one that already fails
+    nodeid = "tests/test_quality.py::test_no_file_ends_with_a_blank_line"
+    assert ignored.stats.left_out == {nodeid: engine.NAMES_NO_CHANGE}, ignored.stats.left_out
+    assert (f"1 of your other tests fails on your code, and llmproof couldn't show it passes on the old code, so it "
+            f"left it out ({nodeid}: its failure names no file the change made)") in ignored.notes, ignored.notes
+    assert not any("already fail" in n for n in ignored.notes), ignored.notes
 
 
 PROLOG = """def prepend(lines: list, prolog: str) -> list:
@@ -984,6 +989,7 @@ def test_a_test_that_fails_before_the_change_too_proves_nothing(make_repo):
     result = check(Options(path=str(repo), python=sys.executable, examples=5, jobs=1))
     assert [f.call for f in result.findings if f.kind == "breaks"] == ["test_calc.py::test_double"]
     assert "1 of your tests already fails; llmproof left it out (test_calc.py::test_wrong)" in result.notes
+    assert result.stats.left_out == {"test_calc.py::test_wrong": "fails on the old code too"}  # the report says why
 
 
 # A package whose __init__ imports the changed module, and a pytest plugin of its own that your settings load: pytest
@@ -1026,6 +1032,25 @@ def test_a_test_the_change_breaks_is_found_among_more_failing_tests_than_are_che
     assert [f.call for f in result.findings if f.kind == "breaks"] == ["test_calc.py::test_zz_double"]
     assert f"{many} of your tests already fail; llmproof left them out (test_calc.py::test_a_missing_package_00, " \
            "test_calc.py::test_a_missing_package_01, test_calc.py::test_a_missing_package_02, ...)" in result.notes
+    # each failed on the old code too, in the one run there that screens them all
+    assert result.stats.left_out == {f"test_calc.py::test_a_missing_package_{n:02}": engine.FAILS_ON_OLD
+                                     for n in range(many)}
+
+
+def test_a_failing_test_not_run_on_the_old_code_is_never_said_to_fail_there(make_repo, monkeypatch):
+    # Past the most run there one by one (BROKEN_LIMIT), a failing test that passed the screen was left out unrun,
+    # and the note said it already failed: on SWE-bench, 48 of scikit-learn's tests a wrong patch broke were
+    # "already failing", run where the old code never was (an import before llmproof's swaps)
+    monkeypatch.setattr(engine, "BROKEN_LIMIT", 1)
+    tests = DOUBLE_TEST + "\n\ndef test_double_again():\n    assert double(4) == 8\n"  # both pass on the old code
+    repo = make_repo({"calc.py": DOUBLE, "test_calc.py": tests}, {"calc.py": DOUBLE_BROKEN})
+    result = check(Options(path=str(repo), python=sys.executable, examples=5, jobs=1))
+    assert [f.call for f in result.findings if f.kind == "breaks"] == ["test_calc.py::test_double"]
+    why = "it passed on the old code once, but llmproof proves only the first 1 such test, in four runs each"
+    assert result.stats.left_out == {"test_calc.py::test_double_again": why}, result.stats.left_out
+    assert ("1 of your tests fails on your code, and llmproof couldn't show it passes on the old code, so it left it "
+            f"out (test_calc.py::test_double_again: {why})") in result.notes, result.notes
+    assert not any("already fail" in n for n in result.notes), result.notes
 
 
 def test_a_test_the_change_edits_is_never_called_broken(make_repo):

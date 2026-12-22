@@ -360,6 +360,9 @@ def from_json(data) -> Result:
     result.stats.unwritten = {_text(name, 60): _number(count) for name, count in list(unwritten.items())[:12]}
     result.stats.related_files = _texts(stats.get("related_files"), 100, 300)
     result.stats.related_unrun = _texts(stats.get("related_unrun"), 100, 300)
+    left_out = _object(stats.get("left_out"))  # each failing test left out -> why: a reason that is no text, left out
+    result.stats.left_out = {_text(nodeid, 300): _text(why, 200) for nodeid, why in list(left_out.items())[:100]
+                             if isinstance(why, str)}
     for f in list(data.get("findings") or [])[:20]:
         if not isinstance(f, dict):
             continue

@@ -640,14 +640,23 @@ def _details(ran: list) -> list:
 
 
 def _place(test: str, r: dict) -> tuple[str, str]:
-    """Where one developer test a wrong patch fails was, for llmproof's check of it: (kind, text)."""
+    """Where one developer test a wrong patch fails was, for llmproof's check of it: (kind, text). Of one it ran and
+    left out, why too (its stats' left_out): "fails on the old code too" beside a test that, run by itself here,
+    passes on the old code says where llmproof went wrong."""
     c = r["cases"]["wrong"].get("llmproof") or {}
     stats = c.get("stats") or {}
-    ran, unrun = list(stats.get("related_files") or []), list(stats.get("related_unrun") or [])
-    file = str(test).split("::", 1)[0]
     if any(f.get("kind") == "breaks" and f.get("input") == test for f in c.get("findings") or []):
         return "proven", "proven"
-    if file in (r.get("tests") or []):
+    left = stats.get("left_out") if isinstance(stats.get("left_out"), dict) else {}
+    kind, text = _where(test, list(r.get("tests") or []), stats)
+    return kind, text + (f", left out: {_plain(left[test], 120)}" if test in left else "")
+
+
+def _where(test: str, given: list, stats: dict) -> tuple[str, str]:
+    """The file a developer test llmproof didn't prove is in, for its check: (kind, text)."""
+    ran, unrun = list(stats.get("related_files") or []), list(stats.get("related_unrun") or [])
+    file = str(test).split("::", 1)[0]
+    if file in given:
         return "given", "in the fix's test files"
     if file in ran:
         return "ran", f"in file {ran.index(file) + 1} of the {len(ran)} other test files run"

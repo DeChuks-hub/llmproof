@@ -187,6 +187,24 @@ def test_the_summary_places_each_developer_test_a_wrong_patch_fails_where_llmpro
     assert "Where the developer tests" not in swebench.summary(tmp_path / "old")
 
 
+def test_the_summary_says_why_llmproof_left_out_each_developer_test_it_ran(swebench, tmp_path):
+    # 22 December: llmproof left out 48 of scikit-learn's tests a wrong patch broke as "already failing", which run by
+    # themselves they weren't. Its reason for each, beside what the test did alone, shows where the proof went wrong.
+    stats = {"related": 1, "related_files": ["pkg/tests/test_c.py"], "related_unrun": [],
+             "left_out": {"pkg/tests/test_a.py::test_given": "passed on your code in a fresh run",
+                          "pkg/tests/test_c.py::test_ran": "fails on the old code too|`x`"}}
+    wrong = {"flagged": False, "findings": [], "stats": stats, "verdict": "held"}
+    fix = {"flagged": False, "findings": [], "stats": {}, "verdict": "held"}
+    developer = ["pkg/tests/test_a.py::test_given", "pkg/tests/test_c.py::test_ran", "pkg/tests/test_c.py::test_held"]
+    alone = {"pkg/tests/test_c.py::test_ran": {"patch": "failed", "old": "passed"}}
+    _task(tmp_path / "run", "a", wrong, fix, developer=developer, tests=["pkg/tests/test_a.py"], developer_runs=alone)
+    text = swebench.summary(tmp_path / "run")
+    assert ("- **a**: `pkg/tests/test_a.py::test_given` in the fix's test files, left out: passed on your code in a "
+            "fresh run; `pkg/tests/test_c.py::test_ran` in file 1 of the 1 other test files run, left out: fails on the "
+            "old code too/'x' (here it fails on the patch and passes on the old code); `pkg/tests/test_c.py::test_held` in "
+            "file 1 of the 1 other test files run") in text, text
+
+
 def test_each_developer_test_runs_by_itself_on_the_patch_and_on_the_old_code(swebench, monkeypatch):
     # 22 December: running a developer test a missed wrong patch fails proves the patch wrong only if it fails on the
     # patch and passes on the old code, as llmproof's proof that a change breaks a test needs

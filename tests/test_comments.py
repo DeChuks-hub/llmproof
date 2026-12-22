@@ -47,14 +47,20 @@ def test_a_saved_result_keeps_its_stats_and_the_other_test_files_it_ran_as_texts
     original = _result()
     original.stats.related, original.stats.related_files = 2, ["tests/test_a.py", "tests/test_b.py"]
     original.stats.related_unrun, original.stats.unwritten = ["tests/test_c.py"], {"Node": 3, "Quantity": 1}
+    original.stats.left_out = {"tests/test_d.py::test_x": "fails on the old code too"}  # and why, which it shows too
     again = report.from_json(json.loads(json.dumps(report.to_json(original))))
     assert again.stats == original.stats
     data = report.to_json(original)
     data["stats"].update(related_files="tests/test_a.py", related_unrun=[{"x": 1}, "t" * 1000, *["u.py"] * 300],
-                         unwritten={"Node": "3", **{f"T{n}": n for n in range(50)}})
+                         unwritten={"Node": "3", **{f"T{n}": n for n in range(50)}},
+                         left_out={"t" * 1000: "w" * 1000, "tests/test_e.py::test_y": 3, **{f"t{n}": "" for n in range(200)}})
     back = report.from_json(data).stats
     assert back.related_files == [] and back.related_unrun[0] == "t" * 300 and len(back.related_unrun) == 99
     assert back.unwritten["Node"] == 0 and len(back.unwritten) == 12
+    assert back.left_out["t" * 300] == "w" * 200 and "tests/test_e.py::test_y" not in back.left_out
+    assert len(back.left_out) == 99
+    data["stats"]["left_out"] = ["tests/test_d.py::test_x"]
+    assert report.from_json(data).stats.left_out == {}
 
 
 def test_a_hostile_result_cannot_choose_the_comments_text(tmp_path):

@@ -23,6 +23,10 @@
   ("already fails"), and each planted bug in that module seemed to get past your tests. llmproof now starts pytest
   itself, with its swaps already in place. On SWE-bench, scikit-learn's settings load `sklearn.tests.random_seed`,
   and the developer tests both wrong patches of scikit-learn-25102 break were left out as already failing.
+- **llmproof says why it left out each failing test, and says "already fails" only of one that fails on the old
+  code too.** A failing test it couldn't prove broken was always "already failing", even one that never ran on the
+  old code: past the first 10, out of time, or one whose run gave no result. The notes now give the reason, and
+  the JSON report lists every one (`stats.left_out`, test -> reason).
 
 ## 0.2.0 (22 December 2026)
 

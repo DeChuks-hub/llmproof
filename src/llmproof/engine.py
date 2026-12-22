@@ -112,6 +112,15 @@ LAW_MIN_CHANGED = 2  # on this many of which the function changed something: not
 # Words of an intent that ask for a function to change what it is handed: then breaking "pure" is what was asked for
 _IN_PLACE = re.compile(r"\bin[- ]?place\b|\bmutat", re.IGNORECASE)
 BROKEN_LIMIT = 10  # of your failing tests, the most checked against the old code: each runs four times
+# Why a failing test of yours is no proof that the change broke it (Stats.left_out, and the notes): only a test that
+# fails on the old code too already fails. Found on SWE-bench: 48 of scikit-learn's tests a wrong patch broke were
+# said to already fail, though they pass on the old code run by themselves (sklearn-25102, 22 December)
+OLD_CODE, OLD_COPY = "on the old code", "in a copy of the old commit"  # a test that reads your files runs in the copy
+FAILS_ON_OLD, FAILS_IN_COPY = f"fails {OLD_CODE} too", f"fails {OLD_COPY} too"
+NAMES_NO_CHANGE = "its failure names no file the change made"
+NO_RESULT = "a fresh run gave no result: out of time, or the run stopped"
+NO_TIME = "no time left to run it on the old code"
+NO_OLD_CODE = "llmproof had no old version of the changed code to run it on"
 RELATED_BATCH = 4  # test files to a process in _related_round: a file that runs past the time left costs only its own
 RELATED_SECONDS = 60.0  # the least time _related_round gets: twice what your chosen tests took, when that is longer
 
@@ -167,6 +176,7 @@ class Stats:
     related: int = 0  # your other test files run for tests the change breaks there (--related-tests)
     related_files: list = field(default_factory=list)  # those files, the likeliest to use the changed code first
     related_unrun: list = field(default_factory=list)  # files chosen too, none of whose tests ended: out of time, say
+    left_out: dict = field(default_factory=dict)  # each failing test of yours left out, not proven broken -> why
     cached: int = 0  # planted-bug results reused from the cache
     skipped: int = 0  # planted bugs that changed no result on any input, so no test run could make them a finding
     unchecked: int = 0  # planted bugs left unchecked when --budget ran out, or llmproof already had enough proofs
@@ -1179,6 +1189,21 @@ def _paths_in(text: str) -> set[str]:
         if "/" in token or token.endswith((".py", ".pyi")):
             found.add(posixpath.normpath(token))
     return found
+
+
+def _unproven(nodeid: str, now: list[dict], before: list[dict], where: str = OLD_CODE) -> str:
+    """Why a failing test of yours is no proof that the change broke it, from its fresh runs on your code (now), in
+    each of which it must fail, and on the old code (before, run where says), in each of which it must pass: "" when
+    it is proof."""
+    for run in now:
+        outcome = run.get(nodeid, {}).get("outcome")
+        if outcome != "failed":
+            return NO_RESULT if outcome is None else f"{outcome} on your code in a fresh run"
+    for run in before:
+        outcome = run.get(nodeid, {}).get("outcome")
+        if outcome != "passed":
+            return NO_RESULT if outcome is None else f"fails {where} too" if outcome == "failed" else f"{outcome} {where}"
+    return ""
 
 
 def _subject(rel: str) -> str:
@@ -2834,15 +2859,25 @@ class _Run:
                 self._mutation(mutants, suite)
 
     def _note_failing(self, among: list[str] | None = None) -> None:
-        """Name your failing tests that _broken left out: a function only these tests run is otherwise reported as one
-        no test covers."""
-        proven = {f.call for f in self.broken}
+        """Name your failing tests that _broken left out, and why (Stats.left_out): a function only these tests run is
+        otherwise reported as one no test covers. Only a test that failed on the old code too already fails; one with
+        no reason is a test the change wrote or edited, which _broken leaves to the change."""
+        proven, why = {f.call for f in self.broken}, self.result.stats.left_out
         left = [nodeid for nodeid in (self.failing if among is None else among) if nodeid not in proven]
-        if left:
-            names = ", ".join(left[:3]) + (", ..." if len(left) > 3 else "")
-            self.note(f"{len(left)} of your {'other ' if among is not None else ''}tests already "
-                      f"fail{'s' if len(left) == 1 else ''}; llmproof left {'it' if len(left) == 1 else 'them'} out "
-                      f"({names})")
+        before = [nodeid for nodeid in left if why.get(nodeid, FAILS_ON_OLD) in (FAILS_ON_OLD, FAILS_IN_COPY)]
+        unshown = [nodeid for nodeid in left if nodeid not in before]
+        other = "other " if among is not None else ""
+        if before:
+            names = ", ".join(before[:3]) + (", ..." if len(before) > 3 else "")
+            self.note(f"{len(before)} of your {other}tests already fail{'s' if len(before) == 1 else ''}; llmproof left "
+                      f"{'it' if len(before) == 1 else 'them'} out ({names})")
+        if unshown:
+            one = len(unshown) == 1
+            reasons = "; ".join(f"{nodeid}: {why[nodeid]}" for nodeid in unshown[:3]) + ("; ..." if len(unshown) > 3
+                                                                                         else "")
+            self.note(f"{len(unshown)} of your {other}tests fail{'s' if one else ''} on your code, and llmproof couldn't "
+                      f"show {'it passes' if one else 'they pass'} on the old code, so it left {'it' if one else 'them'} "
+                      f"out ({reasons})")
 
     def _reach_path(self) -> Path:
         return self.root / self.o.out / "cache" / "reach.json"
@@ -3214,12 +3249,17 @@ class _Run:
             candidates = [n for n in candidates if n not in proven]  # the rest may still fail on what the code does
         swaps = self._old_source_swaps() if candidates and self.base_dir is not None else []
         if not swaps or self._out_of_time():
+            self._leave_out(candidates, NO_TIME if swaps else NO_OLD_CODE)
             return
         job = str(self.ws.file("old-source", swaps))
         if len(candidates) > BROKEN_LIMIT:  # most fail on the old code too (a package missing, say): one run there tells
             screen = self._outcomes(sorted({nodeid.split("::")[0] for nodeid in candidates}),
                                     self.ws.file("select", candidates), {"LLMPROOF_MUTANT": job}, self._run_limit())
+            for nodeid in candidates:
+                self._leave_out([nodeid], _unproven(nodeid, [], [screen]))  # no reason: it passed there
             candidates = [nodeid for nodeid in candidates if screen.get(nodeid, {}).get("outcome") == "passed"]
+        self._leave_out(candidates[BROKEN_LIMIT:], f"it passed {OLD_CODE} once, but llmproof proves only the first "
+                                                   f"{plural(BROKEN_LIMIT, 'such test')}, in four runs each")
         candidates = candidates[:BROKEN_LIMIT]
         if not candidates:
             return
@@ -3231,8 +3271,9 @@ class _Run:
             before.append(self._outcomes(files, selection, {"LLMPROOF_MUTANT": job}, self._run_limit()))
         short = self.base.sha[:7]
         for nodeid in candidates:
-            if not (all(run.get(nodeid, {}).get("outcome") == "failed" for run in now)
-                    and all(run.get(nodeid, {}).get("outcome") == "passed" for run in before)):
+            why = _unproven(nodeid, now, before)
+            if why:
+                self._leave_out([nodeid], why)
                 continue
             self._add_broken(suite, nodeid, str(now[0][nodeid].get("failure") or ""), f"it passes ({short})",
                              f"fails on your code (2 fresh runs), passes on {short} (2 fresh runs)")
@@ -3254,14 +3295,23 @@ class _Run:
         short, proven = self.base.sha[:7], set()
         for nodeid in readers:
             failure = str(now[0].get(nodeid, {}).get("failure") or "")
-            if (all(run.get(nodeid, {}).get("outcome") == "failed" for run in now)
-                    and all(run.get(nodeid, {}).get("outcome") == "passed" for run in before)
-                    and self._names_a_change(failure)):
-                proven.add(nodeid)
-                self._add_broken(suite, nodeid, failure, f"it passes ({short}) in a copy of it, as the test reads "
-                                 "your files", f"fails on your code (2 fresh runs), passes in a copy of {short} "
-                                 "(2 fresh runs)")
+            why = _unproven(nodeid, now, before, OLD_COPY) or ("" if self._names_a_change(failure) else NAMES_NO_CHANGE)
+            if why:  # the reason stands should the old code's run with your files on disk prove it after all
+                self._leave_out([nodeid], why)
+                continue
+            proven.add(nodeid)
+            self._add_broken(suite, nodeid, failure, f"it passes ({short}) in a copy of it, as the test reads "
+                             "your files", f"fails on your code (2 fresh runs), passes in a copy of {short} "
+                             "(2 fresh runs)")
         return proven
+
+    def _leave_out(self, nodeids: list[str], why: str) -> None:
+        """Why each of these failing tests of yours is no proof (Stats.left_out), the first reason found: a test that
+        reads your files fails on the old code too when your files on disk are new, which the copy of the old commit
+        (_broken_readers) says better. A test proven after all (_add_broken) has none."""
+        if why:
+            for nodeid in nodeids:
+                self.result.stats.left_out.setdefault(nodeid, why)
 
     def _reads_your_files(self, rel: str) -> bool:
         """Whether this test file of yours reads your files (_reads_sources): read once a run."""
@@ -3292,6 +3342,7 @@ class _Run:
     def _add_broken(self, suite: dict, nodeid: str, failure_text: str, old: str, verified: str) -> None:
         """A test of yours the change broke, as a finding: what it did on the old code (old), how that was checked
         (verified)."""
+        self.result.stats.left_out.pop(nodeid, None)
         ran = self._functions_at(suite["by_test"].get(nodeid, set()))
         t = ran[0] if ran else next((t for t in self.targets if t.changed), self.targets[0])
         failure = _failure_line(failure_text)
