@@ -5,6 +5,18 @@
 - **The JSON report names the other test files llmproof ran** (`stats.related_files`, the likeliest to use the
   changed code first), and those it chose but whose tests didn't run, as the time was up, say
   (`stats.related_unrun`). A report read back keeps them, and keeps `stats.unwritten`, which came back as 0.
+- **Your other test files are chosen better** (`--related-tests`). Two new signals: a test named with the changed
+  function's words (`test_gettext_glossary_terms`, for `make_glossary_term`), and a test file named for a module
+  that imports the changed one (`test_dataset.py`, when `dataset.py` imports the changed `merge.py`). On
+  SWE-bench, the tests two wrong patches break (sphinx-7440, xarray-4629) sat in files that scored no higher than
+  dozens of others, and the files run were picked by name. Every test file can be chosen: only the first 400 by
+  name could be, and sympy has hundreds more.
+- **A test that reads your files can prove what a change broke.** A code-quality test that goes through your
+  Python files (sympy's `test_code_quality.py`) now runs first among your other test files, and the run on the
+  base commit happens in a copy of it: with the changed modules swapped back on import, the files on disk were
+  still the new ones, so such a test failed on both versions and proved nothing. It counts only when its failure
+  names a file the change made, and never for line ends alone, which a checkout may convert. On SWE-bench, two
+  wrong patches (sympy-13877, sympy-20801) end a file with a blank line, which that test fails on.
 
 ## 0.2.0 (22 December 2026)
 
