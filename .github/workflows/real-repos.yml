@@ -15,7 +15,8 @@ on:
         description: "Batch of five repositories to check"
         required: true
         type: choice
-        options: ["1", "2", "3", "4", "5", "6", "7", "8"]  # 5 to 8: the proof gallery's repositories
+        # 5 and 6: the proof gallery's repositories; 7 and 8: JavaScript and TypeScript; 9 and 10: Go
+        options: ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10"]
       only:
         description: "Or just these repository ids, comma-separated, from any batch (to re-check a few)"
         required: false

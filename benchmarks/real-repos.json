@@ -1,5 +1,5 @@
 {
- "about": "Public Python repositories with AI-written commits, picked on 2026-10-28 by the rules in benchmarks/README.md. realrepos.py checks each commit against the one before it. 'changed' lists the functions the commit changes, found by parsing both versions when the list was made.",
+ "about": "Public Python repositories with AI-written commits, picked on 2026-10-28 by the rules in benchmarks/README.md. realrepos.py checks each commit against the one before it. 'changed' lists the functions the commit changes, found by parsing both versions when the list was made. The JavaScript/TypeScript and Go entries (\"set\": \"javascript\" or \"go\", batches 7 to 10) were picked on 2026-12-22 by benchmarks/pickrepos.py, whose rules are written at its top.",
  "repos": [
   {
    "id": "usestrix--strix",
@@ -510,6 +510,379 @@
     "jinja2_async_environment/loaders/package.py::AsyncPackageLoader.get_source_async",
     "jinja2_async_environment/loaders/package.py::AsyncPackageLoader._get_source_with_archive"
    ]
+  },
+  {
+   "id": "wechaty--wechaty",
+   "batch": 7,
+   "set": "javascript",
+   "repo": "wechaty/wechaty",
+   "commit": "e3c713a229885d26a99e491a91988d05f722d542",
+   "python": "3.12",
+   "language": "javascript",
+   "tool": "copilot agent",
+   "stars": 23671,
+   "date": "2026-12-22",
+   "title": "Extract provider event bridging from puppet mixin",
+   "changed": [
+    "src/wechaty-mixins/puppet-mixin.ts::puppetMixin"
+   ],
+   "pr": 2892
+  },
+  {
+   "id": "toomuchdesign--re-reselect",
+   "batch": 7,
+   "set": "javascript",
+   "repo": "toomuchdesign/re-reselect",
+   "commit": "bb2213e04bb8eccd7a4536e80dbada33ecb20872",
+   "python": "3.12",
+   "language": "javascript",
+   "tool": "copilot agent",
+   "stars": 1092,
+   "date": "2026-12-22",
+   "title": "fix: prototype key collisions in object caches",
+   "changed": [
+    "src/cache/FifoObjectCache.ts::FifoObjectCache.clear",
+    "src/cache/FlatObjectCache.ts::FlatObjectCache.clear",
+    "src/cache/LruObjectCache.ts::LruObjectCache.clear"
+   ],
+   "pr": 568
+  },
+  {
+   "id": "microsoft--vscode-python-environments",
+   "batch": 7,
+   "set": "javascript",
+   "repo": "microsoft/vscode-python-environments",
+   "commit": "8e087da9ea542c58212935cd61b983592b934b3f",
+   "python": "3.12",
+   "language": "javascript",
+   "tool": "copilot agent",
+   "stars": 152,
+   "date": "2026-12-22",
+   "title": "Cache registered manager version lookups",
+   "changed": [
+    "src/managers/common/registeredManagers.ts::InternalEnvironmentManager.getVersion",
+    "src/managers/common/registeredManagers.ts::InternalPackageManager.getVersion"
+   ],
+   "pr": 2005
+  },
+  {
+   "id": "prettier--postcss-less",
+   "batch": 7,
+   "set": "javascript",
+   "repo": "prettier/postcss-less",
+   "commit": "daa28d681d950b6786fe8ab59fd3662f347e4628",
+   "python": "3.12",
+   "language": "javascript",
+   "tool": "copilot agent",
+   "stars": 124,
+   "date": "2026-12-22",
+   "title": "Parse lookup expressions in LESS interpolation",
+   "changed": [
+    "lib/nodes/interpolation.js::isInterpolation"
+   ],
+   "pr": 215
+  },
+  {
+   "id": "verrysimatupang99--dev-mcp-suite",
+   "batch": 7,
+   "set": "javascript",
+   "repo": "verrysimatupang99/dev-mcp-suite",
+   "commit": "30169b6d0f1dc606e6aace3a577a99026be37dd5",
+   "python": "3.12",
+   "language": "javascript",
+   "tool": "devin",
+   "stars": 96,
+   "date": "2026-12-22",
+   "title": "fix(ui): samakan statistik dashboard, CLI, dan memory_stats",
+   "changed": [
+    "lib/stats.js::computeStats",
+    "lib/ui-server.js::startUiServer",
+    "project-memory/server.js::ProjectMemoryServer.setupHandlers",
+    "project-memory/server.js::ProjectMemoryServer.stats"
+   ],
+   "pr": 19
+  },
+  {
+   "id": "autodesk-platform-services--aps-vscode-extension",
+   "batch": 8,
+   "set": "javascript",
+   "repo": "autodesk-platform-services/aps-vscode-extension",
+   "commit": "0e895efe1d1c1523e624d1cbd1cfd5d22608cac0",
+   "python": "3.12",
+   "language": "javascript",
+   "tool": "copilot agent",
+   "stars": 89,
+   "date": "2026-12-22",
+   "title": "Add localization support with Japanese as the first translation",
+   "changed": [
+    "src/auth-provider.ts::ApsAuthenticationProvider.createSession",
+    "src/auth-provider.ts::ApsAuthenticationProvider.pickMode",
+    "src/auth-provider.ts::ApsAuthenticationProvider.handleUri",
+    "src/auth-provider.ts::ApsAuthenticationProvider.notifyCallbackUriIfNeeded",
+    "src/auth-provider.ts::ApsAuthenticationProvider.waitForCallback",
+    "src/auth-provider.ts::ApsAuthenticationProvider.runModeFlow",
+    "src/auth-provider.ts::ApsAuthenticationProvider.runServiceAccountFlow",
+    "src/common.ts::promptBucket",
+    "src/common.ts::promptObject",
+    "src/common.ts::promptDerivative"
+   ],
+   "pr": 162
+  },
+  {
+   "id": "openreview--openreview-web",
+   "batch": 8,
+   "set": "javascript",
+   "repo": "openreview/openreview-web",
+   "commit": "be86e65168dfae3de8d69bb303ca9f0703b6e828",
+   "python": "3.12",
+   "language": "javascript",
+   "tool": "copilot agent",
+   "stars": 73,
+   "date": "2026-12-22",
+   "title": "Sign with preferred ID when invitation signatures use `regex: '~.*'`",
+   "changed": [
+    "components/Signatures.js::Signatures"
+   ],
+   "pr": 3007
+  },
+  {
+   "id": "azumag--opencode-rate-limit-fallback",
+   "batch": 8,
+   "set": "javascript",
+   "repo": "azumag/opencode-rate-limit-fallback",
+   "commit": "f9eacca7c8fcd939badcb97a6639621c11fc9b7c",
+   "python": "3.12",
+   "language": "javascript",
+   "tool": "devin",
+   "stars": 27,
+   "date": "2026-12-22",
+   "title": "feat: extend fallback to auth/server/network errors (#45)",
+   "changed": [
+    "index.ts::RateLimitFallback",
+    "src/errors/PatternRegistry.ts::ErrorPatternRegistry.analyzeError"
+   ],
+   "pr": 46
+  },
+  {
+   "id": "dabinbinah--gemini-mcp-bridge",
+   "batch": 8,
+   "set": "javascript",
+   "repo": "DaBinBinah/gemini-mcp-bridge",
+   "commit": "79d3642572776ec2df750500828583f55dfd3e32",
+   "python": "3.12",
+   "language": "javascript",
+   "tool": "devin",
+   "stars": 22,
+   "date": "2026-12-22",
+   "title": "更新模型列表：将 Gemini 4 Hydrogen 替换为 Gemini 4 Helium（氦）",
+   "changed": [
+    "lib/browser-driver.mjs::matchGeminiWebMode"
+   ],
+   "pr": 18
+  },
+  {
+   "id": "l3p3--lui",
+   "batch": 8,
+   "set": "javascript",
+   "repo": "L3P3/lui",
+   "commit": "af195316272d7ea8604ed79ee00007a35ca0a09e",
+   "python": "3.12",
+   "language": "javascript",
+   "tool": "copilot agent",
+   "stars": 18,
+   "date": "2026-12-22",
+   "title": "Reduce legacy and rjs bundle sizes",
+   "changed": [
+    "src/lui.js::hook_map"
+   ],
+   "pr": 73
+  },
+  {
+   "id": "v2fly--domain-list-community",
+   "batch": 9,
+   "set": "go",
+   "repo": "v2fly/domain-list-community",
+   "commit": "dd0d168c3b0dde4c92320f7857f5b2970f616361",
+   "python": "3.12",
+   "language": "go",
+   "tool": "copilot agent",
+   "stars": 10189,
+   "date": "2026-12-22",
+   "title": "Fix: regexp rules, remove duplicate rules, and correct typos",
+   "changed": [
+    "main.go::run"
+   ],
+   "pr": 4257
+  },
+  {
+   "id": "yonahd--kor",
+   "batch": 9,
+   "set": "go",
+   "repo": "yonahd/kor",
+   "commit": "f7f1d63610e098759eab5f55097b038514dcd811",
+   "python": "3.12",
+   "language": "go",
+   "tool": "copilot agent",
+   "stars": 1915,
+   "date": "2026-12-22",
+   "title": "fix: migrate formatter to tablewriter v1 without changing table output",
+   "changed": [
+    "pkg/kor/formatter.go::formatOutputForNamespace",
+    "pkg/kor/formatter.go::formatOutputForResource",
+    "pkg/kor/formatter.go::FormatOutputAll"
+   ],
+   "pr": 644
+  },
+  {
+   "id": "vahid-sohrabloo--chconn",
+   "batch": 9,
+   "set": "go",
+   "repo": "vahid-sohrabloo/chconn",
+   "commit": "6288017fdd35cdf7b0732dc5ef9519b38848ee77",
+   "python": "3.12",
+   "language": "go",
+   "tool": "copilot agent",
+   "stars": 162,
+   "date": "2026-12-22",
+   "title": "Preserve column state across read, append, delete, and reinsertion",
+   "changed": [
+    "column/array3_nullable.go::NewArray3Nullable"
+   ],
+   "pr": 130
+  },
+  {
+   "id": "wibus-wee--see",
+   "batch": 9,
+   "set": "go",
+   "repo": "wibus-wee/see",
+   "commit": "574acbd3bec8af165d0335a52eba53552e39882b",
+   "python": "3.12",
+   "language": "go",
+   "tool": "devin",
+   "stars": 147,
+   "date": "2026-12-22",
+   "title": "feat(sidebar): restore movable views in right sidebar",
+   "changed": [
+    "internal/app/app.go::newApp",
+    "internal/app/commands.go::commandsFor",
+    "internal/app/icon_set.go::defaultAppIcons",
+    "internal/app/inspector.go::inspectorFileType",
+    "internal/app/quickhelp.go::inspectorSymbolKind"
+   ],
+   "pr": 278
+  },
+  {
+   "id": "canonical--workshop",
+   "batch": 9,
+   "set": "go",
+   "repo": "canonical/workshop",
+   "commit": "55a6bb5054cfa51eb8889dd38eab617a121f6b09",
+   "python": "3.12",
+   "language": "go",
+   "tool": "copilot agent",
+   "stars": 146,
+   "date": "2026-12-22",
+   "title": "Skip firewall check silently when `ip filter` table is absent",
+   "changed": [
+    "internal/workshop/lxd/firewall.go::checkBridgeFirewall"
+   ],
+   "pr": 1130
+  },
+  {
+   "id": "teifun2--cs-unifi-bouncer",
+   "batch": 10,
+   "set": "go",
+   "repo": "Teifun2/cs-unifi-bouncer",
+   "commit": "1617ff1d8871e34e0a0f9101e412fda861e1631c",
+   "python": "3.12",
+   "language": "go",
+   "tool": "copilot agent",
+   "stars": 133,
+   "date": "2026-12-22",
+   "title": "Make audit log cleanup windows overlap so bouncer entries aren't orphaned",
+   "changed": [
+    "cleanup.go::cleanupBouncerAuditEntries"
+   ],
+   "pr": 103
+  },
+  {
+   "id": "brunoborges--ghx",
+   "batch": 10,
+   "set": "go",
+   "repo": "brunoborges/ghx",
+   "commit": "fc6cc3a2d6392231bd179e8569c28dd5634c19bf",
+   "python": "3.12",
+   "language": "go",
+   "tool": "copilot agent",
+   "stars": 116,
+   "date": "2026-12-22",
+   "title": "[WIP] Fix failing GitHub Actions job for lint",
+   "changed": [
+    "src/cmd/ghx/daemon.go::restartDaemon",
+    "src/cmd/ghx/daemon.go::daemonReady",
+    "src/cmd/ghx/main.go::handleDaemon",
+    "src/cmd/ghx/main.go::handleCache",
+    "src/cmd/ghx/main.go::printFormattedStats",
+    "src/cmd/ghx/mutation.go::runMutation",
+    "src/cmd/ghx/proc_unix.go::daemonOwnsSocket",
+    "src/cmd/ghx/proc_unix.go::execDirect",
+    "src/cmd/ghx/proc_unix.go::execReplace",
+    "src/internal/context/resolve.go::CacheKey"
+   ],
+   "pr": 37
+  },
+  {
+   "id": "temporalio--omes",
+   "batch": 10,
+   "set": "go",
+   "repo": "temporalio/omes",
+   "commit": "275dfa7be46f7855b0e687f5da3322170d345b4a",
+   "python": "3.12",
+   "language": "go",
+   "tool": "devin",
+   "stars": 106,
+   "date": "2026-12-22",
+   "title": "Ruby kitchen sink parity: external commands, Nexus caller, and standalone ops",
+   "changed": [
+    "cmd/omes/run_scenario_with_worker.go::disableSelfTargetedNexus"
+   ],
+   "pr": 617
+  },
+  {
+   "id": "microsoft--go-infra",
+   "batch": 10,
+   "set": "go",
+   "repo": "microsoft/go-infra",
+   "commit": "c8ae74b7a2716c183fcde3a6e349e586ddf32c12",
+   "python": "3.12",
+   "language": "go",
+   "tool": "copilot agent",
+   "stars": 43,
+   "date": "2026-12-22",
+   "title": "GHA release workflow: add module picker and support optional minor bumps",
+   "changed": [
+    "cmd/releasego/create-go-infra-patch.go::handleCreateGoInfraPatch"
+   ],
+   "pr": 688
+  },
+  {
+   "id": "tum-dev--campus-backend",
+   "batch": 10,
+   "set": "go",
+   "repo": "TUM-Dev/Campus-Backend",
+   "commit": "7bff90fe0a45d64e8d702ab5bd009d6a7b1e0f63",
+   "python": "3.12",
+   "language": "go",
+   "tool": "copilot agent",
+   "stars": 18,
+   "date": "2026-12-22",
+   "title": "Make student council migration retry-safe and enforce Atlas ownership",
+   "changed": [
+    "server/backend/migration/20261105020000.go::migrate20261105020000",
+    "server/backend/migration/migration.go::Migrate",
+    "server/backend/migration/migration.go::MigrateFromBaseline"
+   ],
+   "pr": 699
   }
  ],
  "gallery": "Batches 5 and up are the proof gallery's repositories, picked on 2026-10-29 by the same rules with at least 5 stars (the first 20 took every repository with 10 or more)."

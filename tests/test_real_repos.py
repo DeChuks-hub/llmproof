@@ -24,10 +24,16 @@ def realrepos(monkeypatch):
 
 def test_the_list_is_four_batches_of_five_repositories_at_pinned_commits(realrepos):
     repos = realrepos.load()
-    first = [r for r in repos if r.get("set") != "gallery"]  # batches 5 and up: the proof gallery's repositories
+    first = [r for r in repos if "set" not in r]  # the first 20; batches 5 and up are the later sets
     assert len({r["repo"] for r in repos}) == len(repos) and len(first) == 20
     assert [len(realrepos.matrix(batch)) for batch in (1, 2, 3, 4)] == [5, 5, 5, 5]
-    assert all(r["batch"] >= 5 for r in repos if r.get("set") == "gallery")
+    assert {r["batch"] for r in repos if r.get("set") == "gallery"} == {5, 6}
+    # 22 December, picked by benchmarks/pickrepos.py: ten JavaScript/TypeScript repositories, then ten Go ones
+    for language, batches in (("javascript", (7, 8)), ("go", (9, 10))):
+        chosen = [r for r in repos if r.get("set") == language]
+        assert len(chosen) == 10 and all(r["language"] == language for r in chosen), language
+        assert [len(realrepos.matrix(batch)) for batch in batches] == [5, 5]
+        assert all(row["language"] == language for batch in batches for row in realrepos.matrix(batch))
     assert all(set(row) == {"id", "repo", "python", "language"} for row in realrepos.matrix(1))
     assert {row["language"] for row in realrepos.matrix(1)} == {"python"}  # an entry that names none is Python
 
