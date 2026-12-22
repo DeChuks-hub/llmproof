@@ -227,49 +227,97 @@ def test_the_swe_bench_figures_in_both_readmes_are_counted_from_the_recorded_res
     assert f"so a check took a median of {seconds} s, where it was " in after
 
 
-def test_the_real_repository_figures_in_both_readmes_are_counted_from_the_recorded_results():
-    # L6: the same for the real repositories: benchmarks/results/real-repos.json. Batches 1 to 4 are the first 20
-    # repositories, 5 and 6 the ten newer ones; a repository that could not be set up has no verdict to count.
+# Each kind of finding a real-repositories table counts, in the words both READMEs use, singular and plural
+_REAL_KINDS = {"changed": ("behaviour change", "behaviour changes"),
+               "untested": ("change no test covers", "changes no test covers"),
+               "weak-tests": ("planted bug the tests miss", "planted bugs the tests miss"),
+               "cant-fail": ("new test that can't fail", "new tests that can't fail")}
+
+
+def _real_section(data: dict, section: str, groups) -> dict:
+    """Checks a section of benchmarks/README.md against a real-repositories record, group by group. Each group's
+    summary table starts with an empty header (| | |), and its part of the section runs from there to the next
+    group's table: the group's summary lines and each of its repositories' rows must be in that part. Returns
+    {group: (repos, checked, kinds, planted, caught)} for the READMEs."""
     import statistics
     from collections import Counter
 
-    data = _results("real-repos.json")
-    readme = " ".join(README.read_text(encoding="utf-8").split())
-    december = _section((README.parent / "benchmarks" / "README.md").read_text(encoding="utf-8"),
-                        "### Results, 14 December 2026")
-    for group, label in (([1, 2, 3, 4], "repository"), ([5, 6], "commit")):
+    parts = section.split("\n| | |\n")[1:]
+    assert len(parts) == len(groups), f"{len(parts)} summary tables for {len(groups)} groups"
+    counted: dict = {}
+    for (group, label), part in zip(groups, parts):
         repos = [r for r in data["repos"] if r["batch"] in group]
         checked = [r for r in repos if r["verdict"] in ("proven", "held", "stopped")]
         verdicts, kinds = Counter(r["verdict"] for r in checked), Counter()
         for r in repos:
             kinds.update(r["findings"])
-        assert set(kinds) <= {"changed", "untested"}, kinds  # the READMEs name only these two kinds
+        assert set(kinds) <= set(_REAL_KINDS), kinds  # the READMEs name only these
         planted, caught = sum(r["planted"] or 0 for r in repos), sum(r["caught"] or 0 for r in repos)
-        counted = ", ".join(f"{verdicts[v]} {v.upper()}" for v in ("proven", "held", "stopped") if verdicts[v])
-        assert f"| Verdicts | {counted}; {len(repos) - len(checked)} {label} could not be checked |" in december
-        assert (f"| Findings | {sum(kinds.values())}: {kinds['changed']} behaviour changes, and {kinds['untested']} "
-                f"changes no test covers |") in december
-        assert f"| Planted bugs | {planted} in the AI-changed lines; the projects' own tests caught {caught} of them" \
-            in december
+        said = ", ".join(f"{verdicts[v]} {v.upper()}" for v in ("proven", "held", "stopped") if verdicts[v])
+        missed = len(repos) - len(checked)
+        plural = {"repository": "repositories", "commit": "commits"}[label] if missed > 1 else label
+        said += f"; {missed} {plural} could not be checked" if missed else ""
+        assert f"| Verdicts | {said} |" in part, said
+        named = [_real_kind(kinds, k) for k in _REAL_KINDS if kinds[k]]
+        listed = ", ".join(named[:-1]) + ", and " + named[-1] if len(named) > 1 else "".join(named)
+        assert (f"| Findings | {sum(kinds.values())}: {listed} |" if named else "| Findings | none |") in part, listed
+        if planted:
+            assert f"| Planted bugs | {planted} in the AI-changed lines; the projects' own tests caught {caught} of them" \
+                in part
+        else:  # JavaScript, TypeScript and Go: llmproof plants bugs in Python only so far
+            assert "| Planted bugs | none: llmproof plants bugs in Python code only so far |" in part
+        if "| Time per check |" in part:
+            seconds = sorted(r["seconds"] for r in checked)
+            assert f"| Time per check | median {statistics.median(seconds):g} s, slowest {seconds[-1]} s |" in part
         for r in repos:  # each repository's row: its verdict, and no number its record doesn't hold
             verdict = r["verdict"].upper() if r in checked else "not checked"
-            row = re.search(rf"^\| {re.escape(r['repo'])} \| [^|]+ \| {verdict} \| (.+) \|$", december, re.M)
+            row = re.search(rf"^\| {re.escape(r['repo'])} \| [^|]+ \| {verdict} \| (.+) \|$", part, re.M)
             assert row, r["repo"]
             counts = (r["planted"], r["caught"], r["functions"], r["inputs"], r["seconds"], *r["findings"].values())
             recorded = {str(count) for count in counts if count is not None}
             recorded.update(re.findall(r"\d+", f"{r.get('note') or ''} {r.get('why') or ''}"))
             for number in re.findall(r"\d[\d,]*\d|\d", row[1]):
                 assert number.replace(",", "") in recorded, (r["repo"], number)
-        if group == [1, 2, 3, 4]:
-            seconds = sorted(r["seconds"] for r in checked)
-            assert f"({round(100 * caught / planted)}%)" in december
-            assert f"| Time per check | median {statistics.median(seconds):g} s, slowest {seconds[-1]} s |" in december
-            assert f"{len(checked)} of them could still be checked" in readme
-            assert f"the projects' own tests caught {caught} of the {planted} bugs llmproof planted" in readme
-            assert f"llmproof proved {kinds['changed']} behaviour changes and {kinds['untested']} changes no test covers" \
-                in readme
-        else:
-            gaps = [r for r in repos if r["findings"].get("untested")]
-            assert (f"In the {len(repos)} newest, at the release candidate (14 December 2026), it found "
-                    f"{kinds['untested']} real gaps in the projects' tests, in {len(gaps)} of them") in readme
-            assert f"and {kinds['changed']} behaviour changes for a person to weigh" in readme
+        counted[tuple(group)] = (repos, checked, kinds, planted, caught)
+    return counted
+
+
+def _real_kind(kinds, kind: str) -> str:
+    """'3 behaviour changes', '1 planted bug the tests miss': a count of findings in the READMEs' words."""
+    return f"{kinds[kind]} {_REAL_KINDS[kind][kinds[kind] != 1]}"
+
+
+def test_the_real_repository_figures_in_both_readmes_are_counted_from_the_recorded_results():
+    # L6: the same for the real repositories: benchmarks/results/real-repos.json, from the run at 0.2.0's code
+    # (22 December). Batches 1 to 4 are the first 20 repositories, 5 and 6 the ten newer ones, 7 and 8 ten in
+    # JavaScript and TypeScript, 9 and 10 ten in Go; a repository that could not be set up has no verdict to count.
+    # The release candidate's run (14 December) is kept as real-repos-0.1.0rc1.json, and its section still matches.
+    benchmarks = (README.parent / "benchmarks" / "README.md").read_text(encoding="utf-8")
+    old = _section(benchmarks, "### Results, 14 December 2026")
+    _real_section(_results("real-repos-0.1.0rc1.json"), old, (([1, 2, 3, 4], "repository"), ([5, 6], "commit")))
+    assert "| Time per check |" in old.split("\n| | |\n")[1]
+    section = _section(benchmarks, "### Results, 22 December 2026")
+    new = _real_section(_results("real-repos.json"), section, (([1, 2, 3, 4], "repository"), ([5, 6], "commit"),
+                                                                ([7, 8], "commit"), ([9, 10], "commit")))
+    assert section.count("| Time per check |") == 4  # every group's, each checked against its record above
+    readme = " ".join(README.read_text(encoding="utf-8").split())
+    repos, checked, kinds, planted, caught = new[(1, 2, 3, 4)]
+    assert (f"| Planted bugs | {planted} in the AI-changed lines; the projects' own tests caught {caught} of them "
+            f"({round(100 * caught / planted)}%) |") in section
+    assert f"{len(checked)} of them could still be checked" in readme
+    assert f"the projects' own tests caught {caught} of the {planted} bugs llmproof planted" in readme
+    assert set(kinds) <= {"changed", "untested", "weak-tests"}, kinds  # the kinds the README's sentence names
+    assert (f"llmproof proved {_real_kind(kinds, 'changed')}, and found {_real_kind(kinds, 'untested')} and "
+            f"{_real_kind(kinds, 'weak-tests')}") in readme
+    repos, checked, kinds, planted, caught = new[(5, 6)]
+    gaps = [r for r in repos if r["findings"].get("untested")]
+    found = [f"{_real_kind(kinds, 'untested')} (in {len(gaps)} of them)",
+             *[_real_kind(kinds, k) for k in ("weak-tests", "cant-fail") if kinds[k]]]
+    assert (f"In the {len(repos)} newest, at 0.2.0's code (22 December 2026), it found "
+            f"{', '.join(found[:-1]) + ' and ' + found[-1] if len(found) > 1 else found[0]}, each with a test that "
+            f"closes it, and {_real_kind(kinds, 'changed')} for a person to weigh") in readme
+    changed = sum(new[group][2]["changed"] for group in ((7, 8), (9, 10)))
+    others = [k for group in ((7, 8), (9, 10)) for k in new[group][2] if k != "changed"]
+    assert not others, others  # the README's sentence names behaviour changes only
+    assert (f"ten AI-written commits in public JavaScript and TypeScript projects and ten in Go projects, and found "
+            f"{changed} real behaviour {'change' if changed == 1 else 'changes'}") in readme

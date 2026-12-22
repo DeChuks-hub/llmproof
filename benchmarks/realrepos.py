@@ -466,8 +466,10 @@ def _fence(code: str) -> str:
     return f"{ticks}python\n{code.rstrip()}\n{ticks}"
 
 
-# What a finding's two values are: the old and new behaviour, or your code and the planted bug it catches.
-_PAIR_WORDS = {"changed": ("Before:", "now"), "cant-fail": ("Before:", "now"),
+# What a finding's two values are, in the order its test holds them: what the test expects, then what it gets
+# where it fails. A behaviour change's test pins the old behaviour and fails on the new; a test for a new test that
+# can't fail pins the new behaviour and fails on the old; the others pin your code and fail with a planted bug.
+_PAIR_WORDS = {"changed": ("Before:", "now"), "cant-fail": ("Now:", "before"),
                "weak-tests": ("Your code:", "with the planted bug"), "untested": ("Your code:", "with the planted bug")}
 
 

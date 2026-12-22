@@ -196,6 +196,12 @@ def test_the_gallery_shows_each_test_and_nothing_can_break_out_of_its_code(realr
     gap = dict(found, result={"findings": [{"kind": "untested", "title": "No test covers this change", "function": "m.g",
                                             "input": "g(0)", "expected": "returned 0", "actual": "returned 1"}]})
     assert "- Your code: `returned 0`; with the planted bug `returned 1`" in realrepos.gallery([gap])
+    # A test for a new test that can't fail pins the new behaviour, so its expected value is your code's. Run
+    # 51104790500 (tabato/viral-ops) showed the two values under each other's names.
+    pinned = dict(found, result={"findings": [{"kind": "cant-fail", "title": "Your new test can't fail",
+                                               "function": "m.h", "input": "h(529)", "expected": "returned 'retry'",
+                                               "actual": "returned 'error'"}]})
+    assert "- Now: `returned 'retry'`; before `returned 'error'`" in realrepos.gallery([pinned])
     assert realrepos.gallery([]) == "No findings.\n"
 
 

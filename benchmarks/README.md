@@ -49,6 +49,132 @@ Each check uses the settings of llmproof's Claude Code hook: 150 inputs per func
 
 **JavaScript, TypeScript and Go.** An entry with `"language": "javascript"` or `"go"` installs its dependencies with npm, pnpm or yarn, by its lockfile, or with `go mod download`, and runs on Node 24 or GitHub's Go. `pickrepos.py` picks such repositories by the same kind of rules, written out at its top, and the **pick-repos** workflow runs it: it searches GitHub with the run's read-only token, clones the candidates without checking them out, and reads the changed files with TypeScript's own parser or Go's go/parser. Nothing from a candidate runs. The picks appear on the run's summary page, as entries for `real-repos.json`. Its picks of 22 December are batches 7 and 8 (ten JavaScript and TypeScript repositories, pick-repos run 50950291056) and 9 and 10 (ten Go ones, run 50950351761). The first JavaScript run had picked a commit that changed nothing but a committed, minified bundle; llmproof and the picker now leave files a tool built out, and the run was made again.
 
+### Results, 22 December 2026
+
+All 50 commits, in one run of 0.2.0's code (`2eb2a4d`, run 51104790500): the first 20 repositories in batches 1 to 4, the 10 newer ones in 5 and 6, and the first JavaScript and TypeScript ones in 7 and 8, and Go ones in 9 and 10. The figures are copied into `results/real-repos.json`, and a test checks the ones quoted here and in the main README against that file. The release candidate's run, below, is kept in `results/real-repos-0.1.0rc1.json`.
+
+**Run again, the same answers.** Every Python repository got the verdict and the findings it got in run 50958438175, at `4cdc8e4`, except strix. There, after calls that hung, llmproof's harness started again and the module no longer imported, and the check lost what it had found. Since `2eb2a4d` it keeps what the runs before had found, and strix's row is as when it ran alone (run 50960522172). Only the timings, and how many inputs two of the checks tried, differ. Every JavaScript, TypeScript and Go repository got the verdict and the findings it got in run 50957820592, the run that took both out of preview; dev-mcp-suite checked 5 functions, where that run checked 6.
+
+**The first 20 repositories** (batches 1 to 4):
+
+| | |
+|---|---|
+| Verdicts | 8 PROVEN, 7 HELD, 4 STOPPED; 1 repository could not be checked |
+| Findings | 29: 7 behaviour changes, 19 changes no test covers, and 3 planted bugs the tests miss |
+| Planted bugs | 172 in the AI-changed lines; the projects' own tests caught 39 of them (23%) |
+| Time per check | median 29 s, slowest 416 s |
+
+| Repository | AI tool | Verdict | What llmproof reported |
+|---|---|---|---|
+| usestrix/strix | Devin | PROVEN | 1 behaviour change; its tests caught 9 of 12 planted bugs. One function was checked on 4 of its 92 inputs, as later calls kept hanging. |
+| microsoft/semantic-link-labs | Copilot coding agent | STOPPED | The package doesn't import: `update_item_logical_id` is gone, as before. |
+| SonySemiconductorSolutions/mct-model-optimization | Copilot coding agent | HELD | 2 functions, 310 inputs; its tests caught the 1 bug planted. 304 of its test files can't be imported here, so their tests were left out. |
+| enuno/unifi-mcp-server | Copilot | HELD | Nothing was checked: the changed function takes a `ControllerRegistry`, which llmproof can't build yet. |
+| shangyankeji/super-dev | Claude | PROVEN | 1 behaviour change and 6 changes no test covers; its tests caught 2 of 20 planted bugs. The commit changes 59 functions, and llmproof checked 40. |
+| resilient-tech/india-compliance | Claude | STOPPED | It needs `frappe`, which a pip install doesn't provide, as before. |
+| ericmjl/llamabot | Cursor agent | PROVEN | 1 behaviour change; its tests caught 3 of 3 planted bugs. |
+| o19s/hello-ltr | Claude | HELD | 18 functions, 1,843 inputs; its tests caught 2 of 2 planted bugs. One function was checked on 21 of its 150 inputs, as later calls kept hanging. |
+| stefanbschneider/mobile-env | Claude | HELD | 8 functions, 806 inputs; its tests caught 0 of 20 planted bugs. No input llmproof tried ran 58 of the changed lines. |
+| mjcumming/wiim | Claude | STOPPED | Its Home Assistant dependencies don't import together (`pycares`), as before. |
+| LeMyst/WikibaseIntegrator | Copilot coding agent | HELD | 2 functions, 274 inputs; its tests caught 5 of 6 planted bugs. |
+| idoforgod/Sermon-Assistant-AgenticWorkflow | Claude | PROVEN | 1 behaviour change and 11 changes no test covers; its tests caught 0 of 20 planted bugs. The commit changes 252 functions, and llmproof checked 40. |
+| littlebearapps/untether | Claude | HELD | 40 functions, 5,398 inputs; its tests caught 12 of 20 planted bugs. The commit changes 1,117 functions, and llmproof checked 40. |
+| KalarisLabs/research-agent-skills | Claude | PROVEN | 1 planted bug the tests miss; its tests caught 0 of 20 planted bugs. |
+| aixplain/aiXplain | Claude | PROVEN | 1 behaviour change; its tests caught 0 of 2 planted bugs. |
+| Shilo/pixellab-pip | Claude | PROVEN | 2 planted bugs the tests miss; its tests caught 0 of 7 planted bugs. |
+| grapeot/web_agentic_ai | Claude | HELD | 11 functions, 1,492 inputs; its tests caught 1 of 20 planted bugs. A changed function that gives different results for the same input was left out. |
+| URML-MARS/URML | Claude | not checked | The repository is gone: GitHub answers 404, and the clone asks for a password. |
+| johanzander/bess-manager | Claude | STOPPED | `requests` isn't declared anywhere pip reads, as before. |
+| thomasnormal/codex-auto-continue | Claude | PROVEN | 2 behaviour changes and 2 changes no test covers; its tests caught 4 of 19 planted bugs. |
+
+**Against 14 December:**
+- **Two more PROVEN, and the same four STOPPED.** strix, KalarisLabs and pixellab-pip are PROVEN now, and untether is HELD.
+- **Three more behaviour changes, each one its commit meant to make.** strix's commit sends attribution headers to Vercel's AI Gateway, and `_request_headers` now adds them. super-dev's adds a Claude-Codex hybrid mode, and `host_runtime_validation_overrides('codex-cli')` now returns one more check for it. codex-auto-continue's adds a `broadcast` command, which `run_watch_command`'s list of commands now names, besides the help text October found changed. No commit message names the function, so llmproof can't tell the change was asked for, and a person weighs it, as with October's.
+- **3 planted bugs the tests miss, each with a test that catches it:** one that makes KalarisLabs's `sarif_key` return `None`, and two that make pixellab-pip's `set_plan` reject a valid plan. On 14 December, too, their tests caught none of the bugs planted, but no input showed one.
+- **More of each commit is checked.** Since 0.1.0, llmproof checks functions that take an exception, a callback or one of the project's abstract classes, and properties; it takes the calls a project's tests make to the changed functions as inputs too, and searches for inputs that run the changed lines its first inputs missed. hello-ltr: 18 functions and 1,843 inputs, where there were 15 and 1,356. codex-auto-continue: 8 functions and 19 planted bugs, where there were 5 and 5.
+- **untether's commit changes 1,117 functions by 0.2.0's count,** properties and the methods that read a changed class attribute included, where the release candidate counted 1,097. llmproof checks 40 of them, so this run's 40 needn't be 14 December's: it reports no change no test covers, where there was 1, and its tests caught 12 of the 20 bugs planted, where they caught 9.
+- **The projects' tests caught 39 of the 172 planted bugs (23%), where they caught 30 of 158 (19%).**
+- **A median of 29 s a check, where it was 30 s; the slowest took 416 s, where it took 464 s.**
+
+**The 10 newer repositories** (batches 5 and 6, picked on 29 October by the same rules, with at least 5 stars), in the same run:
+
+| | |
+|---|---|
+| Verdicts | 5 PROVEN, 4 HELD; 1 commit could not be checked |
+| Findings | 15: 3 behaviour changes, 10 changes no test covers, 1 planted bug the tests miss, and 1 new test that can't fail |
+| Planted bugs | 127 in the AI-changed lines; the projects' own tests caught 46 of them |
+| Time per check | median 56 s, slowest 212 s |
+
+| Repository | AI tool | Verdict | What llmproof reported |
+|---|---|---|---|
+| abhichandra21/Promptheus | Claude | HELD | 23 functions, 949 inputs. Its tests don't run here (pytest stops at `scripts/test_mcp_direct.py`), so no bug was planted. |
+| smallbunnies/Solverz | Claude | PROVEN | 1 behaviour change and 1 planted bug the tests miss; its tests caught 6 of 20 planted bugs. |
+| JordanCoin/openfoia | Claude | HELD | 2 functions, 324 inputs; its tests caught 9 of 12 planted bugs. |
+| openSUSE/mcp-bugzilla | Copilot | HELD | 27 functions, 3,625 inputs; its tests caught 13 of 20 planted bugs. |
+| f18m/viessmann-optolink2mqtt | Copilot coding agent | not checked | The clone no longer holds the commit: GitHub still shows it, but no branch the clone fetches leads to it. |
+| bernierllc/agents-environment-config | Claude | PROVEN | 1 behaviour change; its tests caught 9 of 12 planted bugs. |
+| FuZhiyu/superRA | Claude | PROVEN | 5 changes no test covers; its tests caught 1 of 20 planted bugs. |
+| tabato/viral-ops | Claude | PROVEN | 1 new test that can't fail; its tests caught 3 of 3 planted bugs. |
+| dancing-bear-show/dancing-bear | Claude | PROVEN | 1 behaviour change and 5 changes no test covers; its tests caught 4 of 20 planted bugs. |
+| lesleslie/jinja2-async-environment | Claude | HELD | 13 functions, 1,733 inputs; its tests caught 1 of 20 planted bugs. |
+
+**Against 14 December,** two more are PROVEN:
+- **Solverz** is checked further, now that a callback (`F: Callable`) is an input: 16 functions, where there were 11. Its behaviour change is the commit's own: `print_F` now writes an `out=None` keyword into the function it generates, for the commit's "out keyword".
+- **viral-ops'** changed function takes an `Exception`, which llmproof now builds. The commit's new test, `test_friendly_error_529`, passes on the old code too: it raises `Exception("529 overloaded")`, and the old code's generic message repeats the word "overloaded". llmproof's test, on `Exception('529')`, gets the new retry message from the new code and the generic one from the old.
+
+**JavaScript and TypeScript** (batches 7 and 8, picked by `pickrepos.py` on 22 December), in the same run:
+
+| | |
+|---|---|
+| Verdicts | 1 PROVEN, 5 HELD, 4 STOPPED |
+| Findings | 1: 1 behaviour change |
+| Planted bugs | none: llmproof plants bugs in Python code only so far |
+| Time per check | median 1.5 s, slowest 5 s |
+
+| Repository | AI tool | Verdict | What llmproof reported |
+|---|---|---|---|
+| wechaty/wechaty | Copilot coding agent | HELD | 2 functions, 164 inputs. |
+| toomuchdesign/re-reselect | Copilot coding agent | HELD | 3 functions, 7 inputs. |
+| microsoft/vscode-python-environments | Copilot coding agent | STOPPED | Nothing was checked: the changed file uses a TypeScript parameter property, which needs compiling, not just its types removed. |
+| prettier/postcss-less | Copilot coding agent | HELD | 1 function, 150 inputs. |
+| verrysimatupang99/dev-mcp-suite | Devin | HELD | 5 functions, 43 inputs. One changed file runs only in a browser (`document is not defined`), so it was left out. |
+| autodesk-platform-services/aps-vscode-extension | Copilot coding agent | STOPPED | Nothing was checked: the changed file uses a TypeScript parameter property, which needs compiling, not just its types removed. |
+| openreview/openreview-web | Copilot coding agent | STOPPED | Nothing was checked: the changed file is JSX, which needs compiling. |
+| azumag/opencode-rate-limit-fallback | Devin | HELD | 3 functions, 270 inputs. |
+| DaBinBinah/gemini-mcp-bridge | Devin | PROVEN | 1 behaviour change, its commit's own (below); 1 function, 16 inputs. |
+| L3P3/lui | Copilot coding agent | STOPPED | Nothing was checked: its build script reads `./package.json` from the folder it runs in, which llmproof's harness keeps away from your project. |
+
+**Go** (batches 9 and 10, picked the same day), in the same run:
+
+| | |
+|---|---|
+| Verdicts | 10 HELD |
+| Findings | none |
+| Planted bugs | none: llmproof plants bugs in Python code only so far |
+| Time per check | median 22 s, slowest 88 s |
+
+| Repository | AI tool | Verdict | What llmproof reported |
+|---|---|---|---|
+| v2fly/domain-list-community | Copilot coding agent | HELD | 2 functions, 151 inputs. |
+| yonahd/kor | Copilot coding agent | HELD | Nothing was checked: the changed function takes an `io.Writer`, which llmproof can't build yet. |
+| vahid-sohrabloo/chconn | Copilot coding agent | HELD | 2 functions, 10 inputs. A changed method was left out: Go methods aren't checked yet. |
+| wibus-wee/see | Devin | HELD | 2 functions, 28 inputs. 1 changed file was built by a tool, so it was left out. |
+| canonical/workshop | Copilot coding agent | HELD | 2 functions, 24 inputs. |
+| Teifun2/cs-unifi-bouncer | Copilot coding agent | HELD | Nothing was checked: the changed function takes a `time.Time`, which llmproof can't build yet. |
+| brunoborges/ghx | Copilot coding agent | HELD | 10 functions, 711 inputs. One that takes a `*config.Config` was left out: llmproof can't build one yet. |
+| temporalio/omes | Devin | HELD | 1 function, 120 inputs. A changed method was left out: Go methods aren't checked yet. |
+| microsoft/go-infra | Copilot coding agent | HELD | 1 function, 30 inputs. Its changed `init` was left out: Go runs it only as the program starts. |
+| TUM-Dev/Campus-Backend | Copilot coding agent | HELD | 1 function, 1 input. `Migrate` was left out: it takes a `*gorm.DB`, which llmproof can't build yet. |
+
+**No false alarm in either.** gemini-mcp-bridge's behaviour change is its commit's own: the commit replaces the Gemini 4 Hydrogen model with Gemini 4 Helium, and `matchGeminiWebMode("gemini-helium")` now finds a mode, where it returned `null`.
+
+**What the first JavaScript and Go runs taught llmproof** (runs 50951620291, 50954749510 and 50957820592, all on 22 December):
+- **A commit that changes only a file a tool built is left out.** The first JavaScript set pick-repos.yml chose had a commit that changed nothing but a committed, minified bundle (github/replica). Checking it would have tested the bundler. llmproof and the picker now leave out minified, compiled and generated files, and a check names each one.
+- **A big Go file was cut short.** llmproof's Go reader printed what it found, and a run keeps only the last 20,000 characters of a process's output, so files with many functions failed to read (brunoborges/ghx, vahid-sohrabloo/chconn). The reader writes to a file now: ghx's check went from no functions to 10.
+- **TypeScript's own import names are followed.** A TypeScript project written as ES modules imports `./logger.js` for `logger.ts` (azumag/opencode-rate-limit-fallback); Node stops there, and llmproof now tries the `.ts` file.
+- **Go's newest release runs the Go batches.** canonical/workshop's `go.mod` asks for a newer Go than GitHub's machines come with, and llmproof downloads no toolchain (`GOTOOLCHAIN=local`), so real-repos.yml now sets up Go's stable release.
+- **What still stops a check:** TypeScript that needs compiling, not just its types removed (parameter properties, in two commits); JSX (one); and a build script that reads `./package.json` from the folder it runs in, which llmproof's harness keeps away from your project (one). For Go, methods and parameters of named types (`time.Time`, `io.Writer`, `*gorm.DB`) are skipped, with a note.
+
 ### Results, 14 December 2026
 
 The same 20 commits, checked again by the release candidate, 0.1.0rc1 (commit `26340ba`), in batches 1 to 4. The figures are copied into `results/real-repos.json`, and a test checks the ones quoted here and in the main README against that file.
@@ -185,6 +311,8 @@ All 20 ran on llmproof at commit `fa79847`. The five repositories that later fix
 ### After 0.1.0, 21 December 2026
 
 The same 30 wrong patches and their accepted fixes, in one run of all three tools: llmproof at `994082c` (after 0.1.0, before 0.2.0), mutmut 2.4.5 and CrossHair 0.0.111, with 240 seconds per case, and each accepted fix with the test changes its pull request made. 27 ran; the same 3 as before didn't. Every case is in `results/swebench.json`, with the tests each patch breaks, where llmproof found them, and the developer tests PatchDiff found it fails; a test checks the figures quoted here and in the main README against it.
+
+**Run again since:** #30 (run 50882807125, at `4ea78f1`) and #31 (run 50898961753, at `abfa538`) on 21 December, and #32 (run 50951689924, at `9f54486`, which checks Python as 0.2.0rc2 does) on 22 December. Each gave every case the same verdicts and kinds of proof as this run; #32 took a median of 79 s a case. One change to how Python is checked came after #32: what a check keeps when a module stops importing after a call that hung (`2eb2a4d`). SWE-bench was not run again after it.
 
 | | llmproof | mutmut | CrossHair |
 |---|---|---|---|

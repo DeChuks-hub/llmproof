@@ -1,13 +1,17 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 (22 December 2026)
+
+Everything since 0.1.0. The release candidate, 0.2.0rc2, came out earlier the same day; the first 5 changes below
+came after it.
 
 - **JavaScript, TypeScript and Go are no longer a preview.** By the rule set for them in November, each was to
   leave preview once a run on real projects showed it with no false alarm. On 22 December, ten AI-written commits
   in public JavaScript and TypeScript projects and ten in Go projects, picked by fixed rules
   (benchmarks/pickrepos.py), gave none (run 50957820592): one real behaviour change, in DaBinBinah/gemini-mcp-bridge,
-  is the change its commit made; 15 commits HELD, and 4 STOPPED, each for a reason the README now names. A check of
-  them no longer says it is a preview.
+  is the change its commit made; 15 commits HELD, and 4 STOPPED, each for a reason the README now names. A run at
+  0.2.0's code gave each of them the same verdict and findings (run 51104790500). A check of them no longer says
+  it is a preview.
 - **Files a tool built are left out of JavaScript, TypeScript and Go checks.** A minified bundle, compiled output
   that names its source map, or a file marked `@generated` or `DO NOT EDIT` in its first lines is no longer
   checked, wherever it sits, nor is a Go file that Go's own rule calls generated (`// Code generated … DO NOT
@@ -27,8 +31,6 @@
   `./rate.js` for `rate.ts`, the name the compiled file will have. Node stops there; llmproof's harness, and
   the hook a finding's test runs with, now try `rate.ts` (and `.mts` for `.mjs`, `.cts` for `.cjs`). One of the
   ten JavaScript and TypeScript commits in the same run stopped on it.
-
-## 0.2.0rc2 (22 December 2026)
 
 - **Your other test files run side by side.** The sweep of your other test files likeliest to use the changed
   code (`--related-tests`) ran its processes one after another; it now runs as many at once as `--jobs` allows,
