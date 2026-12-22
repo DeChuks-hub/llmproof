@@ -64,6 +64,44 @@ def is_source(path: str) -> bool:
     return path.endswith(JS_SUFFIXES) and not _TESTS.search(path) and not _GENERATED.search(path)
 
 
+def machine_made(text: str) -> bool:
+    """A file a tool built rather than a person wrote, wherever it sits: minified (its lines average over 110
+    characters), compiled (it ends by naming its source map), or marked "@generated" or "DO NOT EDIT" in its
+    first five lines. Checking one tests the tool that built it; its source is what a change should be checked in."""
+    lines = text.splitlines()
+    if not lines:
+        return False
+    if sum(map(len, lines)) > 110 * len(lines):
+        return True
+    if any(line.startswith("//# sourceMappingURL=") for line in lines[-2:]):
+        return True
+    return any("@generated" in line or "DO NOT EDIT" in line for line in lines[:5])
+
+
+def built_files(root: Path, changes: list, machine_made=machine_made) -> list[str]:
+    """The changed files, of ``changes``, whose new text is ``machine_made``. A file that can't be read is kept:
+    reading it fails again where it is checked, and says why there."""
+    built = []
+    for change in changes:
+        try:
+            text = (root / change.path).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if machine_made(text):
+            built.append(change.path)
+    return built
+
+
+def skip_built(root: Path, changes: list, result, machine_made=machine_made) -> list:
+    """``changes`` without its machine-made files, each named in a note on ``result``."""
+    built = built_files(root, changes, machine_made)
+    if built:
+        names = ", ".join(built[:3]) + (f" and {len(built) - 3} more" if len(built) > 3 else "")
+        result.notes.append(f"{len(built)} changed file(s) were built by a tool, not written (minified, compiled or "
+                            f"marked generated), so they were not checked: {names}. Their sources are checked instead")
+    return [c for c in changes if c.path not in built]
+
+
 def is_test(path: str) -> bool:
     return path.endswith(JS_SUFFIXES) and bool(_TESTS.search(path)) and not _GENERATED.search(path)
 
@@ -1047,7 +1085,7 @@ class _JsRun:
 
 def check(root: Path, base, changes: list, intent, options, ws, say, result, limit: int) -> None:
     """The JavaScript and TypeScript part of a check: findings, notes and counts go into ``result``."""
-    changes = [c for c in changes if is_source(c.path) and c.lines]
+    changes = skip_built(root, [c for c in changes if is_source(c.path) and c.lines], result)
     if not changes:
         return
     node, why = find_node(getattr(options, "node", None))

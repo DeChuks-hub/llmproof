@@ -14,7 +14,8 @@ to read their files. Nothing from a repository runs: TypeScript's own parser (js
 3. The commit: the newest of those pull requests whose merge commit changes the code of an existing function
    llmproof checks, in a non-test source file: for JavaScript and TypeScript, an exported function or a method of
    an exported class, in a .js, .mjs, .cjs, .ts, .mts or .cts file; for Go, a function that isn't a method.
-   Comments and layout don't count.
+   Comments and layout don't count, nor do files a tool built (minified, compiled or generated), which llmproof
+   leaves out too.
 4. The N with the most stars.
 
 It prints the picks as entries for real-repos.json, and each candidate it left out with why.
@@ -203,13 +204,16 @@ def changed_functions(folder: Path, commit: str, language: str, reader: Reader) 
     """Rule 3 for one commit: path::name for each existing function llmproof checks whose code it changes."""
     parent = (git(folder, "rev-parse", f"{commit}~1") or "").strip()
     names = (git(folder, "diff", "--name-only", parent, commit) or "").split() if parent else []
-    is_source = jsengine.is_source if language == "javascript" else goengine.is_source
+    engine = jsengine if language == "javascript" else goengine
+    is_source = engine.is_source
     sources = [name for name in names if is_source(name)][:FILES_PER_PULL]
     found = []
     for name in sources:
         old, new = git(folder, "show", f"{parent}:{name}"), git(folder, "show", f"{commit}:{name}")
         if old is None or new is None:
             continue  # a new file, or a deleted one: no existing function to change
+        if engine.machine_made(new):
+            continue  # a bundle, compiled output or generated code: llmproof leaves it out, and checks its source
         read = reader.functions({"old" + Path(name).suffix: old, "new" + Path(name).suffix: new})
         before, after = read["old" + Path(name).suffix], read["new" + Path(name).suffix]
         if before is None or after is None:

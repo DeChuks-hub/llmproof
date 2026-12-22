@@ -26,9 +26,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import gitdiff, sandbox
-from .jsengine import plan_rows
+from .jsengine import plan_rows, skip_built
 
 _SKIP = re.compile(r"(^|/)(vendor|testdata)/|(^|/)[._][^/]*/")  # Go's own tools skip these too
+_GENERATED = re.compile(r"// Code generated .* DO NOT EDIT\.")  # Go's own mark: go.dev/s/generatedcode
 _INTS = {"int": 64, "int8": 8, "int16": 16, "int32": 32, "rune": 32, "int64": 64}
 _UINTS = {"uint": 64, "uint8": 8, "byte": 8, "uint16": 16, "uint32": 32, "uint64": 64}
 _STRINGS = ["hello", "", "a", "Hello World", " ", "a,b,c", "0", "-1", "héllo", "x" * 20]  # the first is typical
@@ -38,6 +39,17 @@ REPEAT = 10  # inputs called twice: a function that answers differently is left 
 
 def is_source(path: str) -> bool:
     return path.endswith(".go") and not path.endswith("_test.go") and not _SKIP.search(path)
+
+
+def machine_made(text: str) -> bool:
+    """Generated, by Go's own rule: a line "// Code generated ... DO NOT EDIT." before the package clause, as
+    protoc, stringer, mockgen and go generate's other tools write. Checking one tests the generator."""
+    for line in text.splitlines():
+        if line.startswith("package "):
+            return False
+        if _GENERATED.fullmatch(line):  # whole, as Go reads it: a space after the full stop and it isn't
+            return True
+    return False
 
 
 class NotRenderable(Exception):
@@ -630,7 +642,7 @@ class _GoRun:
 
 def check(root: Path, base, changes: list, intent, options, ws, say, result, limit: int) -> None:
     """The Go part of a check: findings, notes and counts go into ``result``."""
-    changes = [c for c in changes if is_source(c.path) and c.lines]
+    changes = skip_built(root, [c for c in changes if is_source(c.path) and c.lines], result, machine_made)
     if not changes:
         return
     go, why = find_go(getattr(options, "go", None))

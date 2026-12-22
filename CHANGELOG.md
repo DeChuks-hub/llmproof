@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- **Files a tool built are left out of JavaScript, TypeScript and Go checks.** A minified bundle, compiled output
+  that names its source map, or a file marked `@generated` or `DO NOT EDIT` in its first lines is no longer
+  checked, wherever it sits, nor is a Go file that Go's own rule calls generated (`// Code generated … DO NOT
+  EDIT.`). A check names each one in a note. Checking one tested the tool that built it, not the change: the first
+  JavaScript set picked for the real-repositories run (22 December) had a commit that changed nothing but a
+  committed, minified bundle. The picker (benchmarks/pickrepos.py) now leaves such commits out too.
+
 ## 0.2.0rc2 (22 December 2026)
 
 - **Your other test files run side by side.** The sweep of your other test files likeliest to use the changed

@@ -371,6 +371,8 @@ JavaScript, TypeScript and Go are a preview: they have not yet been run on enoug
 
 For JavaScript and TypeScript, inputs come from your types, the numbers the code compares against, literal calls in your `*.test.*` and `*.spec.*` files, and values the intent names. A finding's test runs with `node --import ./.llmproof/findings/llmproof-resolve.mjs --test <file>`. The small hook file lets TypeScript's extensionless imports (`./price` for `price.ts`) resolve.
 
+Files a tool built are left out, as their sources are what a change should be checked in. For JavaScript and TypeScript, that's anything under `dist/`, `build/`, `out/`, `coverage/` or `vendor/`, `.min.js` and `.d.ts` files, and any file that is minified (its lines average over 110 characters), compiled (it ends by naming its source map), or marked `@generated` or `DO NOT EDIT` in its first five lines. For Go, it's `vendor/` and `testdata/`, and the files Go's own rule calls generated: a `// Code generated … DO NOT EDIT.` line before the package clause. A check names each changed file it left out for what the file holds.
+
 For Go, inputs come from the parameter types and from the numbers and strings the function uses. Methods, generic functions and functions with named parameter types are skipped, with a note. A finding's test lives in `.llmproof/findings` and joins its package only for the run: `go test -overlay .llmproof/findings/go-overlay.json -run '^TestBulkPriceChanged$' ./pricing`.
 
 Java, C#, Rust and the rest are not supported yet; each needs its own harness and toolchain.
