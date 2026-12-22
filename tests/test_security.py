@@ -246,6 +246,24 @@ def test_release_files_are_attested_and_carry_a_bill_of_materials():
     assert "--output-reproducible" not in release
 
 
+def test_the_pypi_check_waits_out_the_ten_minutes_pypi_caches_its_index_for():
+    # PyPI's index pages are cached for up to 600 s (`Cache-Control: max-age=600`), and a CDN edge can keep the copy
+    # from before an upload that long. pypi-check #2 (run 51127247343), 3 minutes after 0.2.0's upload, installed it
+    # on Linux, while Windows and macOS were told the newest was 0.2.0rc2 in all five tries, 30 s apart.
+    workflows = ROOT / ".github" / "workflows"
+    if not workflows.is_dir():
+        pytest.skip("the source archive has no workflows")
+    check = (workflows / "pypi-check.yml").read_text(encoding="utf-8")
+    attempts = re.search(r"for attempt in ([\d ]+); do", check).group(1).split()
+    assert attempts == [str(n) for n in range(1, len(attempts) + 1)], attempts
+    assert f'[ "$attempt" = {len(attempts)} ] && exit 1' in check  # the last try ends the job
+    pause = int(re.search(r"^ +sleep (\d+)$", check, re.M).group(1))
+    waited = (len(attempts) - 1) * pause
+    assert waited >= 600, (len(attempts), pause)
+    # and the job's own time limit leaves five minutes for the install, the demo and the MCP server
+    assert waited + 5 * 60 <= int(re.search(r"timeout-minutes: (\d+)", check).group(1)) * 60, waited
+
+
 def _workflow_files():
     return sorted((ROOT / ".github" / "workflows").glob("*.yml")) + sorted((ROOT / "examples").rglob("*.yml"))
 
