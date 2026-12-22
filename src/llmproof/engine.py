@@ -1102,6 +1102,33 @@ def _named_in_tests(t: Target) -> tuple[set[str], set[str]]:
     return own, ({cls.rsplit(".", 1)[-1]} if cls else set())
 
 
+# verbs any function's name could start with: left out of the words a test's name shares with it (_test_name_words)
+_GENERIC_VERBS = frozenset("get set make build create do run handle process compute calc calculate eval evaluate init "
+                           "new add apply check is has to from as update convert format render load save read write "
+                           "find validate".split())
+_CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")  # where getFooBar's words meet
+_TEST_NAMES = re.compile(r"^[ \t]*(?:async[ \t]+)?def[ \t]+(test\w*)", re.M)  # the tests a test file defines
+
+
+def _test_name_words(t) -> set[str]:
+    """The words a test's name is likely to share with t, as test names write them (glossary_term, in
+    test_gettext_glossary_terms, for make_glossary_term): its own name less the verbs any function could start with,
+    when two words are left or one of 8 letters or more; and its module's name, when it has two words or more. One
+    word such as dataset or numbers names half the tests of xarray or sympy."""
+    found = set()
+    name = t.qualname.rsplit(".", 1)[-1]
+    if not (name.startswith("__") and name.endswith("__")):
+        words = [w for w in _CAMEL.sub("_", name).lower().split("_") if w]
+        while len(words) > 1 and words[0] in _GENERIC_VERBS:
+            words.pop(0)
+        if len(words) >= 2 or (words and len(words[0]) >= 8):
+            found.add("_".join(words))
+    module = [w for w in (t.module or "").rsplit(".", 1)[-1].lower().split("_") if w]
+    if len(module) >= 2:
+        found.add("_".join(module))
+    return found
+
+
 def _public_callers(text: str, helpers: set[str]) -> set[str]:
     """The public functions and methods in a file's source that call one of these private functions by name, or call
     a private one that does: the names a test writes to reach a helper it never names (Dataset.stack, for
@@ -3237,8 +3264,11 @@ class _Run:
         """Your test files the baseline didn't run, likeliest first to use the changed code, at most --related-tests
         of them. Each scores for importing a changed module; for naming a changed function, a public function that
         calls a changed private one (_public_callers), or a setting the intent names (rst_prolog), and less for naming
-        a changed method's class; and for sitting beside a changed file, in its folder or below it, or in a tests
-        folder above it. A file that scores nothing is left out."""
+        a changed method's class; for a test whose name shares a changed function's words (_test_name_words); and
+        for sitting beside a changed file, in its folder or below it, or in a tests folder above it. A file that
+        scores nothing is left out. Found on SWE-bench (sphinx-7440): every test file of sphinx sits in a tests folder
+        above the change, so all scored the same, and the 25 run were the first by name; the 5 tests the wrong patch
+        broke, test_text_glossary_term among them, were in tests/test_intl.py."""
         every = [rel for rel in seeds_mod.test_files(self.root) if rel not in ran]
         if not every or not self.targets:
             return []
@@ -3259,6 +3289,9 @@ class _Run:
         classes = {name for t in self.targets for name in _named_in_tests(t)[1]} - names
         naming = _words_pattern(names)
         classing = _words_pattern(classes)
+        phrases = sorted({phrase for t in self.targets for phrase in _test_name_words(t)})
+        titling = re.compile(r"(?:^|_)(?:{0})s?(?:_|$)".format("|".join(re.escape(p) for p in phrases))) if phrases \
+            else None  # test_gettext_glossary_terms, never test_glossary_terminal
         homes = sorted({str(PurePosixPath(t.rel).parent) for t in self.targets})
         scored = []
         for rel in every:
@@ -3271,6 +3304,8 @@ class _Run:
                 score += 2 * min(2, len(set(naming.findall(text))))
             if classing is not None and classing.search(text):
                 score += 1
+            if titling is not None and any(titling.search(name.lower()) for name in _TEST_NAMES.findall(text)):
+                score += 3
             if score:
                 scored.append((-score, rel))
         return [rel for _, rel in sorted(scored)][: self.o.related_tests]

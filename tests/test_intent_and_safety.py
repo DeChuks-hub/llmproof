@@ -286,6 +286,47 @@ def test_a_changed_helper_ranks_the_test_files_that_name_a_function_calling_it_f
     assert eng._related_files(set()) == ["tests/test_b_dataset.py", "tests/test_a_plot.py", "tests/test_c_misc.py"]
 
 
+def _repo(tmp_path, files: dict) -> None:
+    for rel, text in files.items():
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_text(text, encoding="utf-8")
+    git(tmp_path, "init", "-q")
+
+
+def _ranker(tmp_path, *targets):
+    eng = engine._Run.__new__(engine._Run)
+    eng.root, eng.o, eng.intent, eng.setting_words = tmp_path, engine.Options(related_tests=25), None, None
+    eng.targets = [types.SimpleNamespace(module=module, rel=rel, qualname=qualname) for module, rel, qualname in targets]
+    return eng
+
+
+def test_a_test_named_for_the_changed_function_ranks_its_file_above_files_only_beside_it(tmp_path):
+    # SWE-bench, 22 December: sphinx-7440's wrong patch changed make_glossary_term, and broke 5 tests in tests/test_intl.py
+    # (test_text_glossary_term, test_gettext_glossary_terms, ...). Every test file of sphinx sits in a tests folder above
+    # the change, so all scored the same, and the 25 run were the first by name: test_intl.py was never among them.
+    _repo(tmp_path, {"sphinx/domains/std.py": "def make_glossary_term(env, text):\n    return text\n",
+                     "tests/test_api_translator.py": "def test_html_translator():\n    pass\n",
+                     "tests/test_build.py": "def test_build_all():\n    pass\n\n\ndef test_terminal():\n    pass\n",
+                     "tests/test_intl.py": ("def test_text_inconsistency_warnings(app):\n    pass\n\n\n"
+                                            "def test_gettext_glossary_terms(app):\n    pass\n"),
+                     "tests/test_terms.py": "def test_glossary_terminal(app):\n    pass\n"})  # terminal: not term
+    eng = _ranker(tmp_path, ("sphinx.domains.std", "sphinx/domains/std.py", "make_glossary_term"))
+    assert eng._related_files(set()) == ["tests/test_intl.py", "tests/test_api_translator.py", "tests/test_build.py",
+                                         "tests/test_terms.py"]
+    # the words a test's name shares with a changed function: its name less a leading verb any function could start
+    # with (two words or more, or one of 8 letters or more), and its module's name (two words or more): one word such
+    # as dataset or numbers names half the tests of xarray or sympy
+    def words(module, qualname):
+        return engine._test_name_words(types.SimpleNamespace(module=module, qualname=qualname))
+
+    assert words("sphinx.domains.std", "make_glossary_term") == {"glossary_term"}
+    assert words("sklearn.utils._set_output", "_wrap_in_pandas_container") == {"wrap_in_pandas_container", "set_output"}
+    assert words("sympy.matrices.matrices", "MatrixDeterminant._eval_det_bareiss") == {"det_bareiss"}
+    assert words("sympy.core.numbers", "Float.__eq__") == set() and words("m", "hstack") == set()
+    assert words("pkg.io", "getFooBar") == {"foo_bar"} and words("pkg.io", "parse_iso_date") == {"parse_iso_date"}
+    assert words("pkg.m", "determinant") == {"determinant"} and words("pkg.m", "convert") == set()
+
+
 def test_the_intent_names_a_value_only_as_a_whole_word():
     # Found on a real repository: "Add IMX500 Converter 3.19 test badges" was the change on input '3.19'.
     intent = Intent("Add IMX500 Converter 3.19 test badges.\nRefactor the 3.20 loader.")
