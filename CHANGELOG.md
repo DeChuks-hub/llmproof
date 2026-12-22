@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **The JSON report names the other test files llmproof ran** (`stats.related_files`, the likeliest to use the
+  changed code first), and those it chose but whose tests didn't run, as the time was up, say
+  (`stats.related_unrun`). A report read back keeps them, and keeps `stats.unwritten`, which came back as 0.
+
 ## 0.2.0 (22 December 2026)
 
 Everything since 0.1.0. The release candidate, 0.2.0rc2, came out earlier the same day; the first 5 changes below

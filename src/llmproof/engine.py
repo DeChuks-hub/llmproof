@@ -164,6 +164,8 @@ class Stats:
     # the type of an argument of such a call that could not be written down to run again -> how many calls held one
     unwritten: dict = field(default_factory=dict)
     related: int = 0  # your other test files run for tests the change breaks there (--related-tests)
+    related_files: list = field(default_factory=list)  # those files, the likeliest to use the changed code first
+    related_unrun: list = field(default_factory=list)  # files chosen too, none of whose tests ended: out of time, say
     cached: int = 0  # planted-bug results reused from the cache
     skipped: int = 0  # planted bugs that changed no result on any input, so no test run could make them a finding
     unchecked: int = 0  # planted bugs left unchecked when --budget ran out, or llmproof already had enough proofs
@@ -3206,6 +3208,8 @@ class _Run:
         failed = [nodeid for outcomes in results if outcomes
                   for nodeid in sorted(n for n, test in outcomes.items() if test.get("outcome") == "failed")]
         self.result.stats.related = len(ran)
+        self.result.stats.related_files = ran
+        self.result.stats.related_unrun = [rel for rel in files if rel not in ended]
         self.related_rank = {rel: rank for rank, rel in enumerate(ran, 1)}
         if ran:
             names = ", ".join(ran[:3]) + (", ..." if len(ran) > 3 else "")

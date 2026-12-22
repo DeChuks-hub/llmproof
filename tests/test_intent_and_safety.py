@@ -133,6 +133,10 @@ def test_another_test_file_counts_as_run_once_a_test_of_its_ended_and_a_batch_th
     eng._outcomes = outcomes
     assert eng._related_round() == [f"{files[1]}::test_a"]
     assert eng.related_rank == {files[0]: 1, files[1]: 2, files[5]: 3} and eng.result.stats.related == 3
+    # the report names them, and the files chosen that didn't run: on SWE-bench, whether a developer test a wrong patch
+    # fails sat in a file llmproof ran, in one it chose and had no time for, or in one it never chose (22 December)
+    assert eng.result.stats.related_files == [files[0], files[1], files[5]]
+    assert eng.result.stats.related_unrun == files[2:5]
 
 
 def test_a_run_stopped_at_its_time_limit_keeps_the_outcomes_of_the_tests_that_ended_before(tmp_path, monkeypatch):

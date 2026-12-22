@@ -111,11 +111,7 @@ def failing(folder: Path, count: int = 30) -> None:
     """For each wrong patch ``select`` chooses, the developer tests PatchDiff saw it fail that the accepted fix passes,
     and whether each one's file is among the fix's own test files: the only tests the check hands llmproof (--tests).
     A test it fails in another file is a test llmproof never runs, so the change it breaks there can't be shown."""
-    results = folder / "patchdiff" / "PatchDiff" / "results"
-    failed = {}
-    for tool in TOOL_NAMES:
-        for instance, entry in json.loads((results / f"RQ1_{tool}_runall.json").read_text(encoding="utf-8")).items():
-            failed[(tool, instance)] = list(entry.get("oracle_pass_model_fail") or [])
+    failed = _developer(folder)
     for task in select(folder, count):
         tests = failed.get((task["tool"], task["instance"]), [])
         inside = [name for name in tests if str(name).split("::")[0] in task["tests"]]
@@ -149,6 +145,16 @@ def _wrong(folder: Path) -> dict:
     return wrong
 
 
+def _developer(folder: Path) -> dict:
+    """{(tool, instance): the developer tests PatchDiff saw its patch fail that the accepted fix passes (RQ1)}."""
+    results = folder / "patchdiff" / "PatchDiff" / "results"
+    failed = {}
+    for tool in TOOL_NAMES:
+        for instance, entry in json.loads((results / f"RQ1_{tool}_runall.json").read_text(encoding="utf-8")).items():
+            failed[(tool, instance)] = list(entry.get("oracle_pass_model_fail") or [])
+    return failed
+
+
 def _strip_scratch(patch: str) -> str:
     """The patch without new files at the repository's root: the scripts an agent writes to reproduce
     the issue (reproduce.py), which are no part of its fix."""
@@ -157,11 +163,13 @@ def _strip_scratch(patch: str) -> str:
     return "".join(kept)
 
 
-def select(folder: Path, count: int) -> list[dict]:
+def select(folder: Path, count: int, only: set | None = None) -> list[dict]:
     """``count`` wrong patches, taking turns between projects so no one project dominates, each with
     everything its check needs: the agent's patch, the accepted fix and its test changes, the issue and the
-    test files."""
+    test files, and the developer tests the patch fails (at most 8), for the summary. ``only``: of those, just the
+    cases with these ids (tool/instance), to run again the ones an earlier run missed."""
     rows = {r["instance_id"]: r for r in json.loads((folder / "verified.json").read_text(encoding="utf-8"))}
+    developer = _developer(folder)
     preds = {}
     for tool, name in TOOL_NAMES.items():
         for line in (folder / "preds" / f"{name}.jsonl").read_text(encoding="utf-8").splitlines():
@@ -179,13 +187,14 @@ def select(folder: Path, count: int) -> list[dict]:
         by_repo.setdefault(row["repo"], []).append({
             "id": f"{tool}/{instance}", "tool": tool, "instance": instance, "repo": row["repo"], "why": why,
             "base": row["base_commit"], "version": row["version"], "fix": row["patch"],
-            "fix_tests": row["test_patch"], "wrong": patch, "issue": row["problem_statement"][:4000], "tests": tests})
+            "fix_tests": row["test_patch"], "wrong": patch, "issue": row["problem_statement"][:4000], "tests": tests,
+            "developer": developer.get((tool, instance), [])[:8]})
     chosen = []
     while len(chosen) < count and any(by_repo.values()):
         for repo in sorted(by_repo):
             if by_repo[repo] and len(chosen) < count:
                 chosen.append(by_repo[repo].pop(0))
-    return chosen
+    return [task for task in chosen if not only or task["id"] in only]
 
 
 def matrix(pilot: Path) -> str:
@@ -246,6 +255,7 @@ def check(slot: int, pilot: Path, bundle: Path, out: Path, tools: str = "llmproo
         result["task"] = task["id"]
     for key in ("tool", "instance", "repo", "why"):
         result[key] = task[key]
+    result["developer"], result["tests"] = task.get("developer", []), task.get("tests", [])  # for the summary
     (out / "result.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
     print(json.dumps({k: result.get(k) for k in ("task", "stopped")}))
 
@@ -312,6 +322,8 @@ def inside(task_path: Path, out: Path) -> None:
             save()
         if "crosshair" in tools:
             runs["crosshair"] = _timed(_crosshair, base, runs["llmproof"].get("changed") or [])
+        if case == "wrong" and task.get("developer"):  # last: it checks the old code out, and back
+            result["developer_runs"] = _developer_runs(task["developer"], base)
     save()
 
 
@@ -392,6 +404,41 @@ def _in_group(argv: list, limit: int) -> tuple[str, bool]:
     except subprocess.TimeoutExpired:
         os.killpg(proc.pid, signal.SIGKILL)
         return proc.communicate()[0], False
+
+
+_SUMMARY_LINE = re.compile(r"^(PASSED|FAILED|ERROR|XFAIL|XPASS) (\S+)", re.M)  # pytest -rA: "FAILED a.py::test_x - ..."
+
+
+def _developer_runs(tests: list, base: str, limit: float = 300.0) -> dict:
+    """The developer tests the wrong patch fails (PatchDiff's), run here by themselves: on the patch, then on the old
+    code. One that fails on the patch and passes on the old code proves the patch wrong once llmproof runs it (as
+    _broken does); any other can't, wherever llmproof looks. Reported, never counted: {test: {"patch": outcome, "old":
+    outcome}}. A test the tree doesn't have stops pytest before it runs any, so a file's tests left without an outcome
+    run alone."""
+    ends = time.monotonic() + limit
+    runs: dict = {test: {} for test in tests}
+
+    def outcomes(selected: list) -> tuple[dict, str]:
+        left = ends - time.monotonic()
+        if left < 5:
+            return {}, ""
+        said, _ = _in_group([TESTBED, "-m", "pytest", "-q", "-rA", "-p", "no:cacheprovider", *selected], int(left))
+        return {nodeid: outcome.lower() for outcome, nodeid in _SUMMARY_LINE.findall(said)}, said
+
+    for side in ("patch", "old"):
+        if side == "old":
+            _git("checkout", "-q", base, "--", ".")
+        for file in sorted({test.split("::", 1)[0] for test in tests}):
+            group = [test for test in tests if test.split("::", 1)[0] == file]
+            found, said = outcomes(group)
+            for test in group:
+                outcome = found.get(test) or found.get(file)  # "ERROR a.py - ImportError": the file can't be collected
+                if outcome is None and len(group) > 1:
+                    alone, said = outcomes([test])
+                    outcome = alone.get(test) or alone.get(file)
+                runs[test][side] = outcome or ("not found" if "not found" in said else "no result" if said else "not run")
+    _git("checkout", "-q", "HEAD", "--", ".")
+    return runs
 
 
 def _changed_sources(base: str) -> list[str]:
@@ -588,6 +635,64 @@ def _details(ran: list) -> list:
     return lines + ["", "</details>"]
 
 
+def _place(test: str, r: dict) -> tuple[str, str]:
+    """Where one developer test a wrong patch fails was, for llmproof's check of it: (kind, text)."""
+    c = r["cases"]["wrong"].get("llmproof") or {}
+    stats = c.get("stats") or {}
+    ran, unrun = list(stats.get("related_files") or []), list(stats.get("related_unrun") or [])
+    file = str(test).split("::", 1)[0]
+    if any(f.get("kind") == "breaks" and f.get("input") == test for f in c.get("findings") or []):
+        return "proven", "proven"
+    if file in (r.get("tests") or []):
+        return "given", "in the fix's test files"
+    if file in ran:
+        return "ran", f"in file {ran.index(file) + 1} of the {len(ran)} other test files run"
+    if file in unrun:
+        return "unrun", "in a file chosen, not run"
+    if not (ran or unrun or "related tests" in (stats.get("phases") or {})):
+        return "untried", "where no other test files were tried"
+    return "unchosen", "in a file not chosen"
+
+
+def _alone(run: dict) -> str:
+    """What one developer test did when the check ran it by itself (_developer_runs), on the patch and the old code."""
+    if not run:
+        return ""
+    if run.get("patch") == "failed" and run.get("old") == "passed":
+        return " (here it fails on the patch and passes on the old code)"
+    return f" (here: {_plain(run.get('patch', 'not run'), 20)} on the patch, {_plain(run.get('old', 'not run'), 20)} " \
+           "on the old code)"
+
+
+def _developer_summary(ran: list) -> list:
+    """Where each developer test a wrong patch fails (PatchDiff's, at most 8 a patch) was, for llmproof: proven; in
+    the fix's own test files, which the check hands it; in another test file it ran; in one it chose and had no time
+    for; in one it didn't choose; or in a check that tried no other test files. Then what each did run by itself: only
+    one that fails on the patch and passes on the old code can be proof. What to improve, when a wrong patch is missed
+    (22 December: 15 of 27 had no proof)."""
+    cases = [r for r in ran if r.get("developer")]
+    if not cases:
+        return []
+    lines, tally = [], dict.fromkeys(("proven", "given", "ran", "unrun", "unchosen", "untried"), 0)
+    alone = [(r.get("developer_runs") or {}).get(test) for r in cases for test in r["developer"]]
+    for r in cases:
+        places = [(test, *_place(test, r)) for test in r["developer"]]
+        for _, kind, _ in places:
+            tally[kind] += 1
+        lines.append(f"- **{r['task']}**: " + "; ".join(
+            f"`{_plain(test, 160)}` {text}{_alone((r.get('developer_runs') or {}).get(test) or {})}"
+            for test, _, text in places))
+    proof = sum(1 for run in alone if run and run.get("patch") == "failed" and run.get("old") == "passed")
+    return ["", "<details><summary>Where the developer tests each wrong patch fails were</summary>", "",
+            f"Of the {sum(tally.values())} developer tests the wrong patches fail (at most 8 a patch): {tally['proven']} "
+            f"proven by llmproof, {tally['given']} in the fix's own test files (which the check runs), {tally['ran']} in "
+            f"other test files it ran, {tally['unrun']} in files it chose but had no time for, {tally['unchosen']} in "
+            f"files it didn't choose, {tally['untried']} in checks that tried no other test files."
+            + (f" Run by themselves here, {proof} of {sum(1 for run in alone if run)} failed on the patch and passed on "
+               "the old code, as llmproof's proof that a change breaks a test needs." if any(alone) else ""), "",
+            *lines, "", "</details>"]
+
+
 def summary(folder: Path) -> str:
     """For each tool: the wrong patches it flags, the accepted fixes it flags (each one a false alarm,
     unless a person reads it as a true statement about the fix), and its time per case."""
@@ -618,18 +723,21 @@ def summary(folder: Path) -> str:
         cells = [" / ".join(_mark(tool, r["cases"][case].get(tool) or {}) for case in ("wrong", "fix")) for tool in tools]
         lines.append(f"| {r['task']} | {r['why']} | " + " | ".join(cells) + " |")
     if "llmproof" in tools and ran:
-        lines += _details(ran)
+        lines += _details(ran) + _developer_summary(ran)
     return "\n".join(lines) + "\n"
 
 
-if __name__ == "__main__":
-    command, *rest = sys.argv[1:]
+def main(argv: list[str]) -> None:
+    command, *rest = argv
     if command == "fetch":
         fetch(Path(rest[0]))
     elif command == "explore":
         explore(Path(rest[0]))
     elif command == "select":
-        print(json.dumps(select(Path(rest[0]), int(rest[rest.index("--count") + 1]) if "--count" in rest else 30)))
+        count = int(rest[rest.index("--count") + 1]) if "--count" in rest else 30
+        only = {name.strip() for name in rest[rest.index("--only") + 1].split(",") if name.strip()} \
+            if "--only" in rest else set()
+        print(json.dumps(select(Path(rest[0]), count, only or None)))
     elif command == "matrix":
         print(matrix(Path(rest[0])))
     elif command == "check":
@@ -640,3 +748,7 @@ if __name__ == "__main__":
         print(summary(Path(rest[0])))
     else:
         sys.exit(f"unknown command {command!r}")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

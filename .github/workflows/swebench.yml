@@ -25,6 +25,10 @@ on:
         description: "Which tools to run on each: llmproof, and mutmut and CrossHair to compare"
         required: false
         default: "llmproof,mutmut,crosshair"
+      only:
+        description: "Of those, only these cases (tool/instance, comma-separated, as the table names them); empty: all"
+        required: false
+        default: ""
 
 permissions: {}
 
@@ -84,9 +88,10 @@ jobs:
         if: inputs.stage == 'run'
         env:
           COUNT: ${{ inputs.count }}
+          ONLY: ${{ inputs.only }}
         run: |
           mkdir -p bundle
-          python -I benchmarks/swebench.py select "$RUNNER_TEMP/data" --count "$COUNT" > bundle/pilot.json
+          python -I benchmarks/swebench.py select "$RUNNER_TEMP/data" --count "$COUNT" --only "$ONLY" > bundle/pilot.json
           python -m pip wheel --quiet --disable-pip-version-check --no-deps --wheel-dir bundle .
           # pytest, for tasks whose environment lacks it: installed offline, inside the container
           python -m pip download --quiet --disable-pip-version-check --only-binary=:all: --python-version 3.9 \

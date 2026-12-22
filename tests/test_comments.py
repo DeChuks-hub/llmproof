@@ -41,6 +41,22 @@ def test_a_saved_result_renders_exactly_like_the_live_one():
     assert report.comment(again).startswith(report.COMMENT_MARKER + "\n### llmproof: PROVEN")
 
 
+def test_a_saved_result_keeps_its_stats_and_the_other_test_files_it_ran_as_texts():
+    # The SWE-bench summary places each developer test a wrong patch fails among the other test files llmproof ran,
+    # read back from the report. The loader read every stat as a number: a list or a dict came back as 0.
+    original = _result()
+    original.stats.related, original.stats.related_files = 2, ["tests/test_a.py", "tests/test_b.py"]
+    original.stats.related_unrun, original.stats.unwritten = ["tests/test_c.py"], {"Node": 3, "Quantity": 1}
+    again = report.from_json(json.loads(json.dumps(report.to_json(original))))
+    assert again.stats == original.stats
+    data = report.to_json(original)
+    data["stats"].update(related_files="tests/test_a.py", related_unrun=[{"x": 1}, "t" * 1000, *["u.py"] * 300],
+                         unwritten={"Node": "3", **{f"T{n}": n for n in range(50)}})
+    back = report.from_json(data).stats
+    assert back.related_files == [] and back.related_unrun[0] == "t" * 300 and len(back.related_unrun) == 99
+    assert back.unwritten["Node"] == 0 and len(back.unwritten) == 12
+
+
 def test_a_hostile_result_cannot_choose_the_comments_text(tmp_path):
     data = report.to_json(_result())
     finding = data["findings"][0]

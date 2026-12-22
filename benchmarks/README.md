@@ -422,7 +422,7 @@ The same 27 patches and their fixes, in the same containers, with each tool give
 
 llmproof's flags are its proofs that a change does something wrong (a behaviour change, a crash, a test of yours it breaks). Its notes of a gap in the tests (a changed line no test runs, or a planted bug they miss) are counted apart, beside the flags: they say something true about the project's tests whichever patch is right. Until 15 November this table counted them as flags (6 and 5).
 
-To run it: Actions → swebench → Run workflow, with stage `run`. The `tools` input names the tools, and runs all three by default. mutmut is built from source in a job that can read nothing, so the job that can read this repository runs only llmproof's code.
+To run it: Actions → swebench → Run workflow, with stage `run`. The `tools` input names the tools, and runs all three by default. The `only` input runs just the cases it names, as the table names them (`CodeStory/sympy__sympy-13031`), comma-separated. mutmut is built from source in a job that can read nothing, so the job that can read this repository runs only llmproof's code. The summary says, for each developer test a wrong patch fails, where it was for llmproof: proven, in the fix's own test files, in another test file it ran, or in one it didn't run. Each is also run by itself, on the patch and on the old code: only a test that fails on the patch and passes on the old code can prove the patch wrong.
 
 | | llmproof | mutmut | CrossHair |
 |---|---|---|---|

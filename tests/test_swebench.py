@@ -21,10 +21,10 @@ def swebench(monkeypatch):
     return swebench
 
 
-def _task(folder, task: str, wrong: dict, fix: dict) -> None:
+def _task(folder, task: str, wrong: dict, fix: dict, **extra) -> None:
     path = folder / task / "result.json"
     path.parent.mkdir(parents=True)
-    path.write_text(json.dumps({"task": task, "why": "it reads the wrong field",
+    path.write_text(json.dumps({"task": task, "why": "it reads the wrong field", **extra,
                                 "cases": {"wrong": {"llmproof": wrong}, "fix": {"llmproof": fix}}}), encoding="utf-8")
 
 
@@ -96,28 +96,129 @@ def _docker(calls: list, answers: list):
     return run
 
 
-def test_each_wrong_patchs_failing_tests_are_listed_with_whether_the_check_runs_their_file(swebench, tmp_path, capsys):
-    results = tmp_path / "patchdiff" / "PatchDiff" / "results"
+def _published(swebench, folder, wrong: dict) -> None:
+    """PatchDiff's results and SWE-bench Verified, as fetch leaves them in ``folder``. ``wrong`` maps each (tool,
+    instance) to the developer tests its patch fails that the fix passes; each instance is a project of its own, and
+    its fix's tests change pkg/tests/test_a.py."""
+    results = folder / "patchdiff" / "PatchDiff" / "results"
     results.mkdir(parents=True)
-    fails = {"oracle_pass_model_fail": ["pkg/tests/test_a.py::test_kept", "pkg/tests/test_b.py::test_elsewhere"],
-             "difference": "functionality"}
     for tool in swebench.TOOL_NAMES:
-        runall = {"o__p-1": fails} if tool == "CodeStory" else {}
+        runall = {instance: {"oracle_pass_model_fail": tests, "difference": "functionality"}
+                  for (named, instance), tests in wrong.items() if named == tool}
         (results / f"RQ1_{tool}_runall.json").write_text(json.dumps(runall), encoding="utf-8")
     (results / "RQ34.csv").write_text("tool,instance,pattern,correctness\n", encoding="utf-8")
     test_patch = "--- a/pkg/tests/test_a.py\n+++ b/pkg/tests/test_a.py\n@@ -1 +1,2 @@\n+x\n"
-    (tmp_path / "verified.json").write_text(json.dumps([{
-        "instance_id": "o__p-1", "repo": "o/p", "base_commit": "abc", "version": "1", "patch": "fix",
-        "test_patch": test_patch, "problem_statement": "the issue"}]), encoding="utf-8")
-    (tmp_path / "preds").mkdir()
-    for name in swebench.TOOL_NAMES.values():
-        pred = {"instance_id": "o__p-1", "model_patch": "diff --git a/pkg/m.py b/pkg/m.py\n"}
-        (tmp_path / "preds" / f"{name}.jsonl").write_text(json.dumps(pred) if name == swebench.TOOL_NAMES["CodeStory"]
-                                                           else "", encoding="utf-8")
+    (folder / "verified.json").write_text(json.dumps([{
+        "instance_id": instance, "repo": instance.split("-")[0].replace("__", "/"), "base_commit": "abc",
+        "version": "1", "patch": "fix", "test_patch": test_patch, "problem_statement": "the issue"}
+        for instance in sorted({instance for _, instance in wrong})]), encoding="utf-8")
+    (folder / "preds").mkdir()
+    for tool, name in swebench.TOOL_NAMES.items():
+        preds = [{"instance_id": instance, "model_patch": "diff --git a/pkg/m.py b/pkg/m.py\n"}
+                 for named, instance in wrong if named == tool]
+        (folder / "preds" / f"{name}.jsonl").write_text("\n".join(json.dumps(p) for p in preds), encoding="utf-8")
+
+
+def test_each_wrong_patchs_failing_tests_are_listed_with_whether_the_check_runs_their_file(swebench, tmp_path, capsys):
+    _published(swebench, tmp_path, {("CodeStory", "o__p-1"): ["pkg/tests/test_a.py::test_kept",
+                                                              "pkg/tests/test_b.py::test_elsewhere"]})
     swebench.failing(tmp_path)
     out = capsys.readouterr().out
     assert "CodeStory/o__p-1: fails 2, 1 in the fix's test files ['pkg/tests/test_a.py']" in out
     assert "    in  pkg/tests/test_a.py::test_kept" in out and "    out pkg/tests/test_b.py::test_elsewhere" in out
+
+
+def test_a_chosen_patch_carries_the_developer_tests_it_fails_and_a_run_can_name_its_cases(swebench, tmp_path, capsys,
+                                                                                         monkeypatch):
+    # 22 December: to see why llmproof missed 15 of 27 wrong patches, a run of just those, each case's result naming
+    # the developer tests its patch fails, so the summary can say where llmproof looked for each
+    tests = [f"pkg/tests/test_{n}.py::test_x" for n in range(10)]
+    _published(swebench, tmp_path, {("CodeStory", "o__p-1"): tests, ("OpenHands", "q__r-2"): tests[:1]})
+    chosen = swebench.select(tmp_path, 30)
+    assert [t["id"] for t in chosen] == ["CodeStory/o__p-1", "OpenHands/q__r-2"]
+    assert chosen[0]["developer"] == tests[:8] and chosen[1]["developer"] == tests[:1]  # at most 8 a case
+    assert [t["id"] for t in swebench.select(tmp_path, 30, only={"OpenHands/q__r-2"})] == ["OpenHands/q__r-2"]
+    swebench.main(["select", str(tmp_path), "--count", "30", "--only", " OpenHands/q__r-2,nobody/x"])
+    assert [t["id"] for t in json.loads(capsys.readouterr().out)] == ["OpenHands/q__r-2"]
+    swebench.main(["select", str(tmp_path), "--count", "1", "--only", ""])  # no case named: the first ``count``
+    assert [t["id"] for t in json.loads(capsys.readouterr().out)] == ["CodeStory/o__p-1"]
+    # a case whose image can't be pulled still says which developer tests it fails, and which test files it was given
+    import subprocess
+    monkeypatch.setattr(swebench, "_pull", lambda image: subprocess.CompletedProcess([], 1, "", "no such image"))
+    (tmp_path / "pilot.json").write_text(json.dumps(chosen), encoding="utf-8")
+    swebench.check(0, tmp_path / "pilot.json", tmp_path, tmp_path / "out")
+    capsys.readouterr()
+    result = json.loads((tmp_path / "out" / "result.json").read_text(encoding="utf-8"))
+    assert result["stopped"].startswith("no image") and result["developer"] == tests[:8]
+    assert result["tests"] == ["pkg/tests/test_a.py"]
+
+
+def test_the_summary_places_each_developer_test_a_wrong_patch_fails_where_llmproof_looked(swebench, tmp_path):
+    stats = {"related": 2, "related_files": ["pkg/tests/test_c.py", "pkg/tests/test_d.py"],
+             "related_unrun": ["pkg/tests/test_e.py"]}
+    broke = {"kind": "breaks", "function": "m.f", "input": "pkg/tests/test_d.py::test_y[a|b]", "facts": []}
+    wrong = {"flagged": True, "findings": [broke], "stats": stats, "verdict": "proven"}
+    fix = {"flagged": False, "findings": [], "stats": {}, "verdict": "held"}
+    developer = ["pkg/tests/test_a.py::test_given", "pkg/tests/test_c.py::test_ran", "pkg/tests/test_d.py::test_y[a|b]",
+                 "pkg/tests/test_e.py::test_late", "pkg/tests/test_f.py::test_far"]
+    alone = {"pkg/tests/test_c.py::test_ran": {"patch": "failed", "old": "passed"},
+             "pkg/tests/test_e.py::test_late": {"patch": "passed", "old": "passed"}}
+    _task(tmp_path / "run", "a", wrong, fix, developer=developer, tests=["pkg/tests/test_a.py"], developer_runs=alone)
+    swept = {"related": 0, "related_files": [], "related_unrun": [], "phases": {"related tests": 30.0}}
+    _task(tmp_path / "run", "b", dict(wrong, findings=[], flagged=False, stats=swept), fix,
+          developer=["pkg/tests/test_c.py::test_ran"], tests=[])
+    _task(tmp_path / "run", "c", wrong, fix)  # a result from before the developer tests were kept: not listed
+    _task(tmp_path / "run", "d", dict(wrong, findings=[], flagged=False, stats={}), fix,  # out of time before them
+          developer=["pkg/tests/test_c.py::test_ran"], tests=[])
+    text = swebench.summary(tmp_path / "run")
+    block = text.split("<summary>Where the developer tests each wrong patch fails were</summary>")[1]
+    assert block.split("</details>")[0].strip().splitlines() == [
+        "Of the 7 developer tests the wrong patches fail (at most 8 a patch): 1 proven by llmproof, 1 in the fix's own "
+        "test files (which the check runs), 1 in other test files it ran, 1 in files it chose but had no time for, 2 in "
+        "files it didn't choose, 1 in checks that tried no other test files. Run by themselves here, 1 of 2 failed on "
+        "the patch and passed on the old code, as llmproof's proof that a change breaks a test needs.", "",
+        "- **a**: `pkg/tests/test_a.py::test_given` in the fix's test files; `pkg/tests/test_c.py::test_ran` in file 1 "
+        "of the 2 other test files run (here it fails on the patch and passes on the old code); "
+        "`pkg/tests/test_d.py::test_y[a/b]` proven; `pkg/tests/test_e.py::test_late` in a file chosen, not run "
+        "(here: passed on the patch, passed on the old code); `pkg/tests/test_f.py::test_far` in a file not chosen",
+        "- **b**: `pkg/tests/test_c.py::test_ran` in a file not chosen",
+        "- **d**: `pkg/tests/test_c.py::test_ran` where no other test files were tried"]
+    _task(tmp_path / "old", "c", wrong, fix)
+    assert "Where the developer tests" not in swebench.summary(tmp_path / "old")
+
+
+def test_each_developer_test_runs_by_itself_on_the_patch_and_on_the_old_code(swebench, monkeypatch):
+    # 22 December: running a developer test a missed wrong patch fails proves the patch wrong only if it fails on the
+    # patch and passes on the old code, as llmproof's proof that a change breaks a test needs
+    gits: list = []
+    runs: list = []
+    said = {("patch", "a.py::test_x"): "FAILED a.py::test_x - assert 1 == 2", ("old", "a.py::test_x"): "PASSED a.py::test_x",
+            ("patch", "b.py::test_y[1-2]"): "PASSED b.py::test_y[1-2]",
+            ("old", "b.py::test_y[1-2]"): "FAILED b.py::test_y[1-2] - KeyError"}
+
+    def in_group(argv, limit):
+        tests = argv[argv.index("no:cacheprovider") + 1:]
+        runs.append(tests)
+        if "a.py::test_gone" in tests:  # a test the tree doesn't have: pytest stops before it runs any
+            return "ERROR: not found: /testbed/a.py::test_gone\n", True
+        if tests == ["c.py::test_z"]:
+            return "ERROR c.py - ImportError: no module named z\n", True
+        side = "old" if gits else "patch"
+        return "\n".join(said[(side, test)] for test in tests) + "\n", True
+
+    monkeypatch.setattr(swebench, "_in_group", in_group)
+    monkeypatch.setattr(swebench, "_git", lambda *args, stdin=None: gits.append(args))
+    found = swebench._developer_runs(["a.py::test_x", "a.py::test_gone", "b.py::test_y[1-2]", "c.py::test_z"], "abc")
+    assert found == {"a.py::test_x": {"patch": "failed", "old": "passed"},
+                     "a.py::test_gone": {"patch": "not found", "old": "not found"},
+                     "b.py::test_y[1-2]": {"patch": "passed", "old": "failed"},
+                     "c.py::test_z": {"patch": "error", "old": "error"}}
+    assert gits == [("checkout", "-q", "abc", "--", "."), ("checkout", "-q", "HEAD", "--", ".")]
+    assert runs[:3] == [["a.py::test_x", "a.py::test_gone"], ["a.py::test_x"], ["a.py::test_gone"]]
+    monkeypatch.setattr(swebench.time, "monotonic", lambda: 1e9 if gits else 0.0)  # the time is up after one side
+    gits.clear()
+    found = swebench._developer_runs(["a.py::test_x"], "abc", limit=60)
+    assert found == {"a.py::test_x": {"patch": "failed", "old": "not run"}}
 
 
 def test_a_pull_the_registry_refuses_is_tried_again_with_no_stored_login(swebench, monkeypatch):

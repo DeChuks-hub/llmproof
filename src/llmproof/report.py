@@ -289,6 +289,11 @@ def _number(value) -> float:
     return value if isinstance(value, (int, float)) and not isinstance(value, bool) else 0
 
 
+def _texts(value, count: int, limit: int) -> list:
+    """A list of texts read back: anything else is no list, and an entry that is no text is left out."""
+    return [_text(v, limit) for v in value[:count] if isinstance(v, str)] if isinstance(value, list) else []
+
+
 def _task_checks(data: dict) -> dict:
     """The task checks' part of a report read back: each field checked and cut to length, as for the rest."""
     def items(name: str, fields: tuple) -> list:
@@ -346,11 +351,15 @@ def from_json(data) -> Result:
     if isinstance(data.get("task_examples"), dict):
         result.task_examples = _task_examples(data["task_examples"])
     stats = _object(data.get("stats"))
-    for name in asdict(result.stats):
-        if name != "phases":
+    for name, value in asdict(result.stats).items():
+        if isinstance(value, (int, float)):  # the counts and the time; each other stat is read below, by its own type
             setattr(result.stats, name, _number(stats.get(name)))
     phases = _object(stats.get("phases"))
     result.stats.phases = {_text(name, 20): _number(seconds) for name, seconds in list(phases.items())[:12]}
+    unwritten = _object(stats.get("unwritten"))
+    result.stats.unwritten = {_text(name, 60): _number(count) for name, count in list(unwritten.items())[:12]}
+    result.stats.related_files = _texts(stats.get("related_files"), 100, 300)
+    result.stats.related_unrun = _texts(stats.get("related_unrun"), 100, 300)
     for f in list(data.get("findings") or [])[:20]:
         if not isinstance(f, dict):
             continue
