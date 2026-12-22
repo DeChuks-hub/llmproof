@@ -2678,7 +2678,9 @@ class _Run:
     def _pytest(self, args: list[str], root: Path | None = None) -> list[str]:
         # One test file that can't be imported here (it needs a package this Python lacks) must not
         # stop the rest of the suite from running. root: where your tests run, your project or a copy of the old one.
-        return [self.python, "-m", "pytest", "-q", "-p", "llmproof_plugin", "-p", "no:randomly",
+        # llmproof_pytest starts pytest with the swaps (LLMPROOF_MUTANT) in place: a plugin your addopts load comes
+        # before llmproof's own, and may import your code before the plugin could swap it.
+        return [self.python, "-m", "llmproof_pytest", "-q", "-p", "llmproof_plugin", "-p", "no:randomly",
                 "--continue-on-collection-errors", "-o", f"cache_dir={self.ws.dir / 'pytest-cache'}",
                 *self.pytest_options, "--rootdir", str(self.root if root is None else root), *args]
 

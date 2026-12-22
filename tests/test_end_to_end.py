@@ -986,6 +986,34 @@ def test_a_test_that_fails_before_the_change_too_proves_nothing(make_repo):
     assert "1 of your tests already fails; llmproof left it out (test_calc.py::test_wrong)" in result.notes
 
 
+# A package whose __init__ imports the changed module, and a pytest plugin of its own that your settings load: pytest
+# puts your addopts before llmproof's options, so the plugin imports your code before llmproof can swap any of it.
+# Found on SWE-bench: scikit-learn's setup.cfg has "-p sklearn.tests.random_seed" in addopts.
+EARLY = {"shop/__init__.py": "from shop.calc import double\n", "shop/calc.py": DOUBLE,
+         "shop/seed.py": "import shop  # noqa: F401, as sklearn's random_seed plugin imports sklearn\n",
+         "pytest.ini": "[pytest]\naddopts = -p shop.seed\n",
+         "test_calc.py": "from shop.calc import double\n\n\ndef test_double():\n    assert double(3) == 6\n"}
+
+
+def test_a_test_the_change_breaks_runs_on_the_old_code_when_your_settings_load_a_plugin_that_imports_your_code(
+        make_repo):
+    repo = make_repo(EARLY, {"shop/calc.py": DOUBLE_BROKEN})
+    result = check(Options(path=str(repo), python=sys.executable, examples=5, jobs=1))
+    assert [f.call for f in result.findings if f.kind == "breaks"] == ["test_calc.py::test_double"], result.notes
+    assert not any("already fail" in note for note in result.notes), result.notes
+
+
+def test_planted_bugs_are_in_place_when_your_settings_load_a_plugin_that_imports_your_code(make_repo):
+    # Every planted bug would otherwise survive, as your tests ran your code and not the bug: a false gap in them
+    verdicts = []
+    for settings in ("[pytest]\naddopts = -p shop.seed\n", "[pytest]\n"):  # the second: no plugin to load first
+        repo = make_repo(dict(EARLY, **{"pytest.ini": settings}),
+                         {"shop/calc.py": "def double(x: int) -> int:\n    return x + x\n"}, name=f"repo{len(verdicts)}")
+        result = check(Options(path=str(repo), python=sys.executable, examples=5, jobs=1))
+        verdicts.append((result.stats.mutants, result.stats.killed, result.stats.survived))
+    assert verdicts[0] == verdicts[1] and verdicts[1][1] > 0, verdicts
+
+
 def test_a_test_the_change_breaks_is_found_among_more_failing_tests_than_are_checked_four_times(make_repo):
     # SWE-bench: 215 of xarray's other tests failed on both versions (packages its image lacks), and only the first
     # ten failing tests were run on the old code, so the one a wrong patch broke never was

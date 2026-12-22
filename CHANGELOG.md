@@ -17,6 +17,12 @@
   still the new ones, so such a test failed on both versions and proved nothing. It counts only when its failure
   names a file the change made, and never for line ends alone, which a checkout may convert. On SWE-bench, two
   wrong patches (sympy-13877, sympy-20801) end a file with a blank line, which that test fails on.
+- **A plugin your pytest settings load no longer hides the old code or a planted bug from your tests.** pytest
+  puts your addopts before llmproof's options, so a plugin named there with `-p` loaded first and could import
+  your code before llmproof swapped any of it: a test the change broke seemed to fail on the old code too
+  ("already fails"), and each planted bug in that module seemed to get past your tests. llmproof now starts pytest
+  itself, with its swaps already in place. On SWE-bench, scikit-learn's settings load `sklearn.tests.random_seed`,
+  and the developer tests both wrong patches of scikit-learn-25102 break were left out as already failing.
 
 ## 0.2.0 (22 December 2026)
 

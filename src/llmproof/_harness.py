@@ -296,8 +296,13 @@ def install_override(module: str, path: str, replacement: str) -> None:
     """Make ``import module`` load the source in file ``replacement`` instead of ``path``.
 
     Neither file is changed. llmproof uses this to run your tests against a
-    mutant without touching your working tree.
+    mutant without touching your working tree. Installed again (llmproof_pytest
+    installs each swap before pytest starts, and llmproof's plugin once pytest
+    has added its own import hook), the swap moves to the front: one swap, ahead
+    of the hooks added since, as when only the plugin installed it.
     """
+    sys.meta_path[:] = [finder for finder in sys.meta_path if not (
+        isinstance(finder, _SwapFinder) and (finder.module, finder.path, finder.replacement) == (module, path, replacement))]
     sys.meta_path.insert(0, _SwapFinder(module, path, replacement))
 
 

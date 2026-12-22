@@ -150,6 +150,21 @@ def test_a_swapped_module_loads_from_the_replacement_and_ignores_stale_bytecode(
             sys.modules.pop(name, None)
 
 
+def test_a_swap_installed_again_moves_ahead_of_the_import_hooks_added_since(monkeypatch, tmp_path):
+    # llmproof_pytest installs each swap before pytest starts; llmproof's plugin installs it again once pytest has
+    # added its own import hook (the one that rewrites asserts): one swap, first in line, as before
+    monkeypatch.setattr(sys, "meta_path", list(sys.meta_path))  # restored after the test
+    real, replacement = str(tmp_path / "mod.py"), str(tmp_path / "old.py")
+    h.install_override("swapdemo.mod", real, replacement)
+    hook = importlib.machinery.PathFinder()  # stands for the hook pytest adds in between
+    sys.meta_path.insert(0, hook)
+    h.install_override("swapdemo.mod", real, replacement)
+    swaps = [f for f in sys.meta_path if isinstance(f, h._SwapFinder)]
+    assert len(swaps) == 1 and sys.meta_path[0] is swaps[0] and sys.meta_path[1] is hook
+    h.install_override("swapdemo.other", real, replacement)  # another module's swap is another swap
+    assert len([f for f in sys.meta_path if isinstance(f, h._SwapFinder)]) == 2
+
+
 def test_network_is_blocked_but_this_machine_is_not(monkeypatch):
     for owner, name in ((socket.socket, "connect"), (socket.socket, "connect_ex"), (socket, "getaddrinfo")):
         monkeypatch.setattr(owner, name, getattr(owner, name))  # restored after the test

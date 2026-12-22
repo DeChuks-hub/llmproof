@@ -819,6 +819,7 @@ class Workspace:
         self.bin.mkdir()
         shutil.copyfile(_HERE / "_harness.py", self.bin / "llmproof_harness.py")
         shutil.copyfile(_HERE / "_plugin.py", self.bin / "llmproof_plugin.py")
+        shutil.copyfile(_HERE / "_pytest_main.py", self.bin / "llmproof_pytest.py")
         shutil.copyfile(_HERE / "_jsharness.mjs", self.bin / "llmproof_harness.mjs")
         self.links: list[Path] = []  # links into your project, removed before the folder is
         (self.dir / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")

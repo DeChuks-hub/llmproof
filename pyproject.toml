@@ -72,9 +72,9 @@ ignore_missing_imports = true
 
 [tool.coverage.run]
 # llmproof's own code wherever the tests run it: in their process, and in the processes they start, where a check
-# runs the harness and the pytest plugin as copies in its workspace (bin/). tests/coverage_copies.py then counts
+# runs the harness, the pytest plugin and what starts pytest as copies in its workspace (bin/). tests/coverage_copies.py then counts
 # the copies' lines as their originals' (G4).
-include = ["*/src/llmproof/*", "*/bin/llmproof_harness.py", "*/bin/llmproof_plugin.py"]
+include = ["*/src/llmproof/*", "*/bin/llmproof_harness.py", "*/bin/llmproof_plugin.py", "*/bin/llmproof_pytest.py"]
 patch = ["_exit", "subprocess"]  # a process that ends with os._exit keeps what it measured; the processes the
 # tests start are measured by coverage itself, since pytest-cov 7 no longer does it
 # A run that names its own source (pytest --cov=llmproof.deep) measures just that, as it asks: coverage then sets
