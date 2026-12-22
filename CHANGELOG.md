@@ -26,7 +26,8 @@
 - **llmproof says why it left out each failing test, and says "already fails" only of one that fails on the old
   code too.** A failing test it couldn't prove broken was always "already failing", even one that never ran on the
   old code: past the first 10, out of time, or one whose run gave no result. The notes now give the reason, and
-  the JSON report lists every one (`stats.left_out`, test -> reason).
+  the JSON report lists every one (`stats.left_out`, test -> reason). A failing test the change wrote or edited
+  is named as the change's own, which is for the agent to fix, not as one that already fails.
 
 ## 0.2.0 (22 December 2026)
 

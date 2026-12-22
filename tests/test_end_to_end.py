@@ -1060,6 +1060,11 @@ def test_a_test_the_change_edits_is_never_called_broken(make_repo):
                                                                        "test_calc.py": edited})
     result = check(Options(path=str(repo), python=sys.executable, examples=5, jobs=1))
     assert not [f for f in result.findings if f.kind == "breaks"]
+    # and the notes say so: they said it "already fails", which it doesn't, and which tells the agent to look away
+    assert result.stats.left_out == {"test_calc.py::test_double": "the change wrote or edited it"}
+    assert ("1 test the change wrote or edited fails on your code; it's the change's own, so llmproof didn't count it "
+            "(test_calc.py::test_double)") in result.notes, result.notes
+    assert not any("already fail" in n for n in result.notes), result.notes
 
 
 LABEL = 'def label(name: str) -> str:\n    return name.title()\n'

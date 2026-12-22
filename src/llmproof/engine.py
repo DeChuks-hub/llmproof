@@ -121,6 +121,7 @@ NAMES_NO_CHANGE = "its failure names no file the change made"
 NO_RESULT = "a fresh run gave no result: out of time, or the run stopped"
 NO_TIME = "no time left to run it on the old code"
 NO_OLD_CODE = "llmproof had no old version of the changed code to run it on"
+OWN_TEST = "the change wrote or edited it"  # a failing test of the change's own is the change's to fix, not yours
 RELATED_BATCH = 4  # test files to a process in _related_round: a file that runs past the time left costs only its own
 RELATED_SECONDS = 60.0  # the least time _related_round gets: twice what your chosen tests took, when that is longer
 
@@ -2860,21 +2861,28 @@ class _Run:
 
     def _note_failing(self, among: list[str] | None = None) -> None:
         """Name your failing tests that _broken left out, and why (Stats.left_out): a function only these tests run is
-        otherwise reported as one no test covers. Only a test that failed on the old code too already fails; one with
-        no reason is a test the change wrote or edited, which _broken leaves to the change."""
+        otherwise reported as one no test covers. Only a test that failed on the old code too already fails; a test
+        the change wrote or edited is the change's own, and never one it broke."""
         proven, why = {f.call for f in self.broken}, self.result.stats.left_out
         left = [nodeid for nodeid in (self.failing if among is None else among) if nodeid not in proven]
-        before = [nodeid for nodeid in left if why.get(nodeid, FAILS_ON_OLD) in (FAILS_ON_OLD, FAILS_IN_COPY)]
-        unshown = [nodeid for nodeid in left if nodeid not in before]
+        own = [nodeid for nodeid in left if why.get(nodeid) == OWN_TEST]
+        before = [nodeid for nodeid in left if why.get(nodeid) in (FAILS_ON_OLD, FAILS_IN_COPY)]
+        unshown = [nodeid for nodeid in left if nodeid not in own and nodeid not in before]
         other = "other " if among is not None else ""
+        if own:
+            one = len(own) == 1
+            names = ", ".join(own[:3]) + (", ..." if len(own) > 3 else "")
+            it, its = ("it", "it's") if one else ("them", "they're")
+            self.note(f"{plural(len(own), 'test')} the change wrote or edited fail{'s' if one else ''} on your code; "
+                      f"{its} the change's own, so llmproof didn't count {it} ({names})")
         if before:
             names = ", ".join(before[:3]) + (", ..." if len(before) > 3 else "")
             self.note(f"{len(before)} of your {other}tests already fail{'s' if len(before) == 1 else ''}; llmproof left "
                       f"{'it' if len(before) == 1 else 'them'} out ({names})")
         if unshown:
             one = len(unshown) == 1
-            reasons = "; ".join(f"{nodeid}: {why[nodeid]}" for nodeid in unshown[:3]) + ("; ..." if len(unshown) > 3
-                                                                                         else "")
+            reasons = "; ".join(f"{nodeid}: {why.get(nodeid, 'no reason recorded')}" for nodeid in unshown[:3]) + (
+                "; ..." if len(unshown) > 3 else "")
             self.note(f"{len(unshown)} of your {other}tests fail{'s' if one else ''} on your code, and llmproof couldn't "
                       f"show {'it passes' if one else 'they pass'} on the old code, so it left {'it' if one else 'them'} "
                       f"out ({reasons})")
@@ -3243,6 +3251,7 @@ class _Run:
         proof is, twice in fresh processes on each side. Tests the change wrote or edited are its own, not yours. A
         test that reads your files runs in a copy of the old commit first (_broken_readers)."""
         candidates = [n for n in failing if n.split("[", 1)[0] not in self.new_tests]
+        self._leave_out([n for n in failing if n not in candidates], OWN_TEST)
         readers = [n for n in candidates if self._reads_your_files(n.split("::", 1)[0])][:BROKEN_LIMIT]
         if readers and self.base_dir is not None and not self._out_of_time():
             proven = self._broken_readers(suite, readers)
