@@ -23,6 +23,7 @@ import functools
 import hashlib
 import json
 import os
+import posixpath
 import random
 import re
 import shutil
@@ -1156,6 +1157,30 @@ def _public_callers(text: str, helpers: set[str]) -> set[str]:
     return found
 
 
+_WALKS = re.compile(r"\b(?:walk|r?glob|iglob|scandir|listdir)\(")  # a test that goes through folders
+_PY_NAMES = re.compile(r"""['"][^'"\n]*\.py['"]""")  # "*.py"
+_READS = re.compile(r"\bopen\(|\.read_text\(|\.read_bytes\(|\btokenize\.|\bast\.parse\(")  # and reads what it finds
+_MAX_READERS = 2  # of your other test files, those that read your files run first: at most these many
+
+
+def _reads_sources(text: str) -> bool:
+    """Whether a test file's code reads your Python files: it goes through folders, names Python files ("*.py") and
+    opens or parses files. Such a test (sympy's test_code_quality.py, which fails on a file that ends with a blank
+    line) reads the changed files whatever they hold, and imports or names nothing changed."""
+    return bool(_WALKS.search(text) and _PY_NAMES.search(text) and _READS.search(text))
+
+
+def _paths_in(text: str) -> set[str]:
+    """The file paths a failure's text writes, each made plain: / for \\, and no folder.. in it
+    (/testbed/sympy/utilities/tests/../../printing/latex.py is /testbed/sympy/printing/latex.py)."""
+    found = set()
+    for token in re.findall(r"[\w.~/-]+", text.replace("\\", "/")):
+        token = token.rstrip(".")
+        if "/" in token or token.endswith((".py", ".pyi")):
+            found.add(posixpath.normpath(token))
+    return found
+
+
 def _subject(rel: str) -> str:
     """What a file's name says it is about, for matching a test file to the module it tests: dataset, for
     test_dataset.py, dataset_test.py, dataset.py and _dataset.py alike."""
@@ -1646,6 +1671,7 @@ class _Run:
         self.intended: list[tuple] = []  # (candidate, the words in the intent that name it)
         self.base_dir: Path | None = None
         self.base_failed = False
+        self.reader_files: dict[str, bool] = {}  # test file -> whether it reads your files (_reads_sources)
         self.pytest_options: list[str] = []  # set when your pytest settings must be left out
         self.import_errors: list[tuple] = []  # (module, import root, its targets, traceback) for modules that did not import
         self.old_import_errors: dict[str, str] = {}  # module -> why its old version doesn't import either
@@ -2649,12 +2675,12 @@ class _Run:
 
     # ---------------------------------------------------------------- your tests
 
-    def _pytest(self, args: list[str]) -> list[str]:
+    def _pytest(self, args: list[str], root: Path | None = None) -> list[str]:
         # One test file that can't be imported here (it needs a package this Python lacks) must not
-        # stop the rest of the suite from running.
+        # stop the rest of the suite from running. root: where your tests run, your project or a copy of the old one.
         return [self.python, "-m", "pytest", "-q", "-p", "llmproof_plugin", "-p", "no:randomly",
                 "--continue-on-collection-errors", "-o", f"cache_dir={self.ws.dir / 'pytest-cache'}",
-                *self.pytest_options, "--rootdir", str(self.root), *args]
+                *self.pytest_options, "--rootdir", str(self.root if root is None else root), *args]
 
     def _related_tests(self) -> list[str]:
         """Your test files that import a changed module: what to run when the whole suite is too slow."""
@@ -2671,11 +2697,12 @@ class _Run:
                 continue
         return related if len(related) < len(every) else []  # running them all again would time out again
 
-    def _suite_env(self, extra: dict) -> dict:
+    def _suite_env(self, extra: dict, root: Path | None = None) -> dict:
         """Environment for runs of your own suite. Folders like src/ go on the path, so a project that
         is not pip-installed still imports; `python -m pytest` already puts the project folder there."""
         env = self.ws.env(extra)
-        roots = sorted({str(self.root / t.import_root) for t in self.targets if t.import_root})
+        roots = sorted({str((self.root if root is None else root) / t.import_root) for t in self.targets
+                        if t.import_root})
         env["PYTHONPATH"] = os.pathsep.join([str(self.ws.bin), *roots] +
                                             [p for p in env["PYTHONPATH"].split(os.pathsep)[1:] if p])
         return env
@@ -3176,8 +3203,13 @@ class _Run:
 
     def _broken(self, suite: dict, failing: list[str]) -> None:
         """Your tests that pass on the old code and fail on the change: each is proof in itself, checked as every
-        proof is, twice in fresh processes on each side. Tests the change wrote or edited are its own, not yours."""
+        proof is, twice in fresh processes on each side. Tests the change wrote or edited are its own, not yours. A
+        test that reads your files runs in a copy of the old commit first (_broken_readers)."""
         candidates = [n for n in failing if n.split("[", 1)[0] not in self.new_tests]
+        readers = [n for n in candidates if self._reads_your_files(n.split("::", 1)[0])][:BROKEN_LIMIT]
+        if readers and self.base_dir is not None and not self._out_of_time():
+            proven = self._broken_readers(suite, readers)
+            candidates = [n for n in candidates if n not in proven]  # the rest may still fail on what the code does
         swaps = self._old_source_swaps() if candidates and self.base_dir is not None else []
         if not swaps or self._out_of_time():
             return
@@ -3200,19 +3232,76 @@ class _Run:
             if not (all(run.get(nodeid, {}).get("outcome") == "failed" for run in now)
                     and all(run.get(nodeid, {}).get("outcome") == "passed" for run in before)):
                 continue
-            ran = self._functions_at(suite["by_test"].get(nodeid, set()))
-            t = ran[0] if ran else next((t for t in self.targets if t.changed), self.targets[0])
-            failure = _failure_line(str(now[0][nodeid].get("failure") or ""))
-            test_file, _, test_name = nodeid.partition("::")
-            command = "python -m pytest " + (f'"{nodeid}"' if re.search(r"[\s\[\]]", nodeid) else nodeid)
-            facts = [("your test", nodeid), ("on the old code", f"it passes ({short})"), ("on your code", failure)]
-            if test_file in self.related_rank:
-                facts.append(("found in", f"{test_file}, file {self.related_rank[test_file]} of the "
-                                          f"{len(self.related_rank)} other test files llmproof ran (see --related-tests)"))
-            self.broken.append(Finding(
-                "breaks", t.name, t.rel, t.lineno, TITLES["breaks"], nodeid, facts,
-                f"passes, as on {short}", failure, None, test_file, test_name, "", command,
-                f"fails on your code (2 fresh runs), passes on {short} (2 fresh runs)"))
+            self._add_broken(suite, nodeid, str(now[0][nodeid].get("failure") or ""), f"it passes ({short})",
+                             f"fails on your code (2 fresh runs), passes on {short} (2 fresh runs)")
+
+    def _broken_readers(self, suite: dict, readers: list[str]) -> set[str]:
+        """Your failing tests that read your files (_reads_sources), checked against a copy of the old commit: the
+        changed modules swapped back as they are imported leave the files on disk new, and such a test fails on them
+        both. Each fails twice in fresh processes on your code, passes twice in the copy, and its failure names a
+        file the change made (_names_a_change), as the copy lacks every file no commit holds too (one git ignores,
+        say). The tests proven. Found on SWE-bench: the wrong patches of sympy-13877 and sympy-20801 end a file with
+        a blank line, which sympy's test_code_quality.py fails on."""
+        assert self.base_dir is not None
+        selection = self.ws.file("select", readers)
+        files = sorted({nodeid.split("::")[0] for nodeid in readers})
+        now, before = [], []
+        for _ in range(2):  # fresh processes each time: a flaky test proves nothing either way
+            now.append(self._outcomes(files, selection, {}, self._run_limit()))
+            before.append(self._outcomes(files, selection, {}, self._run_limit(), root=self.base_dir))
+        short, proven = self.base.sha[:7], set()
+        for nodeid in readers:
+            failure = str(now[0].get(nodeid, {}).get("failure") or "")
+            if (all(run.get(nodeid, {}).get("outcome") == "failed" for run in now)
+                    and all(run.get(nodeid, {}).get("outcome") == "passed" for run in before)
+                    and self._names_a_change(failure)):
+                proven.add(nodeid)
+                self._add_broken(suite, nodeid, failure, f"it passes ({short}) in a copy of it, as the test reads "
+                                 "your files", f"fails on your code (2 fresh runs), passes in a copy of {short} "
+                                 "(2 fresh runs)")
+        return proven
+
+    def _reads_your_files(self, rel: str) -> bool:
+        """Whether this test file of yours reads your files (_reads_sources): read once a run."""
+        if rel not in self.reader_files:
+            try:
+                self.reader_files[rel] = _reads_sources((self.root / rel).read_text(encoding="utf-8", errors="replace"))
+            except OSError:
+                self.reader_files[rel] = False
+        return self.reader_files[rel]
+
+    def _names_a_change(self, failure: str) -> bool:
+        """Whether a failure's text names a file the change made, by its path (_paths_in): a test that reads your
+        files fails on what it found in one, and says which. Not a file whose line ends alone may differ from the old
+        one's (\\r\\n, from a checkout that converts them): a copy of a commit holds its files as git stores them."""
+        paths = _paths_in(failure)
+        for change in self.changes:
+            if self.base_dir is None or not any(p == change.path or p.endswith("/" + change.path) for p in paths):
+                continue
+            try:
+                new = (self.root / change.path).read_bytes()
+                old = (self.base_dir / change.old_path).read_bytes() if change.old_path else b""
+            except OSError:
+                continue
+            if b"\r\n" not in new or b"\r\n" in old:
+                return True
+        return False
+
+    def _add_broken(self, suite: dict, nodeid: str, failure_text: str, old: str, verified: str) -> None:
+        """A test of yours the change broke, as a finding: what it did on the old code (old), how that was checked
+        (verified)."""
+        ran = self._functions_at(suite["by_test"].get(nodeid, set()))
+        t = ran[0] if ran else next((t for t in self.targets if t.changed), self.targets[0])
+        failure = _failure_line(failure_text)
+        test_file, _, test_name = nodeid.partition("::")
+        command = "python -m pytest " + (f'"{nodeid}"' if re.search(r"[\s\[\]]", nodeid) else nodeid)
+        facts = [("your test", nodeid), ("on the old code", old), ("on your code", failure)]
+        if test_file in self.related_rank:
+            facts.append(("found in", f"{test_file}, file {self.related_rank[test_file]} of the "
+                                      f"{len(self.related_rank)} other test files llmproof ran (see --related-tests)"))
+        self.broken.append(Finding(
+            "breaks", t.name, t.rel, t.lineno, TITLES["breaks"], nodeid, facts,
+            f"passes, as on {self.base.sha[:7]}", failure, None, test_file, test_name, "", command, verified))
 
     def _related_round(self) -> list[str]:
         """Your other test files likeliest to use the changed code (_related_files), run a few to a process, as many
@@ -3279,7 +3368,10 @@ class _Run:
         SWE-bench (sphinx-7440): every test file of sphinx sits in a tests folder above the change, so all scored the
         same, and the 25 run were the first by name; the 5 tests the wrong patch broke, test_text_glossary_term among
         them, were in tests/test_intl.py. Every test file of yours is one to choose from, the 401st by name too:
-        sympy's test_code_quality.py, which two wrong patches there break, was past the first 400."""
+        sympy's test_code_quality.py, which two wrong patches there break, was past the first 400. A test file that
+        reads your files (_reads_sources) comes first, two at most: it reads the changed ones too, and names nothing
+        changed. Found on SWE-bench: two wrong patches (sympy-13877 and sympy-20801) end a file with a blank line,
+        which that test fails on; it scored nothing, and never ran."""
         every = [rel for rel in seeds_mod.test_files(self.root, limit=_MAX_SCANNED) if rel not in ran]
         if not every or not self.targets:
             return []
@@ -3305,11 +3397,15 @@ class _Run:
             else None  # test_gettext_glossary_terms, never test_glossary_terminal
         importers = self._importers({_subject(rel) for rel in every} - {""}, last)
         homes = sorted({str(PurePosixPath(t.rel).parent) for t in self.targets})
-        scored = []
+        readers: list[str] = []
+        scored: list[tuple[int, str]] = []
         for rel in every:
             try:
                 text = (self.root / rel).read_text(encoding="utf-8", errors="replace")
             except OSError:
+                continue
+            if len(readers) < _MAX_READERS and _reads_sources(text):
+                readers.append(rel)
                 continue
             score = 4 * bool(importing is not None and importing.search(text)) + _nearness(rel, homes)
             if naming is not None:
@@ -3322,7 +3418,7 @@ class _Run:
                 score += 2
             if score:
                 scored.append((-score, rel))
-        return [rel for _, rel in sorted(scored)][: self.o.related_tests]
+        return (readers + [rel for _, rel in sorted(scored)])[: self.o.related_tests]
 
     def _importers(self, subjects: set[str], last: list[str]) -> set[str]:
         """The subjects (_subject) of your modules, tests aside, that import a changed module: a test file named for
@@ -3411,16 +3507,19 @@ class _Run:
                                 return qualname, words[word.lower()]
         return None
 
-    def _outcomes(self, files: list[str], selection: Path, extra: dict, timeout: float | None = None) -> dict:
+    def _outcomes(self, files: list[str], selection: Path, extra: dict, timeout: float | None = None,
+                  root: Path | None = None) -> dict:
         """The selected tests of yours, run once in a fresh process: {test id: {"outcome", "failure", ...}}. A run
         stopped at its time limit writes no record at its end, so each test's outcome also goes to a file the moment
         the test ends, and the tests that ended before the stop keep theirs. Found on SWE-bench: a batch of
         xarray-7393's other test files that _related_round's time cut short lost every result in it, the failures
-        that proved the wrong patch wrong among them (run 50872329251 against 50882807125)."""
+        that proved the wrong patch wrong among them (run 50872329251 against 50882807125). root: where they run,
+        your project, or a copy of the old one (_broken_readers)."""
         record, ended = self.ws.file("outcomes"), self.ws.file("ended")
-        sandbox.run(self._pytest(files), self.root,
+        where = self.root if root is None else root
+        sandbox.run(self._pytest(files, where), where,
                     self._suite_env(dict(extra, LLMPROOF_SELECT=str(selection), LLMPROOF_OUTCOMES=str(record),
-                                         LLMPROOF_ENDED=str(ended))),
+                                         LLMPROOF_ENDED=str(ended)), where),
                     self.o.suite_timeout if timeout is None else timeout)
         try:
             return json.loads(record.read_text(encoding="utf-8"))["tests"]

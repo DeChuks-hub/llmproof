@@ -439,6 +439,59 @@ def test_a_test_the_change_breaks_in_a_file_the_check_was_not_given_is_found_and
     assert "breaks" not in [f.kind for f in unswept.findings] and unswept.stats.related == 0
 
 
+QUALITY = """from glob import glob
+from os import walk
+from os.path import dirname, join
+
+SHOP = join(dirname(__file__), "..", "shop")
+
+
+def test_no_file_ends_with_a_blank_line():
+    for folder, _, _ in walk(SHOP):
+        for name in glob(join(folder, "*.py")):
+            with open(name, encoding="utf-8") as f:
+                assert not f.read().endswith("\\n\\n"), "File ends with more than 1 newline: " + name
+"""
+
+
+def _lf_repo(root: Path, files: dict, changes: dict) -> Path:
+    """make_repo's repository, every file with plain line ends on every system, as git stores it."""
+    root.mkdir()
+    for rel, text in files.items():
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_bytes(text.encode("utf-8"))
+    for args in (("init", "-q"), ("config", "core.autocrlf", "false"), ("add", "."), ("commit", "-q", "-m", "base")):
+        git(root, *args)
+    for rel, text in changes.items():
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_bytes(text.encode("utf-8"))
+    return root
+
+
+def test_a_test_that_reads_your_files_runs_on_the_old_files_too_and_proves_what_the_change_broke(tmp_path):
+    # SWE-bench, 22 December: sympy-13877's and sympy-20801's wrong patches end a file with a blank line, which sympy's
+    # test_code_quality.py::test_files fails on. The old code ran with the changed modules swapped back as they were
+    # imported, and the files on disk stayed new, so the test failed on the old code too and proved nothing.
+    files = {**SHOP_FILES, "tests/test_quality.py": QUALITY, ".gitignore": "shop/_built.py\n"}
+    # as there, a change of code (one that behaves the same: a comment alone changes no function to check) and a
+    # blank line at the end of the file
+    changed = {"shop/prices.py": PRICES.replace("* 2", "* 2 if amount else 0") + "\n"}
+    result = check(Options(path=str(_lf_repo(tmp_path / "repo", files, changed)), python=sys.executable, examples=10,
+                           jobs=1, tests=["tests/test_prices.py"]))
+    broken = [f for f in result.findings if f.kind == "breaks"]
+    assert [f.call for f in broken] == ["tests/test_quality.py::test_no_file_ends_with_a_blank_line"], result.notes
+    facts = dict(broken[0].facts)
+    assert "shop" in facts["on your code"] and "prices.py" in facts["on your code"]
+    assert facts["on the old code"].endswith("in a copy of it, as the test reads your files")
+    assert result.stats.related_files[0] == "tests/test_quality.py"  # the first of your other test files
+    # a file the change didn't make (one git ignores, which no copy of a commit holds) proves nothing about the change
+    junk = {"shop/prices.py": PRICES.replace("* 2", "* 2 if amount else 0"), "shop/_built.py": "X = 1\n\n"}
+    ignored = check(Options(path=str(_lf_repo(tmp_path / "other", files, junk)), python=sys.executable, examples=10,
+                            jobs=1, tests=["tests/test_prices.py"]))
+    assert "breaks" not in [f.kind for f in ignored.findings], ignored.notes
+    assert any("tests/test_quality.py::test_no_file_ends_with_a_blank_line" in n for n in ignored.notes)  # left out
+
+
 PROLOG = """def prepend(lines: list, prolog: str) -> list:
     if prolog:
         return [prolog, *lines]

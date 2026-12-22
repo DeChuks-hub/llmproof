@@ -10,7 +10,7 @@ import types
 from pathlib import Path
 
 from conftest import git
-from llmproof import engine, report, sandbox
+from llmproof import engine, gitdiff, report, sandbox
 from llmproof.engine import Finding, Result
 from llmproof.intent import Intent, gather, last_prompt
 
@@ -355,6 +355,62 @@ def test_a_test_file_past_the_400th_by_name_can_be_chosen_among_your_other_test_
     assert eng._related_files(set())[0] == "tests/test_zz.py"
     eng.chosen_tests = ["."]  # the whole suite ran: none is another test file, the 401st no more than the first
     assert eng._ran_files() >= {"tests/test_zz.py", "tests/test_a000.py"} and eng._related_files(eng._ran_files()) == []
+
+
+QUALITY = '''from glob import glob
+from os import walk
+from os.path import join
+
+
+def test_files():
+    for folder, _, _ in walk("sympy"):
+        for name in glob(join(folder, "*.py")):
+            with open(name, encoding="utf-8") as f:
+                assert not f.read().endswith("\\n\\n"), "File ends with more than 1 newline: " + name
+'''
+
+
+def test_a_test_that_reads_every_source_file_runs_first_among_your_other_test_files(tmp_path):
+    # SWE-bench, 22 December: two wrong patches (sympy-13877 and sympy-20801) end a file with a blank line, which
+    # sympy's test_code_quality.py::test_files fails on. It imports nothing changed, names nothing, and sits far from
+    # the change, so it scored nothing and never ran. A test that reads every source file reads the changed ones too.
+    _repo(tmp_path, {"sympy/matrices/matrices.py": "def det(m):\n    return m\n",
+                     "sympy/matrices/tests/test_dense.py": "from sympy.matrices import matrices\n\n\ndef test_x():\n    pass\n",
+                     "sympy/utilities/tests/test_code_quality.py": QUALITY,
+                     "sympy/utilities/tests/test_data.py": ("from pathlib import Path\n\n\ndef test_data():\n"
+                                                            "    for p in Path('data').rglob('*.json'):\n"
+                                                            "        assert open(p).read()\n"),
+                     "sympy/utilities/tests/test_style.py": QUALITY.replace("test_files", "test_style")})
+    eng = _ranker(tmp_path, ("sympy.matrices.matrices", "sympy/matrices/matrices.py", "det"))
+    assert eng._related_files(set()) == ["sympy/utilities/tests/test_code_quality.py",
+                                         "sympy/utilities/tests/test_style.py", "sympy/matrices/tests/test_dense.py"]
+    assert engine._reads_sources(QUALITY)
+    assert not engine._reads_sources((tmp_path / "sympy/utilities/tests/test_data.py").read_text())  # no .py files
+    assert not engine._reads_sources("import os\n\n\ndef test_x():\n    assert os.listdir('.')\n")  # reads none
+    assert not engine._reads_sources("def test_x():\n    assert open('setup.py').read()\n")  # one file, no walk
+
+
+def test_a_failure_names_a_changed_file_by_its_path_and_never_by_line_ends_a_checkout_converted(tmp_path):
+    # sympy's test_code_quality.py writes the file it failed on as the folders it went through make it, ../ and all
+    flat = "E   AssertionError: File ends with more than 1 newline: /testbed/sympy/utilities/tests/../../printing/x.py, line 9"
+    assert "/testbed/sympy/printing/x.py" in engine._paths_in(flat)
+    assert "/r/shop/prices.py" in engine._paths_in("newline: C:\\r\\tests\\..\\shop\\prices.py")
+    new, old = tmp_path / "new", tmp_path / "old"
+    for rel, data in {"new/shop/prices.py": b"x = 1\n\n", "old/shop/prices.py": b"x = 1\n", "new/shop/new.py": b"y\n"}.items():
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_bytes(data)
+    eng = engine._Run.__new__(engine._Run)
+    eng.root, eng.base_dir = new, old
+    eng.changes = [gitdiff.ChangedFile("shop/prices.py", "shop/prices.py"), gitdiff.ChangedFile("shop/new.py", None)]
+    assert eng._names_a_change("File ends with more than 1 newline: C:\\r\\tests\\..\\shop\\prices.py")
+    assert eng._names_a_change("shop/new.py:1: W291 trailing whitespace")  # as your project writes it, a new file too
+    assert not eng._names_a_change("File ends with more than 1 newline: /r/shop/_built.py")  # a file no change made
+    assert not eng._names_a_change("prices.py ends with a blank line")  # which prices.py, it doesn't say
+    # \r\n in the file on disk only, not in the commit's: a checkout that converts line ends made it, not the change
+    (new / "shop/prices.py").write_bytes(b"x = 1\r\n\r\n")
+    assert not eng._names_a_change("File contains carriage returns at end of line: /r/shop/prices.py, line 1")
+    (old / "shop/prices.py").write_bytes(b"x = 1\r\n")  # the commit has them too: they are the file's own
+    assert eng._names_a_change("File ends with more than 1 newline: /r/shop/prices.py")
 
 
 def test_the_intent_names_a_value_only_as_a_whole_word():
