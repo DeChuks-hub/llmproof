@@ -354,6 +354,46 @@ def test_a_virtual_environment_is_read_with_its_base_python(tmp_path):
     assert isolate.roots("no-such-program-anywhere", search=str(tmp_path)) == []
 
 
+def test_the_program_goes_by_its_real_folder_where_the_box_holds_it(tmp_path):
+    # v0.2.0rc1's release run: the source archive's tests ran Python as .../llmproof-0.2.0rc1/../../sdist-venv/bin/
+    # python, and bubblewrap, whose box holds each folder where it really is, found nothing by that name.
+    name = "python.exe" if os.name == "nt" else "python"
+    real = tmp_path / "venv" / ("Scripts" if os.name == "nt" else "bin")
+    real.mkdir(parents=True)
+    (real / name).write_bytes(b"")
+    (real / name).chmod(0o755)  # shutil.which finds only what can be run
+    (tmp_path / "sdist" / "llmproof-0.2.0").mkdir(parents=True)
+    want = os.path.join(os.path.realpath(real), name)
+    assert isolate.in_box(str(tmp_path / "sdist" / "llmproof-0.2.0" / ".." / ".." / "venv" / real.name / name)) == want
+    assert isolate.in_box(name, search=str(real)) == want  # found on PATH, where bubblewrap would have looked
+    assert isolate.in_box(os.path.join("..", "venv", real.name, name), cwd=tmp_path / "sdist") == want  # from cwd
+    assert isolate.in_box("no-such-program-anywhere", search=str(real)) == "no-such-program-anywhere"
+    try:
+        os.symlink(tmp_path / "venv", tmp_path / "linked", target_is_directory=True)
+        (real / "base-python").symlink_to(real / name)
+    except OSError:  # Windows, without Developer Mode or the right to make links
+        pytest.skip("this account can't make symbolic links")
+    assert isolate.in_box(str(tmp_path / "linked" / real.name / name)) == want  # through a linked folder
+    # The file itself stays as it is named: a virtual environment's python, a link to the base Python, run by the
+    # base's own name would leave the environment.
+    assert isolate.in_box(str(real / "base-python")) == os.path.join(os.path.realpath(real), "base-python")
+
+
+def test_bubblewraps_command_names_the_program_where_the_box_holds_it(tmp_path):
+    venv = tmp_path / "venv"
+    (venv / "bin").mkdir(parents=True)
+    (venv / "bin" / "python").write_bytes(b"")
+    (tmp_path / "sdist" / "pkg").mkdir(parents=True)
+    (tmp_path / "ws").mkdir()
+    box = object.__new__(isolate.Box)  # no sandbox is made: only its command line is looked at
+    box.workspace, box.project, box._bwrap = os.path.realpath(tmp_path / "ws"), None, "bwrap"
+    given = str(tmp_path / "sdist" / "pkg" / ".." / ".." / "venv" / "bin" / "python")
+    args = box.command([given, "t.py"], tmp_path / "ws", {"PATH": ""})
+    real = os.path.realpath(venv)
+    assert args[-3:] == ["--", os.path.join(real, "bin", "python"), "t.py"], args
+    assert ["--ro-bind", real, real] in [args[i:i + 3] for i in range(len(args) - 2)], args
+
+
 def test_generic_rights_count_as_the_file_rights_they_stand_for():
     assert isolate._specific(0x80000000 | 0x20000000) == isolate._READ  # GENERIC_READ | GENERIC_EXECUTE
     assert isolate._specific(0x10000000) == isolate._FULL

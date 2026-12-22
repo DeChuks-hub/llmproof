@@ -9,6 +9,9 @@ on:
   schedule:
     - cron: "23 4 * * 1"
   workflow_call:
+  # By hand, for a branch going to main without a pull request: laws went on 22 December 2026, unscanned, and the
+  # first scan of its code, in v0.2.0rc1's release run, found two things a run of this would have
+  workflow_dispatch:
 
 concurrency:
   # Run on its own, a newer push makes this run pointless. Called by release.yml, the github context is the

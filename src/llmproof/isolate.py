@@ -96,6 +96,19 @@ def roots(program: str, search: str | None = None) -> list[Path]:
     return found
 
 
+def in_box(program: str, search: str | None = None, cwd=None) -> str:
+    """The path ``program`` has in the box, where the folders it runs from are where they really are: its folder
+    resolved, links and '..' and all, the file itself not. A path through a link, or a '..' through a folder the box
+    doesn't hold, named nothing there: bubblewrap couldn't start Python run as ../../venv/bin/python, as a source
+    archive's tests are run (v0.2.0rc1's release run). A virtual environment's python is a link to the base Python,
+    which, run by its own name, would leave the environment."""
+    where = program if os.path.dirname(program) else shutil.which(program, path=search)
+    if not where:
+        return program
+    where = os.path.join(os.fspath(cwd), where) if cwd is not None and not os.path.isabs(where) else where
+    return os.path.join(os.path.realpath(os.path.dirname(os.path.abspath(where))), os.path.basename(where))
+
+
 def _go_modules() -> str | None:
     """Your Go module cache, read where you keep it: the box gives Go a home of its own, where it would look first."""
     cache = os.environ.get("GOMODCACHE")
@@ -117,7 +130,9 @@ def bwrap_args(bwrap: str, workspace: str, reads: list[str], cwd: str, cmd: list
             args += ["--symlink", os.readlink(top), top]
         elif os.path.isdir(top):
             args += ["--ro-bind", top, top]
-    args += ["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", "/var/tmp"]
+    # Bandit's B108 takes these for temporary files written in the open: they are where bubblewrap puts empty
+    # folders of the box's own, which nothing outside it sees
+    args += ["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", "/var/tmp"]  # nosec B108
     if os.path.isdir(_NIXOS):
         args += ["--ro-bind", _NIXOS, _NIXOS]
     system = [top for top in _SYSTEM if os.path.isdir(top) and not os.path.islink(top)]
@@ -184,7 +199,8 @@ class Box:
         return keep
 
     def command(self, cmd: list[str], cwd, env: dict) -> list[str]:
-        """``cmd`` run in the box (Linux): bubblewrap's command line."""
+        """``cmd`` run in the box (Linux): bubblewrap's command line, its program named as the box has it."""
+        cmd = [in_box(cmd[0], env.get("PATH"), cwd), *cmd[1:]]
         return bwrap_args(self._bwrap, self.workspace, self.reads(cmd, env, cwd), os.path.realpath(cwd), cmd)
 
     def allow(self, cmd: list[str], cwd, env: dict) -> None:  # only on windows
