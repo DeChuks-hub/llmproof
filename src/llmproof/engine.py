@@ -1156,6 +1156,15 @@ def _public_callers(text: str, helpers: set[str]) -> set[str]:
     return found
 
 
+def _subject(rel: str) -> str:
+    """What a file's name says it is about, for matching a test file to the module it tests: dataset, for
+    test_dataset.py, dataset_test.py, dataset.py and _dataset.py alike."""
+    stem = PurePosixPath(rel).stem
+    if is_test_file(rel):
+        stem = stem[5:] if stem.startswith("test_") else stem[:-5] if stem.endswith("_test") else stem
+    return stem.strip("_")
+
+
 def _nearness(rel: str, homes: list[str]) -> int:
     """2 for a test file in a changed file's folder or below it; 1 for one in a tests folder of a folder above it
     (xarray/tests for xarray/core); 0 for any other."""
@@ -3264,11 +3273,12 @@ class _Run:
         """Your test files the baseline didn't run, likeliest first to use the changed code, at most --related-tests
         of them. Each scores for importing a changed module; for naming a changed function, a public function that
         calls a changed private one (_public_callers), or a setting the intent names (rst_prolog), and less for naming
-        a changed method's class; for a test whose name shares a changed function's words (_test_name_words); and
-        for sitting beside a changed file, in its folder or below it, or in a tests folder above it. A file that
-        scores nothing is left out. Found on SWE-bench (sphinx-7440): every test file of sphinx sits in a tests folder
-        above the change, so all scored the same, and the 25 run were the first by name; the 5 tests the wrong patch
-        broke, test_text_glossary_term among them, were in tests/test_intl.py."""
+        a changed method's class; for a test whose name shares a changed function's words (_test_name_words); for
+        being named for a module that imports a changed one (_importers); and for sitting beside a changed file, in
+        its folder or below it, or in a tests folder above it. A file that scores nothing is left out. Found on
+        SWE-bench (sphinx-7440): every test file of sphinx sits in a tests folder above the change, so all scored the
+        same, and the 25 run were the first by name; the 5 tests the wrong patch broke, test_text_glossary_term among
+        them, were in tests/test_intl.py."""
         every = [rel for rel in seeds_mod.test_files(self.root) if rel not in ran]
         if not every or not self.targets:
             return []
@@ -3292,6 +3302,7 @@ class _Run:
         phrases = sorted({phrase for t in self.targets for phrase in _test_name_words(t)})
         titling = re.compile(r"(?:^|_)(?:{0})s?(?:_|$)".format("|".join(re.escape(p) for p in phrases))) if phrases \
             else None  # test_gettext_glossary_terms, never test_glossary_terminal
+        importers = self._importers({_subject(rel) for rel in every} - {""}, last)
         homes = sorted({str(PurePosixPath(t.rel).parent) for t in self.targets})
         scored = []
         for rel in every:
@@ -3306,9 +3317,35 @@ class _Run:
                 score += 1
             if titling is not None and any(titling.search(name.lower()) for name in _TEST_NAMES.findall(text)):
                 score += 3
+            if _subject(rel) in importers:
+                score += 2
             if score:
                 scored.append((-score, rel))
         return [rel for _, rel in sorted(scored)][: self.o.related_tests]
+
+    def _importers(self, subjects: set[str], last: list[str]) -> set[str]:
+        """The subjects (_subject) of your modules, tests aside, that import a changed module: a test file named for
+        one (test_dataset.py, for xarray/core/dataset.py) uses the changed code through it, naming none of it. Only
+        a module whose subject a test file has is read. Found on SWE-bench (xarray-4629): the wrong patches changed
+        merge_attrs in xarray/core/merge.py and broke TestDataset.test_copy, which imports neither."""
+        if not subjects or not last:
+            return set()
+        names = "|".join(re.escape(n) for n in last)
+        importing = re.compile(r"^\s*(?:from\s+\.*(?:[\w.]+\.)?(?:{0})\s+import\b|from\s+\.*[\w.]*\s+import\s+[^\n]*"
+                               r"\b(?:{0})\b|import\s+(?:[\w.]+\.)?(?:{0})\b)".format(names), re.M)
+        changed = {t.rel for t in self.targets}
+        found: set[str] = set()
+        for rel in seeds_mod.source_files(self.root):
+            subject = _subject(rel)
+            if subject not in subjects or subject in found or rel in changed:
+                continue
+            try:
+                text = (self.root / rel).read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            if importing.search(text):
+                found.add(subject)
+        return found
 
     def _settings_named(self) -> dict[str, str]:
         """{lowercased: as written}: the names with an underscore in the intent's sentences that ask for a change, as

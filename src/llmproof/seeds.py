@@ -14,7 +14,7 @@ import json
 from pathlib import Path
 
 from . import gitdiff
-from .targets import Target, functions_in, module_name
+from .targets import Target, functions_in, is_test_file, module_name
 
 _PER_FUNCTION = 20
 _MAX_FILES = 400
@@ -88,6 +88,16 @@ def test_files(root: Path, also: str = "") -> list[str]:
         return name.startswith("test_") or name.endswith("_test.py") or (bool(also) and name == also)
 
     return [rel for rel in listed if wanted(rel) and not rel.startswith(".llmproof/")][:_MAX_FILES]
+
+
+def source_files(root: Path, limit: int = 20000) -> list[str]:
+    """Repo-relative paths of the project's Python modules other than tests (tracked or new, never ignored ones)."""
+    try:
+        listed = gitdiff.git(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "*.py")
+    except gitdiff.GitError:
+        return []
+    return [rel for rel in listed.split("\0") if rel and not is_test_file(rel) and not rel.startswith(".llmproof/")
+            and "site-packages/" not in rel][:limit]
 
 
 def from_tests(root: Path, targets: list[Target]) -> dict[str, list]:

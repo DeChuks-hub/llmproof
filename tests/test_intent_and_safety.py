@@ -327,6 +327,24 @@ def test_a_test_named_for_the_changed_function_ranks_its_file_above_files_only_b
     assert words("pkg.m", "determinant") == {"determinant"} and words("pkg.m", "convert") == set()
 
 
+def test_a_test_file_named_for_a_module_that_imports_the_changed_one_ranks_above_files_only_beside_it(tmp_path):
+    # SWE-bench, 22 December: xarray-4629's wrong patches changed merge_attrs in xarray/core/merge.py and broke
+    # TestDataset.test_copy in xarray/tests/test_dataset.py, which neither imports merge nor names merge_attrs; it
+    # tests xarray/core/dataset.py, which imports merge. Every file in xarray/tests scored the same, and ran by name.
+    _repo(tmp_path, {"pkg/core/merge.py": "def merge_attrs(attrs):\n    return attrs\n",
+                     "pkg/core/dataset.py": "from .merge import (\n    merge_attrs,\n)\n\n\nclass Dataset:\n    pass\n",
+                     "pkg/core/_concat.py": "import pkg.core.merge as m\n",
+                     "pkg/core/plot.py": "from .merge_tools import merge_attrs\n",  # another module: merge_tools
+                     "pkg/core/merge_tools.py": "def merge_attrs(a):\n    return a\n",
+                     "pkg/tests/test_accessor.py": "def test_accessor():\n    pass\n",
+                     "pkg/tests/test_concat.py": "def test_concat():\n    pass\n",
+                     "pkg/tests/test_dataset.py": "from pkg import Dataset\n\n\ndef test_copy():\n    pass\n",
+                     "pkg/tests/test_plot.py": "def test_plot():\n    pass\n"})
+    eng = _ranker(tmp_path, ("pkg.core.merge", "pkg/core/merge.py", "merge_attrs"))
+    assert eng._related_files(set()) == ["pkg/tests/test_concat.py", "pkg/tests/test_dataset.py",
+                                         "pkg/tests/test_accessor.py", "pkg/tests/test_plot.py"]
+
+
 def test_the_intent_names_a_value_only_as_a_whole_word():
     # Found on a real repository: "Add IMX500 Converter 3.19 test badges" was the change on input '3.19'.
     intent = Intent("Add IMX500 Converter 3.19 test badges.\nRefactor the 3.20 loader.")
