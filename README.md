@@ -11,7 +11,7 @@ failing test before the agent can say "done", the fix, the test passing. -->
 
 AI coding agents write code, and tests, that look right but aren't. Review bots answer with opinions you still have to check.
 
-llmproof answers with tests, for Python, and as a preview for JavaScript, TypeScript and Go. Every finding is a small test file (pytest, `node:test` or `go test`), and llmproof has run it twice before you see it. It comes with the input that breaks the code, the line the input runs, and the command that runs the test. If llmproof cannot write such a test, it reports nothing. The verdict is one word:
+llmproof answers with tests, for Python, JavaScript, TypeScript and Go. Every finding is a small test file (pytest, `node:test` or `go test`), and llmproof has run it twice before you see it. It comes with the input that breaks the code, the line the input runs, and the command that runs the test. If llmproof cannot write such a test, it reports nothing. The verdict is one word:
 
 - **PROVEN:** at least one finding, with the tests that show it.
 - **HELD:** no proof was found. llmproof says exactly how much it tried. This is a measured absence, never a guarantee.
@@ -357,9 +357,9 @@ llmproof looks only at what you changed. Its expected values come from running c
 
 ## Languages
 
-JavaScript, TypeScript and Go are a preview: they have not yet been run on enough real projects to promise no false alarms, and a check of them says so. Each leaves preview once a run on real projects shows it with none.
+JavaScript, TypeScript and Go left preview on 22 December 2026, by the rule set for them in November: a run on real projects showed each with no false alarm. That run checked ten AI-written commits in public JavaScript and TypeScript projects and ten in Go projects, and found 1 real behaviour change ([the results](benchmarks/README.md#results-22-december-2026)). Python goes furthest, as the table shows.
 
-| | Python | JavaScript and TypeScript (preview) | Go (preview) |
+| | Python | JavaScript and TypeScript | Go |
 |---|---|---|---|
 | Runs in | your project's Python | your project's Node, 22.18 or later (it runs TypeScript as-is) | your Go toolchain, offline |
 | Behaviour changed (old against new) | yes | yes: exported functions, classes, methods and static methods; ES modules and CommonJS | yes: functions whose parameters are built-in types, and slices and string-keyed maps of them |
@@ -379,7 +379,7 @@ Java, C#, Rust and the rest are not supported yet; each needs its own harness an
 
 ## Limits
 
-- **Python for now, and JavaScript, TypeScript and Go as a preview.** See the table above for what each language gets.
+- **Python, JavaScript, TypeScript and Go, and Python goes furthest.** See the table above for what each language gets.
 - **Some functions are skipped,** with a note saying why. These are properties, methods of nested classes, functions that need an open file or a value of a type llmproof can't make, and methods of classes llmproof can't build. A callback is given lambdas and mocks that record their calls, so the calls they show are only as varied as a lambda that returns its first argument or a fixed value, or a mock that returns one value or raises.
 - **Intent is matched by name.** A behaviour change counts as asked for only when a sentence of the intent names its function, for example `apply_discount` or "apply discount", or names a function that calls it, or names a setting, written as code writes one (`rst_prolog`), that a function of yours hands it in a call (`prepend_prolog(content, self.config.rst_prolog)`), and doesn't say the behaviour stays the same. A name with dots before it (`io.fits.Card._format_float`) counts when every word before the name is a part of the function's module or class, case aside, so `os.path.join` names no `join` of yours. Calls are matched by name too, so a function that shares its name with a method of a built-in type, like `get` or `join`, is never reached through its callers. A call is read as it is written: a variable is never a call, a method is reached only as `x.name`, and through `self` or `cls` only from a class that can run it. Words like "refactor", "tidy up", "rename" or "speed up" say it should. `--strict` turns intent off.
 - **Sequences of calls are compared between versions, but planted bugs are judged one call at a time.** A planted bug that shows only after other calls on the same object is not found yet.

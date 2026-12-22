@@ -2066,6 +2066,28 @@ def test_a_function_whose_calls_hang_never_keeps_the_next_one_from_being_checked
     assert not any("ended llmproof's harness itself" in n for n in result.notes), result.notes  # a hang, not a death
 
 
+SECOND_IMPORT_ENDS = ("import os\nimport sys\nimport time\n\nif os.path.exists('imported-once'):\n    ENDING\n"
+                      "open('imported-once', 'w').close()\n\n\ndef later(x: int) -> int:\n    return x + 1\n\n\n"
+                      "def stuck(x: int) -> int:\n    time.sleep(60)\n    return x\n")
+
+
+@pytest.mark.parametrize("ending, said", [("os._exit(0)", "it ended with exit code 0"), ("sys.exit(0)", "SystemExit: 0")])
+def test_a_module_that_no_longer_imports_after_a_hang_keeps_what_the_runs_before_found(make_repo, ending, said):
+    # real-repos #20 (usestrix/strix): after calls that hung, the harness started again in the same folder, the
+    # module's import ended it there (exit code 0), and every result for the module was dropped as "could not
+    # import strix.config.models", though the run before had imported it and checked its functions.
+    old = SECOND_IMPORT_ENDS.replace("ENDING", ending)
+    new = old.replace("return x + 1", "return 1 + x").replace("    return x\n", "    return x + 0\n")
+    repo = make_repo({"m.py": old}, {"m.py": new})
+    result = check(Options(path=str(repo), python=sys.executable, examples=10, jobs=1, mutants=False,
+                           call_timeout=0.5))
+    assert not any("could not import" in n for n in result.notes), result.notes
+    assert any(n.startswith(f"m: after a call that hung, the module no longer imported when llmproof's harness "
+                            f"started again ({said}") for n in result.notes), result.notes
+    assert any(n.startswith("m.stuck: checked on 1 of 10 inputs") for n in result.notes), result.notes
+    assert result.stats.functions == 2 and not result.stopped, result.notes  # later, and stuck's one input
+
+
 def test_a_function_the_harness_never_reached_is_said_and_checked_again_next_time(make_repo, monkeypatch):
     repo = make_repo({"m.py": HANGS_BEFORE}, {"m.py": HANGS_THEN_CHANGES})
     options = Options(path=str(repo), python=sys.executable, examples=10, jobs=1, mutants=False, call_timeout=0.5)

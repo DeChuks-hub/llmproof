@@ -2,12 +2,23 @@
 
 ## Unreleased
 
+- **JavaScript, TypeScript and Go are no longer a preview.** By the rule set for them in November, each was to
+  leave preview once a run on real projects showed it with no false alarm. On 22 December, ten AI-written commits
+  in public JavaScript and TypeScript projects and ten in Go projects, picked by fixed rules
+  (benchmarks/pickrepos.py), gave none (run 50957820592): one real behaviour change, in DaBinBinah/gemini-mcp-bridge,
+  is the change its commit made; 15 commits HELD, and 4 STOPPED, each for a reason the README now names. A check of
+  them no longer says it is a preview.
 - **Files a tool built are left out of JavaScript, TypeScript and Go checks.** A minified bundle, compiled output
   that names its source map, or a file marked `@generated` or `DO NOT EDIT` in its first lines is no longer
   checked, wherever it sits, nor is a Go file that Go's own rule calls generated (`// Code generated … DO NOT
   EDIT.`). A check names each one in a note. Checking one tested the tool that built it, not the change: the first
   JavaScript set picked for the real-repositories run (22 December) had a commit that changed nothing but a
   committed, minified bundle. The picker (benchmarks/pickrepos.py) now leaves such commits out too.
+- **A module that stops importing after a hang keeps what was found.** After calls that hang, llmproof starts its
+  harness again. When the module's import then ended it (usestrix/strix, in one of five real-repositories runs, with
+  exit code 0), every result for the module was dropped as "could not import", though the runs before had imported
+  it and checked its functions. They are now kept, what was left goes unfinished as when the restarts run out, and
+  a note says why.
 - **A big Go file is read whole.** llmproof's Go reader printed what it found, and a run keeps only the last
   20,000 characters of what a process prints, so a file with many functions came back cut short and the check
   said "llmproof's Go reader failed". The reader now writes to a file. Two of the ten Go commits in the

@@ -113,9 +113,6 @@ _IN_PLACE = re.compile(r"\bin[- ]?place\b|\bmutat", re.IGNORECASE)
 BROKEN_LIMIT = 10  # of your failing tests, the most checked against the old code: each runs four times
 RELATED_BATCH = 4  # test files to a process in _related_round: a file that runs past the time left costs only its own
 RELATED_SECONDS = 60.0  # the least time _related_round gets: twice what your chosen tests took, when that is longer
-# Until a run on real projects shows each with no false alarm, these languages are a preview (README: What it finds).
-PREVIEW = ("{} checks are a preview: they have not yet been run on enough real projects to promise no false "
-           "alarms. Tell us about any finding that isn't a bug")
 
 
 @dataclass
@@ -361,12 +358,10 @@ def _check(options: Options, say: Callable[[str], None]) -> Result:
                     with _Clock(result.stats.phases)("task examples"):
                         tasks.task_examples()
             if scripts and not result.stopped:
-                result.notes.append(PREVIEW.format("JavaScript and TypeScript"))
                 with _Clock(result.stats.phases)("javascript"):
                     jsengine.check(root, base, scripts, intent, options, workspace, say, result,
                                    limit=max(0, options.max_functions - len(todo)))
             if gofiles and not result.stopped:
-                result.notes.append(PREVIEW.format("Go"))
                 with _Clock(result.stats.phases)("go"):
                     goengine.check(root, base, gofiles, intent, options, workspace, say, result,
                                    limit=max(0, options.max_functions - len(todo) - len(scripts)))
@@ -1772,6 +1767,9 @@ class _Run:
             run = sandbox.run([self.python, str(self.ws.harness), str(job_file)], cwd, self.ws.env(), limit)
             out = _read_out(out_file)
             if out is not None and out.get("error"):
+                if merged["targets"]:  # see below: a run before this one imported the module
+                    merged["ended"] = _last_line(out["error"]["detail"])
+                    break
                 merged["error"] = out["error"]
                 return merged
             if out is None or not (out.get("done") or out.get("stopped")):
@@ -1787,8 +1785,12 @@ class _Run:
                     if stop is not None:
                         merged["died"].append((pending[stop[0]]["qualname"], stop[1], _why_it_ended(run, limit)))
                 if stop is None:
+                    why = _why_it_ended(run, limit)
+                    if merged["targets"]:  # a run before this one imported the module: what it found stands, and
+                        merged["ended"] = why  # the rest goes unfinished, as when the restarts run out (real-repos #20)
+                        break
                     merged["error"] = {"kind": "crash", "detail": f"{run.output}\nthe harness ended before the module "
-                                                                  f"had imported: {_why_it_ended(run, limit)}"}
+                                                                  f"had imported: {why}"}
                     return merged
                 number, index = stop
                 spec = pending[number]
@@ -1890,6 +1892,9 @@ class _Run:
                 self.import_errors.append((module, import_root, group, detail))
                 self.note(f"could not import {module}: {_last_line(detail)}{_raised_at(detail, self.root)}")
                 continue
+            if out.get("ended"):
+                self.note(f"{module}: after a call that hung, the module no longer imported when llmproof's harness "
+                          f"started again ({out['ended']}), so it kept what the runs before had found")
             for qualname, index, why in out.get("died", []):
                 if index >= len((out["targets"].get(qualname) or {}).get("inputs") or [None] * (index + 1)):
                     self.note(f"{module}.{qualname}: the search for inputs that run its changed lines ended "
