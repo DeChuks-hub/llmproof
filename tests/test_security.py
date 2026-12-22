@@ -335,9 +335,13 @@ def test_the_runs_of_strangers_code_get_no_token_and_no_secrets(workflow, strang
 def test_no_workflow_uses_a_cache():
     # Strangers' code runs on this repository's machines (real-repos.yml). A cache it wrote could be
     # restored by a later workflow on the same branch, such as a release, so no workflow keeps one.
+    # setup-go keeps one unless told not to, so each use of it says `cache: false`, the only value allowed.
     for path in _workflow_files():
         text = path.read_text(encoding="utf-8")
-        assert "actions/cache" not in text and not re.search(r"^\s+cache:", text, re.M), path.name
+        assert "actions/cache" not in text, path.name
+        assert all(v.strip() == "false" for v in re.findall(r"^\s+cache:([^#\n]*)", text, re.M)), path.name
+        for step in re.split(r"\n\s+- ", text):
+            assert "actions/setup-go@" not in step or re.search(r"^\s+cache: false\b", step, re.M), path.name
 
 
 def test_third_party_actions_are_pinned_to_a_commit():

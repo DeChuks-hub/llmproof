@@ -1,6 +1,7 @@
 name: full
 # The evidence for gates G1 and G2 in HARDENING.md, started by hand: every supported Python on Linux, Windows and
-# macOS (3.15 may fail), and the whole suite five times in random order, with warnings as errors. The repository is
+# macOS (3.15 may fail), on Node's current LTS and Go's stable release, named so rather than by number so that
+# each run takes the newest, and the whole suite five times in random order, with warnings as errors. The repository is
 # public, so its standard runners are free; while it was private, only the oldest and the newest Python ran on Windows
 # and the newest on macOS, as every Python on every system would have cost most of a month's allowance.
 on:
@@ -36,7 +37,11 @@ jobs:
           allow-prereleases: true
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
         with:
-          node-version: "24"
+          node-version: "lts/*"  # ci.yml keeps an older LTS, 24
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
+        with:
+          go-version: stable  # GitHub's machines come with a Go of their own, which ci.yml uses
+          cache: false  # no workflow here uses a cache
       - run: python -m pip install -e ".[dev]"
       - name: Run the tests
         shell: bash
