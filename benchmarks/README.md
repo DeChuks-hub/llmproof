@@ -308,9 +308,60 @@ All 20 ran on llmproof at commit `fa79847`. The five repositories that later fix
 - Scripts an agent left at the repository's root (`reproduce.py`) are taken out of its patch.
 - The workflow follows `real-repos.yml`: the jobs that run the patched projects have a token with no permissions and no secrets.
 
+### After 0.2.0, 22 December 2026
+
+The same 30 wrong patches and their accepted fixes, in one run of all three tools: llmproof at `3c816ac` (after 0.2.0), mutmut 2.4.5 and CrossHair 0.0.111, with 240 seconds per case, and each accepted fix with the test changes its pull request made. 27 ran; the same 3 as before didn't. Every case is in `results/swebench.json`, with the tests each patch breaks, where llmproof found them, and the developer tests PatchDiff found it fails, with what each did run alone; a test checks the figures quoted here and in the main README against it.
+
+**Run the same day:** #36 (run 51193218401, at `918aa18`, the commit before) gave every case the same verdicts and kinds of proof as this run. In this one, the accepted fix of sphinx-8120 ran its own tests for longer than the 240 seconds a case has, so on that side llmproof planted no bugs and ran no other test files; in #36 they ran in time.
+
+| | llmproof | mutmut | CrossHair |
+|---|---|---|---|
+| Wrong patches flagged | 21 of 27, and 1 note of a gap in the tests | 21 of 27 | 3 of 27 |
+| Accepted fixes flagged | 0 of 27, and 1 note of a gap in the tests | 11 of 27 | 3 of 27 |
+| Median time per case | 81 s | 11 s | 1 s |
+
+**llmproof's 21 flags** are each a test of the project's that passes on the base commit and fails on the patch, twice each way in fresh processes. SWE-bench runs only the test files the task's tests are in. llmproof is handed those, and chooses up to 25 of the project's other test files, the likeliest first (`--related-tests`):
+
+| Wrong patch | A test it breaks | Where llmproof found it | One PatchDiff found it fails |
+|---|---|---|---|
+| astropy-14508 (LearnByInteract) | `test_diff.py::TestDiff::test_floating_point_atol` | file 1 of the 23 it chose | yes |
+| sphinx-11445 (LearnByInteract) | `test_markup.py::test_rst_prolog`, and 1 more | file 4 of the 24 it chose | yes |
+| xarray-7393 (LearnByInteract) | `test_dataset.py::TestDataset::test_stack_non_dim_coords`, and 7 more | file 11 of the 14 it chose | yes |
+| scikit-learn-25102 (OpenHands) | `test_encoders.py::test_ordinal_set_output` | file 7 of the 25 it chose | yes |
+| sphinx-7440 (LearnByInteract) | `test_intl.py::test_gettext_glossary_terms`, and 4 more | file 2 of the 24 it chose | yes |
+| sympy-15017 (CodeStory) | `test_tensor.py::test_TensExpr`, and 1 more | file 7 of the 25 it chose | yes |
+| xarray-4629 (OpenHands) | `test_dataset.py::TestDataset::test_copy` | file 6 of the 17 it chose | yes |
+| sphinx-8120 (OpenHands) | `test_build_latex.py::test_babel_with_language_de`, and 4 more | file 3 of the 25 it chose | yes |
+| sympy-20801 (CodeStory) | `test_args.py::test_sympy__codegen__fnodes__Do` | file 1 of the 17 it chose | yes |
+| sympy-22456 (CodeStory) | `test_cnodes.py::test_sizeof`, and 4 more | file 3 of the 25 it chose | yes |
+| sympy-24443 (CodeStory) | `test_homomorphisms.py::test_check_homomorphism` | a file SWE-bench runs | yes |
+| sympy-12096 (LearnByInteract) | `test_code_quality.py::test_files`, and 1 more | file 2 of the 25 it chose | yes |
+| sympy-13757 (LearnByInteract) | `test_code_quality.py::test_files` | file 2 of the 22 it chose | no |
+| sympy-13877 (LearnByInteract) | `test_code_quality.py::test_files` | file 2 of the 25 it chose | yes |
+| sympy-15017 (LearnByInteract) | `test_code_quality.py::test_files`, and 2 more | file 2 of the 25 it chose | yes |
+| sympy-19346 (LearnByInteract) | `test_code_quality.py::test_files` | file 2 of the 25 it chose | no |
+| sympy-20801 (LearnByInteract) | `test_code_quality.py::test_files` | file 2 of the 19 it chose | no |
+| sphinx-8593 (CodeStory) | `test_util_docstrings.py::test_extract_metadata` | file 2 of the 24 it chose | yes |
+| sympy-12096 (CodeStory) | `test_evalf.py::test_implemented_function_evalf` | file 5 of the 23 it chose | yes |
+| xarray-4629 (LearnByInteract) | `test_dataset.py::TestDataset::test_copy` | file 6 of the 22 it chose | yes |
+| scikit-learn-25102 (LearnByInteract) | `test_column_transformer.py::test_column_transformer_set_output[drop-False]`, and 7 more | file 4 of the 25 it chose | yes |
+
+Of the 27 that ran, PatchDiff found 23 wrong by a developer test they fail and the accepted fix passes, and 19 of them by one in a file SWE-bench doesn't run (the benchmark's `explore` listing, run 50801209997, names up to 8 a patch). llmproof found such a test for 17 of those 19. Run alone in the task's container, 42 of PatchDiff's 59 developer tests fail on the patch and pass on the base commit, as llmproof's proof needs, on 18 wrong patches. llmproof proved 40 of those 42 broken, and one at least on all 18. The two it didn't are sympy-20801's (CodeStory) `test_latex_printer_tensor`, in a file it chose but had no time for, and `test_pretty_print_tensor_partial_deriv`, in one it didn't choose; a third proves that patch wrong. Of the other 17, 9 fail on both versions there, 6 pass on both, and 2 (sympy-19346's `test_set`, two agents) are added by the accepted fix. The other three flags are for a test PatchDiff doesn't name: sympy's `test_code_quality.py::test_files`, which checks the project's files for style, fails on the patches of sympy-13757, sympy-19346 and sympy-20801, LearnByInteract, and passes on the base commit.
+
+**Against 21 December:**
+- **21 wrong patches flagged, where there were 12, and still no accepted fix.** Five changes found the other 9:
+  - `85c3700`: llmproof starts pytest itself, with its swaps already in place. scikit-learn's settings load a plugin that imports scikit-learn before any of llmproof's options take effect, so the tests both scikit-learn-25102 patches break seemed to fail on the old code too.
+  - `4b15327` and `1f7f4c0`: a test named for the changed function, and a test file named for a module that imports the changed one, rank among the first of the other test files: sphinx-7440's `test_intl.py`, and `test_dataset.py` for both xarray-4629 patches.
+  - `42f91a6` and `918aa18`: a test that reads the project's files runs first, and on a copy of the old commit when its failure names a file the change made. With the changed modules swapped back as they are imported, the files on disk were still the new ones, so sympy's `test_code_quality.py::test_files` failed on both versions. Four LearnByInteract patches break it: sympy-13757, sympy-13877, sympy-19346 and sympy-20801.
+- **Notes:** on wrong patches, 1 (sympy-19346, CodeStory), where there were 2: LearnByInteract's breaks a test now too. On fixes, 1 (sympy-13877, LearnByInteract), where there were 3: the bug planted in `BaseEstimator._validate_data` that the scikit-learn-25102 fix's tests seemed to miss, in both agents' tasks, was the same plugin's doing: the tests ran scikit-learn, not the bug.
+- **sympy-19346's notes** (CodeStory, on both sides): the tests that fail there were left out with no old code to run them on, as the patch and the fix only add methods. Since `3c816ac` they run on the old code, and fail there too.
+- **Developer tests:** llmproof found a test PatchDiff names in a file SWE-bench doesn't run for 17 of the 19 wrong patches that have one, where it was 9. Both sympy-15017 patches' `test_TensExpr` is among them.
+- **The other test files took a median of 54 s of a check, and a minute or more on 24 of the 50 checks that ran some,** so a check took a median of 81 s, where it was 78 s.
+- **The issue's own examples** (`--task-examples`; reported apart, never counted): llmproof ran an example from the issue on 13 of the 27 tasks. No accepted fix gave what an issue shows, and no wrong patch left an example as it was.
+
 ### After 0.1.0, 21 December 2026
 
-The same 30 wrong patches and their accepted fixes, in one run of all three tools: llmproof at `994082c` (after 0.1.0, before 0.2.0), mutmut 2.4.5 and CrossHair 0.0.111, with 240 seconds per case, and each accepted fix with the test changes its pull request made. 27 ran; the same 3 as before didn't. Every case is in `results/swebench.json`, with the tests each patch breaks, where llmproof found them, and the developer tests PatchDiff found it fails; a test checks the figures quoted here and in the main README against it.
+The same 30 wrong patches and their accepted fixes, in one run of all three tools: llmproof at `994082c` (after 0.1.0, before 0.2.0), mutmut 2.4.5 and CrossHair 0.0.111, with 240 seconds per case, and each accepted fix with the test changes its pull request made. 27 ran; the same 3 as before didn't. Every case is in `results/swebench-2026-12-21.json`, with the tests each patch breaks, where llmproof found them, and the developer tests PatchDiff found it fails; a test checks the figures quoted here against it.
 
 **Run again since:** #30 (run 50882807125, at `4ea78f1`) and #31 (run 50898961753, at `abfa538`) on 21 December, and #32 (run 50951689924, at `9f54486`, which checks Python as 0.2.0rc2 does) on 22 December. Each gave every case the same verdicts and kinds of proof as this run; #32 took a median of 79 s a case. One change to how Python is checked came after #32: what a check keeps when a module stops importing after a call that hung (`2eb2a4d`). SWE-bench was not run again after it.
 

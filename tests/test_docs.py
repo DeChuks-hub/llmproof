@@ -105,11 +105,14 @@ def _swebench(data: dict) -> dict:
     def other(tool, side):
         return sum(1 for case in ran if case[tool][side])
 
+    def gaps(k):
+        return f"{k} note{'' if k == 1 else 's'} of a gap in the tests"
+
     n = len(ran)
     (wrong, wrong_notes), (fix, fix_notes) = llmproof("wrong"), llmproof("fix")
-    rows = (f"| Wrong patches flagged | {wrong} of {n}, and {wrong_notes} notes of a gap in the tests | "
+    rows = (f"| Wrong patches flagged | {wrong} of {n}, and {gaps(wrong_notes)} | "
             f"{other('mutmut', 'wrong')} of {n} | {other('crosshair', 'wrong')} of {n} |",
-            f"| Accepted fixes flagged | {fix} of {n}, and {fix_notes} notes of a gap in the tests | "
+            f"| Accepted fixes flagged | {fix} of {n}, and {gaps(fix_notes)} | "
             f"{other('mutmut', 'fix')} of {n} | {other('crosshair', 'fix')} of {n} |")
     seconds = data["median_seconds"]
     return {"ran": ran, "n": n, "wrong": wrong, "wrong_notes": wrong_notes, "fix": fix, "fix_notes": fix_notes,
@@ -121,14 +124,16 @@ def _swebench(data: dict) -> dict:
 
 def test_the_swe_bench_figures_in_both_readmes_are_counted_from_the_recorded_results():
     # L6: every SWE-bench figure the READMEs quote is counted again from the record of the run it comes from:
-    # benchmarks/results/swebench.json, the latest, quoted in both READMEs; swebench-2026-12-16.json and
-    # swebench-0.1.0rc1.json, earlier runs, each in its own section of benchmarks/README.md.
+    # benchmarks/results/swebench.json, the latest, quoted in both READMEs; swebench-2026-12-21.json,
+    # swebench-2026-12-16.json and swebench-0.1.0rc1.json, earlier runs, each in its own section of
+    # benchmarks/README.md.
     import statistics
 
     benchmarks = (README.parent / "benchmarks" / "README.md").read_text(encoding="utf-8") \
         if (README.parent / "benchmarks" / "README.md").exists() else ""
-    latest = "### After 0.1.0, 21 December 2026"
-    for name, heading in (("swebench.json", latest), ("swebench-2026-12-16.json", "### After 0.1.0, 16 December 2026"),
+    latest = "### After 0.2.0, 22 December 2026"
+    for name, heading in (("swebench.json", latest), ("swebench-2026-12-21.json", "### After 0.1.0, 21 December 2026"),
+                          ("swebench-2026-12-16.json", "### After 0.1.0, 16 December 2026"),
                           ("swebench-0.1.0rc1.json", "### At the release candidate, 14 December 2026")):
         run = _swebench(_results(name))
         section = _section(benchmarks, heading)
@@ -172,7 +177,7 @@ def test_the_swe_bench_figures_in_both_readmes_are_counted_from_the_recorded_res
     assert flagged and all("breaks" in case["llmproof"]["wrong"] for case in flagged)
 
     def developer(case, where=("given", "other")):
-        return {test for test, place in case.get("developer_tests", []) if place in where}
+        return {test for test, place, *_ in case.get("developer_tests", []) if place in where}
 
     def broken(case, outside=False):
         return [test for test, place in case["llmproof"]["breaks"]["wrong"] if not outside or place != "given"]
@@ -183,7 +188,10 @@ def test_the_swe_bench_figures_in_both_readmes_are_counted_from_the_recorded_res
     matched = [case for case in flagged if set(broken(case)) & developer(case)]
     hidden = sum(1 for case in matched if set(broken(case, outside=True)) & developer(case))
     changed = sum(1 for case in flagged if "changed" in case["llmproof"]["wrong"])
-    ordinals = ("", "first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth", "tenth")
+    ordinals = ("", "first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth", "tenth",
+                "eleventh", "twelfth", "thirteenth", "fourteenth", "fifteenth", "sixteenth", "seventeenth",
+                "eighteenth", "nineteenth", "twentieth", "twenty-first", "twenty-second", "twenty-third",
+                "twenty-fourth", "twenty-fifth")
     for phrase in (f"Each of llmproof's {wrong} flags is a test the project already had, which the patch breaks.",
                    f"For {len(matched)} of the {wrong}, it is one of the tests PatchDiff found the patch fails, and for "
                    f"{hidden} of those it is in a file SWE-bench doesn't run",
@@ -217,6 +225,35 @@ def test_the_swe_bench_figures_in_both_readmes_are_counted_from_the_recorded_res
     assert (f"Of the {n} that ran, PatchDiff found {len(with_test)} wrong by a developer test they fail and the accepted "
             f"fix passes, and {len(out_of_sight)} of them by one in a file SWE-bench doesn't run") in after
     assert f"llmproof found such a test for {seen} of those {len(out_of_sight)}." in after
+    # What each developer test did run alone in the run, on the patch and on the base commit. llmproof's proof that
+    # a change breaks a test needs one that fails on the patch and passes on the base: the claim is that it proved
+    # such a test broken on each wrong patch that has one, and the wrong patches without a flag are those that
+    # have none, or were judged wrong by hand.
+    breaks_alone = "fails on the patch, passes on the old code"
+    provable = [case for case in with_test if any(alone == breaks_alone for *_, alone in case["developer_tests"])]
+    proved = [case for case in provable
+              if {test for test, _, alone in case["developer_tests"] if alone == breaks_alone} & set(broken(case))]
+    on = f"all {len(proved)}" if len(proved) == len(provable) else f"{len(proved)} of the {len(provable)}"
+    assert (f"{len(provable)} wrong patches fail one of PatchDiff's tests as a proof needs it, run alone in the "
+            f"task's container: on the patch, and not on the base commit. llmproof proved such a test broken on "
+            f"{on}.") in readme
+    tests = [(case, test, alone) for case in with_test for test, _, alone in case["developer_tests"]]
+    alone_breaks = [(case, test) for case, test, alone in tests if alone == breaks_alone]
+    assert (f"Run alone in the task's container, {len(alone_breaks)} of PatchDiff's {len(tests)} developer tests "
+            f"fail on the patch and pass on the base commit, as llmproof's proof needs, on {len(provable)} wrong "
+            f"patches. llmproof proved {sum(1 for case, test in alone_breaks if test in broken(case))} of those "
+            f"{len(alone_breaks)} broken, and one at least on {on}.") in after
+    unflagged = [case for case in run["ran"] if case not in flagged]
+    by_hand = [case for case in unflagged if not case.get("developer_tests")]
+    left = [case for case in unflagged if case.get("developer_tests")]
+    assert (f"{len(by_hand)} were judged wrong by hand, in a way only the issue defines, and PatchDiff's tests for "
+            f"the other {len(left)} ") in readme
+    why = {"not found on either": "were added by the accepted fix", "fails on both": "fail on the base commit too",
+           "passes on both": "pass on both versions in the task's container"}
+    for case in left:  # each with one reason, named after its own: no proof of a broken test could use them
+        outcomes = {alone for *_, alone in case["developer_tests"]}
+        assert len(outcomes) == 1 and outcomes <= set(why), (case["task"], outcomes)
+        assert f"{why[outcomes.pop()]} ({case['task'].split('__', 1)[1]})" in readme, case["task"]
     # The time: the median check, and the median run of the other test files, among the checks that ran some.
     had = [side["seconds"] for case in run["ran"] for side in case["llmproof"]["other_test_files"].values() if side]
     sweep, seconds = statistics.median(had), data["median_seconds"]["llmproof"]
