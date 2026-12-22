@@ -68,6 +68,7 @@ def test_other_test_files_get_twice_the_chosen_tests_time_a_minute_at_least_and_
         eng.o = engine.Options(suite_timeout=suite_timeout, budget=0.0 if budget_left is None else 300.0)
         eng.result = Result()
         eng.result.stats.phases["baseline"] = baseline
+        eng.failures = {}
         eng.deadline = None if budget_left is None else time.monotonic() + budget_left
         given: list = []
         eng._ran_files, eng._related_files = lambda: set(), lambda ran: ["tests/test_other.py"]
@@ -98,7 +99,7 @@ def test_other_test_files_run_side_by_side_as_jobs_allows_and_keep_the_order_the
         return dict(found, **{f"{batch[0]}::test_y": {"outcome": "passed"}})
 
     eng = engine._Run.__new__(engine._Run)
-    eng.o, eng.deadline, eng.result = engine.Options(jobs=2), None, Result()
+    eng.o, eng.deadline, eng.result, eng.failures = engine.Options(jobs=2), None, Result(), {}
     eng._ran_files, eng._related_files = lambda: set(), lambda ran: files
     eng._out_of_time, eng.note = lambda: False, lambda text: None
     eng.ws = types.SimpleNamespace(file=lambda kind, data: Path(kind))
@@ -122,16 +123,20 @@ def test_another_test_file_counts_as_run_once_a_test_of_its_ended_and_a_batch_th
 
     def outcomes(batch, selection, extra, timeout):
         if batch == files[:4]:  # stopped in its third file: what had ended by then
-            return {f"{files[1]}::test_a": {"outcome": "failed"}, f"{files[0]}::test_a": {"outcome": "passed"}}
+            return {f"{files[1]}::test_a": {"outcome": "failed", "failure": "assert 7 == 6"},
+                    f"{files[0]}::test_a": {"outcome": "passed"}}
         return {f"{files[5]}::test_b": {"outcome": "skipped"}}  # none of files[4]'s tests ran: it can't be imported
 
     eng = engine._Run.__new__(engine._Run)
-    eng.o, eng.deadline, eng.result = engine.Options(jobs=1), None, Result()
+    eng.o, eng.deadline, eng.result, eng.failures = engine.Options(jobs=1), None, Result(), {}
     eng._ran_files, eng._related_files = lambda: set(), lambda ran: files
     eng._out_of_time, eng.note = lambda: False, lambda text: None
     eng.ws = types.SimpleNamespace(file=lambda kind, data: Path(kind))
     eng._outcomes = outcomes
     assert eng._related_round() == [f"{files[1]}::test_a"]
+    # each failure as the run that found it gave it: what _broken chooses its places in the copy of the old
+    # commit by (a failure that names a file the change made)
+    assert eng.failures == {f"{files[1]}::test_a": "assert 7 == 6"}
     assert eng.related_rank == {files[0]: 1, files[1]: 2, files[5]: 3} and eng.result.stats.related == 3
     # the report names them, and the files chosen that didn't run: on SWE-bench, whether a developer test a wrong patch
     # fails sat in a file llmproof ran, in one it chose and had no time for, or in one it never chose (22 December)
