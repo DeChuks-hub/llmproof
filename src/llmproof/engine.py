@@ -1728,6 +1728,7 @@ class _Run:
         self.killers: dict[str, str] = {}  # planted bug -> the test that failed with it (unknown after a hang)
         self.hung: set[str] = set()  # planted bugs a test ran too long with in a shared session: its own run decides
         self.failing: list[str] = []  # your tests that failed on the change, in the baseline
+        self.failures: dict[str, str] = {}  # each of your tests that failed: its failure, in the run that found it
         self.chosen_tests: list[str] | None = None  # the tests the baseline ran, when not all of yours (_related_round)
         self.related_rank: dict[str, int] = {}  # each other test file _related_round ran: 1 for the likeliest
         self.setting_words: dict[str, str] | None = None  # names with an underscore the intent asks about (_settings_named)
@@ -3046,6 +3047,7 @@ class _Run:
         passed = {nodeid for nodeid, t in data["tests"].items() if t["outcome"] == "passed"}
         if select is None:  # said after _broken, which proves some of them broken by the change
             self.failing = sorted(nodeid for nodeid, t in data["tests"].items() if t["outcome"] == "failed")
+            self.failures.update({nodeid: str(data["tests"][nodeid].get("failure") or "") for nodeid in self.failing})
         broken = data.get("broken") or {}
         if broken and select is None:
             first, why = next(iter(broken.items()))
@@ -3253,7 +3255,13 @@ class _Run:
         test that reads your files runs in a copy of the old commit first (_broken_readers)."""
         candidates = [n for n in failing if n.split("[", 1)[0] not in self.new_tests]
         self._leave_out([n for n in failing if n not in candidates], OWN_TEST)
-        readers = [n for n in candidates if self._reads_your_files(n.split("::", 1)[0])][:BROKEN_LIMIT]
+        # Only a failure that names a file the change made can be proof in the copy (_broken_readers): those take its
+        # places, the ones whose message names one first. Found on SWE-bench: about 110 tests of sympy's test_args.py,
+        # which reads your files too, fail on both versions there; first by name, they took every place, and
+        # test_code_quality.py::test_files, which three wrong patches break, was left out as already failing.
+        readers = sorted((n for n in candidates if self._reads_your_files(n.split("::", 1)[0])
+                          and (n not in self.failures or self._names_a_change(self.failures[n]))),
+                         key=lambda n: not self._names_a_change(_failure_line(self.failures.get(n, ""))))[:BROKEN_LIMIT]
         if readers and self.base_dir is not None and not self._out_of_time():
             proven = self._broken_readers(suite, readers)
             candidates = [n for n in candidates if n not in proven]  # the rest may still fail on what the code does
@@ -3395,6 +3403,9 @@ class _Run:
         ran = [rel for batch in batches for rel in batch if rel in ended]  # a file none of whose tests ended didn't run
         failed = [nodeid for outcomes in results if outcomes
                   for nodeid in sorted(n for n, test in outcomes.items() if test.get("outcome") == "failed")]
+        for outcomes in results:
+            self.failures.update({nodeid: str(test.get("failure") or "") for nodeid, test in (outcomes or {}).items()
+                                  if test.get("outcome") == "failed"})
         self.result.stats.related = len(ran)
         self.result.stats.related_files = ran
         self.result.stats.related_unrun = [rel for rel in files if rel not in ended]

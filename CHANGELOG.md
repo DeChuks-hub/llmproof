@@ -33,6 +33,11 @@
   its "Your tests miss a bug" finding was lost. A run that hangs now runs again with twice the time, and the bug
   counts as caught only if it hangs again; a hang in a shared session is decided the same way, in a run of its
   own. A full run of llmproof's own tests on a busy laptop counted 3 such bugs caught, whose runs take 3 s of 20.
+- **A test that reads your files is proven past many others like it that fail anyway.** Of your failing tests in
+  files that read your files, 10 run in a copy of the old commit, and they were the first 10 by name. Now they are
+  those whose failure names a file the change made, the only ones the copy can prove, and those whose message names
+  one come first. On SWE-bench, about 110 tests of sympy's `test_args.py` fail on both versions and took every
+  place, so `test_code_quality.py::test_files`, which three wrong patches break, was left out as already failing.
 
 ## 0.2.0 (22 December 2026)
 

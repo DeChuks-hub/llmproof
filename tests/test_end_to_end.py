@@ -489,12 +489,43 @@ def test_a_test_that_reads_your_files_runs_on_the_old_files_too_and_proves_what_
     ignored = check(Options(path=str(_lf_repo(tmp_path / "other", files, junk)), python=sys.executable, examples=10,
                             jobs=1, tests=["tests/test_prices.py"]))
     assert "breaks" not in [f.kind for f in ignored.findings], ignored.notes
-    # left out, and why: it passed on the old commit, so it isn't one that already fails
+    # left out, and why: a failure that names no file the change made can't be proof in a copy of the old commit, so
+    # the test never runs there; on the old code, with your files as they are (the ignored one too), it fails as it
+    # does on yours: in your folder, it already fails, whatever the change
     nodeid = "tests/test_quality.py::test_no_file_ends_with_a_blank_line"
-    assert ignored.stats.left_out == {nodeid: engine.NAMES_NO_CHANGE}, ignored.stats.left_out
-    assert (f"1 of your other tests fails on your code, and llmproof couldn't show it passes on the old code, so it "
-            f"left it out ({nodeid}: its failure names no file the change made)") in ignored.notes, ignored.notes
-    assert not any("already fail" in n for n in ignored.notes), ignored.notes
+    assert ignored.stats.left_out == {nodeid: engine.FAILS_ON_OLD}, ignored.stats.left_out
+    assert f"1 of your other tests already fails; llmproof left it out ({nodeid})" in ignored.notes, ignored.notes
+
+
+# A test file that reads your files too, first by name, whose 11 tests fail on both versions, naming no file
+LISTING = QUALITY.split("\n\ndef ")[0] + """
+
+
+def _empty():
+    found = 0
+    for folder, _, _ in walk(SHOP):
+        for name in glob(join(folder, "*.py")):
+            with open(name, encoding="utf-8") as f:
+                found += f.read() == ""
+    return found
+""" + "".join(f"\n\ndef test_a_listing_{n:02}():\n    assert _empty() == 7\n" for n in range(11))
+
+
+def test_a_test_that_reads_your_files_is_proven_past_more_such_tests_that_fail_whatever_the_change(tmp_path):
+    # SWE-bench, run 51189064722: sympy's test_args.py reads your files too, and about 110 of its tests fail on both
+    # versions there. They came first by name, and took all 10 places in the copy of the old commit, so
+    # test_code_quality.py::test_files, which three wrong patches break, ran only on the old code with the new files on
+    # disk, failed there too, and was left out as already failing. Only a failure that names a file the change made
+    # can be proof in the copy: those take the places now.
+    files = {**SHOP_FILES, "tests/test_quality.py": QUALITY, "tests/test_a_listing.py": LISTING}
+    changed = {"shop/prices.py": PRICES.replace("* 2", "* 2 if amount else 0") + "\n"}
+    result = check(Options(path=str(_lf_repo(tmp_path / "repo", files, changed)), python=sys.executable, examples=10,
+                           jobs=1, tests=["tests/test_prices.py"]))
+    assert result.stats.related_files[:2] == ["tests/test_a_listing.py", "tests/test_quality.py"]
+    broken = [f.call for f in result.findings if f.kind == "breaks"]
+    assert broken == ["tests/test_quality.py::test_no_file_ends_with_a_blank_line"], result.stats.left_out
+    assert result.stats.left_out == {f"tests/test_a_listing.py::test_a_listing_{n:02}": engine.FAILS_ON_OLD
+                                     for n in range(11)}, result.stats.left_out
 
 
 PROLOG = """def prepend(lines: list, prolog: str) -> list:
