@@ -1754,14 +1754,18 @@ def test_files_one_function_writes_where_it_runs_never_reach_another(make_repo):
 
 def test_a_crash_inside_pythons_own_library_is_that_of_the_line_that_calls_it(make_repo):
     # os.path.join(None) fails in a line of Python's own, where len(None) fails in yours. It counted only from Python 3.11 on,
-    # which freezes that module, and only for a check started in the project's folder
-    base = "import os\nimport re\nfrom typing import Optional\n\n\ndef keep(x: int) -> int:\n    return x\n"
+    # which freezes that module, and only for a check started in the project's folder. json.loads(None) counted nowhere: json
+    # refuses it with a raise, as it does malformed text, which is no crash
+    base = "import json\nimport os\nimport re\nfrom typing import Optional\n\n\ndef keep(x: int) -> int:\n    return x\n"
     new = base + ("\n\ndef folder(name: str = None) -> str:\n    return os.path.join('data', name)\n"
-                  "\n\ndef tidy(text: Optional[str]) -> str:\n    return re.sub(' +', ' ', text)\n")
+                  "\n\ndef tidy(text: Optional[str]) -> str:\n    return re.sub(' +', ' ', text)\n"
+                  "\n\ndef read(text: Optional[str]) -> object:\n    return json.loads(text)\n"
+                  "\n\ndef parse(text: str) -> object:\n    return json.loads(text)\n")
     result = check(Options(path=str(make_repo({"app.py": base}, {"app.py": new})), python=sys.executable, examples=10, jobs=1,
                            mutants=False))
     assert sorted((f.kind, f.function, f.line) for f in result.findings) == [
-        ("crash", "app.folder", 11), ("crash", "app.tidy", 15)], [(f.function, f.actual) for f in result.findings] + result.notes
+        ("crash", "app.folder", 12), ("crash", "app.read", 20), ("crash", "app.tidy", 16)], (
+        [(f.function, f.actual) for f in result.findings], result.notes)
 
 
 def test_a_key_missing_from_a_dict_llmproof_made_up_is_not_a_crash(make_repo):

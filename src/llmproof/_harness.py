@@ -2747,12 +2747,13 @@ def _raised(exc: BaseException) -> dict:
     frames = traceback.extract_tb(exc.__traceback__)
     while frames and FILES is not None and frames[-1].filename == FILES.source:
         frames.pop()  # what stands in for a function of Python's own, which has no frame
-    line = (frames[-1].line or "").strip() if frames else ""
+    line, inner = (frames[-1].line or "").strip() if frames else "", len(frames)
     while len(frames) > 1 and FILES is not None and FILES.is_pythons(frames[-1].filename):
         frames.pop()  # os.path.join(None) is a mistake of the line that calls it, like len(None), which has no frame
-    last = frames[-1] if frames else None
-    return {"k": "raise", "x": [type(exc).__module__, type(exc).__qualname__], "msg": _safe_str(exc),
-            "deliberate": line == "raise" or line.startswith("raise "),
+    last, said = frames[-1] if frames else None, _safe_str(exc)
+    refused = len(frames) < inner and isinstance(exc, TypeError) and "NoneType" in said  # and so is json.loads(None)
+    return {"k": "raise", "x": [type(exc).__module__, type(exc).__qualname__], "msg": said,
+            "deliberate": (line == "raise" or line.startswith("raise ")) and not refused,
             "at": [last.filename, last.lineno] if last else None}
 
 

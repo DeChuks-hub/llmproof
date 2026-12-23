@@ -213,7 +213,8 @@
   rewrites tried on 23 December, 5 were called broken; none is now. Of 7 dropped safety nets, 3 went unseen; all 7 are proven.
 - **A crash inside Python's own library is that of your line that calls it.** `os.path.join(None)` fails in a line of Python's
   own, where `len(None)` fails in yours. In a new function, llmproof reported such a crash only from Python 3.11 on, which
-  freezes that module, and only for a check started in the project's folder. Now it does on every Python, from any folder.
+  freezes that module, and only for a check started in the project's folder. Now it does on every Python, from any folder. So
+  does one of `json.loads(None)` or `Path(None)`, which Python refuses with a `raise` of its own, as it does malformed text.
 - **A module the change stops from loading is proven wherever the error was raised.** A dataclass whose fields are in the wrong
   order, an enum with a value twice, a regular expression that doesn't compile, a constant read from malformed JSON, an option
   defined twice: Python's own library raises the error, and llmproof took any error raised outside your project for the
