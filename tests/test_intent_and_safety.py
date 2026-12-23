@@ -68,7 +68,7 @@ def test_other_test_files_get_twice_the_chosen_tests_time_a_minute_at_least_and_
         eng.o = engine.Options(suite_timeout=suite_timeout, budget=0.0 if budget_left is None else 300.0)
         eng.result = Result()
         eng.result.stats.phases["baseline"] = baseline
-        eng.failures, eng.away = {}, {}
+        eng.failures, eng.away, eng.asked_hidden = {}, {}, {}
         eng.deadline = None if budget_left is None else time.monotonic() + budget_left
         given: list = []
         eng._ran_files, eng._related_files = lambda: set(), lambda ran: ["tests/test_other.py"]
@@ -100,7 +100,7 @@ def test_other_test_files_run_side_by_side_as_jobs_allows_and_keep_the_order_the
 
     eng = engine._Run.__new__(engine._Run)
     eng.o, eng.deadline, eng.result, eng.failures = engine.Options(jobs=2), None, Result(), {}
-    eng.away = {}
+    eng.away, eng.asked_hidden = {}, {}
     eng._ran_files, eng._related_files = lambda: set(), lambda ran: files
     eng._out_of_time, eng.note = lambda: False, lambda text: None
     eng.ws = types.SimpleNamespace(file=lambda kind, data: Path(kind))
@@ -130,7 +130,7 @@ def test_another_test_file_counts_as_run_once_a_test_of_its_ended_and_a_batch_th
 
     eng = engine._Run.__new__(engine._Run)
     eng.o, eng.deadline, eng.result, eng.failures = engine.Options(jobs=1), None, Result(), {}
-    eng.away = {}
+    eng.away, eng.asked_hidden = {}, {}
     eng._ran_files, eng._related_files = lambda: set(), lambda ran: files
     eng._out_of_time, eng.note = lambda: False, lambda text: None
     eng.ws = types.SimpleNamespace(file=lambda kind, data: Path(kind))

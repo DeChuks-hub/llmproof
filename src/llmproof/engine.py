@@ -43,7 +43,7 @@ from . import intent as intent_mod
 from . import outcomes as oc
 from . import seeds as seeds_mod
 from . import session as session_mod
-from . import absent, beside
+from . import absent, beside, lacks
 from . import callers as callers_mod
 from . import uses as uses_mod
 from .targets import (BESIDE, DELETED, UNPARSED, Target, changed_tests, changes_loose_code, code_targets, find_targets,
@@ -703,6 +703,9 @@ def _key(spec: dict) -> str:
     return spec.get("key") or spec["qualname"]
 
 
+_FILE_NAME = re.compile(r"[\w][\w. -]*\.\w{1,8}")  # a file's name with no folder: limits.json
+
+
 # Reads that make a result depend on the machine: a test pinning it is only true where it was written.
 _ENVIRONMENT = re.compile(r"\bos\.name\b|\bsys\.platform\b|\bplatform\.\w+|\bos\.environ\b|\bos\.getenv\b|"
                           r"\bos\.cpu_count\b|\bsocket\.gethostname\b|\bgetpass\.getuser\b|\blocale\.\w+|"
@@ -986,7 +989,8 @@ def _ended_tests(path: Path) -> dict:
         try:
             test = json.loads(line)
             tests[str(test["test"])] = {"outcome": str(test["outcome"]), "failure": str(test.get("failure") or ""),
-                                        **({"away": str(test["away"])} if "away" in test else {})}
+                                        **({"away": str(test["away"])} if "away" in test else {}),
+                                        **({"hidden": [str(name) for name in test["hidden"]]} if "hidden" in test else {})}
         except (ValueError, KeyError, TypeError):
             continue
     return tests
@@ -1884,6 +1888,10 @@ class _Run:
         self.pytest_options: list[str] = []  # set when your pytest settings must be left out
         self.import_errors: list[tuple] = []  # (module, import root, its targets, traceback) for modules that did not import
         self.old_import_errors: dict[str, str] = {}  # module -> why its old version doesn't import either
+        self.import_lacks: dict[tuple, list] = {}  # (module, import root) -> what it needs to load that this machine lacks
+        self.met: dict[str, set] = {}  # function -> what it asked for that its input didn't name (_settle)
+        self.lacking: dict[tuple, bool] = {}  # (kind, name) -> whether it is this machine that lacks it (_lacks)
+        self.beside_it: set[str] | None = None  # the file names the old version of your changed code writes (_runs_from)
         self.lifts: dict[tuple, tuple] = {}  # (module, import root) -> the higher root the project imports from
         self.deadline: float | None = None  # when --budget runs out (time.monotonic)
         self.stopped_by: str | None = None  # "time" or "proofs" (--budget), or "replaced": what stopped it early
@@ -1916,6 +1924,7 @@ class _Run:
         self.failures: dict[str, str] = {}  # each of your tests that failed: its failure, in the run that found it
         self.unstarted: sandbox.Run | None = None  # the baseline, when pytest stopped before any test
         self.away: dict[str, str] = {}  # those that reached for another machine first: the machine (_away)
+        self.asked_hidden: dict[str, list] = {}  # those that asked for a variable llmproof hides: which (_leave_hidden)
         self.chosen_tests: list[str] | None = None  # the tests the baseline ran, when not all of yours (_related_round)
         self.related_rank: dict[str, int] = {}  # each other test file _related_round ran: 1 for the likeliest
         self.setting_words: dict[str, str] | None = None  # names with an underscore the intent asks about (_settings_named)
@@ -1980,7 +1989,8 @@ class _Run:
                 self._compare_sequences()
             with self.clock("faults"):
                 failed = self._compare_faults()
-            self._note_away(failed)
+            self._count_checked()
+            self._note_left_out(failed)
             self._apply_intent()
         self._tests_phase()
         if stopped and not self.broken:  # nothing of the change ran in llmproof, and your tests prove nothing against it
@@ -2008,6 +2018,8 @@ class _Run:
                     "or choose one with --python.")
         elif module in self.old_import_errors:  # your code is broken in both versions: nothing to compare
             then = f" Its old version doesn't import either ({self.old_import_errors[module]})."
+        elif self.import_lacks.get((module, import_root)):
+            then = f" It needs {self._without([self.import_lacks[module, import_root]])}."
         else:
             then = " The error comes from your code, not from a missing package."
         return f"could not import the changed code: {module}: {error}{_raised_at(detail, self.root)}.{then}", absent
@@ -2044,12 +2056,26 @@ class _Run:
         return [str(tree / import_root), str(tree)] if import_root else [str(tree)]
 
     def _harness(self, job: dict, replacement: Path | None = None, file: Path | None = None) -> dict:
-        """Run the harness, restarting it after a call that hangs, until every input has an outcome."""
+        """What the harness finds, with what each call went without that this machine lacks (lacks.py)."""
+        out = self._run_harness(job, replacement, file)
+        if out["error"]:
+            self._why_not_loaded(job, out)
+            return out
+        self._settle(job, out)
+        if replacement is None:  # what your code asks for is known from a run with no planted bug in it
+            self._mark_unset(job, out)
+        return out
+
+    def _run_harness(self, job: dict, replacement: Path | None = None, file: Path | None = None,
+                     variables: dict | None = None) -> dict:
+        """Run the harness, restarting it after a call that hangs, until every input has an outcome. variables: more of
+        them, for its environment."""
         cwd = self.ws.scratch()  # restarts after a hang continue in the same folder
         job = dict(job, sandbox=str(cwd))
         if replacement is not None:
             job["override"] = {"file": str(file), "replacement": str(replacement)}
-        merged: dict = {"targets": {}, "error": None, "died": []}  # died: (function, input, why) the run ended on
+        merged: dict = {"targets": {}, "error": None, "died": [], "unset": {}, "loaded": []}  # died: (function, input,
+        # why) the run ended on
         pending = job["targets"]
         for _ in range(HARNESS_RESTARTS):
             out_file = self.ws.file("harness-out")
@@ -2057,8 +2083,12 @@ class _Run:
             job_file = self.ws.file("harness-job", dict(job, targets=pending, out=str(out_file), stuck=str(stuck),
                                                         at=str(at)))
             limit = 30 + sum(t.get("budget", 15) * (2 if t.get("repeat") else 1) for t in pending)
-            run = sandbox.run([self.python, str(self.ws.harness), str(job_file)], cwd, self.ws.env(), limit)
+            run = sandbox.run([self.python, str(self.ws.harness), str(job_file)], cwd, self.ws.env(variables), limit)
             out = _read_out(out_file)
+            if out is not None:
+                merged["loaded"] = out.get("loaded") or merged["loaded"]
+                merged["unset"].update({name: needed or merged["unset"].get(name, False)
+                                        for name, needed in (out.get("unset") or {}).items()})
             if out is not None and out.get("error"):
                 if merged["targets"]:  # see below: a run before this one imported the module
                     merged["ended"] = _last_line(out["error"]["detail"])
@@ -2122,9 +2152,147 @@ class _Run:
                 merged["targets"][_key(spec)]["unfinished"] = True
         return merged
 
-    def _job(self, module: str, paths: list[str], specs: list[dict]) -> dict:
+    def _job(self, module: str, paths: list[str], specs: list[dict], old: bool = False) -> dict:
+        """What the harness is to run. old: the old version, where your project is (_base_in_place)."""
+        old = old or paths[-1] != str(self.root)
         return {"module": module, "paths": paths, "seed": self.o.seed, "targets": specs, "memory_mb": self.o.memory_mb,
-                "makers": self.makers}
+                "makers": self.makers, "home": self._home(old, os.path.relpath(paths[0], paths[-1]))}
+
+    def _home(self, old: bool, *inner: str) -> dict:
+        """Where the code that runs finds its project's files (_harness.Home): in the project's folder, and in those its
+        imports start from (inner). The old version finds its own in the copy of the old commit."""
+        trees = [str(tree) for tree in ([self.ws.base, self.root] if old else [self.root])]
+        folders = [os.path.normpath(os.path.join(tree, folder)) for tree in trees for folder in dict.fromkeys((".", *inner))]
+        return {"trees": trees, "folders": folders, "added": sorted(self.touched) if old else [], "hidden": self.ws.hidden}
+
+    # ---------------------------------------------------------------- what this machine lacks (lacks.py)
+
+    def _lacks(self, kind: str, name: str) -> bool:
+        """Whether it is this machine that lacks this, and not the change that should have brought it, or took it away: a file
+        in one of your project's folders that git would keep, a package no dependency file of yours asks for, or a module of
+        yours the change deleted."""
+        if (kind, name) not in self.lacking:
+            here, roots = True, [""] if kind == "project file" else sorted({"", *(t.import_root for t in self.scope)})
+            if kind == "package":
+                stems = [posixpath.join(root, name.split(".")[0]) for root in roots]
+                here = not any(rel.startswith((f"{stem}.py", f"{stem}/")) for rel in self.removed for stem in stems) and \
+                    not absent.not_asked_for(self.root, f"No module named '{name}'", self.touched, self._installed)
+            elif kind in ("file", "project file") and not name.startswith("~/") and not os.path.isabs(name):
+                rels = [posixpath.normpath(posixpath.join(root, name)) for root in roots]
+                its_own = [rel for rel in rels if kind == "project file" or "/" in name
+                           and (self.root / rel).parent.is_dir() or self._runs_from(posixpath.dirname(rel), rel)]
+                here = not its_own or gitdiff.ignored(self.root, [path for rel in its_own for path in (rel, f"{rel}/")])
+            self.lacking[kind, name] = here
+        return self.lacking[kind, name]
+
+    def _runs_from(self, folder: str, rel: str) -> bool:
+        """Whether your code runs from this folder of your project, as far as its old version tells: it names a file there,
+        with no folder, so a file it names there the same way, and that isn't there, is one the change made up."""
+        if self.beside_it is None:
+            self.beside_it = set()
+            for change in self.changes:
+                if change.old_path and change.old_path.endswith(".py"):
+                    try:
+                        tree = ast.parse(gitdiff.show(self.root, self.base.sha, change.old_path))
+                    except (gitdiff.GitError, SyntaxError, ValueError):
+                        continue
+                    self.beside_it |= {node.value for node in ast.walk(tree) if isinstance(node, ast.Constant)
+                                       and isinstance(node.value, str) and _FILE_NAME.fullmatch(node.value)}
+        name = posixpath.basename(rel)
+        return any(other != name and (self.root / folder / other).is_file() for other in self.beside_it)
+
+    def _settle(self, job: dict, out: dict) -> None:
+        """Keep, of what each call went without (_harness.Lacks), what this machine lacks: not what the input itself named, as
+        load("a.json") does, nor what the change should have brought (_lacks). What the module asked for as it loaded, each
+        of its calls asked for."""
+        for spec in job["targets"]:
+            calls = [o for whole in (out["targets"].get(_key(spec)) or {}).get("outcomes") or [] for o in lacks.each(whole)]
+            met = self.met.setdefault(spec["qualname"], set())
+            met.update((kind, name) for o in calls for kind, name, given in o.get("lacks") or () if not given)
+            for o in calls:
+                if out["loaded"] and o["k"] in ("ok", "raise"):
+                    o["asked"] = [*(o.get("asked") or ()), *out["loaded"]]
+                found = [[kind, name] for kind, name, _ in o.pop("lacks", ()) if (kind, name) in met and self._lacks(kind, name)]
+                if found:
+                    o["lacks"] = found
+                    o.pop("c", None)  # a type it doesn't declare, for want of this
+
+    def _mark_unset(self, job: dict, out: dict) -> None:
+        """Add, to what each call went without, the environment variables its result rests on: those that aren't set here, and
+        that your code asks for with no default of its own. Each function's calls run again with a number in the place of each
+        variable, and once more with another where that doesn't tell (lacks.rests_on)."""
+        names = sorted(name for name in out["unset"] if lacks.VARIABLE.fullmatch(name))
+        specs, dropped = [], ("laws", "search", "search_given", "goals", "trace", "trace_lines", "seeds", "replay", "start")
+        for spec in job["targets"] if names else []:
+            entry = out["targets"].get(_key(spec)) or {}
+            outcomes = entry.get("outcomes") or []
+            over = [i for i, o in enumerate(outcomes) if o is None or o["k"] in ("timeout", "skip")]
+            if entry.get("status") == "ran" and len(over) < len(outcomes):
+                specs.append({**{key: value for key, value in spec.items() if key not in dropped},
+                              "inputs": entry["inputs"], "repeat": 0, "skip": over})
+        if not specs or self._out_of_time():
+            return
+
+        def run(group: list[str], start: int) -> dict:
+            return self._run_harness(dict(job, targets=specs), variables=lacks.stand_ins(group, start))
+
+        first = run(names, lacks.FIRST)
+        # a module that takes no number for one of them (a log level) still loads with each of the others
+        for group, found in [(names, first)] if not first["error"] else [([name], run([name], lacks.FIRST)) for name in names[:4]]:
+            if not found["error"]:
+                self._mark(out, specs, group, found, run)
+
+    @staticmethod
+    def _mark(out: dict, specs: list, names: list[str], first: dict, run: Callable) -> None:
+        """What _mark_unset adds, from the calls with a number for each of these variables (first)."""
+        numbers = {number: name for name, number in lacks.stand_ins(names, lacks.FIRST).items()}
+        needed = {name for name in names if out["unset"][name]}
+        loaded = {name for kind, name in out["loaded"] if kind == "variable"}.intersection(names)
+
+        def filled(found: dict, spec: dict, i: int, step: int) -> dict | None:  # the same call, in another run
+            outcomes = (found["targets"].get(_key(spec)) or {}).get("outcomes") or []
+            steps = lacks.each(outcomes[i]) if i < len(outcomes) else []
+            return steps[step] if step < len(steps) else None
+
+        left = [(spec, i, step, o) for spec in specs for i, whole in enumerate(out["targets"][_key(spec)]["outcomes"])
+                for step, o in enumerate(lacks.each(whole)) if o["k"] in ("ok", "raise")]
+        second: dict | None = None
+        for _ in range(2):
+            undecided = []
+            for spec, i, step, o in left:
+                asked = {name for kind, name in o.get("asked") or () if kind == "variable"}.intersection(names)
+                then = filled(first, spec, i, step)
+                again = None if second is None else filled(second, spec, i, step) or {"k": "skip"}
+                rests = lacks.rests_on(o, then, again, numbers, needed, asked - loaded or loaded or set(names))
+                if rests is None:
+                    undecided.append((spec, i, step, o))
+                elif rests:
+                    o["lacks"] = [*o.get("lacks", ()), *(["variable", name] for name in sorted(rests)
+                                                         if ["variable", name] not in o.get("lacks", ()))]
+                    if "c" in o and not (then or {}).get("c"):
+                        del o["c"]
+            if not undecided:
+                break
+            left, second = undecided, run(names, lacks.SECOND)
+
+    def _why_not_loaded(self, job: dict, out: dict) -> None:
+        """What a module that doesn't load needs that this machine lacks, on its error: what the error says, or the
+        environment variables with which it loads, or stops for another reason."""
+        error = out["error"]
+        found = [[kind, name] for kind, name in error.get("lacks") or () if self._lacks(kind, name)]
+        names = sorted(name for name in out["unset"] if lacks.VARIABLE.fullmatch(name))
+        if not found and names and not self._out_of_time():
+            again = self._run_harness(dict(job, targets=[]), variables=lacks.stand_ins(names, lacks.FIRST))["error"]
+            if again is None or _last_line(again["detail"]) != _last_line(error["detail"]):
+                found = [["variable", name] for name in names]
+        error["lacks"] = found
+
+    def _without(self, calls: list) -> str:
+        """What these calls ([kind, name] pairs each) went without, for a note."""
+        def there(name: str) -> bool:
+            return any((self.root / root / name).exists() for root in {"", *(t.import_root for t in self.scope)})
+
+        return lacks.named(calls, self.ws.hidden, there)
 
     def _spec(self, target: Target, inputs=None, repeat: int = 0, **extra) -> dict:
         spec = {"qualname": target.qualname, "call_timeout": self.o.call_timeout, "budget": self.o.function_budget,
@@ -2173,9 +2341,11 @@ class _Run:
                                 trace_lines=lines, laws=not t.uses, **searches[t.key]) for t in group]
             out, module, import_root = self._load(group, specs)
             if out.get("error"):
-                detail = out["error"]["detail"]
+                detail, needs = out["error"]["detail"], out["error"]["lacks"]
                 self.import_errors.append((module, import_root, group, detail))
-                self.note(f"could not import {module}: {_last_line(detail)}{_raised_at(detail, self.root)}")
+                self.import_lacks[module, import_root] = needs
+                self.note(f"could not import {module}: {_last_line(detail)}{_raised_at(detail, self.root)}"
+                          + (f". It needs {self._without([needs])}" if needs else ""))
                 continue
             if out.get("ended"):
                 self.note(f"{module}: after a call that hung, the module no longer imported when llmproof's harness "
@@ -2251,6 +2421,7 @@ class _Run:
             if out.get("error"):
                 detail = out["error"]["detail"]
                 self.import_errors.append((module, import_root, [t], detail))
+                self.import_lacks[module, import_root] = out["error"]["lacks"]
                 if t.uses:
                     continue  # a finding says it (_import_regressions)
                 self.note(f"could not {'compile' if t.key in self.scripts else 'import'} {module}: {_last_line(detail)}"
@@ -2258,40 +2429,57 @@ class _Run:
 
     def _count_checked(self) -> None:
         """Count the functions checked: those with an input llmproof could judge, which one that reached for another
-        machine isn't (_harness.Away)."""
-        self.result.stats.functions = sum(1 for entry in self.current.values() if not self._all_away(entry))
+        machine isn't (_harness.Away), nor one that went without something this machine lacks (lacks.py), unless what it
+        does without it is proven to have changed."""
+        proven = {c.target.key for c in self.candidates}
+        self.result.stats.functions = sum(1 for key, entry in self.current.items() if key in proven or not self._all_out(entry))
 
     @staticmethod
-    def _all_away(entry: dict) -> bool:
-        """Whether each input the function ran on reached for another machine: nothing it returned can be compared."""
-        tried = [o for o in entry["outcomes"] if o and (o["k"] != "skip" or "away" in o)]
-        return bool(tried) and all("away" in o for o in tried)
+    def _ran(entry: dict | None) -> list[tuple[int, dict]]:
+        """The inputs a function ran on, by number, each with what it did."""
+        return [(i, o) for i, o in enumerate((entry or {}).get("outcomes") or []) if o and (o["k"] != "skip" or "away" in o)]
 
-    def _note_away(self, failed: dict[str, str]) -> None:
-        """Say which inputs reached for another machine: each is left out of every proof, as only llmproof's network
-        block made it end as it did (see _harness.Away). Found on 23 December: a change that read a rate from an API was
-        "proven" to change behaviour. failed: the call whose failure each function was compared on (_compare_faults)."""
+    def _all_out(self, entry: dict) -> bool:
+        """Whether each input the function ran on reached for another machine, or for something this one lacks: what it did
+        says nothing of the function."""
+        tried = self._ran(entry)
+        return bool(tried) and all("away" in o or o.get("lacks") for _, o in tried)
+
+    def _why_out(self, left: list[dict], needs: str) -> str:
+        """Why these inputs were left out, for a note, each for reaching for another machine or for what this one lacks."""
+        away, without = [o for o in left if "away" in o], [o["lacks"] for o in left if o.get("lacks")]
+        return " or ".join(([_reached_for(_named(away))] if away else []) + ([f"{needs} {self._without(without)}"] if without else []))
+
+    def _note_left_out(self, failed: dict[str, str]) -> None:
+        """Say which inputs were left out of every proof. Each reached for another machine, as only llmproof's network block
+        made it end as it did (_harness.Away), or went without something this machine lacks, which the other version never
+        asked for (lacks.py). Found on 23 December 2026: a change that read a rate from an API was "proven" to change
+        behaviour, and so were seven correct ones that read a variable, a file or a program's output. failed: the call whose
+        failure each function was compared on (_compare_faults)."""
+        proven = {c.target.key for c in self.candidates}
         for t in self.targets:
-            cur = self.current.get(t.key)
-            tried = [(i, o) for i, o in enumerate((cur or {}).get("outcomes") or []) if o and (o["k"] != "skip" or "away" in o)]
-            away = [o for _, o in tried if "away" in o]
-            if away and len(away) == len(tried):
-                each = f"each input llmproof tried {_reached_for(_named(away))}"
-                self.note(f"{t.name}: {each}, so it was compared only on what it does when {failed[t.key]}() fails"
-                          if t.key in failed else f"skipped {t.name}: {each}")
+            cur, olds = self.current.get(t.key), (self.old.get(t.key) or {}).get("outcomes") or []
+            tried = self._ran(cur)
+            if cur and self._all_out(cur) and t.key not in proven:
+                every = f"{t.name}: each input llmproof tried {self._why_out([o for _, o in tried], 'needs')}"
+                self.note(f"{every}, so it was compared only on what it does when {failed[t.key]}() fails"
+                          if t.key in failed else f"skipped {every}")
                 continue
-            if away:
-                self.note(f"{t.name}: {len(away)} of {len(tried)} inputs llmproof tried {_reached_for(_named(away))}, so "
-                          "they were left out")
-            # the inputs the old version reached for another machine on can't be compared either
-            usable, old = [i for i, o in tried if "away" not in o], (self.old.get(t.key) or {}).get("outcomes") or []
-            gone = [old[i] for i in usable if i < len(old) and "away" in (old[i] or {})]
+            then = {i: olds[i] for i, _ in tried if i < len(olds) and olds[i]}
+            out = [i for i, o in tried if "away" in o or
+                   (oc.missing(o, dict(then[i], lacks=[])) if i in then else o.get("lacks"))]
+            if out:
+                self.note(f"{t.name}: {len(out)} of {len(tried)} inputs llmproof tried "
+                          f"{self._why_out([o for i, o in tried if i in out], 'need')}, so they were left out")
+            # the inputs on which the old version did, and yours never asked, can't be compared either
+            usable = [(i, o) for i, o in tried if i not in out]
+            gone = [then[i] for i, o in usable if i in then and ("away" in then[i] or oc.missing(then[i], dict(o, lacks=[])))]
             if gone and len(gone) == len(usable):
-                self.note(f"{t.name}: on each input llmproof tried, the old version {_reached_for(_named(gone))}, so none "
+                self.note(f"{t.name}: on each input llmproof tried, the old version {self._why_out(gone, 'needed')}, so none "
                           "was compared")
             elif gone:
                 self.note(f"{t.name}: on {len(gone)} of {len(usable)} inputs llmproof tried, the old version "
-                          f"{_reached_for(_named(gone))}, so they were left out")
+                          f"{self._why_out(gone, 'needed')}, so they were left out")
 
     def _lines_to_trace(self, group: list) -> list | None:
         """For functions of one file, the lines each call records it runs: the file's changed lines, those a caller uses
@@ -2364,7 +2552,7 @@ class _Run:
         for t in self.targets:
             if t.uses:
                 continue  # _note_callers
-            if t.key in self.current and not self._all_away(self.current[t.key]):  # _note_away says why for those
+            if t.key in self.current and not self._all_out(self.current[t.key]):  # _note_left_out says why for those
                 missed += [(t, first) for first in sorted({first for first, last in self._missed(t)})]
         self.result.stats.unreached = len(missed)
         if not missed:
@@ -2419,8 +2607,10 @@ class _Run:
             script, old = group[0].key in self.scripts, None
             if olds:
                 base_module, base_root = self._base_module(olds[0])
-                old = self._harness(dict(self._job(base_module, self._paths(self.ws.base, base_root), []),
-                                         compile=script)).get("error")
+                before = self._harness(dict(self._job(base_module, self._paths(self.ws.base, base_root), []), compile=script))
+                old = before["error"]
+                if not old and any(lack not in before["loaded"] for lack in self.import_lacks[module, import_root]):
+                    continue  # it needs something this machine lacks, which its old version never asked for
             if old and not script and self._base_in_place(olds, []) is not None:
                 old = None  # parts of your package are built, and the copy of the old commit lacks them
                 self.in_place.update(t.key for t in olds)
@@ -2526,7 +2716,7 @@ class _Run:
         if not self.old_swaps:
             return None
         t = group[0]
-        job = dict(self._job(t.module, self._paths(self.root, t.import_root), specs), overrides=self.old_swaps)
+        job = dict(self._job(t.module, self._paths(self.root, t.import_root), specs, old=True), overrides=self.old_swaps)
         out = self._harness(job)
         if out.get("error"):
             return None
@@ -2893,7 +3083,8 @@ class _Run:
             simplest = sorted(set(usable) - self.changed_inputs.get(t.key, set()),
                               key=lambda i: _simplicity(cur["inputs"][i], cur["inputs"][0]))
             both = [(i, cur["outcomes"][i] or {}, old["outcomes"][i] or {}) for i in simplest]
-            rows = [i for i, now, then in both if now.get("k") == "ok" and "away" not in then][:FAULT_INPUTS]
+            rows = [i for i, now, then in both if now.get("k") == "ok" and "away" not in then
+                    and not now.get("lacks") and not then.get("lacks")][:FAULT_INPUTS]
             rows += [i for i, now, then in both if "away" in now and "away" in then][:FAULT_INPUTS]
             if not rows:
                 continue
@@ -2979,7 +3170,9 @@ class _Run:
                                               extra={"declared": declared}))
 
     def _needs(self, t: Target, outcome: dict) -> str:
-        return absent.yours(self.root, f"{outcome['x'][1]}: {outcome.get('msg') or ''}", t.import_root)
+        error = f"{outcome['x'][1]}: {outcome.get('msg') or ''}"
+        return absent.yours(self.root, error, t.import_root) or \
+            absent.not_asked_for(self.root, error, self.touched, self._installed)
 
     def _apply_intent(self) -> None:
         """Set aside the behaviour changes the task asked for: in a function the intent names, in one that a
@@ -3120,7 +3313,7 @@ class _Run:
     def _suite_env(self, extra: dict, root: Path | None = None) -> dict:
         """Environment for runs of your own suite. Folders like src/ go on the path, so a project that
         is not pip-installed still imports; `python -m pytest` already puts the project folder there."""
-        env = self.ws.env(extra)
+        env = self.ws.env(dict({"LLMPROOF_HIDDEN": json.dumps(self.ws.hidden)} if self.ws.hidden else {}, **extra))
         roots = sorted({str((self.root if root is None else root) / t.import_root) for t in [*self.scope, *self.asides]
                         if t.import_root})
         env["PYTHONPATH"] = os.pathsep.join([str(self.ws.bin), *roots] +
@@ -3709,6 +3902,7 @@ class _Run:
             failing = [n for n in failing if n not in unloaded]
         candidates = [n for n in failing if n.split("[", 1)[0] not in self.new_tests]
         self._leave_out([n for n in failing if n not in candidates], OWN_TEST)
+        candidates = self._leave_hidden(candidates)
         for nodeid in [n for n in candidates if n in self.away]:
             self._leave_out([nodeid], AWAY + _reached_for(self.away[nodeid]))
             candidates.remove(nodeid)
@@ -3878,7 +4072,7 @@ class _Run:
         own -= edited
         self._leave_out([n for n in unloaded if n in own], OWN_TEST)
         causes: dict[tuple, list[str]] = {}  # (its error, where it was raised) -> the files it stops
-        for nodeid in [n for n in unloaded if n not in own]:
+        for nodeid in self._leave_hidden([n for n in unloaded if n not in own]):
             if nodeid in self.away:
                 self._leave_out([nodeid], AWAY + _reached_for(self.away[nodeid]))
                 continue
@@ -3937,8 +4131,9 @@ class _Run:
                                  self._run_limit()).code for _ in range(2)]  # find out. None: out of time
             return [None if code is None else code in (0, 1, 5) for code in codes]
 
-        if any(started is not False for started in starts({}, self.root)):
-            return False
+        hidden = lacks.stand_ins(self.ws.hidden, lacks.FIRST)
+        if any(started is not False for started in starts({}, self.root)) or hidden and all(starts(hidden, self.root)):
+            return False  # or it starts for you, with a variable llmproof hides from it
         aside: Target | None = None  # what of the change beside your code stops it, shown in the copies (_in_copies)
         if not swaps or not all(starts({"LLMPROOF_MUTANT": str(self.ws.file("old-source", swaps))}, self.root)):
             if not self.asides or not all(starts({}, self.base_dir)):
@@ -4011,6 +4206,28 @@ class _Run:
         """The records of your tests that failed: what each failure says, and which reached for another machine."""
         self.failures.update({nodeid: str(test.get("failure") or "") for nodeid, test in failed.items()})
         self.away.update({nodeid: host for nodeid, test in failed.items() if (host := _away(test)) is not None})
+        self.asked_hidden.update({nodeid: test["hidden"] for nodeid, test in failed.items() if test.get("hidden")})
+
+    def _leave_hidden(self, failing: list[str]) -> list[str]:
+        """These failing tests and test files of yours, less those that fail for want of an environment variable llmproof hides
+        from your code, as it looks like a secret (sandbox.scrub): each that asked for one runs again with a number in its
+        place, and one that then passes, or fails in another way, may well pass for you. It is left out, and the reason says
+        how to let the variable through."""
+        asked = {n: self.asked_hidden[n] for n in failing if n in self.asked_hidden}
+        if not asked or self._out_of_time():
+            return failing
+        numbers = lacks.stand_ins(sorted({name for names in asked.values() for name in names}), lacks.FIRST)
+        again = self._outcomes(sorted({n.split("::")[0] for n in asked}), self.ws.file("select", sorted(asked)), numbers,
+                               self._run_limit())
+
+        def says(nodeid: str, failure: str) -> str:
+            return re.sub(r"0x[0-9a-fA-F]+|pytest-\d+", "", (_loading_error if _is_file(nodeid) else _failure_line)(failure))
+
+        for nodeid, names in asked.items():
+            then = again.get(nodeid) or {}
+            if then.get("outcome") != "failed" or says(nodeid, then.get("failure") or "") != says(nodeid, self.failures[nodeid]):
+                self._leave_out([nodeid], f"it needs {lacks.variables(names, self.ws.hidden)}")
+        return [n for n in failing if n not in asked or n not in self.result.stats.left_out]
 
     def _leave_out(self, nodeids: list[str], why: str) -> None:
         """Why each of these failing tests of yours is no proof (Stats.left_out), the first reason found: a test that
@@ -4784,8 +5001,9 @@ class _Run:
             # So are inputs where your code crashes by accident: a test pinning a crash is no test anyone
             # would keep, whether the crash is a bug (reported as one) or comes from something llmproof
             # made up (an empty argparse.Namespace, the **kwargs a function passes on, left empty, an
-            # object before its setup step). A deliberate raise is behaviour, and stays.
-            stable = {i: pair for i, pair in pairs.items() if i not in changed
+            # object before its setup step). A deliberate raise is behaviour, and stays. And so are inputs on which your
+            # code went without something this machine lacks: the test would pin what it does without it.
+            stable = {i: pair for i, pair in pairs.items() if i not in changed and not pair[0].get("lacks")
                       and not oc.is_crash(pair[0], self.root) and not _invented(pair[0], rows[i])}
             if stable:
                 return _Survivor(m, "untested" if status == "untested" else "weak-tests", covering, t, stable)
@@ -4861,7 +5079,7 @@ class _Run:
         """Run planned inputs: {(module, paths, replacement, file): [spec, ...]} -> {key: harness entry}."""
         found: dict = {}
         for (module, paths, replacement, file), specs in groups.items():
-            job = self._job(module, list(paths), specs)
+            job = self._job(module, list(paths), specs, old=replacement == OLD_IN_PLACE)
             if replacement == OLD_IN_PLACE:  # the old code, run where your package is installed
                 out = self._harness(dict(job, overrides=self.old_swaps or []))
             else:
@@ -4904,7 +5122,8 @@ class _Run:
             if c.kind == "cant-fail" and ref is not None and oc.same_outcome(ref, cur, declared) is False:
                 render.body(c.meta, row, cur, imp, _arg_changes(cur, ref))
                 return cur, ref, _arg_changes(cur, ref)
-            if c.kind in ("weak-tests", "untested") and ref is not None and oc.same_outcome(cur, ref, declared) is False:
+            if c.kind in ("weak-tests", "untested") and ref is not None and not cur.get("lacks") \
+                    and oc.same_outcome(cur, ref, declared) is False:
                 render.body(c.meta, row, cur, imp, _arg_changes(cur, ref))
                 return cur, ref, _arg_changes(cur, ref)
             if c.kind == "crash" and oc.is_crash(cur, self.root) and cur["x"] == c.expect["x"]:
@@ -5016,8 +5235,7 @@ class _Run:
             facts.append(("depends on", f"{reads}: the test pins what the code does on this machine"))
         missing = _working_folder(c.expect, c.other)
         if missing:
-            facts.append(("depends on", f"the folder it runs in: llmproof runs your code from an empty one, "
-                                        f"where {missing!r} does not exist"))
+            facts.append(("depends on", f"the folder it runs in: {missing!r} isn't there, nor in your project's folder"))
         return facts
 
     def _call_text(self, c: _Candidate) -> str:
@@ -5346,12 +5564,14 @@ class _Run:
         if not self.result.findings:
             _clear(self.findings_dir)
 
-    def _run_tests(self, rels: list[str], extra: dict) -> dict:
+    def _run_tests(self, rels: list[str], extra: dict, old: bool = False) -> dict:
         """Run llmproof's own test files in a temporary folder: {file: (outcome, failure text)}. A file that said
         nothing (it didn't load, or pytest didn't start) is "missing", with what pytest said: a proof left out for it
-        said only "missing", which told no one why (Windows CI, under --isolate)."""
+        said only "missing", which told no one why (Windows CI, under --isolate). The code finds the project's files there
+        as it did when llmproof called it (_home); old: the old version does."""
         said: list = []
-        tests = self._pytest_outcomes(rels, extra, self.findings_dir, said=said)
+        home = self.ws.file("home", self._home(old, *sorted({t.import_root for t in self.scope})))
+        tests = self._pytest_outcomes(rels, dict(extra, LLMPROOF_HOME=str(home)), self.findings_dir, said=said)
         if tests is None:
             return {rel: ("timeout", "") for rel in rels}
         found = {nodeid.split("::")[0]: (t["outcome"], t.get("failure", "")) for nodeid, t in tests.items()}
@@ -5608,11 +5828,11 @@ class _Run:
                        if c.kind in ("caller", "changed", "cant-fail", "law")]
         exported = [rel for rel, in_place in against_old if not in_place]
         in_place = [rel for rel, here in against_old if here]
-        jobs: dict[str, tuple[list, dict]] = {"first": (rels, {}), "second": (rels, {})}
+        jobs: dict[str, tuple] = {"first": (rels, {}), "second": (rels, {})}
         if exported and self.base_dir is not None:
-            jobs["old"] = (exported, self._base_env())
+            jobs["old"] = (exported, self._base_env(), True)
         if in_place:  # your package as installed, with the changed files swapped back to their old versions
-            jobs["in place"] = (in_place, {"LLMPROOF_MUTANT": str(self.ws.file("old-swaps", self.old_swaps or []))})
+            jobs["in place"] = (in_place, {"LLMPROOF_MUTANT": str(self.ws.file("old-swaps", self.old_swaps or []))}, True)
         # Each run is a fresh process of its own, in a folder of its own: side by side, as many at once as --jobs
         # allows, the two runs on your code and the one on the old code take the time of one
         with ThreadPoolExecutor(max_workers=min(len(jobs), self._workers())) as pool:

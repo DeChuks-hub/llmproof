@@ -167,6 +167,25 @@
   Everything that breaks for one reason is one finding, which names the rest. A caller llmproof can't run, such as a
   script no other file imports, is named in a note. Of 14 such changes to small projects with no test, tried on
   23 December, llmproof had proven none; it proves all 14.
+- **What this machine lacks is never proven a fault of the change.** A change that asked `ffprobe` for a length, read a
+  new environment variable, opened a file only the server has or put a question at the keyboard was "proven" to crash
+  or to change behaviour: llmproof ran it on a machine without what it runs with for real. The harness now records what
+  each call asked for and went without (a program, a package, a file your project doesn't have, an environment
+  variable that isn't set, an answer at the keyboard, a database's tables, a service on this machine, a command-line
+  argument, a time zone database, a locale, a display, a web framework's context), and compares such a result only with
+  a version that asked for the same: an `except FileNotFoundError` the change dropped is still proven. A new function no
+  input could run for want of something isn't counted as checked. The notes name what was missing, and for a variable
+  llmproof hides because it looks like a secret, the `--keep-env` that lets it through. A test of yours that fails for
+  want of such a variable no longer counts as broken by the change. What the change should have brought is still its
+  fault: a file it names beside its own code, or a module it deleted. For a variable that isn't set, llmproof calls
+  again with a made-up number in its place, to see whether the result rests on it; what your code does with a default
+  of its own is compared as before. Of 19 correct changes of the kinds likeliest to fool it, tried on 23 December,
+  llmproof had called 8 broken; it calls none of them broken now.
+- **Your code finds its project's files.** llmproof calls your functions in an empty folder, so that nothing they write
+  lands in your project, and `open("rates.json")` failed there on both versions, though the project has the file: what
+  the function does with it was never compared. A file or a folder your code asks for by a relative path is now copied
+  in as it asks, from where your tests run and from the project's root; for the old version, as the old commit has it.
+  Files that may hold secrets, files over 20 MB and folders of more than 500 files stay out, and a note says so.
 
 ## 0.2.0 (22 December 2026)
 

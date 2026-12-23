@@ -30,6 +30,10 @@ LLMPROOF_NO_NETWORK=1 refuse network connections, as the harness does
 LLMPROOF_GUARD=1      tests an agent wrote (task checks): while each one runs, refuse what a
                       check may not do (see _task_guard)
 LLMPROOF_MEMORY_MB    each test process's memory cap, as the harness has (0: half this machine's)
+LLMPROOF_HOME         JSON file naming your project's folders, for a proof's run: it runs in an empty folder,
+                      and finds there the files of yours it names by a relative path (see _harness.Home)
+LLMPROOF_HIDDEN       JSON list of the environment variables llmproof keeps from your tests, as they look
+                      like secrets: each test's record says which of them it asked for
 """
 
 from __future__ import annotations
@@ -44,8 +48,8 @@ import types
 
 import pytest
 
-from llmproof_harness import (SWITCH, Away, Watchdog, block_network, capture_recipe, install_override, limit_memory,
-                               limit_processes, pick_bug)
+from llmproof_harness import (SWITCH, Away, Lacks, Watchdog, block_network, capture_recipe, find_files, install_override,
+                               limit_memory, limit_processes, pick_bug, watch_variables)
 
 _write_json = json.dump  # taken now: a check that swaps json.dump for something else can't spoil the record
 _line = json.dumps
@@ -118,6 +122,11 @@ if os.environ.get("LLMPROOF_NO_NETWORK") == "1":
 if "LLMPROOF_MEMORY_MB" in os.environ:  # a run llmproof started: the same limits as the harness
     limit_memory(int(os.environ["LLMPROOF_MEMORY_MB"] or 0))
     limit_processes()
+if os.environ.get("LLMPROOF_HOME"):
+    with open(os.environ["LLMPROOF_HOME"], encoding="utf-8") as _fh:
+        find_files(json.load(_fh))
+if os.environ.get("LLMPROOF_HIDDEN"):
+    watch_variables(json.loads(os.environ["LLMPROOF_HIDDEN"]))
 
 _swapped: list = []  # the files loaded in place of your code's: the old version, or a planted bug
 if _MUTANT:
@@ -481,10 +490,18 @@ _seconds: dict = {}
 _failures: dict = {}
 _away: dict = {}  # each test that reached for another machine -> the last one it named (Away)
 _reaches = [0]  # Away.times as the test running now began
+_hidden: dict = {}  # each test that asked for environment variables llmproof hides -> their names (Lacks)
+_since = [0]  # Lacks.tick as the test running now began
+_at_first: list = []  # once the first test begins, the hidden variables your code asked for as it loaded
 _broken: dict = {}  # test files that could not be collected -> why
 _files: dict = {}  # each test file (or folder) -> whether it loaded, {"outcome": "passed"} or "failed" with its "failure"
 _properties: dict = {}  # in a guarded run, what each test recorded with record_property: a task example's outputs
 _failed = [False]  # whether a test has failed since a switched run last cleared it
+
+
+def _asked_hidden(since: int) -> set:
+    """The environment variables llmproof hides that your code has asked for since this tick (Lacks.tick)."""
+    return {name for (kind, name), tick in Lacks.missed.items() if kind == "variable" and tick > since}
 
 
 def pytest_configure(config):
@@ -618,6 +635,9 @@ def pytest_runtest_call(item):
 @pytest.hookimpl(hookwrapper=True)
 def pytest_runtest_protocol(item, nextitem):
     _reaches[0], Away.host = Away.times, ""
+    if not _at_first:
+        _at_first.append(_asked_hidden(0))
+    _since[0] = Lacks.tick
     if _recorder is not None:
         _recorder.begin(item.nodeid)
     guard = _test_guard()
@@ -725,6 +745,9 @@ def pytest_runtest_logreport(report):
     _outcomes[report.nodeid] = state
     if Away.times != _reaches[0]:
         _away[report.nodeid] = Away.host
+    asked = _asked_hidden(_since[0]).union(*_at_first)
+    if asked:
+        _hidden[report.nodeid] = sorted(asked)
     if _GUARDED and report.user_properties:
         _properties.setdefault(report.nodeid, {}).update(
             (str(name)[:20], str(value)[-4000:]) for name, value in list(report.user_properties)[:200])
@@ -733,7 +756,8 @@ def pytest_runtest_logreport(report):
         try:
             _ended[0].write(_line({"test": report.nodeid, "outcome": state,
                                    "failure": _failures.get(report.nodeid, ""),
-                                   **({"away": _away[report.nodeid]} if report.nodeid in _away else {})}) + "\n")
+                                   **({"away": _away[report.nodeid]} if report.nodeid in _away else {}),
+                                   **({"hidden": _hidden[report.nodeid]} if report.nodeid in _hidden else {})}) + "\n")
             _ended[0].flush()
         except (OSError, ValueError):  # ValueError: a test of yours closed it; the record at the end still comes
             _ended.clear()
@@ -748,6 +772,8 @@ def pytest_collectreport(report):
         errors = [line[1:].strip() for line in lines if line.startswith("E ")]
         _broken[report.nodeid or "."] = ((errors or lines or ["no details"])[-1])[:200]
         _files[report.nodeid or "."] = {"outcome": "failed", "failure": text[-1500:]}
+        if _asked_hidden(0):
+            _files[report.nodeid or "."]["hidden"] = sorted(_asked_hidden(0))
         if _GUARDED and report.nodeid and _BLOCKED in text:  # a check's file took a blocked step as it loaded
             _outcomes[report.nodeid] = "failed"
             _failures[report.nodeid] = text[-1500:]
@@ -758,6 +784,7 @@ def pytest_sessionfinish(session, exitstatus):
         _recorder.stop()
     tests = {nodeid: {"outcome": outcome, "seconds": round(_seconds.get(nodeid, 0.0), 4),
                       "failure": _failures.get(nodeid, ""), **({"away": _away[nodeid]} if nodeid in _away else {}),
+                      **({"hidden": _hidden[nodeid]} if nodeid in _hidden else {}),
                       **({"properties": _properties[nodeid]} if nodeid in _properties else {})}
              for nodeid, outcome in _outcomes.items()}
     if _OUTCOMES:

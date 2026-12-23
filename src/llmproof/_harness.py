@@ -25,6 +25,7 @@ import dataclasses
 import datetime
 import decimal
 import enum
+import errno
 import faulthandler
 import fractions
 import functools
@@ -38,6 +39,7 @@ import io
 import ipaddress
 import itertools
 import json
+import locale
 import mmap
 import numbers
 import os
@@ -45,9 +47,12 @@ import pathlib
 import pkgutil
 import random
 import re
+import shutil
 import struct
+import subprocess
 import sys
 import sysconfig
+import tempfile
 import textwrap
 import threading
 import time
@@ -96,7 +101,52 @@ class Away:
             cls.host = (host.decode("ascii", "replace") if isinstance(host, bytes) else str(host)).strip("[]")[:100]
 
 
+class Lacks:
+    """What the code under test asked this machine for: a program, a service, an answer at the keyboard, a package, a file,
+    an environment variable, each as (kind, name). Run for real, the code has them. So what a call did for want of one
+    says nothing about the change, unless the other version asked for the same (outcomes.same_outcome)."""
+
+    tick = 0
+    asked: dict = {}  # what it asked for, there or not -> the tick it last did
+    missed: dict = {}  # of those, what another program or person would have answered, whatever the code did without it
+    started: list = []  # (process, program) for each program the call started
+    empty: set = set()  # databases that were not there, and that asking for them made
+    loading = False  # as the module loads, what only a package it uses asks for isn't noted
+    hidden: frozenset = frozenset()  # environment variables that are set, which llmproof keeps from the code (sandbox.scrub)
+    # Environment variables that aren't set, which your code asked for with no default of its own -> whether it can't do
+    # without (os.environ["X"]): in the call going on, and in every call whose input didn't name them
+    blank: dict = {}
+    unset: dict = {}
+    elsewhere: set = set()  # and those a package it uses asked for
+
+    @classmethod
+    def ask(cls, kind: str, name: str = "", missed: bool = False) -> None:
+        if cls.loading and not _yours():
+            return
+        cls.tick += 1
+        cls.asked[kind, name] = cls.tick
+        if missed:
+            cls.missed[kind, name] = cls.tick
+
+    @classmethod
+    def ended(cls) -> None:
+        """Note how each program the call started has ended: one still running has said nothing yet."""
+        for process, name in cls.started:
+            cls.ask("program", name, missed=bool(process.poll()))
+        cls.started.clear()
+
+    @classmethod
+    def settle(cls, texts: set) -> None:
+        """Keep the variables the call asked for, less those its input named (texts): setting("HOME") asks for HOME."""
+        for name, needed in cls.blank.items():
+            if not _given(name, texts):
+                cls.unset[name] = needed or cls.unset.get(name, False)
+        cls.blank.clear()
+
+
 PROXY_NAMES = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
+# A connection begun and not made yet, which is no failure
+_NOT_YET = {errno.EINPROGRESS, errno.EWOULDBLOCK, errno.EALREADY, getattr(errno, "WSAEWOULDBLOCK", errno.EWOULDBLOCK)}
 # How a request sent to a proxy starts: "CONNECT api.example.com:443 HTTP/1.1", "GET http://api.example.com/ HTTP/1.1"
 _ASKED_OF_A_PROXY = re.compile(rb"[A-Z]+ (?:[a-z][a-z0-9+.-]*://)?(?:[^\s/@]*@)?(\[[^\]\s]*\]|[^\s/:?#]+)")
 
@@ -127,6 +177,7 @@ def block_network() -> None:
 
     proxies = _proxy_ports()
     asking: weakref.WeakSet = weakref.WeakSet()  # connections to the proxy yet to say which machine they are for
+    waiting: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()  # connections begun and not ended yet -> to where
 
     def check(address, sock=None):
         if not isinstance(address, tuple) or not address:
@@ -149,11 +200,35 @@ def block_network() -> None:
         name = host.decode("ascii", "replace") if isinstance(host, bytes) else str(host)
         return name.lower() == socket.gethostname().lower()
 
+    def service(address, code=1) -> None:  # one on this machine, by its port, and whether it answered
+        if not (isinstance(address, tuple) and address[1:2] and address[1] in proxies):
+            Lacks.ask("service", f"localhost:{address[1]}" if isinstance(address, tuple) else os.fsdecode(address), bool(code))
+
     def connects(real):
         def connect(self, address):
             check(address, self)
-            return real(self, address)
+            try:
+                code = real(self, address)
+            except BlockingIOError:  # asyncio's: it asks later how that ended (SO_ERROR)
+                waiting[self] = address
+                raise
+            except OSError:
+                service(address)
+                raise
+            if code in _NOT_YET:  # connect_ex, which gives back the error
+                waiting[self] = address
+            else:
+                service(address, code or 0)
+            return code
         return connect
+
+    def asks_how(real):
+        def getsockopt(self, level, option, *size):
+            found = real(self, level, option, *size)
+            if option == socket.SO_ERROR and level == socket.SOL_SOCKET and self in waiting:
+                service(waiting.pop(self), found)
+            return found
+        return getsockopt
 
     def sends(real):
         def send(self, data, *args):
@@ -172,6 +247,7 @@ def block_network() -> None:
     # This process's own socket methods, replaced on purpose: the network block (mypy can't see a method set)
     socket.socket.connect = connects(socket.socket.connect)  # type: ignore[method-assign]
     socket.socket.connect_ex = connects(socket.socket.connect_ex)  # type: ignore[method-assign]
+    socket.socket.getsockopt = asks_how(socket.socket.getsockopt)  # type: ignore[method-assign]
     socket.socket.send = sends(socket.socket.send)  # type: ignore[method-assign]
     socket.socket.sendall = sends(socket.socket.sendall)  # type: ignore[method-assign]
     socket.getaddrinfo = looks_up(socket.getaddrinfo)
@@ -200,7 +276,9 @@ def block_network() -> None:
 
         def connect_ex(self, conn, address):
             check(address, conn)
-            return real_connect(self, conn, address)
+            begun = real_connect(self, conn, address)
+            begun.add_done_callback(lambda done: done.cancelled() or service(address, int(done.exception() is not None)))
+            return begun
 
         def send(self, conn, buf, flags=0):
             asks(conn, buf)
@@ -213,6 +291,390 @@ def block_network() -> None:
         IocpProactor.connect = connect_ex  # type: ignore[method-assign]
         IocpProactor.send = send  # type: ignore[method-assign]
         IocpProactor.sendto = send_to  # type: ignore[method-assign]
+
+
+# ------------------------------------------------------------------ what this machine lacks
+
+class Home:
+    """Where the code under test finds its files when it runs for real: in its project's folder. llmproof calls it in an
+    empty one, so what it writes there never lands in the project. So a file or a folder it names by a relative path is
+    copied in the moment it asks for it, if the project has one (_look)."""
+
+    sandbox = ""  # the folder that holds the one each function is called in
+    folders: tuple = ()  # where a relative path is looked up, in order
+    trees: tuple = ()  # the project's folder; for the old version, the copy of the old commit, then the project's
+    added: frozenset = frozenset()  # what the change touched: the old version never finds the project's copy of it
+    made: set = set()  # the files the code itself wrote
+    copied = 0
+
+
+_FILE = 20_000_000  # bytes: a bigger file isn't copied in, nor more than ten times that in all
+_FOLDER = 500  # files: of a folder that holds more, none
+# Files of secrets stay where they are, as variables that look like secrets do (sandbox.scrub)
+_PRIVATE = re.compile(r"(?:^|/)(?:\.env[^/]*|\.netrc|\.pypirc|\.npmrc|id_[a-z0-9]+|[^/]*\.(?:pem|key|p12|pfx|jks|keystore)|"
+                      r"[^/]*(?:credential|secret)[^/]*)$", re.IGNORECASE)
+_MODULES = (".py", ".pyc", ".pyd", ".so")
+_LISTED = ("os.listdir", "os.scandir")
+_INSTALLED = (os.sep + "site-packages" + os.sep, os.sep + "dist-packages" + os.sep)
+_STDLIB = tuple({os.path.normcase(sysconfig.get_paths()[name]) + os.sep for name in ("stdlib", "platstdlib")})
+_looking = threading.local()
+
+
+def find_files(home: dict) -> None:
+    """Let the code that runs here, in an empty folder, find its project's files (Home)."""
+    Home.sandbox, Home.added = os.getcwd(), frozenset(os.path.normcase(rel) for rel in home["added"])
+    Home.folders, Home.trees = tuple(home["folders"]), tuple(home["trees"])
+    _watch_files()
+
+
+def watch_variables(hidden: list) -> None:
+    """Note each environment variable the code asks for that isn't set (Lacks), and each one llmproof keeps from it."""
+    Lacks.hidden = frozenset(name.upper() for name in hidden)
+    os.environ.__class__ = _Variables
+
+
+def watch_the_machine(home: dict, name: str) -> None:
+    """Note what the code under test asks this machine for (Lacks), and let it find its project's files (Home)."""
+    find_files(home)
+    _watch_programs()
+    watch_variables(home.get("hidden") or [])
+    sys.stdin = io.TextIOWrapper(io.BufferedReader(_Nobody()), encoding="utf-8")
+    sys.argv = _Arguments([name])
+    sys.meta_path.append(_NoPackage())
+
+
+def _inside(path: str, folder: str) -> str | None:
+    """A full path as one inside a folder, with / between its parts, or None when it is elsewhere."""
+    full, top = os.path.normcase(path), os.path.normcase(folder).rstrip(os.sep) + os.sep
+    return path[len(top):].replace(os.sep, "/") if full.startswith(top) else None
+
+
+def _place(path) -> tuple | None:
+    """What the code calls a file or a folder, alike for both versions: ("file", its relative path), whether written so or
+    in full; ("project file", its path in the project), for one named by where the code is; ("file", ~/its path) for any
+    other. None in the temporary folder, where what is missing is the code's own doing."""
+    text = os.fsdecode(path)
+    if not os.path.isabs(text):
+        return "file", os.path.normpath(text).replace(os.sep, "/")
+    full = os.path.abspath(text)
+    rel = _inside(full, Home.sandbox)
+    if rel is not None:
+        return "file", re.sub(r"^f\d+/", "", rel)  # each function is called in a folder of its own there
+    for tree in Home.trees:
+        rel = _inside(full, tree)
+        if rel is not None:
+            return "project file", rel
+    if _inside(full, tempfile.gettempdir()) is not None:
+        return None
+    rel = _inside(full, os.path.expanduser("~"))
+    return "file", full.replace(os.sep, "/") if rel is None else f"~/{rel}"
+
+
+def _look(event: str, args: tuple) -> None:
+    """Before the code opens a file, lists a folder, opens a database, or looks whether there is one."""
+    path, how = args[0] if args else None, args[1] if len(args) > 1 else None
+    if path is None or isinstance(path, int):
+        return
+    text = os.fsdecode(path)
+    if text.endswith(_MODULES) or event == "sqlite3.connect" and (not text or text.startswith((":", "file:"))):
+        return
+    place, full = _place(text), os.path.abspath(text)
+    if place is None or place[1] in (".", ""):
+        return
+    kind, name = place
+    there = os.path.lexists(full)
+    flags = args[2] if event == "open" and how is None and len(args) > 2 else 0  # os.open's
+    if event == "open" and (any(c in str(how or "") for c in "wxa+") or flags & (os.O_CREAT | os.O_TRUNC)):
+        Home.made.add(os.path.normcase(full))
+        if not there and (parent := name.rpartition("/")[0]) and not os.path.isdir(os.path.dirname(full)):
+            _bring(kind, parent, os.path.dirname(full), whole=False)
+    if not there and not (event == "open" and any(c in str(how or "") for c in "wx")):
+        there = _bring(kind, name, full)
+    if event == "sqlite3.connect" and not there:
+        Lacks.empty.add(name)
+    if name in Lacks.empty:
+        Lacks.ask("database", name)
+    elif not there or kind == "file" and not os.path.isabs(name) and name[:2] != "~/":
+        Lacks.ask(kind, name)
+
+
+def _bring(kind: str, name: str, full: str, whole: bool = True) -> bool:
+    """Copy in the project's file or folder of that name, if it has one: whether it did. The old version finds that of the
+    old commit first, and of the project's only what git doesn't keep. What is there and isn't copied (a file of secrets, a
+    big one) is missing only here, so whatever the code does without it says nothing."""
+    if name[:2] == "~/" or os.path.isabs(name):
+        return False
+    for folder in Home.folders if kind == "file" else Home.trees[1:]:
+        here = os.path.normpath(os.path.join(folder, name))
+        tree, rel = next(((tree, rel) for tree in Home.trees if (rel := _inside(here, tree)) is not None), ("", ""))
+        if not rel or tree != Home.trees[0] and os.path.normcase(rel) in Home.added:
+            continue
+        files, kept_back = [here], False
+        if os.path.isdir(here):
+            files = [os.path.join(top, file) for top, _, found in itertools.islice(os.walk(here), _FOLDER) for file in found]
+            if not whole or len(files) > _FOLDER:
+                files, kept_back = [], whole
+            os.makedirs(full, exist_ok=True)
+        elif not os.path.isfile(here):
+            continue
+        for file in files:
+            size, to = os.path.getsize(file), full if file == here else os.path.join(full, os.path.relpath(file, here))
+            if size > _FILE or Home.copied + size > 10 * _FILE or _PRIVATE.search(file.replace(os.sep, "/")):
+                kept_back = True
+                continue
+            os.makedirs(os.path.dirname(to), exist_ok=True)
+            shutil.copyfile(file, to)
+            Home.copied += size
+        if kept_back:
+            Lacks.ask(kind, name, missed=True)
+        return os.path.lexists(full)
+    return False
+
+
+def _asked(event: str, args: tuple) -> None:
+    """The audit hook, and what os.stat and the like call first. Whatever goes wrong here never reaches the code's own call."""
+    if event != "open" and event not in _LISTED and event not in ("sqlite3.connect", "stat") or getattr(_looking, "now", False):
+        return
+    _looking.now = True
+    try:
+        _look(event, args)
+    except Exception:
+        pass
+    finally:
+        _looking.now = False
+
+
+def _watch_files() -> None:
+    def looks(real):
+        @functools.wraps(real)
+        def look(path, *args, **kwargs):
+            _asked("stat", (path,))
+            return real(path, *args, **kwargs)
+        return look
+
+    real = os.stat  # what os.path.getsize and pathlib call; os.path.exists and its like ask Windows themselves
+    os.stat = looks(real)
+    for can in (os.supports_dir_fd, os.supports_fd, os.supports_follow_symlinks):  # what shutil goes by
+        if real in can:
+            can.add(os.stat)
+    for name in ("exists", "isfile", "isdir"):
+        setattr(os.path, name, looks(getattr(os.path, name)))
+    sys.addaudithook(_asked)
+
+
+def _program(command) -> str:
+    """The program a command starts, by its name: its first word, less its folder. "" for this Python itself."""
+    first = command[0] if isinstance(command, (list, tuple)) and command else command
+    if not isinstance(first, (str, bytes, os.PathLike)):
+        return ""
+    text = os.fsdecode(first)
+    if first is command and isinstance(first, str):
+        word = re.match(r"""\s*(?:"([^"]*)"|'([^']*)'|(\S*))""", text)
+        text = next((part for part in word.groups() if part), "") if word else ""
+    name = os.path.basename(text)
+    return "" if os.path.normcase(text) == os.path.normcase(sys.executable) else name[:-4] if name.lower().endswith(".exe") else name
+
+
+def _watch_programs() -> None:
+    start, system, which = subprocess.Popen.__init__, os.system, shutil.which
+
+    @functools.wraps(start)
+    def started(self, args, *rest, **options):
+        name = _program(args)
+        try:
+            start(self, args, *rest, **options)
+        except OSError:
+            if name:
+                Lacks.ask("program", name, missed=True)
+            raise
+        if name:
+            Lacks.started.append((self, name))
+
+    @functools.wraps(system)
+    def ran(command):
+        code = system(command)
+        Lacks.ask("program", _program(command), missed=bool(code))
+        return code
+
+    @functools.wraps(which)
+    def found(cmd, *args, **kwargs):
+        path = which(cmd, *args, **kwargs)
+        Lacks.ask("program", _program([cmd]), missed=path is None)
+        return path
+
+    subprocess.Popen.__init__ = started  # type: ignore[method-assign]
+    os.system, shutil.which = ran, found
+
+
+def _yours() -> bool:
+    """Whether it is your own code that asks: the nearest code that is neither Python's own nor this file's."""
+    frame: types.FrameType | None = sys._getframe(2)
+    while frame is not None:
+        name = frame.f_code.co_filename
+        if name != __file__ and not name.startswith("<frozen"):
+            if any(part in name for part in _INSTALLED):
+                return False
+            if any(_inside(name, tree) is not None for tree in Home.trees):
+                return True
+            if not os.path.normcase(name).startswith(_STDLIB):
+                return False
+        frame = frame.f_back
+    return False
+
+
+class _Variables(os._Environ):
+    """os.environ, which notes each variable the code asks for that isn't set."""
+
+    def __getitem__(self, name):
+        try:
+            return super().__getitem__(name)
+        except KeyError as error:
+            _without(name, needed=True)
+            setattr(error, _FOR_WANT_OF, ("variable", name))
+            raise
+
+    def __contains__(self, name) -> bool:
+        there = self.encodekey(name) in self._data  # type: ignore[attr-defined]  # Mapping's own asks for it by self[name]
+        if not there:
+            Lacks.ask("variable", name, missed=name.upper() in Lacks.hidden)
+        return there
+
+    def get(self, name, default=None):
+        try:
+            return super().__getitem__(name)
+        except KeyError:
+            _without(name, needed=False, default=default)
+            return default
+
+
+def _without(name: str, needed: bool, default=None) -> None:
+    """Note an environment variable the code asked for that isn't set. A default the code gives is what it does without one."""
+    Lacks.ask("variable", name, missed=name.upper() in Lacks.hidden)
+    if default is not None and default != "":
+        return
+    if _yours():
+        Lacks.blank[name] = needed or Lacks.blank.get(name, False)
+    else:
+        Lacks.elsewhere.add(name)
+
+
+class _Nobody(io.RawIOBase):
+    """Standard input with nobody at the keyboard: at its end from the start, and reading it is noted."""
+
+    name = "<stdin>"
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer) -> int:
+        Lacks.ask("keyboard", missed=True)
+        return 0
+
+
+class _Arguments(list):
+    """sys.argv for a program given no arguments, which notes that the code looks for some."""
+
+    def __getitem__(self, place):
+        if place != 0:
+            Lacks.ask("arguments")
+        return super().__getitem__(place)
+
+    def __iter__(self):
+        Lacks.ask("arguments")
+        return super().__iter__()
+
+    def __len__(self) -> int:
+        Lacks.ask("arguments")
+        return super().__len__()
+
+
+class _NoPackage(importlib.abc.MetaPathFinder):
+    """The last of the finders, asked only for a module that none of the others found."""
+
+    def find_spec(self, fullname, path=None, target=None):
+        Lacks.ask("package", fullname)
+        return None
+
+
+_FOR_WANT_OF = "llmproof_for_want_of"  # on an error raised here: what it is for want of
+
+
+def _wanting(error: BaseException, since: int) -> list:
+    """What this machine lacks that a call raised for want of: what its error says was missing, or one that led to it."""
+    found: set = set()
+    seen: list = []
+    todo = [error]
+    while todo and len(seen) < 50:
+        one = todo.pop()
+        if any(one is other for other in seen):
+            continue
+        seen.append(one)
+        try:
+            todo += [e for e in (one.__cause__, one.__context__, *getattr(one, "exceptions", ())) if isinstance(e, BaseException)]
+            found.update(_want(one, since))
+        except Exception:  # an error of the project's own, with attributes that raise
+            continue
+    return [[kind, name] for kind, name in sorted(found)]
+
+
+def _want(error: BaseException, since: int) -> list:
+    known = getattr(error, _FOR_WANT_OF, None)
+    if known is not None:
+        return [known]
+    kind, asked = (type(error).__module__, type(error).__name__), [key for key, tick in Lacks.asked.items() if tick > since]
+    if isinstance(error, ModuleNotFoundError) and error.name:
+        return [] if _known(error.name) else [("package", error.name)]
+    if isinstance(error, FileNotFoundError) and isinstance(error.filename, (str, bytes, os.PathLike)):
+        frames = traceback.extract_tb(error.__traceback__)
+        if frames and os.path.basename(frames[-1].filename) == "subprocess.py":
+            return []  # the program, which its start has noted
+        place = _place(error.filename)
+        return [] if place is None or os.path.normcase(os.path.abspath(error.filename)) in Home.made else [place]
+    if kind == ("sqlite3", "OperationalError") and str(error).startswith("no such table"):
+        return [key for key in asked if key[0] == "database"] or [("database", name) for name in sorted(Lacks.empty)]
+    if isinstance(error, (IndexError, SystemExit)) and ("arguments", "") in asked:
+        return [] if isinstance(error, SystemExit) and error.code in (None, 0) else [("arguments", "")]
+    if kind[1] == "ZoneInfoNotFoundError" and not sys.modules["zoneinfo"].available_timezones():
+        return [("time zones", "")]
+    if isinstance(error, locale.Error):
+        return [("locale", "")]
+    if kind[1] == "TclError" and "display" in str(error):
+        return [("display", "")]
+    if isinstance(error, RuntimeError) and str(error).startswith("Working outside of "):  # Flask's: a request or an application
+        return [("context", str(error)[len("Working outside of "):].split(" context")[0])]
+    return []
+
+
+def _known(module: str) -> bool:
+    """Whether a missing module is one that no other machine would have either: one of your own project's, or part of a
+    package that is here."""
+    top, _, inner = module.partition(".")
+    for folder in Home.folders:
+        inside = os.path.join(folder, top)
+        if os.path.isfile(inside + ".py") or os.path.isdir(inside) and any(name.endswith(".py") for name in os.listdir(inside)):
+            return True
+    return bool(inner) and getattr(sys.modules.get(top), "__file__", None) is not None
+
+
+def _texts(recipe) -> set:
+    """Each text and whole number in an input: what the caller gave."""
+    found, todo = set(), [recipe]
+    while todo:
+        part = todo.pop()
+        if isinstance(part, dict):
+            for key, value in part.items():
+                if key in ("v", "path") and isinstance(value, (str, int)):
+                    found.add(str(value).replace("\\", "/"))
+                todo.append(value)
+        elif isinstance(part, list):
+            todo += part
+    return found
+
+
+def _given(name: str, texts: set) -> bool:
+    """Whether the caller named this, whole or as a part of it: load("a") opens a.json."""
+    return any(text == name or any(c.isalnum() for c in text) and
+               re.search(rf"(?<![^\W_]){re.escape(text)}(?![^\W_])", name) for text in texts)
 
 
 def _physical_memory() -> int:
@@ -2546,18 +3008,37 @@ def call_once(target: Target, row, watchdog: Watchdog, timeout: float, trace: st
               fault: dict | None = None, keep: dict | None = None) -> dict:
     """One call on an input row. With ``keep``, the values it was given and what it returned are kept there, for
     the laws checked after it (check_laws), and whether it left its arguments as it found them is recorded."""
-    before = Away.times
+    before = Away.times, Lacks.tick
     try:
         values = [build(r) for r in row]
     except BaseException as exc:  # a constructor in the project rejected the input
         return _stayed({"k": "skip", "why": f"could not build the input: {type(exc).__name__}: {_safe_str(exc)}"}, before)
-    return _stayed(call_with(target, values, watchdog, timeout, trace, only, fault, keep=keep), before)
+    return _said(_stayed(call_with(target, values, watchdog, timeout, trace, only, fault, keep=keep), before), row, target.params)
 
 
-def _stayed(outcome: dict, before: int) -> dict:
-    """The outcome of a call, or, when the code reached for another machine since ``before`` (Away.times), a record of
-    just that: llmproof's network block, not the code, decided what the call did."""
-    if Away.times == before or "away" in outcome:
+def _said(outcome: dict, row: list, params: list) -> dict:
+    """The outcome, its lacks marked with whether the caller named them: a path that isn't there is an input like any
+    other, and no lack of this machine's (engine._settle). A default the code gives is no word of the caller's."""
+    if "lacks" in outcome or Lacks.blank:
+        texts = _texts([value for i, value in enumerate(row) if i >= len(params) or value != params[i].default])
+        Lacks.settle(texts)
+        if "lacks" in outcome:
+            outcome["lacks"] = [[kind, name, _given(name, texts)] for kind, name, *_ in outcome["lacks"]]
+    return outcome
+
+
+def _stayed(outcome: dict, before: tuple) -> dict:
+    """The outcome of a call, with what the code asked this machine for since ``before`` (Away.times, Lacks.tick) and went
+    without; or, when it reached for another machine, a record of just that: llmproof's network block, not the code,
+    decided what the call did."""
+    times, tick = before
+    if Away.times == times or "away" in outcome:
+        Lacks.ended()
+        asked = [[*key] for key, at in Lacks.asked.items() if at > tick]
+        if asked and outcome["k"] in ("ok", "raise"):
+            lacks = {(kind, name) for kind, name, *_ in outcome.get("lacks", ())}
+            lacks.update(key for key, at in Lacks.missed.items() if at > tick)
+            outcome.update({"asked": sorted(asked)}, **({"lacks": [[*key] for key in sorted(lacks)]} if lacks else {}))
         return outcome
     left = {"k": "skip", "why": "it reached for another machine", "away": Away.host}
     Away.host = ""
@@ -2578,7 +3059,7 @@ def call_with(target: Target, values: list, watchdog: Watchdog, timeout: float, 
             patch.__enter__()
         except BaseException as exc:  # the fault could not be set up: no outcome of the function's own
             return {"k": "skip", "why": f"could not make {fault['places'][0][0]} fail: {type(exc).__name__}: {_safe_str(exc)}"}
-    before = Away.times
+    before = Away.times, Lacks.tick
     try:
         return _stayed(_call_with(target, values, watchdog, timeout, trace, only, state, keep), before)
     finally:
@@ -2594,7 +3075,7 @@ def _call_with(target: Target, values: list, watchdog: Watchdog, timeout: float,
         return {"k": "skip", "why": f"the input doesn't fit its parameters: {type(exc).__name__}: {_safe_str(exc)}"}
     # The arguments a caller passes in, as they were before the call: the law that it leaves them alone (see _pure)
     found = {i: _snapshot(values[i]) for i in _passed_in(target, values)} if keep is not None and state else {}
-    tracer = LineTrace(trace, only) if trace else None
+    tracer, tick = LineTrace(trace, only) if trace else None, Lacks.tick
     watchdog.ready(timeout)
     watchdog.deadline = time.monotonic() + timeout
     if tracer is not None:
@@ -2614,6 +3095,10 @@ def _call_with(target: Target, values: list, watchdog: Watchdog, timeout: float,
         raise
     except BaseException as exc:  # SystemExit too: it is behaviour worth recording
         out = _raised(exc)
+        lacks = _wanting(exc, tick)
+        if lacks:
+            out["lacks"] = lacks
+        Lacks.blank.update({name: True for name in Lacks.elsewhere if name in out["msg"]})  # "set OPENAI_API_KEY", say
     finally:
         if tracer is not None:
             tracer.stop()
@@ -2683,7 +3168,8 @@ def run_sequence(module, cls_name: str, sequence: dict, watchdog: Watchdog, time
             break
         # What a step leaves in the object shows in the steps after it; reading it after each step could change
         # it (an iterator it holds, read to its end), so the next step would find what no caller leaves.
-        outcome = call_with(_METHODS[cls_name, name], [obj, *values], watchdog, timeout, state=False)
+        method = _METHODS[cls_name, name]
+        outcome = _said(call_with(method, [obj, *values], watchdog, timeout, state=False), [sequence["self"], *row], method.params)
         outcome.pop("c", None)
         steps.append(outcome)
     return {"k": "seq", "steps": steps}
@@ -2961,19 +3447,21 @@ def check_laws(target: Target, row: list, kept: dict, plan: dict, watchdog: Watc
     for law, check in _LAW_CHECKS.items():
         if law not in plan:
             continue
-        state["probe"], before = law, Away.times
+        state["probe"], before, tick = law, Away.times, Lacks.tick
         try:
             found[law] = check(target, row, kept, plan[law], watchdog, timeout)
         except _NotApplicable:
             continue
         except KeyboardInterrupt:
             raise
-        except BaseException:  # SystemExit too: the law broke there
-            found[law] = "raised"
+        except BaseException as exc:  # SystemExit too: the law broke there, unless it was for want of something
+            if not _wanting(exc, tick):
+                found[law] = "raised"
         finally:
             watchdog.deadline = None
-            if Away.times != before:  # an extra call reached for another machine: it says nothing (Away)
-                found.pop(law, None)
+            Lacks.ended()
+            if Away.times != before or any(at > tick for at in Lacks.missed.values()):  # an extra call reached for another
+                found.pop(law, None)  # machine, or for what this one lacks: it says nothing
     state["probe"] = None
     return found
 
@@ -3006,6 +3494,7 @@ def main(job_path: str) -> None:
 
     def flush():
         tmp = job["out"] + ".tmp"
+        result["unset"] = Lacks.unset
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(result, fh)
         os.replace(tmp, job["out"])
@@ -3051,6 +3540,9 @@ def main(job_path: str) -> None:
     position = Position(job.get("at"))
     watchdog = Watchdog(on_timeout, stuck)
     watchdog.start()
+    if job.get("home"):
+        watch_the_machine(job["home"], job["module"].rpartition(".")[2] + ".py")
+    Lacks.loading = True
     try:
         if job.get("compile"):  # a script: read and compiled, never run (see engine._import_modules)
             spec = importlib.util.find_spec(job["module"])
@@ -3062,9 +3554,13 @@ def main(job_path: str) -> None:
             module = importlib.import_module(job["module"])
     except BaseException as exc:  # includes SystemExit from module-level code
         detail = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))[-3000:]
-        result["error"] = {"kind": "import", "detail": detail}
+        result["error"] = {"kind": "import", "detail": detail, "lacks": _wanting(exc, 0) if job.get("home") else []}
+        Lacks.settle(set())
         flush()
         return
+    Lacks.loading = False
+    Lacks.settle(set())
+    result["loaded"] = [[*key] for key in Lacks.asked]
     # Saved now, and after each function: a run that ends on its own (out of memory, or ended by the system or by the
     # code it calls) keeps what it found, and the engine knows the module imported (see engine._harness)
     result["imported"] = True

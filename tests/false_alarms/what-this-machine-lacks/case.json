@@ -1,0 +1,6 @@
+{
+  "found": "19 correct changes of the kinds likeliest to fool llmproof, tried on 23 Dec 2026: 7 were 'proven' to change behaviour",
+  "alarm": "a value written in the code became one the code asks its surroundings for (an environment variable, a program, a package, a file, a database, an answer at the keyboard), and what it does without it was called the change's doing",
+  "only": [],
+  "options": {"mutants": false}
+}

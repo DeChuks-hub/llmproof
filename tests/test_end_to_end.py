@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -119,7 +120,7 @@ def test_a_difference_whose_test_does_not_fail_as_claimed_is_left_out_and_said_w
     # dropped without a word, and so a CI run under --isolate said nothing of why it proved nothing.
     from llmproof import engine
 
-    monkeypatch.setattr(engine._Run, "_run_tests", lambda self, rels, extra: {rel: ("passed", "") for rel in rels})
+    monkeypatch.setattr(engine._Run, "_run_tests", lambda self, rels, extra, old=False: {rel: ("passed", "") for rel in rels})
     result = check(Options(path=str(make_repo({"fees.py": FEE}, {"fees.py": FEE_CHANGED})), python=sys.executable,
                            examples=20, mutants=False))
     assert result.verdict == "held" and result.stats.dropped == 1, result.notes
@@ -132,9 +133,14 @@ def test_a_test_file_that_said_nothing_is_missing_with_what_pytest_said():
     from llmproof import engine
 
     class Run:
-        findings_dir = Path(".")
+        findings_dir, scope = Path("."), ()
+        ws = types.SimpleNamespace(file=lambda stem, data: Path(f"{stem}.json"))
+
+        def _home(self, old, *inner):
+            return {}
 
         def _pytest_outcomes(self, rels, extra, folder, said=None):
+            assert extra == {"LLMPROOF_HOME": "home.json"}  # where it finds your project's files
             said.append(engine._telling_line("collecting\nE   ModuleNotFoundError: No module named 'shop'\n1 error\n"))
             return {"b.py::test_b": {"outcome": "passed"}}
 
@@ -1792,13 +1798,20 @@ def test_when_the_whole_suite_is_too_slow_the_tests_that_import_the_change_run(m
 
 
 def test_a_difference_that_comes_from_the_folder_the_code_runs_in_says_so(make_repo):
-    # Found on a real repository: the old code opened a path relative to where it ran, the new one did not.
+    # Found on a real repository: the old code opened a path relative to where it ran, the new one did not. Run from your
+    # project's folder, both find the file. llmproof runs them in an empty one, and called that a difference of the change's.
     old = "from pathlib import Path\n\n\ndef banner() -> str:\n    return Path('banner.md').read_text()\n"
     new = old.replace("Path('banner.md')", "(Path(__file__).parent / 'banner.md')")
     repo = make_repo({"show.py": old, "banner.md": "hello\n"}, {"show.py": new})
     result = check(Options(path=str(repo), python=sys.executable, examples=10, mutants=False))
-    finding, = result.findings
-    assert dict(finding.facts)["depends on"].startswith("the folder it runs in: llmproof runs your code from an empty")
+    assert not result.findings and result.stats.functions == 1, result.notes
+    # Where your project doesn't have the file, what the code does without it can still change.
+    copes = old.replace("    return Path('banner.md').read_text()\n",
+                        "    try:\n        return Path('banner.md').read_text()\n    except FileNotFoundError:\n        return ''\n")
+    repo = make_repo({"show.py": copes}, {"show.py": old}, name="without")
+    finding, = check(Options(path=str(repo), python=sys.executable, examples=10, mutants=False)).findings
+    assert dict(finding.facts)["depends on"].startswith("the folder it runs in: 'banner.md' isn't there, nor in your project"), \
+        finding.facts
 
 
 def test_the_cli_prints_a_fix_packet_and_exits_1_when_it_has_proof(make_repo, capsys):

@@ -66,9 +66,10 @@ def same_outcome(a: dict | None, b: dict | None, declared: bool = True) -> bool 
     ``a`` is the reference (the old code, or your current code when checking a
     mutant). On inputs whose types were guessed rather than declared, the
     reference raising an error means the input was probably invalid, so the
-    pair is not compared.
+    pair is not compared. Nor is one where a version went without something this
+    machine lacks that the other never asked for (missing).
     """
-    if a is None or b is None or a["k"] in ("skip", "timeout") or b["k"] in ("skip", "timeout"):
+    if a is None or b is None or a["k"] in ("skip", "timeout") or b["k"] in ("skip", "timeout") or missing(a, b):
         return None
     if not declared and a["k"] == "raise":
         return None
@@ -79,9 +80,17 @@ def same_outcome(a: dict | None, b: dict | None, declared: bool = True) -> bool 
     return same_value(a["r"], b["r"]) and _same_mutations(a.get("m"), b.get("m"))
 
 
+def missing(a: dict, b: dict) -> list:
+    """What one of two calls did what it did for want of, and the other never asked for, as [kind, name] pairs: a program,
+    a file, an environment variable (_harness.Lacks). Where the code runs for real it is there, so the two can't be
+    compared. Where both asked for it, each went without, and what differs is what the code does then."""
+    return [lack for one, other in ((a, b), (b, a)) for lack in one.get("lacks") or () if lack not in (other.get("asked") or ())]
+
+
 def is_crash(outcome: dict | None, root: Path) -> bool:
-    """An accidental error (not a deliberate ``raise``) thrown from the project's own code."""
-    if not outcome or outcome["k"] != "raise" or outcome.get("deliberate"):
+    """An accidental error (not a deliberate ``raise``) thrown from the project's own code, and not for want of something
+    this machine lacks."""
+    if not outcome or outcome["k"] != "raise" or outcome.get("deliberate") or outcome.get("lacks"):
         return False
     if tuple(outcome["x"]) not in ACCIDENTAL_ERRORS or not outcome.get("at"):
         return False
