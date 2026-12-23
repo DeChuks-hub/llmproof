@@ -2840,9 +2840,6 @@ class Position:
             self.view[:16] = struct.pack("<qq", number + 1, index)
 
 
-_abspath = os.path.abspath  # Python's own, which notes nothing of what it is asked (_files._from_here)
-
-
 class LineTrace:
     """Records which lines of one file run during a call: the 'suspect line' in a finding, and, with
     ``only`` (the changed lines), which planted bugs an input can show at all. On Python 3.12+ every other
@@ -2853,17 +2850,22 @@ class LineTrace:
     _kind = None  # the last one started: what to keep listening for between recorded calls
 
     def __init__(self, path: str, only=None):
-        self.path = os.path.normcase(_abspath(path))
+        self.path = self._place(path)
         self.only = frozenset(only) if only is not None else None
         self.seen: set = set()
         # Whether code is this file's, by file name. Never by code object: Python counts two functions as equal when
         # their code and first line are, whatever their files (a module, and a vendored copy of it).
         self._by_file: dict = {}
 
+    @staticmethod
+    def _place(path: str) -> str:
+        """Not by os.path.abspath: that asks which folder this runs in, and your code would seem to (_files.View.from_here)."""
+        return os.path.normcase(os.path.normpath(path))
+
     def _mine(self, code) -> bool:
         hit = self._by_file.get(code.co_filename)
         if hit is None:
-            hit = self._by_file[code.co_filename] = os.path.normcase(_abspath(code.co_filename)) == self.path
+            hit = self._by_file[code.co_filename] = self._place(code.co_filename) == self.path
         return hit
 
     def _local(self, frame, event, arg):
