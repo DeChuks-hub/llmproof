@@ -3,7 +3,8 @@
 Each folder in tests/false_alarms/ holds base/ (the commit before), new/ (the files the change wrote) and case.json:
 where the false alarm was found, what it was, and the only findings llmproof may report ("only", as [kind, function]
 pairs, usually none). The check runs with the command line's own settings, so a fix that holds only with some
-option turned off fails here.
+option turned off fails here. A case whose change is to JavaScript or TypeScript runs in Node, as
+tests/test_javascript.py does, and without Node 22.18 or later it is skipped.
 """
 
 from __future__ import annotations
@@ -15,10 +16,13 @@ from pathlib import Path
 
 import pytest
 
+from llmproof import jsengine
 from llmproof.engine import Options, check
 
 CORPUS = Path(__file__).parent / "false_alarms"
 CASES = sorted(p.name for p in CORPUS.iterdir() if (p / "case.json").is_file())
+NODE, WHY = jsengine.find_node(None)
+JAVASCRIPT = {".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts"}
 
 
 def _files(folder: Path) -> dict:
@@ -31,7 +35,7 @@ def _case(name: str) -> dict:
 
 
 def test_every_case_says_where_it_was_found_and_what_it_must_report():
-    assert len(CASES) >= 10
+    assert len(CASES) >= 12
     settings = {f.name for f in fields(Options)}
     for name in CASES:
         case = _case(name)
@@ -43,6 +47,8 @@ def test_every_case_says_where_it_was_found_and_what_it_must_report():
 @pytest.mark.parametrize("name", CASES)
 def test_a_false_alarm_llmproof_once_raised_stays_fixed(make_repo, name):
     case = _case(name)
+    if NODE is None and any(p.suffix in JAVASCRIPT for p in (CORPUS / name / "new").rglob("*")):
+        pytest.skip(f"its change is to JavaScript or TypeScript, which needs Node 22.18 or later: {WHY}")
     repo = make_repo(_files(CORPUS / name / "base"), _files(CORPUS / name / "new"))
     result = check(Options(path=str(repo), python=sys.executable, jobs=1, **case.get("options", {})))
     assert not result.stopped, result.stopped
