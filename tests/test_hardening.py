@@ -540,6 +540,57 @@ def test_an_input_that_reaches_another_machine_is_left_out_and_never_proven_a_ch
     assert result.stats.functions == 2  # rate and convert: status ran on no input llmproof could compare
 
 
+FALLBACK = """import json
+from urllib.error import URLError
+from urllib.parse import quote
+from urllib.request import urlopen
+
+
+def rate(currency: str) -> float:
+    try:
+        with urlopen("http://fx.example.com/" + quote(currency), timeout=5) as answer:
+            return json.load(answer)["rate"]
+    except URLError:
+        return 0.0
+
+
+def fee(currency: str) -> float:
+    with urlopen("http://fx.example.com/fees/" + quote(currency), timeout=5) as answer:
+        return json.load(answer)["fee"]
+
+
+def label(currency: str) -> str:
+    return currency.upper()
+"""
+
+
+def test_how_a_change_takes_a_server_that_cant_be_reached_is_compared_though_every_input_reaches_for_it(make_repo):
+    # Every input of rate and fee reaches for another machine, so what they return can't be compared. What they do when
+    # the server can't be reached can: the rewrite dropped rate's try/except, and changed nothing for fee.
+    dropped = FALLBACK.replace("    try:\n        with urlopen", "    with urlopen").replace(
+        '            return json.load(answer)["rate"]\n    except URLError:\n        return 0.0\n',
+        '        return json.load(answer)["rate"]\n')
+    new = dropped.replace('        return json.load(answer)["fee"]\n', '        fees = json.load(answer)\n    return fees["fee"]\n')
+    # label starts to read its answer from there: how it fails is new, and no change to how it failed before
+    new = new.replace("    return currency.upper()\n",
+                      '    with urlopen("http://fx.example.com/labels/" + quote(currency), timeout=5) as answer:\n'
+                      "        return answer.read().decode()\n")
+    assert "try" not in new and "fees = " in new and "labels" in new
+    result = check(Options(path=str(make_repo({"fx.py": FALLBACK}, {"fx.py": new})), python=sys.executable, examples=20,
+                           jobs=1, mutants=False))
+    found = [(f.kind, f.function) for f in result.findings]
+    assert found == [("changed", "fx.rate")], [(f.kind, f.call, f.actual) for f in result.findings]
+    facts = dict(result.findings[0].facts)
+    assert facts["when"].startswith("urlopen() fails: the server can't be reached")
+    assert facts["otherwise"] == ("with nothing failing, both versions reach for fx.example.com, another machine, which "
+                                  "llmproof doesn't let your code reach")
+    assert result.findings[0].expected == "returned 0.0" and "URLError" in result.findings[0].actual
+    assert "both versions reach for fx.example.com" in result.findings[0].test_source
+    each = f"each input llmproof tried reached for fx.example.com, {UNREACHABLE}"
+    assert f"fx.fee: {each}, so it was compared only on what it does when urlopen() fails" in result.notes, result.notes
+    assert f"skipped fx.label: {each}" in result.notes, result.notes
+
+
 def test_a_test_of_yours_that_reaches_another_machine_is_never_called_broken(make_repo):
     # A test that passes on the old code and fails on the change is proof the change broke it, unless the failure is
     # only llmproof's network block: with a network, the API answers the new code, and the test may well pass.

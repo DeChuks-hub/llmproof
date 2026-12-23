@@ -6,6 +6,7 @@ import ast
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -2291,6 +2292,29 @@ def test_a_dropped_try_except_is_proven_by_making_the_call_fail(make_repo):
     assert found[0].expected.startswith("returned ") and "JSONDecodeError" in found[0].actual
     assert "mock.patch('json.loads', side_effect=json.JSONDecodeError(" in found[0].test_source
     assert found[0].checked.startswith("fails on your code (2 fresh runs), passes on")
+
+
+@pytest.mark.parametrize("before, now, places", [
+    (("from json import loads", "loads"), ("from json import loads", "loads"), ["'json.loads'", "'cfg.loads'"]),
+    (("import json", "json.loads"), ("from json import loads as read", "read"), ["'json.loads'", "'cfg.read'"]),
+    (("import json as j", "j.loads"), ("import json as j", "j.loads"), ["'json.loads'"]),
+], ids=["by-name", "two-ways", "renamed-module"])
+def test_a_call_is_made_to_fail_however_each_version_imports_it(make_repo, before, now, places):
+    # 23 December: `from urllib.request import urlopen` binds the name in the module itself, and llmproof made only
+    # urllib.request's own fail, so the call never failed; a name imported any other way wasn't looked for at all.
+    def written(source, how):
+        return source.replace("import json\n", how[0] + "\n").replace("json.loads(", how[1] + "(")
+
+    dropped = RETRIES.replace("    try:\n        settings = json.loads(DEFAULTS)\n"
+                              "    except ValueError:\n        settings = {\"retries\": 1}\n",
+                              "    settings = json.loads(DEFAULTS)\n")
+    repo = make_repo({"cfg.py": written(RETRIES, before)}, {"cfg.py": written(dropped, now)})
+    result = check(Options(path=str(repo), python=sys.executable, examples=20, jobs=1, mutants=False))
+    found = [f for f in result.findings if f.kind == "changed"]
+    assert [f.function for f in found] == ["cfg.retries"], [(f.kind, f.call) for f in result.findings]
+    assert dict(found[0].facts)["when"].startswith(f"{now[1]}() fails: the JSON is malformed")
+    patched = re.findall(r"mock\.patch\(('[\w.]+')", found[0].test_source)
+    assert patched == places, found[0].test_source
 
 
 def test_a_narrower_except_that_still_catches_the_real_failure_is_no_change(make_repo):

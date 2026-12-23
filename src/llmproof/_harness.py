@@ -2501,10 +2501,11 @@ class LineTrace:
 FAULT_MESSAGE = "made to fail by llmproof"
 
 
+@contextlib.contextmanager
 def fault_patch(fault: dict):
-    """A patch under which one thing the function calls fails: fault["where"] (named as unittest.mock.patch
-    names it, such as "json.loads" or "app.config.open") raises fault["raise"], a built-in exception or one
-    named by its module path ("requests.exceptions.ConnectionError")."""
+    """A patch under which one thing the function calls fails: each of fault["places"] (named as unittest.mock.patch
+    names it, such as "json.loads" or "app.config.open", with whether to create it where it is missing) raises
+    fault["raise"], a built-in exception or one named by its module path ("requests.exceptions.ConnectionError")."""
     from unittest import mock
 
     name = fault["raise"]
@@ -2512,7 +2513,10 @@ def fault_patch(fault: dict):
     if not (isinstance(exc, type) and issubclass(exc, BaseException)):
         raise _Skip(f"{name} is not an exception")
     args = fault.get("args") or [FAULT_MESSAGE]  # json.JSONDecodeError takes (msg, doc, pos)
-    return mock.patch(fault["where"], side_effect=exc(*args), create=bool(fault.get("create")))
+    with contextlib.ExitStack() as patches:
+        for where, create in fault["places"]:
+            patches.enter_context(mock.patch(where, side_effect=exc(*args), create=create))
+        yield
 
 
 def call_once(target: Target, row, watchdog: Watchdog, timeout: float, trace: str | None = None, only=None,
@@ -2544,13 +2548,13 @@ def call_with(target: Target, values: list, watchdog: Watchdog, timeout: float, 
     """One call on values already built: what it returned or raised, as call_once records it. With
     ``fault``, one thing the function calls fails while it runs (see fault_patch). With ``state`` False, what
     the call left in its arguments is not recorded."""
-    patch = contextlib.nullcontext()
+    patch: contextlib.AbstractContextManager = contextlib.nullcontext()
     if fault is not None:
         try:
             patch = fault_patch(fault)
             patch.__enter__()
         except BaseException as exc:  # the fault could not be set up: no outcome of the function's own
-            return {"k": "skip", "why": f"could not make {fault['where']} fail: {type(exc).__name__}: {_safe_str(exc)}"}
+            return {"k": "skip", "why": f"could not make {fault['places'][0][0]} fail: {type(exc).__name__}: {_safe_str(exc)}"}
     before = Away.times
     try:
         return _stayed(_call_with(target, values, watchdog, timeout, trace, only, state, keep), before)

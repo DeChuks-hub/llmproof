@@ -86,6 +86,11 @@
   too. So is a test of yours that fails on your code having reached for one: with a network, it may well pass. What
   a Python change does when the server can't be reached is still compared, on the inputs where both versions reach
   for it.
+- **A call is made to fail however your code imports it.** llmproof makes a call such as `json.loads` fail in both
+  versions, to compare how each takes it. With `from json import loads` or `import json as j` it looked for no such
+  call, and with `from urllib.request import urlopen` it made only urllib's own fail, not the module's copy of the
+  name, so a rewrite that dropped the `try/except` around one went unseen. Names are now followed through the imports,
+  and the original fails together with each name either version of the module binds it to.
 - **An import of a folder reaches its index file**, as TypeScript reads it: `from './services'` for
   `./services/index.ts`, which Node's ES modules refuse ("Directory import ... is not supported resolving ES
   modules"). One of the two VS Code extensions on the real-repositories benchmark stopped there once it got past

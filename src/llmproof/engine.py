@@ -1638,8 +1638,8 @@ HANG_FACTOR, HANG_FLOOR = 10, 5.0  # with a planted bug in place, a test that ru
 # it to a run of its own. It only catches early: a bug it misses runs all its tests again on its own anyway.
 SESSION_SHARE, SESSION_FLOOR = 0.1, 5.0
 FAULT_MESSAGE = "made to fail by llmproof"  # what _harness.fault_patch raises with, so the tests say the same
-# Calls that fail in ordinary use, as the code names them, and how the real call fails: what unittest.mock.patch
-# names, the exception it raises (and its arguments, when one message isn't enough), and when that happens.
+# Calls that fail in ordinary use, by their full names (_full_name), and how the real call fails: what
+# unittest.mock.patch names, the exception it raises (and its arguments, when one message isn't enough), and when.
 FAULTS = {
     "open": ("{module}.open", "FileNotFoundError", None, "the file is missing"),
     "read_text": ("pathlib.Path.read_text", "FileNotFoundError", None, "the file is missing"),
@@ -1653,13 +1653,38 @@ FAULTS = {
     "shutil.copyfile": ("shutil.copyfile", "FileNotFoundError", None, "the file is missing"),
     "subprocess.run": ("subprocess.run", "FileNotFoundError", None, "the program isn't installed"),
     "subprocess.check_output": ("subprocess.check_output", "FileNotFoundError", None, "the program isn't installed"),
-    "urlopen": ("urllib.request.urlopen", "urllib.error.URLError", None, "the server can't be reached"),
     "urllib.request.urlopen": ("urllib.request.urlopen", "urllib.error.URLError", None, "the server can't be reached"),
     **{f"requests.{verb}": (f"requests.{verb}", "requests.exceptions.ConnectionError", None,
                             "the server can't be reached") for verb in ("get", "post", "put", "patch", "delete", "request")},
 }
+PATH_METHODS = ("read_text", "read_bytes", "write_text")  # keys of FAULTS that any object's method may name
 SIBLING_INPUTS = 12  # inputs made for each of the class's other public methods, to use as steps
 _UNREACHED = {"status": "unreached"}  # a function none of whose inputs runs a planted bug's line: nothing to replay
+
+
+def _imported(tree: ast.AST) -> dict[str, str]:
+    """What each import in a tree binds: the full name of each name, {"req": "urllib.request", "loads": "json.loads"}."""
+    names: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names.update({a.asname or a.name.split(".")[0]: a.name if a.asname else a.name.split(".")[0]
+                          for a in node.names})
+        elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+            names.update({a.asname or a.name: f"{node.module}.{a.name}" for a in node.names})
+    return names
+
+
+def _full_name(written: str, names: dict[str, str]) -> str:
+    """What a call names, in full, through the import that binds its first part (_imported): "json.loads" for loads."""
+    first, dot, rest = written.partition(".")
+    return names.get(first, first) + dot + rest
+
+
+def _bound(tree: ast.Module) -> dict[str, str]:
+    """The names a module's own imports bind, not those in its functions and classes (_imported): each is a copy of
+    what it names, which goes on working when the original is made to fail."""
+    own = [node for node in tree.body if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
+    return _imported(ast.Module(body=own, type_ignores=[]))
 
 
 def _set_up_later(t: Target, outcome: dict, root: Path) -> bool:
@@ -2575,22 +2600,20 @@ class _Run:
                        "differs": len(steady), "compared": compared, "unit": "call sequence"}))
             return
 
-    def _fault_points(self, t: Target) -> list[str]:
-        """The calls in a changed function that fail in ordinary use (keys of FAULTS), first ones first."""
-        try:
-            tree = ast.parse((self.root / t.rel).read_text(encoding="utf-8"))
-        except (OSError, SyntaxError, UnicodeDecodeError, ValueError):
-            return []
-        fn = next((node for name, node in mutate.functions_in(tree) if name == t.qualname), None)
-        found = []
+    @staticmethod
+    def _fault_points(tree: ast.Module, qualname: str) -> dict[str, str]:
+        """The calls in a function that fail in ordinary use, first ones first: {key of FAULTS: how its code writes it}."""
+        fn = next((node for name, node in mutate.functions_in(tree) if name == qualname), None)
+        found: dict[str, str] = {}
+        names = _imported(tree) if fn is not None else {}
         for node in ast.walk(fn) if fn is not None else ():
             if isinstance(node, ast.Call):
-                name = ast.unparse(node.func)
-                method = name.rsplit(".", 1)[-1] if "." in name else ""
-                key = name if name in FAULTS else method if method in ("read_text", "read_bytes", "write_text") else None
-                if key and key not in found:
-                    found.append(key)
-        return found[:4]
+                written = ast.unparse(node.func)
+                full, method = _full_name(written, names), written.rpartition(".")[2]
+                key = full if full in FAULTS else method if method in PATH_METHODS and "." in written else None
+                if key:
+                    found.setdefault(key, key if key in PATH_METHODS else written)
+        return dict(list(found.items())[:4])
 
     def _compare_faults(self) -> dict[str, str]:
         """What a changed function does when something it calls fails, old version against new: the same
@@ -2608,9 +2631,17 @@ class _Run:
             if not cur or not old or t.key in self.in_place:
                 continue
             usable = self._comparable(old, cur)
-            points = self._fault_points(t) if usable is not None else []
-            if usable is None or not points:
+            if usable is None:
                 continue
+            try:
+                trees = [ast.parse(path.read_text(encoding="utf-8")) for path in
+                         (self.root / t.rel, self.ws.base / (t.base_rel or t.rel))]
+            except (OSError, SyntaxError, UnicodeDecodeError, ValueError):
+                continue
+            points = self._fault_points(trees[0], t.qualname)
+            if not points:
+                continue
+            bound = [_bound(tree) for tree in trees]
             simplest = sorted(set(usable) - self.changed_inputs.get(t.key, set()),
                               key=lambda i: _simplicity(cur["inputs"][i], cur["inputs"][0]))
             both = [(i, cur["outcomes"][i] or {}, old["outcomes"][i] or {}) for i in simplest]
@@ -2622,7 +2653,7 @@ class _Run:
 
             def specs(module: str) -> list:
                 return [self._spec(t, inputs=[cur["inputs"][i] for i in rows], key=f"F{n}/{t.qualname}",
-                                   fault=self._fault(key, module)) for n, key in enumerate(points)]
+                                   fault=self._fault(key, module, bound)) for n, key in enumerate(points)]
 
             now = self._harness(self._job(t.module, self._paths(self.root, t.import_root), specs(t.module)))
             before = self._harness(self._job(base_module, self._paths(self.ws.base, base_root), specs(base_module)))
@@ -2637,7 +2668,7 @@ class _Run:
                 verdicts = [oc.same_outcome(x, y, declared) for x, y in zip(a["outcomes"], b["outcomes"])]
                 diffs = [j for j, same in enumerate(verdicts) if same is False]
                 if any(same is not None for same in verdicts):
-                    compared.setdefault(t.key, key)
+                    compared.setdefault(t.key, points[key])
                 for j in diffs:  # the inputs are simplest first
                     row, was, now_ = cur["inputs"][rows[j]], a["outcomes"][j], b["outcomes"][j]
                     try:
@@ -2646,7 +2677,8 @@ class _Run:
                         continue
                     self.candidates.append(_Candidate(
                         "changed", t, meta, row, was, now_, _arg_changes(was, now_), line=t.lineno,
-                        extra={"fault": self._fault(key, t.module), "when": f"{key}() fails: {FAULTS[key][3]}",
+                        extra={"fault": self._fault(key, t.module, bound),
+                               "when": f"{points[key]}() fails: {FAULTS[key][3]}",
                                "differs": len(diffs), "compared": sum(1 for same in verdicts if same is not None),
                                "away": cur["outcomes"][rows[j]].get("away")}))
                     break
@@ -2655,9 +2687,14 @@ class _Run:
         return compared
 
     @staticmethod
-    def _fault(key: str, module: str) -> dict:
+    def _fault(key: str, module: str, bound: list[dict[str, str]]) -> dict:
+        """What makes a call fail (_harness.fault_patch): the original, and each name either version of the module binds
+        it to (_bound), which is a copy of its own. A name one version lacks is made there, where nothing uses it."""
         where, exception, args, _ = FAULTS[key]
-        return {"where": where.format(module=module), "raise": exception, "args": args, "create": key == "open"}
+        names = dict.fromkeys(name for version in bound for name, full in version.items() if full == key)
+        places = [[where.format(module=module), key == "open"]]
+        places += [[f"{module}.{name}", any(version.get(name) != key for version in bound)] for name in names]
+        return {"places": places, "raise": exception, "args": args}
 
     def _public_methods(self, rel: str, cls: str) -> list[str]:
         """The plain public methods a class defines itself: what a sequence can call besides the changed ones."""
@@ -4543,9 +4580,10 @@ class _Run:
             exc_module, _, exc_name = fault["raise"].rpartition(".")
             raised = f"{imp.module(exc_module)}.{exc_name}" if exc_module else imp.name("builtins", exc_name)
             args = ", ".join(repr(a) for a in (fault.get("args") or [FAULT_MESSAGE]))
-            create = ", create=True" if fault.get("create") else ""
-            lines = [f"with {imp.name('unittest', 'mock')}.patch({fault['where']!r}, side_effect={raised}({args}){create}):",
-                     *(f"    {line}" for line in body)]
+            *others, last = [f"{imp.name('unittest', 'mock')}.patch({where!r}, side_effect={raised}({args})"
+                             f"{', create=True' if create else ''})" for where, create in fault["places"]]
+            lines = [f"{'     ' if n else 'with '}{patch}, \\" for n, patch in enumerate(others)]
+            lines += [f"{'     ' if others else 'with '}{last}:", *(f"    {line}" for line in body)]
             before, now = _describe_pair(c.expect, c.other)
             doc = [f"llmproof: behaviour changed in {t.name} when {c.extra['when']}", "",
                    f"When that happens, before this change ({short}), {call_text} {before}.",
