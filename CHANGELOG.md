@@ -67,6 +67,15 @@
   load still stops the check with Node's reason, as does one with no types at all. The harness and the findings'
   tests now share one resolver file (`llmproof-resolve.mjs`), which only builds the stand-in's source from those
   names, each a plain identifier, and never runs the types file.
+- **A name your code's runtime provides and Node doesn't is no crash and no change.** A new browser function that
+  set `document.title`, or used `localStorage`, was "proven" to crash on every input, and so was TypeScript built
+  to CommonJS that used `__dirname`: Node, running the file as an ES module, has none of them, and the code's real
+  runtime has all of them. Such a ReferenceError is now a use of the program that runs the code, like the
+  stand-in above: the input is left out of every proof. In a TypeScript file, or a package's, any missing name
+  counts, since TypeScript accepts only names declared somewhere (the DOM's types, `@types/chrome`, a bundler's
+  `declare const __VERSION__`). In your JavaScript, which has no compiler to reject a misspelt name, only the
+  globals a browser, a worker, a browser extension or a host program provides count, and a misspelt name is still
+  proven to crash.
 
 ## 0.2.0 (22 December 2026)
 

@@ -41,6 +41,32 @@ TRANSFORM_FLAG = "--experimental-transform-types"
 # that runs the code provides (vscode, say) gets a stand-in; each input that used one is left out ("k": "host").
 HOOK_FILE = "llmproof-resolve.mjs"
 RESOLVER = Path(__file__).with_name("_jsresolve.mjs")
+# Globals the program that runs JavaScript provides and Node doesn't: a browser's (its window, document, storage and DOM
+# classes), a worker's, a browser extension's, a few host programs', and two a page's script tags often load. In a
+# TypeScript file, or a package's, any missing name counts: TypeScript accepts only names declared somewhere (in the
+# DOM's types, @types/chrome, a bundler's `declare const __VERSION__`), so the one it names is the runtime's to provide.
+RUNTIME_GLOBALS = frozenset("""
+    window document location history screen frames parent top opener self localStorage sessionStorage indexedDB caches
+    cookieStore alert confirm prompt scrollTo scrollBy scrollX scrollY pageXOffset pageYOffset innerWidth innerHeight
+    outerWidth outerHeight devicePixelRatio visualViewport screenX screenY screenLeft screenTop getComputedStyle
+    matchMedia getSelection requestAnimationFrame cancelAnimationFrame requestIdleCallback cancelIdleCallback
+    customElements postMessage importScripts XMLHttpRequest FileReader FileList Image Audio Option DOMParser
+    XMLSerializer DOMRect DOMMatrix IntersectionObserver ResizeObserver MutationObserver Element HTMLElement SVGElement
+    Node NodeList HTMLCollection Document Window DocumentFragment ShadowRoot Text Comment Range Selection
+    HTMLInputElement HTMLTextAreaElement HTMLSelectElement HTMLButtonElement HTMLFormElement HTMLAnchorElement
+    HTMLImageElement HTMLCanvasElement HTMLVideoElement HTMLAudioElement HTMLMediaElement HTMLDivElement
+    HTMLSpanElement HTMLIFrameElement HTMLTemplateElement HTMLTableElement HTMLLabelElement HTMLOptionElement
+    HTMLDialogElement HTMLBodyElement HTMLHeadElement KeyboardEvent MouseEvent PointerEvent TouchEvent FocusEvent
+    InputEvent WheelEvent DragEvent ClipboardEvent UIEvent AnimationEvent TransitionEvent SubmitEvent StorageEvent
+    PopStateEvent HashChangeEvent CSS CSSStyleSheet CSSStyleDeclaration FontFace Notification ServiceWorker Worker
+    SharedWorker OffscreenCanvas ImageData ImageBitmap Path2D createImageBitmap CanvasRenderingContext2D
+    WebGLRenderingContext WebGL2RenderingContext AudioContext webkitAudioContext MediaRecorder MediaStream MediaSource
+    RTCPeerConnection speechSynthesis SpeechSynthesisUtterance EventSource IDBKeyRange
+    chrome browser acquireVsCodeApi figma Office Excel Word PowerPoint OneNote Deno Bun wx getApp getCurrentPages
+    SpreadsheetApp DocumentApp DriveApp GmailApp UrlFetchApp PropertiesService HtmlService ScriptApp $ jQuery
+""".split())
+COMMONJS_NAMES = frozenset({"require", "module", "exports", "__dirname", "__filename"})  # an ES module has none
+_NOT_DEFINED = re.compile(r"([A-Za-z_$][\w$]*) is not defined(?: in ES module scope\b.*)?", re.S)
 
 
 def is_source(path: str) -> bool:
@@ -534,9 +560,31 @@ def describe(outcome: dict | None) -> str:
     return "did not finish within the time limit"
 
 
+def runtime_use(outcome: dict | None) -> dict | None:
+    """A call's outcome as a use of the program that runs the code ("k": "host") when it threw ReferenceError for a name
+    that program provides and Node doesn't: any name, in a TypeScript file or a package's; in your JavaScript, one of
+    RUNTIME_GLOBALS, since a name nothing provides there is a bug. Any other outcome as it is."""
+    if not outcome or outcome.get("k") != "raise" or (outcome.get("x") or [None])[0] != "ReferenceError":
+        return outcome
+    match = _NOT_DEFINED.fullmatch(" ".join(str(outcome.get("msg") or "").split()))
+    if not match:
+        return outcome
+    where = str((outcome.get("at") or [""])[0])
+    if where.endswith((".ts", ".mts", ".cts", ".tsx")) or "node_modules" in Path(where).parts \
+            or match[1] in RUNTIME_GLOBALS:
+        return {"k": "host", "global": match[1]}
+    return outcome
+
+
 def host_use(outcome: dict) -> str:
-    """What a call that used a stand-in did: 'used vscode, which only the program that runs this code provides
-    (the project has its types, @types/vscode, and no code for it)'."""
+    """What a call that used the program that runs the code did: 'used vscode, which only the program that runs this
+    code provides (the project has its types, @types/vscode, and no code for it)', for a stand-in; 'used the global
+    document, ...', for a global."""
+    name = outcome.get("global")
+    if name in COMMONJS_NAMES:
+        return f"used {name}, which Node gives only CommonJS modules, and Node ran this file as an ES module"
+    if name:
+        return f"used the global {name}, which Node doesn't have and only the program that runs this code provides"
     module, types = outcome.get("module") or "a module", outcome.get("types")
     held = f"its types, {types}, and no code for it" if types and types != module else "its types and no code for it"
     return f"used {module}, which only the program that runs this code provides (the project has {held})"
@@ -862,7 +910,7 @@ class _JsRun:
                         if logged is None or "outcomes" not in logged:
                             continue
                         if "outcome" in record:
-                            logged["outcomes"][record["i"]] = record["outcome"]
+                            logged["outcomes"][record["i"]] = runtime_use(record["outcome"])
                             logged["nondeterministic"] = logged["nondeterministic"] or record.get("nondeterministic", False)
                             hung = None
                         else:

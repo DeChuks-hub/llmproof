@@ -196,6 +196,70 @@ def test_a_stand_in_has_only_the_names_its_types_export_and_their_text_never_run
         "used": "fakehost.stub is provided by the program that runs this code, and only its types are here"}, run.stderr
 
 
+PAGE = """export function clamp(n: number, low: number, high: number): number {
+  return Math.min(high, Math.max(low, n));
+}
+"""
+RUNTIME = ("which Node doesn't have and only the program that runs this code provides")
+
+
+@needs_node
+def test_a_name_the_codes_runtime_provides_and_node_doesnt_is_no_crash_and_no_change(make_repo):
+    # 23 December: a new browser function that set document.title, or used localStorage, was "proven" to crash on every
+    # input, and so was TypeScript built to CommonJS that used __dirname: Node, running the file as an ES module, has
+    # neither. TypeScript accepts only names declared somewhere, so in a TypeScript file each such name is one the
+    # program that runs the code provides (a browser, a bundler's __VERSION__, CommonJS): each input that used one is
+    # left out, as for a stand-in.
+    new = PAGE.replace("  return Math.min", "  localStorage.setItem('last', String(n));\n  return Math.min") + """
+export function setTitle(title: string): string {
+  document.title = title;
+  return title.toUpperCase() + __VERSION__;
+}
+
+export function template(name: string): string {
+  return __dirname + '/templates/' + name;
+}
+"""
+    result = _check(make_repo({"src/page.ts": PAGE}, {"src/page.ts": new}))
+    assert result.verdict == "held" and not result.findings and not result.stopped, result.notes
+    for name, used in [("clamp", f"the global localStorage, {RUNTIME}"), ("setTitle", f"the global document, {RUNTIME}"),
+                       ("template", "__dirname, which Node gives only CommonJS modules, and Node ran this file as an ES "
+                                    "module")]:
+        assert f"skipped src/page.ts:{name}: each input llmproof tried used {used}" in result.notes, result.notes
+    assert result.stats.functions == 0
+
+
+@needs_node
+def test_in_javascript_only_the_browsers_and_host_programs_globals_count_and_a_misspelt_name_still_crashes(make_repo):
+    # JavaScript has no compiler to reject a name declared nowhere, so there only the globals a browser, a worker, an
+    # extension or a host program provides count; any other missing name is a bug, which the old rule still proves.
+    old = "/**\n * @param {number} n\n * @returns {number}\n */\nexport function twice(n) {\n  return n * 2;\n}\n"
+    new = old + """
+/**
+ * @param {string} title
+ * @returns {string}
+ */
+export function setTitle(title) {
+  document.title = title;
+  return title.toUpperCase();
+}
+
+/**
+ * @param {number[]} items
+ * @returns {number}
+ */
+export function total(items) {
+  let sum = 0;
+  for (const item of items) sum += item;
+  return sum + extra;
+}
+"""
+    result = _check(make_repo({"src/page.js": old}, {"src/page.js": new}))
+    assert [(f.kind, f.function) for f in result.findings] == [("crash", "src/page.js:total")], result.notes
+    assert "extra is not defined" in result.findings[0].actual
+    assert f"skipped src/page.js:setTitle: each input llmproof tried used the global document, {RUNTIME}" in result.notes
+
+
 @pytest.mark.parametrize("old, new", [(True, 1), (False, 0), ({"a": [{"v": True}]}, {"a": [{"v": 1}]})])
 def test_true_is_not_1_nor_false_0_as_javascript_compares_them(old, new):
     # Found while testing jsengine (G4): Python's True == 1 decided, so a function that returned 1 where it had returned
