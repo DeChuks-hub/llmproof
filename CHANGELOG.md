@@ -116,6 +116,19 @@
   An import error in your own code stops the check only after your tests ran and proved nothing; a package that
   isn't installed still stops it at once, as your tests need it too. Of 13 small changes that each break a project in
   a blatant way, tried on 23 December, llmproof had proven one.
+- **A change outside functions is checked.** A constant set to 0, a lambda, a method of a nested class, a property's
+  setter, a dropped export, a deleted or renamed module, a syntax error: when no function llmproof can call had
+  changed, it said there was nothing to check. Such a change is now checked by running your tests on both versions,
+  with a deleted module back in its place in the old one and a file that no longer parses back to its old text, and
+  the report counts it as a changed module (`modules` in the JSON report). A changed module that no longer imports is
+  proven too, as long as another file of yours imports it: importing a script would run it, so one that no longer
+  parses is compiled instead, and nothing of it runs. A new file that doesn't parse is a crash. A finding names the
+  changed function your failing test ran, not the first one of the change.
+- **A constant your tests only read is checked on every run.** From the second run on, llmproof starts with the tests
+  that ran code of a changed file last time, and a test that reads `settings.RETRIES` runs none of `settings.py`. When
+  the change alters code outside functions, every test runs.
+- **A module that no longer imports stays in the report.** A second check of the same code picks up what the first one
+  found, and dropped a finding about the module itself: PROVEN became HELD.
 
 ## 0.2.0 (22 December 2026)
 

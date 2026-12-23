@@ -103,11 +103,13 @@ class Session:
     def _db(self):
         return _connect(self.path)
 
-    def record(self, functions: list[str], findings: list, intended: list, stats) -> None:
-        """Remember ``functions`` as checked, with the findings and asked-for changes in them, and the run."""
+    def record(self, functions: list[str], findings: list, intended: list, stats, loose=()) -> None:
+        """Remember ``functions`` as checked, with the findings and asked-for changes in them, and the run. ``loose``:
+        findings about something else the change broke, such as a module that no longer imports, kept with the first."""
         with self._db() as db:
             for name in functions:
-                mine = [dataclasses.asdict(f) for f in findings if f.function == name]
+                mine = [dataclasses.asdict(f) for f in [*(f for f in findings if f.function == name),
+                                                        *(loose if name == functions[0] else ())]]
                 theirs = [i for i in intended if i.get("function") == name]
                 db.execute("INSERT OR REPLACE INTO done VALUES (?, ?, ?, ?)",
                            (self.key, name, json.dumps(mine), json.dumps(theirs)))

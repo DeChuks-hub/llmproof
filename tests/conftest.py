@@ -78,8 +78,12 @@ def git(repo: Path, *args: str) -> str:
 
 
 def write(repo: Path, files: dict) -> None:
+    """Write each file; one whose text is None is deleted."""
     for rel, text in files.items():
         path = repo / rel
+        if text is None:
+            path.unlink()
+            continue
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
 

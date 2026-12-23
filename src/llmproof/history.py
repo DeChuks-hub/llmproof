@@ -32,10 +32,10 @@ def fingerprint(f) -> str:
 
 def record(root: Path, out: str, result, now: float | None = None) -> None:
     """Append this run to the history. A history that cannot be written only costs the score."""
-    if result.stopped or not result.changed:
+    if result.stopped or not (result.changed or result.modules):
         return
     entry = {"time": round(now if now is not None else time.time()), "verdict": result.verdict,
-             "checked": sorted(result.changed),
+             "checked": sorted([*result.changed, *result.modules]),
              "findings": [{"id": fingerprint(f), "kind": f.kind, "function": f.function} for f in result.findings]}
     path = Path(root) / out / FILE
     try:

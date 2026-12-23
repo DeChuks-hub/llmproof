@@ -6,6 +6,7 @@ import ast
 import copy
 import math
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -32,7 +33,7 @@ class Target:
     rel: str  # repo-relative file
     module: str  # import name, e.g. "shop.pricing"
     import_root: str  # repo-relative folder that goes on sys.path ("" for the repo root)
-    qualname: str  # "bulk_price" or "Cart.total"
+    qualname: str  # "bulk_price" or "Cart.total"; "" for a module's own code, which no call runs (code_targets)
     lineno: int
     end_lineno: int
     changed: set[int] = field(default_factory=set)  # changed lines inside the function
@@ -44,8 +45,8 @@ class Target:
 
     @property
     def name(self) -> str:
-        """For people: shop.pricing.bulk_price."""
-        return f"{self.module}.{self.qualname}"
+        """For people: shop.pricing.bulk_price, or shop.pricing for a module's own code."""
+        return f"{self.module}.{self.qualname}" if self.qualname else self.module
 
     @property
     def key(self) -> str:
@@ -81,11 +82,11 @@ def _skip(qualname: str, node) -> bool:
     return any(_decorator_name(d) in _SKIP_DECORATORS for d in node.decorator_list)
 
 
-def _relative_depth(path: Path) -> int:
-    """How many package levels the file's relative imports climb: ``from ..models import x`` climbs 2."""
+def _relative_depth(text: str) -> int:
+    """How many package levels a file's relative imports climb: ``from ..models import x`` climbs 2."""
     try:
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-    except (OSError, SyntaxError, UnicodeDecodeError, ValueError):
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError):
         return 0
     return max((node.level for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)), default=0)
 
@@ -93,12 +94,21 @@ def _relative_depth(path: Path) -> int:
 def module_name(tree_root: Path, rel: str) -> tuple[str, str]:
     """(import name, import root) for a repo-relative file, following __init__.py files upwards, and on
     into folders without one (namespace packages) as far as the file's own relative imports climb."""
+    try:
+        text = (tree_root / rel).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        text = ""
+    return _module_name(rel, text, lambda file: (tree_root / file).is_file())
+
+
+def _module_name(rel: str, text: str, exists: Callable[[str], bool]) -> tuple[str, str]:
+    """module_name, for a file of this text, in a tree ``exists`` answers for."""
     parts = rel.split("/")
     dirs, stem = parts[:-1], parts[-1][:-3]
     i = len(dirs)
-    while i > 0 and (tree_root.joinpath(*dirs[:i]) / "__init__.py").is_file():
+    while i > 0 and exists("/".join([*dirs[:i], "__init__.py"])):
         i -= 1
-    need = _relative_depth(tree_root / rel)
+    need = _relative_depth(text)
     while i > 0 and len(dirs) - i < need and dirs[i - 1].isidentifier():
         i -= 1
     name = ".".join(dirs[i:] + ([] if stem == "__init__" else [stem]))
@@ -268,6 +278,115 @@ def changed_tests(root: Path, changes: list[gitdiff.ChangedFile]) -> list[str]:
     return found
 
 
+DELETED, UNPARSED = "deleted", "does not parse"  # why a file is a target of code_targets, besides "changed"
+
+
+def code_targets(root: Path, changes: list[gitdiff.ChangedFile], removed: list[str], base_sha: str,
+                 functions: list[Target]) -> list[Target]:
+    """The changes llmproof can call nothing of: a Target with no qualname for each changed file, tests aside, none of
+    whose functions is a target (``functions``, find_targets' own), and for each file the change took away. What changed
+    there is the module's own code: a constant, a lambda, a nested class, an import, a name now gone. Your tests run on
+    it, and llmproof sees whether the module still imports. A file whose comments and docstrings alone changed is no
+    target, nor is a new one, unless it doesn't parse: nothing of yours used it before.
+
+    Found on 23 December 2026: a syntax error, a deleted module and a constant set to 0 were each HELD, with "nothing
+    to check", though a test of the project's failed on every one."""
+    found: list[Target] = []
+    called = {t.rel for t in functions}
+    for change in changes:
+        if change.path in called or is_test_file(change.path):
+            continue
+        module, import_root = module_name(root, change.path)
+        try:
+            new = (root / change.path).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue  # find_targets says why
+        line, reason, tree, old_tree = min(change.lines | change.deletions, default=1) or 1, "changed", None, None
+        try:
+            tree = ast.parse(new)
+        except (SyntaxError, ValueError) as exc:
+            line, reason = getattr(exc, "lineno", None) or line, UNPARSED
+        if change.old_path is not None:
+            try:
+                old_tree = ast.parse(gitdiff.show(root, base_sha, change.old_path))
+            except (gitdiff.GitError, SyntaxError, ValueError):
+                pass
+        elif tree is not None:
+            continue
+        if not module or (tree is not None and old_tree is not None and _bare(tree) == _bare(old_tree)):
+            continue
+        found.append(Target(change.path, module, import_root, "", line, line, set(change.lines),
+                            in_base=change.old_path is not None, base_rel=change.old_path, reason=reason))
+    gone = [rel for rel in removed if rel.endswith(".py") and not is_test_file(rel)]
+    held = set(gitdiff.git(root, "ls-tree", "-r", "-z", "--name-only", "--full-tree", base_sha).split("\0")) if gone else set()
+    for rel in gone:
+        folder = rel.rpartition("/")[0]
+        # its own imports say where a package without an __init__.py starts: read only then
+        text = gitdiff.show(root, base_sha, rel) if folder and f"{folder}/__init__.py" not in held else ""
+        module, import_root = _module_name(rel, text, held.__contains__)
+        if module:
+            found.append(Target(rel, module, import_root, "", 1, 1, in_base=True, base_rel=rel, reason=DELETED))
+    return found
+
+
+def _bare(tree: ast.Module) -> str:
+    """A module's code without its docstrings: the same for two versions that differ only in those and in comments."""
+    clone = copy.deepcopy(tree)
+    for node in ast.walk(clone):
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) \
+                and _docstring(node) is not None:
+            node.body = node.body[1:] or [ast.Pass()]
+    return ast.dump(clone)
+
+
+def changes_loose_code(root: Path, changes: list[gitdiff.ChangedFile], base_sha: str) -> bool:
+    """Whether the change alters code outside functions that yours could already use: a constant, a class attribute, a
+    base class, what an import binds. A test can depend on that and run no function of the file, so which tests
+    reached the file last time doesn't say which to run. What a change only adds, a constant, a class or an import of a
+    new name, is none."""
+    for change in changes:
+        if change.old_path is None or is_test_file(change.path) or not change.path.endswith(".py"):
+            continue
+        try:
+            old = _loose(ast.parse(gitdiff.show(root, base_sha, change.old_path)))
+            new = _loose(ast.parse((root / change.path).read_text(encoding="utf-8")))
+        except (gitdiff.GitError, OSError, SyntaxError, UnicodeDecodeError, ValueError):
+            return True
+        if any(new.get(name) != code for name, code in old.items()) or any(name.startswith("!") for name in new.keys() - old.keys()):
+            return True
+    return False
+
+
+def _loose(tree: ast.Module) -> dict[str, str]:
+    """A module's code outside its functions, as {the name it binds: its code}: a constant's value, what an import
+    names, a class without its methods, then each name in its body (Cart.RATE). A statement that binds no plain name
+    goes by its own code, after a "!"."""
+    found: dict[str, str] = {}
+
+    def look(body: list[ast.stmt], prefix: str) -> None:
+        for node in body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) \
+                    or (isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant)):
+                continue  # a function's own lines say who runs it; a docstring does nothing
+            code = ast.dump(node)
+            names = [f"!{code}"]
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                source = "." * (getattr(node, "level", 0) or 0) + (getattr(node, "module", "") or "")
+                found.update({f"{prefix}{a.asname or a.name}": f"import {source}:{a.name}" for a in node.names})
+                continue
+            if isinstance(node, ast.ClassDef):
+                names, code = [node.name], "".join(ast.dump(n) for n in [*node.bases, *node.keywords, *node.decorator_list])
+                look(node.body, f"{prefix}{node.name}.")
+            elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+                written = node.targets if isinstance(node, ast.Assign) else [node.target]
+                if all(isinstance(target, ast.Name) for target in written):
+                    names = [target.id for target in written if isinstance(target, ast.Name)]
+            for name in names:
+                found[f"{prefix}{name}"] = found.get(f"{prefix}{name}", "") + code
+    look(tree.body, "")
+    return found
+
+
 def top_level_names(tree: ast.Module) -> dict[str, str]:
     """Functions and classes defined at module level: {name: 'def' | 'async def' | 'class'}."""
     kinds = {ast.FunctionDef: "def", ast.AsyncFunctionDef: "async def", ast.ClassDef: "class"}
@@ -285,7 +404,8 @@ def find_targets(root: Path, changes: list[gitdiff.ChangedFile], base_sha: str) 
         try:
             tree = ast.parse((root / change.path).read_text(encoding="utf-8"), filename=change.path)
         except SyntaxError as exc:
-            notes.append(f"{change.path} does not parse (line {exc.lineno}: {exc.msg}), so it was not checked")
+            notes.append(f"{change.path} does not parse (line {exc.lineno}: {exc.msg}), so none of its functions could "
+                         "be called")
             continue
         except (OSError, UnicodeDecodeError) as exc:
             notes.append(f"could not read {change.path}: {exc}")

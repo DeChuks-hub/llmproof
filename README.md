@@ -126,7 +126,7 @@ The limits: one benchmark, of 27 cases, most of them sympy. The other 6 wrong pa
 
 ## How it works
 
-1. **Read the diff, and the intent.** llmproof finds the functions your change touched, including any that use a module-level constant you changed, the methods that read a class attribute you changed, properties and `__new__`. It skips edits that only touch docstrings or comments. The intent comes from `--intent`, the commit messages, the pull request text, or, in Claude Code, the task the agent was given.
+1. **Read the diff, and the intent.** llmproof finds the functions your change touched, including any that use a module-level constant you changed, the methods that read a class attribute you changed, properties and `__new__`. It skips edits that only touch docstrings or comments. A change it can call nothing of, such as a constant another module reads, a lambda, a nested class, a deleted or renamed module, or a file that no longer parses, is checked by your tests alone, on both versions, and by importing the module if another file of yours does. The intent comes from `--intent`, the commit messages, the pull request text, or, in Claude Code, the task the agent was given.
 2. **Call each function a few hundred times.** First comes a typical call, then the calls your own tests make, then edge cases, then seeded random inputs.
    - Calls in your tests with literal arguments, such as `bulk_price(2.0, 20)`, are reused, as long as each value fits the type hints.
    - The edge cases include the code's own constants and their neighbours: `quantity >= 10` gets 9, 10 and 11.

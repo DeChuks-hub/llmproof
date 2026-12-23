@@ -158,7 +158,8 @@ def test_a_run_stopped_at_its_time_limit_keeps_the_outcomes_of_the_tests_that_en
              "def test_fails():\n    assert 7 == 6\n\n\ndef test_skips():\n    pytest.skip('not here')\n\n\n")
     (tmp_path / "test_some.py").write_text(tests, encoding="utf-8")
     eng = engine._Run.__new__(engine._Run)
-    eng.root, eng.targets, eng.python, eng.pytest_options = tmp_path, [], sys.executable, []
+    eng.root, eng.python, eng.pytest_options = tmp_path, sys.executable, []
+    eng.scope = eng.targets = []
     eng.o, eng.ws = engine.Options(), sandbox.Workspace()
     every = {"test_some.py::test_passes": "passed", "test_some.py::test_fails": "failed",
              "test_some.py::test_skips": "skipped"}
@@ -289,7 +290,7 @@ def test_a_changed_helper_ranks_the_test_files_that_name_a_function_calling_it_f
     assert engine._public_callers(core, {"_plot"}) == set() and engine._public_callers("def (:", {"_x"}) == set()
     eng = engine._Run.__new__(engine._Run)
     eng.root, eng.o, eng.intent, eng.setting_words = tmp_path, engine.Options(related_tests=25), None, None
-    eng.targets = [types.SimpleNamespace(module="pkg.core", rel="pkg/core.py", qualname="Dataset._stack_once")]
+    eng.scope = eng.targets = [types.SimpleNamespace(module="pkg.core", rel="pkg/core.py", qualname="Dataset._stack_once")]
     # test_c is near, and only near: stack_trace is not stack
     assert eng._related_files(set()) == ["tests/test_b_dataset.py", "tests/test_a_plot.py", "tests/test_c_misc.py"]
 
@@ -304,7 +305,8 @@ def _repo(tmp_path, files: dict) -> None:
 def _ranker(tmp_path, *targets):
     eng = engine._Run.__new__(engine._Run)
     eng.root, eng.o, eng.intent, eng.setting_words = tmp_path, engine.Options(related_tests=25), None, None
-    eng.targets = [types.SimpleNamespace(module=module, rel=rel, qualname=qualname) for module, rel, qualname in targets]
+    eng.scope = eng.targets = [types.SimpleNamespace(module=module, rel=rel, qualname=qualname)
+                               for module, rel, qualname in targets]
     return eng
 
 

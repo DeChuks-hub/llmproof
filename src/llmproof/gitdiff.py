@@ -165,6 +165,13 @@ def changed_files(root: Path, base_sha: str, exclude=()) -> list[ChangedFile]:
     return files
 
 
+def removed_files(root: Path, base_sha: str, exclude=()) -> list[str]:
+    """Source files ``base_sha`` has and the working tree doesn't: deleted, or renamed, which takes the old name away."""
+    names = git(root, "diff", "--no-ext-diff", "--no-renames", "--diff-filter=D", "--name-only", "-z", base_sha, "--",
+                *_python_files(exclude))
+    return [rel for rel in names.split("\0") if rel and not (root / rel).exists()]
+
+
 def tracked(root: Path, path: str) -> bool:
     """Whether git tracks any file at or below ``path``."""
     try:

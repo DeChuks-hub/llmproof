@@ -32,6 +32,7 @@ import hashlib
 import importlib
 import importlib.abc
 import importlib.machinery
+import importlib.util
 import inspect
 import io
 import ipaddress
@@ -372,11 +373,33 @@ class _SwapFinder(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
         if fullname != self.module:
             return None
+        if not os.path.exists(self.path):
+            return self._deleted(fullname, sys.path if path is None else path)
         spec = importlib.machinery.PathFinder.find_spec(fullname, path)
         if spec is None or not spec.origin or not _same_file(spec.origin, self.path):
             return None
         spec.loader = _SwappedFileLoader(fullname, spec.origin, self.replacement)
         return spec
+
+    def _deleted(self, fullname, folders):
+        """The module whose file the change deleted, as Python found it before: in its folder's turn on the path, so
+        ahead of whatever that folder holds under the name now, and after a module an earlier folder has."""
+        folder = os.path.dirname(self.path)
+        package = os.path.basename(self.path) == "__init__.py"
+        home, before = os.path.dirname(folder) if package else folder, []
+        for entry in folders:
+            if isinstance(entry, str) and _same_file(entry or os.curdir, home):
+                first = importlib.machinery.PathFinder.find_spec(fullname, before) if before else None
+                if first is not None and first.origin:
+                    return None
+                spec = importlib.machinery.ModuleSpec(fullname, _SwappedFileLoader(fullname, self.path, self.replacement),
+                                                      origin=self.path, is_package=package)
+                if spec.submodule_search_locations is not None:
+                    spec.submodule_search_locations.append(folder)
+                spec.has_location = True  # so its __file__ says where it was
+                return spec
+            before.append(entry)
+        return None
 
 
 def install_override(module: str, path: str, replacement: str) -> None:
@@ -3018,7 +3041,14 @@ def main(job_path: str) -> None:
     watchdog = Watchdog(on_timeout, stuck)
     watchdog.start()
     try:
-        module = importlib.import_module(job["module"])
+        if job.get("compile"):  # a script: read and compiled, never run (see engine._import_modules)
+            spec = importlib.util.find_spec(job["module"])
+            loader = spec.loader if spec is not None else None
+            if not isinstance(loader, importlib.abc.InspectLoader):
+                raise ModuleNotFoundError(f"No module named {job['module']!r}")
+            loader.get_code(job["module"])
+        else:
+            module = importlib.import_module(job["module"])
     except BaseException as exc:  # includes SystemExit from module-level code
         detail = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))[-3000:]
         result["error"] = {"kind": "import", "detail": detail}

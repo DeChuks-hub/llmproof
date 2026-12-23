@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import sys
 
+import pytest
+
 from llmproof import report
 from llmproof.engine import Options, check
 
@@ -43,3 +45,118 @@ def test_your_tests_run_when_llmproof_can_run_none_of_the_changed_functions(make
     assert report.summary(held) == ("HELD: llmproof could not run the changed function itself; the notes say why. Your 1 "
                                     "test ran, 1 of them through it, and none shows that the change broke it.")
     assert not any("planted" in n for n in held.notes), held.notes
+
+
+SETTINGS = "RETRIES = 3\nTIMEOUT = 10\n"
+CLIENT = "import settings\n\n\ndef waits() -> list:\n    return [2 ** n for n in range(settings.RETRIES)]\n"
+CLIENT_TEST = "from client import waits\n\n\ndef test_waits():\n    assert waits() == [1, 2, 4]\n"
+TREE = ("class Tree:\n    class Node:\n        def __init__(self, v):\n            self.v = v\n\n"
+        "        def twice(self):\n            return self.v * 2\n")
+CART = ("class Cart:\n    def __init__(self):\n        self._n = 0\n\n    @property\n    def n(self):\n        return self._n\n\n"
+        "    @n.setter\n    def n(self, v):\n        self._n = max(0, v)\n")
+SLUG = "def slug(s: str) -> str:\n    return s.lower().replace(' ', '-')\n"
+POSTS = "def url(title: str) -> str:\n    from helpers import slug\n    return '/p/' + slug(title)\n"
+POSTS_TEST = "from posts import url\n\n\ndef test_url():\n    assert url('A B') == '/p/a-b'\n"
+OUTSIDE = {
+    # a constant another module's function uses
+    "constant": ({"settings.py": SETTINGS, "client.py": CLIENT, "test_client.py": CLIENT_TEST},
+                 {"settings.py": SETTINGS.replace("RETRIES = 3", "RETRIES = 0")},
+                 "test_client.py::test_waits", "settings", "settings.py", 1),
+    # code llmproof can't call: a lambda, a nested class's method, a setter
+    "lambda": ({"ops.py": "double = lambda x: x * 2\n",
+                "test_ops.py": "from ops import double\n\n\ndef test_double():\n    assert double(2) == 4\n"},
+               {"ops.py": "double = lambda x: x * 3\n"}, "test_ops.py::test_double", "ops", "ops.py", 1),
+    "nested-class": ({"tree.py": TREE, "test_tree.py": "from tree import Tree\n\n\ndef test_twice():\n"
+                                                      "    assert Tree.Node(2).twice() == 4\n"},
+                     {"tree.py": TREE.replace("self.v * 2", "self.v * 3")},
+                     "test_tree.py::test_twice", "tree", "tree.py", 7),
+    "setter": ({"cart.py": CART, "test_cart.py": "from cart import Cart\n\n\ndef test_n():\n    c = Cart()\n    c.n = -5\n"
+                                                 "    assert c.n == 0\n"},
+               {"cart.py": CART.replace("max(0, v)", "v")}, "test_cart.py::test_n", "cart", "cart.py", 11),
+    # a module the change deleted, or renamed, which another still imports as it runs
+    "deleted-module": ({"helpers.py": SLUG, "posts.py": POSTS, "test_posts.py": POSTS_TEST}, {"helpers.py": None},
+                       "test_posts.py::test_url", "helpers", "helpers.py", 1),
+    "renamed-module": ({"helpers.py": SLUG, "posts.py": POSTS, "test_posts.py": POSTS_TEST},
+                       {"helpers.py": None, "slugs.py": SLUG}, "test_posts.py::test_url", "helpers", "helpers.py", 1),
+    "deleted-package": ({"text/__init__.py": "from .slugs import slug\n", "text/slugs.py": SLUG,
+                         "posts.py": POSTS.replace("helpers", "text"), "test_posts.py": POSTS_TEST},
+                        {"text/__init__.py": None, "text/slugs.py": None},
+                        "test_posts.py::test_url", "text", "text/__init__.py", 1),
+}
+
+
+@pytest.mark.parametrize("case", OUTSIDE)
+def test_a_test_broken_by_code_outside_functions_is_proven(make_repo, case):
+    files, changes, test, module, rel, line = OUTSIDE[case]
+    result = _check(make_repo(files, changes))
+    assert _broken(result) == [(test, module)], result.notes
+    assert [(f.file, f.line) for f in result.findings if f.kind == "breaks"] == [(rel, line)]
+    assert module in result.modules and module not in result.changed
+
+
+def test_a_change_outside_functions_your_tests_find_nothing_wrong_with_is_held_and_says_what_ran(make_repo):
+    files = {"settings.py": SETTINGS, "client.py": CLIENT, "test_client.py": CLIENT_TEST}
+    held = _check(make_repo(files, {"settings.py": SETTINGS.replace("TIMEOUT = 10", "TIMEOUT = 20")}))
+    assert held.verdict == "held" and not held.findings and held.stats.tests == 1, held.notes
+    assert report.summary(held).startswith("HELD: the change is outside functions, in settings, so llmproof couldn't "
+                                           "call it. Your 1 test ran, and none shows that the change broke it.")
+    assert "1 changed module, compared with" in report.text(held)
+    assert report.from_json(report.to_json(held)).modules == ["settings"]
+    # a comment, or a docstring, changes nothing to check, and neither does a new module: no test of yours runs for them
+    for name, change in (("comment", {"settings.py": "# how often\n" + SETTINGS}),
+                         ("new", {"limits.py": "LIMIT = 3\n"})):
+        nothing = _check(make_repo(files, change, name))
+        assert nothing.modules == [] and nothing.stats.tests == 0
+        assert report.summary(nothing).startswith("HELD: nothing to check"), report.summary(nothing)
+
+
+@pytest.mark.parametrize("broken, error", [
+    ("RETRIES = 3\nTIMEOUT = = 10\n", "SyntaxError: invalid syntax"),
+    ("RETRIES = 3\nTIMEOUT = ten\n", "NameError: name 'ten' is not defined"),
+], ids=["syntax", "name"])
+def test_a_module_the_change_stops_from_importing_is_proven_with_no_function_changed(make_repo, broken, error):
+    # The change is the module's own code, or leaves it with no code at all that parses: nothing of it can be called
+    repo = make_repo({"settings.py": SETTINGS, "client.py": CLIENT}, {"settings.py": broken})
+    for _ in range(2):  # the second run picks the finding up from the first one's session
+        result = _check(repo)
+        assert [(f.kind, f.function, f.file, f.line) for f in result.findings] == [
+            ("changed", "settings", "settings.py", 2)], (result.stopped, result.notes)
+        assert result.findings[0].actual.startswith(f"raised {error}")
+        assert "import settings" in result.findings[0].test_source
+
+
+SCRIPT = "import sys\n\nsys.exit('the script ran')\n"
+
+
+def test_a_script_that_no_longer_parses_is_proven_without_running_it(make_repo):
+    # No file of yours imports it, so importing it would run it: its old version ends the process as it is imported
+    result = _check(make_repo({"deploy.py": SCRIPT}, {"deploy.py": SCRIPT + "if True\n    pass\n"}))
+    assert [(f.kind, f.function, f.line) for f in result.findings] == [("changed", "deploy", 4)], (result.stopped, result.notes)
+    found = result.findings[0]
+    assert found.call == "python -m py_compile deploy.py" and found.expected == "compiles without an error"
+    assert "SyntaxError" in found.actual and "find_spec('deploy')" in found.test_source
+    # one that still parses is left alone: only your tests run, and there are none
+    held = _check(make_repo({"deploy.py": SCRIPT}, {"deploy.py": SCRIPT.replace("the script ran", "it ran")}, "held"))
+    assert held.verdict == "held" and held.modules == ["deploy"], held.stopped
+    assert "and no test of yours ran on it" in report.summary(held)
+
+
+def test_a_new_file_that_does_not_parse_is_proven(make_repo):
+    result = _check(make_repo({"settings.py": SETTINGS}, {"limits.py": "LIMIT = 3\nMOST = = 9\n"}))
+    assert [(f.kind, f.function, f.file, f.line) for f in result.findings] == [("crash", "limits", "limits.py", 2)], \
+        (result.stopped, result.notes)
+    assert ("before", "not there: the change adds this file") in result.findings[0].facts
+
+
+def test_a_constant_your_tests_use_without_running_its_file_is_checked_on_the_next_run_too(make_repo):
+    # The next run starts from the tests that ran code of a changed file last time (cache/reach.json): test_waits reads
+    # settings.RETRIES and runs none of settings.py
+    settings = SETTINGS + "\n\ndef most() -> int:\n    return 10\n"
+    files = {"settings.py": settings, "client.py": CLIENT, "test_client.py": CLIENT_TEST,
+             "test_settings.py": "from settings import most\n\n\ndef test_most():\n    assert most() == 10\n"}
+    repo = make_repo(files, {"settings.py": settings.replace("return 10", "return 5 + 5")})
+    assert _check(repo).verdict == "held" and (repo / ".llmproof" / "cache" / "reach.json").is_file()
+    (repo / "settings.py").write_text(settings.replace("return 10", "return 5 + 5").replace("RETRIES = 3", "RETRIES = 0"),
+                                      encoding="utf-8")
+    result = _check(repo)
+    assert [call for call, _ in _broken(result)] == ["test_client.py::test_waits"], result.notes

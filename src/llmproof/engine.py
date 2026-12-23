@@ -43,11 +43,19 @@ from . import intent as intent_mod
 from . import outcomes as oc
 from . import seeds as seeds_mod
 from . import session as session_mod
-from .targets import Target, changed_tests, find_targets, is_test_file, module_name, top_level_names
+from . import uses as uses_mod
+from .targets import (DELETED, UNPARSED, Target, changed_tests, changes_loose_code, code_targets, find_targets,
+                      is_test_file, module_name, top_level_names)
 
 
 def plural(n: int, word: str, many: str | None = None) -> str:
     return f"{n} {word if n == 1 else (many or word + 's')}"
+
+
+def count_changed(functions: int, modules: int, word: str = "changed ") -> str:
+    """What a check is about, for a message: "2 changed functions", "1 changed function and 1 changed module"."""
+    said = [plural(functions, f"{word}function")] if functions or not modules else []
+    return " and ".join(said + ([plural(modules, f"{word}module")] if modules else []))
 
 
 @dataclass
@@ -192,7 +200,9 @@ class Stats:
 @dataclass
 class Result:
     base: str = ""
-    changed: list = field(default_factory=list)
+    changed: list = field(default_factory=list)  # the changed functions checked, by name
+    # the changed modules in which llmproof can call nothing that changed (targets.code_targets), which your tests run
+    modules: list = field(default_factory=list)
     findings: list = field(default_factory=list)
     intended: list = field(default_factory=list)  # behaviour changes the intent asked for: listed, not counted
     stats: Stats = field(default_factory=Stats)
@@ -294,6 +304,7 @@ def _check(options: Options, say: Callable[[str], None]) -> Result:
         root = gitdiff.repo_root(Path(options.path).resolve())
         base = gitdiff.resolve_base(root, options.base, exclude=[options.out])
         changes = gitdiff.changed_files(root, base.sha, exclude=[options.out])
+        removed = [rel for rel in gitdiff.removed_files(root, base.sha, exclude=[options.out]) if rel.endswith(".py")]
         sandbox.own_folder(root, options.out)
     except (gitdiff.GitError, OSError) as exc:
         result.stopped = str(exc)
@@ -323,17 +334,21 @@ def _check(options: Options, say: Callable[[str], None]) -> Result:
             return result
     targets, notes = find_targets(root, python, base.sha)
     result.notes += notes
+    targets += code_targets(root, python, removed, base.sha, targets)
     store = _store(root, options, result) if targets else None  # sessions and remembered findings
-    session = _open_session(root, store, base, python, options, result) if store and options.session else None
+    session = _open_session(root, store, base, python, removed, options, result) if store and options.session else None
     earlier = [t for t in targets if session is not None and t.name in session.done]
     todo = [t for t in targets if t not in earlier]
-    if len(todo) > options.max_functions:
-        left = f" of the {len(todo)} left" if earlier else ""
+    called = [t for t in todo if t.qualname]  # what --max-functions counts: for a module's own code, only your tests run
+    if len(called) > options.max_functions:
+        left = f" of the {len(called)} left" if any(t.qualname for t in earlier) else ""
         again = "; run llmproof again to check the next ones" if session is not None else ""
-        result.notes.append(f"{len(targets)} functions changed; this run checked {options.max_functions}{left} "
-                            f"(see --max-functions){again}")
-        todo = todo[: options.max_functions]
-    result.changed = [t.name for t in earlier + todo]
+        result.notes.append(f"{sum(1 for t in targets if t.qualname)} functions changed; this run checked "
+                            f"{options.max_functions}{left} (see --max-functions){again}")
+        called = called[: options.max_functions]
+        todo = [t for t in todo if t in called or not t.qualname]
+    result.changed = [t.name for t in earlier + todo if t.qualname]
+    result.modules = [t.name for t in earlier + todo if not t.qualname]
     completed: list[str] = []
     if not targets and not scripts and not gofiles:
         if not result.stats.unrunnable:  # those files have a note of their own
@@ -359,7 +374,7 @@ def _check(options: Options, say: Callable[[str], None]) -> Result:
         try:
             run: _Run | None = None
             if todo and not result.stopped:
-                run = _Run(root, base, todo, python, intent, options, workspace, say, result)
+                run = _Run(root, base, todo, python, intent, options, workspace, say, result, removed)
                 run.deadline = started + options.budget if options.budget > 0 else None
                 run.replays = _replays(store, todo)
                 result.stats.phases["setup"] = time.monotonic() - started  # git, the targets, the session, the workspace
@@ -369,7 +384,7 @@ def _check(options: Options, say: Callable[[str], None]) -> Result:
                 # The change as a whole, on every run, a resumed session's earlier functions too: the agent's answer
                 # is cached, so only the checks run again.
                 tasks = run if run is not None and not earlier else \
-                    _Run(root, base, earlier + todo, python, intent, options, workspace, say, result)
+                    _Run(root, base, earlier + todo, python, intent, options, workspace, say, result, removed)
                 if run is not None and tasks is not run:  # the base copy, and how the old code ran, are known
                     tasks.base_dir, tasks.base_failed = run.base_dir, run.base_failed
                     tasks.in_place, tasks.old_swaps = set(run.in_place), run.old_swaps
@@ -382,11 +397,11 @@ def _check(options: Options, say: Callable[[str], None]) -> Result:
             if scripts and not result.stopped:
                 with _Clock(result.stats.phases)("javascript"):
                     jsengine.check(root, base, scripts, intent, options, workspace, say, result,
-                                   limit=max(0, options.max_functions - len(todo)))
+                                   limit=max(0, options.max_functions - len(called)))
             if gofiles and not result.stopped:
                 with _Clock(result.stats.phases)("go"):
                     goengine.check(root, base, gofiles, intent, options, workspace, say, result,
-                                   limit=max(0, options.max_functions - len(todo) - len(scripts)))
+                                   limit=max(0, options.max_functions - len(called) - len(scripts)))
         finally:
             with _Clock(result.stats.phases)("cleanup"):
                 unremoved = workspace.cleanup()
@@ -1462,11 +1477,11 @@ def _settle(stats: Stats) -> None:
         stats.phases["other"] = round(other, 1)
 
 
-def state_hash(root: Path, changes) -> str:
-    """Everything a result depends on in your files, besides the base: every changed file, every test
-    module, conftest.py files and the test configuration. Change any of them and it changes."""
+def state_hash(root: Path, changes, removed=()) -> str:
+    """Everything a result depends on in your files, besides the base: every changed file, every file the change
+    removed, every test module, conftest.py files and the test configuration. Change any of them and it changes."""
     digest = hashlib.sha256(__version__.encode())
-    files = {c.path for c in changes} | set(seeds_mod.test_files(root, "conftest.py"))
+    files = {c.path for c in changes} | set(removed) | set(seeds_mod.test_files(root, "conftest.py"))
     files |= {"pytest.ini", "pyproject.toml", "setup.cfg", "tox.ini"}
     for rel in sorted(files):
         digest.update(rel.encode())
@@ -1505,9 +1520,9 @@ def _replays(store: Path | None, targets: list) -> dict:
     return found
 
 
-def _open_session(root: Path, path: Path, base, changes, options: Options, result: Result):
+def _open_session(root: Path, path: Path, base, changes, removed: list, options: Options, result: Result):
     """The session for this exact state of your code, or None (with a note) when it can't be used."""
-    key = session_mod.key(__version__, base.sha, state_hash(root, changes), options)
+    key = session_mod.key(__version__, base.sha, state_hash(root, changes, removed), options)
     for _ in range(2):
         try:
             session = session_mod.Session(path, key, fresh=options.fresh)  # fresh: past findings stay
@@ -1523,6 +1538,11 @@ def _open_session(root: Path, path: Path, base, changes, options: Options, resul
     return None
 
 
+def _count(targets: list[Target], word: str = "changed ") -> str:
+    functions = sum(1 for t in targets if t.qualname)
+    return count_changed(functions, len(targets) - functions, word)
+
+
 def _add_stats(stats: Stats, earlier: dict) -> None:
     for name, value in earlier.items():
         if name == "phases" and isinstance(value, dict):
@@ -1535,8 +1555,11 @@ def _add_stats(stats: Stats, earlier: dict) -> None:
 def _resume(session, earlier: list, completed: list, root: Path, options: Options, targets: list,
             result: Result) -> None:
     """Remember what this run checked, then add what earlier runs of the session found."""
+    names = {t.name for t in targets}
+    # a module that no longer imports is no target of its own when functions in it are, or when it was never changed
+    loose = [f for f in result.findings if f.function not in names and f.file.endswith(".py")]
     try:
-        session.record(completed, result.findings, result.intended, result.stats)
+        session.record(completed, result.findings, result.intended, result.stats, loose)
     except sqlite3.Error as exc:
         result.notes.append(f"could not save this run in the session: {exc}")
     if not earlier:
@@ -1553,7 +1576,7 @@ def _resume(session, earlier: list, completed: list, root: Path, options: Option
     result.stats.phases = {name: result.stats.phases[name] for name in sorted(
         result.stats.phases, key=lambda name: order.index(name) if name in order else len(order))}
     result.notes.append(f"picked up this check where {plural(len(session.runs), 'earlier run')} stopped "
-                        f"({options.out}/session.sqlite): {plural(len(earlier), 'function')} checked there, "
+                        f"({options.out}/session.sqlite): {_count(earlier, '')} checked there, "
                         f"{plural(len(found), 'finding')} from them listed again; --fresh starts over")
 
 
@@ -1753,9 +1776,14 @@ def _working_folder(*outcomes) -> str | None:
 
 class _Run:
     def __init__(self, root: Path, base: gitdiff.Base, targets: list[Target], changes: list, intent,
-                 options: Options, ws: sandbox.Workspace, say, result: Result):
-        self.root, self.base, self.targets, self.changes, self.intent = root, base, targets, changes, intent
+                 options: Options, ws: sandbox.Workspace, say, result: Result, removed: list[str] | None = None):
+        self.root, self.base, self.changes, self.intent = root, base, changes, intent
         self.o, self.ws, self.say, self.result = options, ws, say, result
+        self.targets = [t for t in targets if t.qualname]  # the changed functions: llmproof calls each
+        self.modules = [t for t in targets if not t.qualname]  # changes it can call nothing of (code_targets)
+        self.scope = [*self.targets, *self.modules]
+        self.removed = removed or []  # the Python files the change took away
+        self.scripts: set[str] = set()  # of the modules, those no file of yours imports: compiled, never run
         self.python = sandbox.find_python(root, options.python)
         self.new_tests = changed_tests(root, changes)
         self.current: dict[str, dict] = {}  # function -> what your code did on each input
@@ -1808,10 +1836,10 @@ class _Run:
         self.tests_run = "the tests you named (--tests)" if options.tests else None
         self.findings_dir = root / options.out / "findings"
         self.intent_consts = intent.constants()
-        for t in targets:
+        for t in self.targets:
             t.consts = _merge_consts(t.consts, self.intent_consts)
-        self.seeds = seeds_mod.from_tests(root, targets)  # literal calls to the changed functions in your tests
-        self.makers = seeds_mod.makers(root, targets)  # how your code makes the objects they take
+        self.seeds = seeds_mod.from_tests(root, self.targets)  # literal calls to the changed functions in your tests
+        self.makers = seeds_mod.makers(root, self.targets)  # how your code makes the objects they take
 
     def note(self, text: str) -> None:
         self.result.notes.append(text)
@@ -1839,12 +1867,13 @@ class _Run:
         return self.deadline is not None and len(self.candidates) + survived >= self.o.max_findings
 
     def go(self) -> None:
-        self.say(f"Checking {plural(len(self.targets), 'changed function')} against {self.base.label}")
-        if self.o.deep:
+        self.say(f"Checking {_count(self.scope)} against {self.base.label}")
+        if self.o.deep and self.targets:
             with self.clock("deep"):
                 self._deep()
         with self.clock("inputs"):
             self._run_current()
+            self._import_modules()
             self._import_regressions()
         stopped = None
         if not self.current and not self.candidates and self.import_errors:
@@ -2051,15 +2080,7 @@ class _Run:
             searches = {t.key: self._search_for(t, lines) for t in group}
             specs = [self._spec(t, repeat=25, seeds=self.seeds.get(t.key, []), replay=self.replays.get(t.name, []),
                                 trace_lines=lines, laws=True, **searches[t.key]) for t in group]
-            out = self._harness(self._job(module, self._paths(self.root, import_root), specs))
-            lifted = self._lift(module, import_root, _last_line(out["error"]["detail"])) if out.get("error") else None
-            if lifted:
-                again = self._harness(self._job(lifted[0], self._paths(self.root, lifted[1]), specs))
-                if not again.get("error"):
-                    self.lifts[(module, import_root)] = lifted
-                    for t in group:
-                        t.module, t.import_root = lifted
-                    module, import_root, out = lifted[0], lifted[1], again
+            out, module, import_root = self._load(group, specs)
             if out.get("error"):
                 detail = out["error"]["detail"]
                 self.import_errors.append((module, import_root, group, detail))
@@ -2099,6 +2120,46 @@ class _Run:
                     self._index_reach(t, entry, lines)
                     self.result.stats.inputs += sum(1 for o in entry["outcomes"] if o and o["k"] != "skip")
         self._count_checked()
+
+    def _load(self, group: list[Target], specs: list[dict], **job) -> tuple[dict, str, str]:
+        """The harness run on a module of yours, from the folder above its package when your code imports it from there
+        (_lift): what it gave, and the name and the root it imported with, which each target in ``group`` now has."""
+        module, import_root = group[0].module, group[0].import_root
+        out = self._harness(dict(self._job(module, self._paths(self.root, import_root), specs), **job))
+        lifted = self._lift(module, import_root, _last_line(out["error"]["detail"])) if out.get("error") else None
+        if lifted:
+            again = self._harness(dict(self._job(lifted[0], self._paths(self.root, lifted[1]), specs), **job))
+            if not again.get("error"):
+                self.lifts[(module, import_root)] = lifted
+                for t in group:
+                    t.module, t.import_root = lifted
+                return again, *lifted
+        return out, module, import_root
+
+    def _import_modules(self) -> None:
+        """See whether each changed module with nothing in it to call still imports, as _run_current sees of the
+        others. Only one that another file of yours imports: importing a script would run it. A script that no longer
+        parses is compiled instead, which runs nothing."""
+        for (module, import_root), (higher, root) in list(self.lifts.items()):
+            for t in self.modules:  # found while its neighbours ran: your code imports them all from there
+                if t.import_root == import_root:
+                    t.module, t.import_root = higher[: -len(module)] + t.module, root
+        left = [t for t in self.modules if t.reason != DELETED]
+        if not left:
+            return
+        files = [*seeds_mod.source_files(self.root), *seeds_mod.test_files(self.root, "conftest.py", _MAX_SCANNED)]
+        used = [(use.name, use.rel) for use in uses_mod.users(self.root, {t.module for t in left}, files)]
+        for t in left:
+            if not any(name == t.module and rel != t.rel for name, rel in used):
+                if t.reason != UNPARSED:
+                    continue
+                self.scripts.add(t.key)
+            out, module, import_root = self._load([t], [], compile=t.key in self.scripts)
+            if out.get("error"):
+                detail = out["error"]["detail"]
+                self.import_errors.append((module, import_root, [t], detail))
+                self.note(f"could not {'compile' if t.key in self.scripts else 'import'} {module}: {_last_line(detail)}"
+                          f"{_raised_at(detail, self.root)}")
 
     def _count_checked(self) -> None:
         """Count the functions checked: those with an input llmproof could judge, which one that reached for another
@@ -2245,13 +2306,20 @@ class _Run:
             olds = [t for t in group if t.in_base]
             error = _last_line(detail)
             missing = re.match(r"(?:ModuleNotFoundError: )?No module named '([\w.]+)'", error)
-            if not olds or (missing and not self._project_module(missing.group(1), import_root)):
+            unparsed = group[0].reason == UNPARSED  # a new file that doesn't parse is broken whatever came before it
+            if not (olds or unparsed) or (missing and not self._project_module(missing.group(1), import_root)):
                 continue  # new code, or a package that isn't installed here: not something the change broke
             frames = _frames(detail, self.root)
             if not frames or not oc.in_project(str(frames[-1][0]), self.root) or not self._export_base():
                 continue  # raised outside your project: more likely this machine than the change
-            base_module, base_root = self._base_module(olds[0])
-            old = self._harness(self._job(base_module, self._paths(self.ws.base, base_root), [])).get("error")
+            script, old = group[0].key in self.scripts, None
+            if olds:
+                base_module, base_root = self._base_module(olds[0])
+                old = self._harness(dict(self._job(base_module, self._paths(self.ws.base, base_root), []),
+                                         compile=script)).get("error")
+            if old and not script and self._base_in_place(olds, []) is not None:
+                old = None  # parts of your package are built, and the copy of the old commit lacks them
+                self.in_place.update(t.key for t in olds)
             deleted = self._deleted_by_change(error, import_root)
             if old and not deleted:
                 why = f"{_last_line(old['detail'])}{_raised_at(old['detail'], self.ws.base)}"
@@ -2266,12 +2334,14 @@ class _Run:
             proven.add((error, where))
             name, _, message = error.partition(": ")
             exc_module, _, exc_name = name.rpartition(".")
+            now = {"k": "raise", "x": [exc_module or "builtins", exc_name], "msg": message}
             self.candidates.append(_Candidate(
-                "changed", olds[0], {"module": module, "qualname": "", "kind": "import", "params": []}, [],
-                {"k": "ok", "r": {"v": None}}, {"k": "raise", "x": [exc_module or "builtins", exc_name], "msg": message},
+                "changed" if olds else "crash", olds[0] if olds else group[0],
+                {"module": module, "qualname": "", "kind": "import", "params": []}, [],
+                {"k": "ok", "r": {"v": None}} if olds else now, now if olds else None,
                 line=where[1], suspect=self._line(where[0], where[1]),
                 extra={"import": module, "error": error, "differs": 1, "compared": 1, "deleted": deleted,
-                       "old_error": _last_line(old["detail"]) if old else None}))
+                       "script": script, "old_error": _last_line(old["detail"]) if old else None}))
 
     def _module_files(self, module: str, import_root: str) -> list[str]:
         """Where a dotted module would live in this project: pkg/mod.py or pkg/mod/__init__.py."""
@@ -2857,7 +2927,7 @@ class _Run:
 
     def _related_tests(self) -> list[str]:
         """Your test files that import a changed module: what to run when the whole suite is too slow."""
-        names = {t.module.rsplit(".", 1)[-1] for t in self.targets}
+        names = {t.module.rsplit(".", 1)[-1] for t in self.scope}
         pattern = re.compile(r"^\s*(?:from\s+[\w.]+\s+import\s+[^\n]*\b(?:{0})\b|(?:from|import)\s+(?:[\w.]+\.)?(?:{0})\b)"
                              .format("|".join(re.escape(n) for n in sorted(names))), re.M)
         every = seeds_mod.test_files(self.root)
@@ -2874,7 +2944,7 @@ class _Run:
         """Environment for runs of your own suite. Folders like src/ go on the path, so a project that
         is not pip-installed still imports; `python -m pytest` already puts the project folder there."""
         env = self.ws.env(extra)
-        roots = sorted({str((self.root if root is None else root) / t.import_root) for t in self.targets
+        roots = sorted({str((self.root if root is None else root) / t.import_root) for t in self.scope
                         if t.import_root})
         env["PYTHONPATH"] = os.pathsep.join([str(self.ws.bin), *roots] +
                                             [p for p in env["PYTHONPATH"].split(os.pathsep)[1:] if p])
@@ -3046,7 +3116,8 @@ class _Run:
     def _turn_cache(self) -> TurnCache:
         """The last check's baseline and verdicts (TurnCache), under a key that changes with anything that could
         change them all: llmproof, the base, the options, the Python, the test configuration, your changed code."""
-        code = sorted((c.path, _file_hash(self.root / c.path)) for c in self.changes if not is_test_file(c.path))
+        code = sorted((path, _file_hash(self.root / path)) for path in [*(c.path for c in self.changes), *self.removed]
+                      if not is_test_file(path))
         state = json.dumps([code, self._config_hash(), self.python, os.path.abspath(self.root)])
         key = session_mod.key(__version__, self.base.sha, hashlib.sha256(state.encode("utf-8")).hexdigest(), self.o)
         trusted = not self.o.tests and not gitdiff.tracked(self.root, self.o.out)  # like the other caches (T6)
@@ -3071,6 +3142,8 @@ class _Run:
             return None
         if not isinstance(data, dict) or data.get("config") != self._config_hash() or not isinstance(data.get("tests"), dict):
             return None
+        if self.removed or changes_loose_code(self.root, self.changes, self.base.sha):
+            return None  # a test can use a constant, or a file now gone, and run no code of the file it was in
         changed = {os.path.normcase(c.path) for c in self.changes}
         chosen, whole, known = [], 0, 0
         for rel in seeds_mod.test_files(self.root):
@@ -3180,7 +3253,7 @@ class _Run:
             if select is None:
                 self.note("no tests were found" + (", so every planted bug goes unnoticed; llmproof wrote tests that "
                                                    "catch some" if self.current else ""))
-            return {"passed": set(), "hits": {}, "seconds": {}, "by_test": {}, "captured": {}}
+            return {"passed": set(), "hits": {}, "seconds": {}, "by_test": {}, "captured": {}, "ran": {}}
         if run.code not in (0, 1) or data is None:
             if "No module named pytest" in run.output:  # pytest never ran: its "exit code" would mislead
                 self.note(f"pytest isn't installed in {self.python}, so your tests didn't run and no bugs were planted: "
@@ -3206,8 +3279,10 @@ class _Run:
                       f"{'its' if len(broken) == 1 else 'their'} tests were left out ({first}: {why})")
         hits: dict[tuple, set] = {}
         by_test: dict[str, set] = {}
+        ran: dict[str, set] = {}  # the changed lines each test ran, one that failed too
         for name, line, ids in data["hits"]:
             for nodeid in ids:
+                ran.setdefault(nodeid, set()).add((name, line))
                 if nodeid in passed:
                     hits.setdefault((name, line), set()).add(nodeid)
                     by_test.setdefault(nodeid, set()).add((name, line))
@@ -3215,7 +3290,7 @@ class _Run:
             self.result.stats.tests, self.result.stats.covering = len(data["tests"]), len(by_test)
         seconds = {nodeid: t["seconds"] for nodeid, t in data["tests"].items()}
         return {"passed": passed, "hits": hits, "seconds": seconds, "by_test": by_test,
-                "captured": data.get("captured") or {}}
+                "captured": data.get("captured") or {}, "ran": ran}
 
     def _traced(self, args: list, env: dict, spec: dict, chosen: list | None) -> tuple[sandbox.Run, dict | None]:
         """A run of your tests with the line recorder on: the run, and what it recorded (None if nothing).
@@ -3306,7 +3381,8 @@ class _Run:
         return found
 
     def _old_source_swaps(self) -> list[dict]:
-        """The old version of every changed source module, as replacement files (plus stubs for new names)."""
+        """The old version of every changed source module, as replacement files (plus stubs for new names), and of
+        every one the change deleted."""
         swaps = []
         folder = self.ws.dir / "old-source"
         for change in self.changes:
@@ -3314,8 +3390,10 @@ class _Run:
                 continue
             module, _ = module_name(self.root, change.path)
             try:
-                current = ast.parse((self.root / change.path).read_text(encoding="utf-8"))
-            except (OSError, SyntaxError, UnicodeDecodeError, ValueError):
+                current = top_level_names(ast.parse((self.root / change.path).read_text(encoding="utf-8")))
+            except (SyntaxError, ValueError):  # it no longer parses (or decodes): only its old text says what it had
+                current = {}
+            except OSError:
                 continue
             old_text, old_names = "", {}
             old_file = self.base_dir / change.old_path if change.old_path else None
@@ -3325,12 +3403,18 @@ class _Run:
                     old_names = top_level_names(ast.parse(old_text))
                 except SyntaxError:
                     continue
-            new_names = {n: k for n, k in top_level_names(current).items() if n not in old_names}
+            new_names = {n: k for n, k in current.items() if n not in old_names}
             replacement = folder / change.path
             replacement.parent.mkdir(parents=True, exist_ok=True)
             replacement.write_text(old_text + _stubs(new_names), encoding="utf-8")
             if module:
                 swaps.append({"module": module, "file": str(self.root / change.path), "replacement": str(replacement)})
+        for rel in self.removed:
+            if self.base_dir is None or is_test_file(rel) or not (self.base_dir / rel).is_file():
+                continue
+            module, _ = module_name(self.base_dir, rel)
+            if module:
+                swaps.append({"module": module, "file": str(self.root / rel), "replacement": str(self.base_dir / rel)})
         return swaps
 
     def _functions_at(self, lines: set) -> list[Target]:
@@ -3524,8 +3608,7 @@ class _Run:
         """A test of yours the change broke, as a finding: what it did on the old code (old), how that was checked
         (verified)."""
         self.result.stats.left_out.pop(nodeid, None)
-        ran = self._functions_at(suite["by_test"].get(nodeid, set()))
-        t = ran[0] if ran else next((t for t in self.targets if t.changed), self.targets[0])
+        t = self._broken_by(suite["ran"].get(nodeid, set()), failure_text)
         failure = _failure_line(failure_text)
         test_file, _, test_name = nodeid.partition("::")
         command = "python -m pytest " + (f'"{nodeid}"' if re.search(r"[\s\[\]]", nodeid) else nodeid)
@@ -3536,6 +3619,25 @@ class _Run:
         self.broken.append(Finding(
             "breaks", t.name, t.rel, t.lineno, TITLES["breaks"], nodeid, facts,
             f"passes, as on {self.base.sha[:7]}", failure, None, test_file, test_name, "", command, verified))
+
+    def _broken_by(self, lines: set, failure: str) -> Target:
+        """What of the change a test it broke is about, for the finding to name: a changed function whose changed
+        lines the test ran; else a changed module llmproof can call nothing of, one the failure names first; else the
+        first changed function."""
+        ran = {name for name, _ in lines}
+        for t in self.targets:
+            name = os.path.normcase(os.path.abspath(self.root / t.rel))
+            if name in ran and any(f == name and t.lineno <= n <= t.end_lineno for f, n in lines):
+                return t
+        paths = _paths_in(failure)
+
+        def named(t: Target) -> bool:
+            return any(p == t.rel or p.endswith("/" + t.rel) for p in paths) or \
+                re.search(rf"(?<![\w.]){re.escape(t.module)}(?!\w)", failure) is not None
+
+        if self.modules:
+            return next((t for t in self.modules if named(t)), self.modules[0])
+        return next((t for t in self.targets if t.changed), self.targets[0])
 
     def _related_round(self) -> list[str]:
         """Your other test files likeliest to use the changed code (_related_files), run a few to a process, as many
@@ -3610,9 +3712,9 @@ class _Run:
         changed. Found on SWE-bench: two wrong patches (sympy-13877 and sympy-20801) end a file with a blank line,
         which that test fails on; it scored nothing, and never ran."""
         every = [rel for rel in seeds_mod.test_files(self.root, limit=_MAX_SCANNED) if rel not in ran]
-        if not every or not self.targets:
+        if not every or not self.scope:
             return []
-        last = sorted({t.module.rsplit(".", 1)[-1] for t in self.targets if t.module})
+        last = sorted({t.module.rsplit(".", 1)[-1] for t in self.scope if t.module})
         importing = re.compile(r"^\s*(?:from\s+[\w.]+\s+import\s+[^\n]*\b(?:{0})\b|(?:from|import)\s+(?:[\w.]+\.)?(?:{0})\b)"
                                .format("|".join(re.escape(n) for n in last)), re.M) if last else None
         names = {name for t in self.targets for name in _named_in_tests(t)[0]} | set(self._settings_named().values())
@@ -3629,11 +3731,11 @@ class _Run:
         classes = {name for t in self.targets for name in _named_in_tests(t)[1]} - names
         naming = _words_pattern(names)
         classing = _words_pattern(classes)
-        phrases = sorted({phrase for t in self.targets for phrase in _test_name_words(t)})
+        phrases = sorted({phrase for t in self.scope for phrase in _test_name_words(t)})
         titling = re.compile(r"(?:^|_)(?:{0})s?(?:_|$)".format("|".join(re.escape(p) for p in phrases))) if phrases \
             else None  # test_gettext_glossary_terms, never test_glossary_terminal
         importers = self._importers({_subject(rel) for rel in every} - {""}, last)
-        homes = sorted({str(PurePosixPath(t.rel).parent) for t in self.targets})
+        homes = sorted({str(PurePosixPath(t.rel).parent) for t in self.scope})
         readers: list[str] = []
         scored: list[tuple[int, str]] = []
         for rel in every:
@@ -3667,7 +3769,7 @@ class _Run:
         names = "|".join(re.escape(n) for n in last)
         importing = re.compile(r"^\s*(?:from\s+\.*(?:[\w.]+\.)?(?:{0})\s+import\b|from\s+\.*[\w.]*\s+import\s+[^\n]*"
                                r"\b(?:{0})\b|import\s+(?:[\w.]+\.)?(?:{0})\b)".format(names), re.M)
-        changed = {t.rel for t in self.targets}
+        changed = {t.rel for t in self.scope}
         found: set[str] = set()
         for rel in seeds_mod.source_files(self.root):
             subject = _subject(rel)
@@ -4046,7 +4148,7 @@ class _Run:
 
     def _state_hash(self) -> str:
         """Everything a cached planted-bug result depends on, besides the bug itself (see state_hash)."""
-        return state_hash(self.root, self.changes)
+        return state_hash(self.root, self.changes, self.removed)
 
     def _replay_bug(self, m: mutate.Mutant) -> dict | None:
         """Your inputs replayed with the planted bug in place: {target key: (target, {input: (yours, with
@@ -4474,14 +4576,17 @@ class _Run:
             return c.extra["text"]
         if c.kind == "law":  # as the law's test makes it: Tag(name='a') == Tag(name=' a'), say
             return render.law_lines(c.meta, c.row, c.extra["law"], c.extra["info"], render.Imports(), c.check_args)[1]
+        if c.extra.get("script"):
+            return f"python -m py_compile {c.target.rel}"
         return f"import {c.extra['import']}" if c.extra.get("import") else render.call(c.meta, c.row, render.Imports())[1]
 
     def _kind_facts(self, c: _Candidate) -> list:
         if c.extra.get("import"):
             where, old_error = c.suspect or {}, c.extra.get("old_error")
-            facts = [("input", f"import {c.extra['import']}"),
+            facts = [("input", self._call_text(c)),
                      ("before", f"can't be imported here either, for another reason: {old_error}" if old_error
-                      else "imported"),
+                      else "not there: the change adds this file" if c.kind == "crash"
+                      else "compiled" if c.extra.get("script") else "imported"),
                      ("now", f"raises {c.extra['error']}"),
                      ("where", f"{where.get('file', c.target.rel)}, line {where.get('line', c.line)}")]
             if c.extra.get("deleted"):
@@ -4560,7 +4665,7 @@ class _Run:
 
     def _expected_actual(self, c: _Candidate) -> tuple[str, str]:
         if c.extra.get("import"):
-            return "imports without an error", f"raised {c.extra['error']}"
+            return f"{'compiles' if c.extra.get('script') else 'imports'} without an error", f"raised {c.extra['error']}"
         if c.kind == "crash":
             return "no accidental error", oc.describe(c.expect, render.text)
         if c.kind == "contract":
@@ -4575,16 +4680,30 @@ class _Run:
         t, short = c.target, self.base.sha[:7]
         if c.extra.get("import"):
             module, where = c.extra["import"], c.suspect or {}
-            lines = [f"import {module}  # on your code this raises {c.extra['error'][:90]}"]
-            doc = [f"llmproof: {module} no longer imports", ""]
-            if c.extra.get("deleted"):
+            raises = f"  # on your code this raises {c.extra['error'][:90]}"
+            lines, does = [f"import {module}{raises}"], f"`import {module}`"
+            doc = [f"llmproof: {module} {'does not import' if c.kind == 'crash' else 'no longer imports'}", ""]
+            if c.extra.get("script"):  # none of your files imports it: importing it would run it
+                doc = [f"llmproof: {c.target.rel} {'does not' if c.kind == 'crash' else 'no longer'} parse"
+                       f"{'' if c.kind == 'crash' else 's'}", ""]
+                lines = [f"loader = {imp.module('importlib.util')}.find_spec({module!r}).loader  # found, not run",
+                         f"loader.get_code({module!r}){raises}"]
+                does = f"compiling {c.target.rel}"
+            if c.kind == "crash":
+                doc += [f"This change adds it, and {does} raises", c.extra["error"],
+                        f"at {where.get('file', t.rel)}, line {where.get('line', c.line)}.", ""]
+            elif c.extra.get("deleted"):
                 gone, file = c.extra["deleted"]
                 doc += [f"This change removed {gone} from {file}, but", f"{where.get('file', t.rel)}, line "
                         f"{where.get('line', c.line)} still imports it, so `import {module}` raises", c.extra["error"], ""]
             else:
-                doc += [f"Before this change ({short}), `import {module}` worked. Now it raises", c.extra["error"],
+                doc += [f"Before this change ({short}), {does} worked. Now it raises", c.extra["error"],
                         f"at {where.get('file', t.rel)}, line {where.get('line', c.line)}.", ""]
-            if c.extra.get("old_error"):
+            if c.kind == "crash":
+                doc += ["This test does that, so it fails on your code."]
+            elif c.extra.get("script"):
+                doc += [f"This test compiles it and runs none of it: it fails on your code and passes on {short}."]
+            elif c.extra.get("old_error"):
                 doc += ["The old version can't be imported on this machine either, for another reason",
                         f"({c.extra['old_error']}), so this test was only run on your code, where it fails."]
             else:
@@ -4698,7 +4817,7 @@ class _Run:
         if not ordered:
             return
         self.findings_dir.mkdir(parents=True, exist_ok=True)
-        roots = sorted({t.import_root for t in self.targets})
+        roots = sorted({t.import_root for t in self.scope})
         sandbox.write_own(self.findings_dir / "conftest.py", render.conftest(os.path.relpath(self.root, self.findings_dir), roots))
         written, used = [], set()
         for c in ordered[: self.o.max_findings]:
@@ -4970,7 +5089,7 @@ class _Run:
         plugins before any conftest.py, and astropy's import astropy: the run of astropy-14508's proof on the old
         code ran your code, and the proof was left out."""
         assert self.base_dir is not None
-        roots = sorted({str(self.base_dir / t.import_root) for t in self.targets})
+        roots = sorted({str(self.base_dir / t.import_root) for t in self.scope})
         rest = [p for p in self.ws.env()["PYTHONPATH"].split(os.pathsep)[1:] if p]
         return {"LLMPROOF_PROJECT_ROOT": str(self.base_dir),
                 "PYTHONPATH": os.pathsep.join([str(self.ws.bin), *roots, *rest])}

@@ -7,7 +7,7 @@ import re
 from dataclasses import asdict
 
 from . import __version__
-from .engine import TITLES, Finding, Result, plural
+from .engine import TITLES, Finding, Result, count_changed, plural
 from .history import fingerprint
 from .jsengine import written_in
 from .outcomes import present
@@ -37,7 +37,7 @@ def summary(result: Result, quote=plain) -> str:
     """One line: the verdict, and what it rests on. ``quote`` marks up the parts that come from the project."""
     if result.stopped:
         return f"STOPPED: {quote(result.stopped)}"
-    if not result.changed:
+    if not result.changed and not result.modules:
         unrunnable = result.stats.unrunnable
         if unrunnable:
             return (f"HELD: nothing llmproof can check yet changed since {quote(result.base)}; "
@@ -54,6 +54,11 @@ def summary(result: Result, quote=plain) -> str:
     if not result.findings and not result.stats.functions and not result.stats.mutants:
         which = "the changed function" if len(result.changed) == 1 else f"any of the {len(result.changed)} changed functions"
         ran, covering = result.stats.tests, result.stats.covering
+        if not result.changed:
+            where = ", ".join(quote(name) for name in result.modules[:3]) + (", ..." if len(result.modules) > 3 else "")
+            said = f"HELD: the change is outside functions, in {where}, so llmproof couldn't call it"
+            return (f"{said}. Your {plural(ran, 'test')} ran, and none shows that the change broke it. That is a measured "
+                    "absence, not a guarantee.") if ran else (f"{said}, and no test of yours ran on it: see the notes.")
         if ran and covering:
             return (f"HELD: llmproof could not run {which} itself; the notes say why. Your {plural(ran, 'test')} ran, "
                     f"{covering} of them through {'it' if len(result.changed) == 1 else 'them'}, and none shows that the "
@@ -80,7 +85,7 @@ def text(result: Result) -> str:
     """The report for people, in a terminal: every value from the project on one line, shown as it is."""
     if result.stopped:
         return summary(result) + "\n"
-    lines = [f"llmproof {__version__}: {plural(len(result.changed), 'changed function')}, "
+    lines = [f"llmproof {__version__}: {count_changed(len(result.changed), len(result.modules))}, "
              f"compared with {plain(result.base)}"]
     if result.intent_sources:
         lines.append(f"intent from: {plain(', '.join(result.intent_sources))}")
@@ -261,7 +266,7 @@ def markdown(result: Result, with_tests: bool = True) -> str:
     out = [f"### llmproof: {verdict}", "", rest]
     if result.stopped:
         return "\n".join(out) + "\n"
-    out += ["", f"{plural(len(result.changed), 'changed function')}, compared with {_code(result.base)}."]
+    out += ["", f"{count_changed(len(result.changed), len(result.modules))}, compared with {_code(result.base)}."]
     for n, f in enumerate(result.findings, 1):
         out += ["", f"#### {n}. {TITLES.get(f.kind, 'Finding')}: {_code(f.function)} ({_code(f'{f.file}:{f.line}')})",
                 "", "| | |", "|---|---|"]
@@ -353,6 +358,7 @@ def from_json(data) -> Result:
         raise ValueError("not an llmproof report")
     result = Result(base=_text(data.get("base"), 200), stopped=_text(data.get("stopped"), 500) or None,
                     changed=[_text(c, 300) for c in list(data.get("changed") or [])[:200]],
+                    modules=_texts(data.get("modules"), 200, 300),
                     notes=[_text(n, 500) for n in list(data.get("notes") or [])[:20]],
                     intent_sources=[_text(s, 40) for s in list(data.get("intent_sources") or [])[:5]])
     for item in list(data.get("intended") or [])[:20]:
@@ -452,7 +458,7 @@ def sarif(result: Result) -> dict:
 def to_json(result: Result) -> dict:
     return {"schema": 2, "tool": "llmproof", "version": __version__, "verdict": result.verdict,
             "summary": summary(result), "base": result.base, "stopped": result.stopped,
-            "changed": result.changed, "intent_sources": result.intent_sources,
+            "changed": result.changed, "modules": result.modules, "intent_sources": result.intent_sources,
             "findings": [f.to_json() for f in result.findings], "intended": result.intended,
             "stats": asdict(result.stats), "notes": result.notes, "planted": result.planted,
             "task_checks": result.task_checks, "task_examples": result.task_examples}
