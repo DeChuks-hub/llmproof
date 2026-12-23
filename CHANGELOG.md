@@ -87,6 +87,11 @@
   `./services/index.ts`, which Node's ES modules refuse ("Directory import ... is not supported resolving ES
   modules"). One of the two VS Code extensions on the real-repositories benchmark stopped there once it got past
   `vscode` (run 51223773522).
+- **A type imported without the `type` keyword is imported as tsc compiles it.** tsc drops `import { Deferred }`
+  when `Deferred` is only an interface; Node keeps it and finds no such export, so the check stopped ("does not
+  provide an export named 'Deferred'"). A TypeScript module now gets a value, `undefined`, for each name it exports
+  only as a type, added after its own text, so every line stays where it is written. The other VS Code extension on
+  the real-repositories benchmark stopped there (run 51223773522).
 
 ## 0.2.0 (22 December 2026)
 

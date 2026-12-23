@@ -326,6 +326,50 @@ def test_an_import_of_a_folder_reaches_its_index_file_as_typescript_reads_it(mak
     assert run.returncode == 1, run.stdout[-800:]
 
 
+DEFERRED = """export interface Deferred<T> {
+  promise: Promise<T>;
+}
+
+export type Size = 'S' | 'M';
+
+const Size = ['S', 'M'];
+
+export function sizes(): string[] {
+  return Size;
+}
+"""
+USES = """import { Deferred, Size, sizes } from './deferred';
+
+export function pick(n: number): Size {
+  return n > 1 ? 'M' : 'S';
+}
+
+export function later(value: number): Deferred<number> {
+  return { promise: Promise.resolve(value + sizes().length) };
+}
+"""
+
+
+@needs_node
+def test_a_type_imported_without_the_type_keyword_is_imported_as_typescript_compiles_it(make_repo):
+    # Real-repos run 51223773522: vscode-python-environments stopped at "The requested module './deferred' does not
+    # provide an export named ...". tsc drops an import of a name that is only a type; Node keeps it, and the module
+    # has no such value. A TypeScript module now gets a value, undefined, for each name it exports only as a type, after
+    # its own text: such imports link, and every line stays where it is written. Size is a type there and a value of
+    # the module's own as well, so the added one must not clash with it.
+    repo = make_repo({"src/deferred.ts": DEFERRED, "src/uses.ts": USES},
+                     {"src/deferred.ts": DEFERRED.replace("return Size;", "return [...Size, 'L'];"),
+                      "src/uses.ts": USES.replace("n > 1", "n > 2")})
+    result = _check(repo)
+    assert sorted((f.function, f.line) for f in result.findings) == [("src/deferred.ts:sizes", 9),
+                                                                     ("src/uses.ts:pick", 3)], (result.stopped,
+                                                                                                 result.notes)
+    for finding in result.findings:  # their tests import both modules the same way
+        node, *args = finding.command.split()
+        run = subprocess.run([NODE, *args], cwd=str(repo), capture_output=True, text=True, timeout=120)
+        assert run.returncode == 1, run.stdout[-800:]
+
+
 @pytest.mark.parametrize("old, new", [(True, 1), (False, 0), ({"a": [{"v": True}]}, {"a": [{"v": 1}]})])
 def test_true_is_not_1_nor_false_0_as_javascript_compares_them(old, new):
     # Found while testing jsengine (G4): Python's True == 1 decided, so a function that returned 1 where it had returned

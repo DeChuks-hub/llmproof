@@ -2,13 +2,16 @@
 // writes for findings, which find it in their folder as llmproof-resolve.mjs. Run them with:
 //   node --import ./.llmproof/findings/llmproof-resolve.mjs --test .llmproof/findings/<file>
 //
-// It does two things Node doesn't:
+// It does three things Node doesn't:
 // - './price' and './price.js' reach price.ts, and './services' reaches services/index.ts, the way TypeScript
 //   projects write their imports;
 // - a package only the program that runs the code provides gets a stand-in. That is a package the project has
 //   types for (@types/vscode, say) and no code. The stand-in has each name its types export, and any use of one
 //   throws, and is counted, so llmproof leaves out each input that used one. The stand-in's source holds only
-//   those names, each a plain identifier, and quoted strings: nothing in the types file ever runs.
+//   those names, each a plain identifier, and quoted strings: nothing in the types file ever runs;
+// - a name a TypeScript module exports only as a type gets a value there, undefined, after the module's own text. tsc
+//   drops an import of such a name, and Node keeps it, then finds no such export; with the value, it links. Nothing
+//   in the module moves, and what is added holds only those names and bindings of llmproof's own.
 //
 // It uses only Node's own modules.
 
@@ -85,6 +88,33 @@ export function standIn(name, types, names) {
   ].join('\n');
 }
 
+const TYPE_ONLY = /^export\s+(?:declare\s+)?(?:interface|type)\s+([A-Za-z_$][\w$]*)/gm;
+const VALUE = /^export\s+(?:declare\s+)?(?:default\s+)?(?:abstract\s+)?(?:async\s+)?(?:const\s+enum|class|function\*?|const|let|var|enum|namespace|module)\s+([A-Za-z_$][\w$]*)/gm;
+const LISTED = /^export\s+(type\s+)?\{([^}]*)\}/gm;
+
+export function typeOnlyNames(source) {
+  // The names a TypeScript module exports only as types, at its top level (where a line starts): `export interface X`,
+  // `export type X =`, and `export type { X }` or `export { type X }`; never one it also exports as a value.
+  const types = new Set();
+  const values = new Set();
+  for (const match of source.matchAll(TYPE_ONLY)) types.add(match[1]);
+  for (const match of source.matchAll(VALUE)) values.add(match[1]);
+  for (const match of source.matchAll(LISTED)) {
+    for (const item of match[2].split(',')) {
+      const words = item.trim().replace(/^type\s+/, '').split(/\s+as\s+/);
+      (match[1] || /^\s*type\s/.test(item) ? types : values).add(words[words.length - 1].trim());
+    }
+  }
+  return [...types].filter((name) => NAME.test(name) && !RESERVED.has(name) && !values.has(name));
+}
+
+export function withTypeValues(source, names) {
+  // The module's own text, then an export of the value undefined for each name, from bindings of llmproof's own.
+  if (!names.length) return source;
+  const bindings = names.map((name, i) => `const $llmproof$type${i} = undefined;`).join(' ');
+  return `${source}\n${bindings} export { ${names.map((name, i) => `$llmproof$type${i} as ${name}`).join(', ')} };\n`;
+}
+
 function folderOf(dir, name) {
   return path.join(dir, 'node_modules', ...name.split('/'));
 }
@@ -146,7 +176,13 @@ module.registerHooks?.({
     }
   },
   load(url, context, nextLoad) {
-    if (!url.startsWith(STAND_IN)) return nextLoad(url, context);
+    if (!url.startsWith(STAND_IN)) {
+      const loaded = nextLoad(url, context);
+      if (loaded.format !== 'module-typescript' || loaded.source === undefined || loaded.source === null) return loaded;
+      const source = typeof loaded.source === 'string' ? loaded.source : Buffer.from(loaded.source).toString('utf8');
+      const names = typeOnlyNames(source);
+      return names.length ? { ...loaded, source: withTypeValues(source, names) } : loaded;
+    }
     const found = new URL(url);
     const name = decodeURIComponent(found.pathname);
     const declared = exportNames(readFileSync(found.searchParams.get('file'), 'utf8'));
