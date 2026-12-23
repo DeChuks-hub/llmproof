@@ -15,6 +15,8 @@
 import dgram from 'node:dgram';
 import dns from 'node:dns';
 import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
 import module from 'node:module';
 import net from 'node:net';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -34,22 +36,93 @@ function isLocal(host) {
   return false; // a name only DNS can answer, even 127.example.com
 }
 
+// Each time the code reached for another machine: refused here, or sent to the run's proxy. A call that did tells
+// nothing about the code, since the other machine would have answered it (see callOnce).
+const NETWORK = { uses: 0, last: '' };
+
+function reached(host) {
+  NETWORK.uses += 1;
+  if (host !== undefined && host !== null && host !== '') NETWORK.last = String(host); // a name found stays found
+}
+
 function blocked(what, host) {
+  reached(host);
   return Object.assign(new Error(`llmproof blocked a network ${what} ${host}`), { code: 'ECONNREFUSED' });
 }
 
+function proxies() {
+  // Where the run's proxy listens (HTTP_PROXY and the like), as host:port: whatever goes there is for another machine.
+  const found = new Set();
+  for (const name of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy']) {
+    try {
+      const url = new URL(process.env[name]);
+      const port = url.port || (url.protocol === 'https:' ? '443' : '80');
+      const host = url.hostname.replace(/^\[|\]$/g, '');
+      for (const alias of host === '127.0.0.1' || host === 'localhost' ? ['127.0.0.1', 'localhost'] : [host]) {
+        found.add(`${alias}:${port}`);
+      }
+    } catch {
+      // not set, or no URL
+    }
+  }
+  return found;
+}
+
+function hostOf(target) {
+  // The machine a URL, its text or a Request names, or undefined.
+  try {
+    if (typeof target === 'string' || target instanceof URL) return new URL(target).hostname;
+    if (target && typeof target.url === 'string') return new URL(target.url).hostname;
+  } catch {
+    // no URL: Node says why when the request is made
+  }
+  return undefined;
+}
+
+function requestHost(args) {
+  // The machine http.request(url?, options?, callback?) is for: the options' host first, as Node reads them.
+  const [first, second] = args;
+  const options = [second, first].find((item) => item && typeof item === 'object' && !(item instanceof URL));
+  if (options && (options.hostname || options.host)) return options.hostname || options.host;
+  if (typeof first === 'string' || first instanceof URL) return hostOf(first);
+  return 'localhost'; // Node's default
+}
+
 function blockNetwork() {
+  const proxy = proxies();
   const connect = net.Socket.prototype.connect;
   net.Socket.prototype.connect = function (...args) {
     const first = Array.isArray(args[0]) ? args[0][0] : args[0]; // Node passes its own calls as [options, callback]
     let host;
     let path;
-    if (first && typeof first === 'object') ({ host, path } = first);
+    let port;
+    if (first && typeof first === 'object') ({ host, path, port } = first);
     else if (typeof first === 'string' && !/^\d+$/.test(first)) path = first; // a local socket file or pipe
-    else host = typeof args[1] === 'string' ? args[1] : undefined;
+    else [port, host] = [first, typeof args[1] === 'string' ? args[1] : undefined];
     if (path === undefined && !isLocal(host)) throw blocked('connection to', host);
+    if (path === undefined && proxy.has(`${host ?? 'localhost'}:${port}`)) reached(''); // for a machine it doesn't name
     return connect.apply(this, args); // through the run's proxy too: llmproof's own listener refuses it at once
   };
+  const fetchFirst = globalThis.fetch;
+  if (typeof fetchFirst === 'function') {
+    globalThis.fetch = function fetch(input, init) {
+      const host = hostOf(input);
+      if (host !== undefined && !isLocal(host)) {
+        return Promise.reject(Object.assign(new TypeError('fetch failed'), { cause: blocked('request to', host) }));
+      }
+      return fetchFirst.call(this, input, init);
+    };
+  }
+  for (const library of [http, https]) {
+    for (const method of ['request', 'get']) {
+      const first = library[method];
+      library[method] = function (...args) {
+        const host = requestHost(args);
+        if (!isLocal(host)) throw blocked('request to', host);
+        return first.apply(this, args);
+      };
+    }
+  }
   const lookup = dns.lookup;
   dns.lookup = function (host, ...rest) {
     if (isLocal(host)) return lookup.call(this, host, ...rest);
@@ -69,6 +142,7 @@ function blockNetwork() {
     if (address !== undefined && !isLocal(address)) throw blocked('send to', address);
     return send.apply(this, args);
   };
+  module.syncBuiltinESMExports(); // so that `import { get } from 'node:https'` gets these too, not only https.get
 }
 
 // ------------------------------------------------------------------ modules
@@ -375,9 +449,13 @@ async function attempt(call, row, ms) {
 }
 
 async function callOnce(call, row, ms) {
-  // A call that used a stand-in tells nothing about the code: the host program's own module would have answered.
+  // A call that used a stand-in, or reached for another machine, tells nothing about the code: the host program's
+  // own module, or the other machine, would have answered.
   const touched = HOST.touches;
+  const uses = NETWORK.uses;
+  NETWORK.last = '';
   const outcome = await attempt(call, row, ms);
+  if (NETWORK.uses !== uses) return { k: 'host', network: NETWORK.last };
   if (HOST.touches === touched) return outcome;
   const { module: name, types, member } = HOST.last;
   return { k: 'host', module: name, types, member };

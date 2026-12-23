@@ -35,7 +35,7 @@ def _case(name: str) -> dict:
 
 
 def test_every_case_says_where_it_was_found_and_what_it_must_report():
-    assert len(CASES) >= 12
+    assert len(CASES) >= 13
     settings = {f.name for f in fields(Options)}
     for name in CASES:
         case = _case(name)

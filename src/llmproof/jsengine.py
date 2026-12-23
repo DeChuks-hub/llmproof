@@ -580,6 +580,9 @@ def host_use(outcome: dict) -> str:
     """What a call that used the program that runs the code did: 'used vscode, which only the program that runs this
     code provides (the project has its types, @types/vscode, and no code for it)', for a stand-in; 'used the global
     document, ...', for a global."""
+    if "network" in outcome:
+        where = f"{outcome['network']}, another machine" if outcome.get("network") else "another machine"
+        return f"reached for {where}, which llmproof doesn't let your code reach"
     name = outcome.get("global")
     if name in COMMONJS_NAMES:
         return f"used {name}, which Node gives only CommonJS modules, and Node ran this file as an ES module"
@@ -1138,6 +1141,7 @@ class _JsRun:
         for t in ran:
             cur = current[t.key]["outcomes"]
             if t.in_base and old.get(t.key, {}).get("status") == "ran":
+                self._note_old_host(t, cur, old[t.key]["outcomes"])
                 found = self.compare(t, plans[t.key], cur, old[t.key]["outcomes"])
                 if found is None:
                     continue
@@ -1157,6 +1161,18 @@ class _JsRun:
             self.result.intended.append({"function": c.target.label, "call": self._call(c.target, c.row),
                                          "before": describe(c.expect), "now": describe(c.other), "matched": phrase})
         self.finish(candidates)
+
+    def _note_old_host(self, t: Target, cur: list, before: list) -> None:
+        """The inputs on which the old version used what only the program that runs it provides, or reached for
+        another machine: each is left out of the comparison (same_outcome), as for the new version, and said so."""
+        usable = [i for i, o in enumerate(cur) if o is not None and o["k"] != "host"]
+        away = [before[i] for i in usable if i < len(before) and (before[i] or {}).get("k") == "host"]
+        if away and len(away) == len(usable):
+            self.note(f"{t.label}: on each input llmproof tried, the old version {host_use(away[0])}, so none was "
+                      "compared")
+        elif away:
+            self.note(f"{t.label}: on {len(away)} of {len(usable)} inputs llmproof tried, the old version "
+                      f"{host_use(away[0])}, so they were left out")
 
     def _names_inputs(self, c: _Candidate, inputs: list) -> str | None:
         """The intent's words for a value in each input whose behaviour changed, if it names one in each."""

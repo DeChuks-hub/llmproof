@@ -76,6 +76,13 @@
   `declare const __VERSION__`). In your JavaScript, which has no compiler to reject a misspelt name, only the
   globals a browser, a worker, a browser extension or a host program provides count, and a misspelt name is still
   proven to crash.
+- **An input that reaches another machine is left out, never proven a change.** A change that fetched a rate from
+  an API was "proven" to change behaviour ("now threw TypeError: fetch failed"): only llmproof's network block made
+  the call fail, and with a network it returns the API's answer. In JavaScript and TypeScript, each call that
+  reached for another machine (a connection, lookup, fetch or http(s) request llmproof refused, or a request through
+  the run's own proxy) is now left out of every proof, and a note names the machine and how many inputs reached for
+  it. A note also says when the old version reached out, or used what only the program that runs it provides, since
+  those inputs are left out of the comparison too.
 
 ## 0.2.0 (22 December 2026)
 

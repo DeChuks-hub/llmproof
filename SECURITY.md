@@ -66,7 +66,7 @@ llmproof finds bugs by running code. Everything it runs, runs with your permissi
 - **Your agent, and the checks it writes (`--task-checks`, off unless you turn it on).** llmproof starts the command you name, with your environment, since the agent needs its sign-in. It sends the prompt on standard input and treats the answer as untrusted text. The checks are written to `.llmproof/task-checks/` and run like llmproof's own tests, but only once the allowlist passes, and with the guard on (see the threat model above).
 - **Your JavaScript and TypeScript.** A separate Node process (`_jsharness.mjs`) imports the changed module and calls the changed functions, the same way. It works like the Python harness:
   - it uses only Node's own modules;
-  - it refuses connections, lookups and UDP sends to anything but this machine;
+  - it refuses connections, lookups, UDP sends, `fetch` and HTTP requests to anything but this machine;
   - its heap is capped with `--max-old-space-size`, and it runs without your `NODE_OPTIONS`;
   - it builds every value from a JSON recipe, so no text is ever turned into code;
   - it loads llmproof's resolver first (`_jsresolve.mjs`, which also uses only Node's own modules), and so do the tests llmproof writes for findings. For a package your project has types for and no code (`vscode`, say), the resolver gives Node a stand-in module it writes itself. That module holds the names the declaration file exports, each checked to be a plain identifier, and quoted strings. Nothing in the declaration file runs, and any use of the stand-in throws.

@@ -260,6 +260,54 @@ export function total(items) {
     assert f"skipped src/page.js:setTitle: each input llmproof tried used the global document, {RUNTIME}" in result.notes
 
 
+NET = """import * as https from 'node:https';
+
+export async function rate(currency: string): Promise<number> {
+  return currency === 'USD' ? 1 : 1.1;
+}
+
+export function ping(page: string): Promise<number> {
+  return Promise.resolve(page.length >= 0 ? 200 : 500);
+}
+
+export async function convert(amount: number, currency: string): Promise<number> {
+  const response = await fetch('http://fx.example.com/' + currency);
+  return amount * (await response.json()).rate;
+}
+"""
+UNREACHABLE = "another machine, which llmproof doesn't let your code reach"
+
+
+@needs_node
+def test_an_input_that_reaches_another_machine_is_left_out_and_never_proven_a_change(make_repo):
+    # 23 December: a change that fetched a rate from an API was "proven" to change behaviour: "now threw TypeError: fetch
+    # failed". Only llmproof's network block made the call fail; with a network it returns the API's answer. Each input
+    # that reached for another machine is now left out and named, through fetch or Node's https module alike, by the
+    # new version or by the old.
+    new = NET.replace("  return currency === 'USD' ? 1 : 1.1;\n",
+                      "  if (currency === 'USD') return 1;\n"
+                      "  const response = await fetch('https://api.example.com/rates/' + currency);\n"
+                      "  return (await response.json()).rate;\n")
+    new = new.replace("  return Promise.resolve(page.length >= 0 ? 200 : 500);\n",
+                      "  return new Promise((resolve, reject) => {\n"
+                      "    https.get('https://status.example.com/' + page, (res) => resolve(res.statusCode ?? 0))"
+                      ".on('error', reject);\n  });\n")
+    new = new.replace("  const response = await fetch('http://fx.example.com/' + currency);\n"
+                      "  return amount * (await response.json()).rate;\n",
+                      "  return amount * (currency === 'USD' ? 1 : 1.1);\n")
+    result = _check(make_repo({"src/net.ts": NET}, {"src/net.ts": new}))
+    assert result.verdict == "held" and not result.findings, [(f.function, f.actual) for f in result.findings]
+    assert f"skipped src/net.ts:ping: each input llmproof tried reached for status.example.com, {UNREACHABLE}" \
+        in result.notes, result.notes
+    note = next(n for n in result.notes if n.startswith("src/net.ts:rate: "))
+    left = re.fullmatch(rf"src/net\.ts:rate: (\d+) of (\d+) inputs llmproof tried reached for api\.example\.com, "
+                        rf"{UNREACHABLE}, so they were left out", note)
+    assert left and 0 < int(left[1]) < int(left[2]), note  # 'USD' never reaches for it, and is compared
+    assert (f"src/net.ts:convert: on each input llmproof tried, the old version reached for fx.example.com, "
+            f"{UNREACHABLE}, so none was compared") in result.notes, result.notes
+    assert result.stats.functions == 2  # rate and convert: ping ran on no input llmproof could compare
+
+
 @pytest.mark.parametrize("old, new", [(True, 1), (False, 0), ({"a": [{"v": True}]}, {"a": [{"v": 1}]})])
 def test_true_is_not_1_nor_false_0_as_javascript_compares_them(old, new):
     # Found while testing jsengine (G4): Python's True == 1 decided, so a function that returned 1 where it had returned
