@@ -200,6 +200,17 @@
   on one is left out, and a note says so.
 - **A loop that became a pool of processes is no change of behaviour.** Each process has copies of its own, so what one
   writes isn't there for another. A result that rests on such a file is left out, and a note names it.
+- **What your code does without a file is compared as it happens, not by one call's name.** To see how a change handles a
+  missing file, llmproof made one named call fail (`open`, `Path.read_text`), and only the calls the new version makes. So a
+  rewrite that copes as before by other means was "proven" to have dropped its error handling: `if path.exists()` for
+  `try: open(path)`, `check_output` for `run`, `httpx` for `requests`. And a dropped `if path.exists()` went unseen, as
+  nothing said the file could be missing. llmproof now notes the files and folders of your project that a call reads, lists,
+  removes or asks about, and calls both versions without each: no such file, whichever way the code looks. The other failures
+  (malformed JSON, a file that can't be written, a folder that can't be made, a program that isn't installed, a server that
+  can't be reached) now fail every call of that kind that either version makes, each with its own library's error. Only an
+  input on which both versions met the failure counts. The test names what it runs without (`GONE = ['settings.json']`); the
+  `conftest.py` beside it moves that aside and puts it back, also after a test that was stopped halfway. Of 8 correct
+  rewrites tried on 23 December, 5 were called broken; none is now. Of 7 dropped safety nets, 3 went unseen; all 7 are proven.
 
 ## 0.2.0 (22 December 2026)
 

@@ -272,6 +272,9 @@ class View:
         self.big: set[str] = set()  # those too big to copy, which the code can only read
         self.said: dict[str, str] = {}  # a path in full -> as this call last gave it
         self.inner = ""  # the folder inside your project, one its imports start from, that this call found a file in by its name
+        self.needed: dict[str, None] = {}  # what this call read, removed, listed or asked about of your project, by its path there
+        self.taken: list[str] = []  # what this call goes without, to see what the code does then (take)
+        self.sought = False  # whether it looked for any of that
         self.copies = os.path.join(real.getcwd(), f"files-{os.getpid()}")  # llmproof's folder for them, with
         self.numbers, self.first = itertools.count(1), 1  # a number before each name, and the first of this call's
         self.new: list[str] = []  # what this call made there
@@ -298,7 +301,27 @@ class View:
             self.at, self.made, self.moved = dict(at), set(made), False
         self.first, self.new = next(self.numbers), []
         self.said.clear()
-        self.inner = ""
+        self.needed.clear()
+        self.inner, self.taken, self.sought = "", [], False
+
+    def take(self, rel: str) -> None:
+        """This call finds nothing at this path of your project's: no file, or no folder and nothing that is in it."""
+        full = os.path.normpath(os.path.join(self.root, rel))
+        self.drop(full)
+        self.put(full, None)
+        self.taken.append(_key(full))
+
+    def without(self, full: str) -> bool:
+        """Whether it is something this call goes without."""
+        return any(_key(full) == path or _key(full).startswith(path + os.sep) for path in self.taken)
+
+    def needs(self, full: str, place: str | None) -> None:
+        """Note that what this call does may rest on what your project has here: a file it reads or removes, a folder it lists,
+        or either where it asks whether it is there."""
+        rel = _inside(full, self.root)
+        if rel and place is not None and not rel.endswith(_MODULES) and not self.installed(full) and \
+                _there(self.stand_in(full, self._start[0]) or ""):  # and not one that the call itself made
+            self.needed[rel] = None
 
     def fresh(self, name: str) -> str:
         """A path for something of this name that this call makes, in llmproof's own folder."""
@@ -332,7 +355,7 @@ class View:
         """The files and folders the call changed, made or removed: from your project's folder, from ~, or in full. Not one it
         made and removed again."""
         start = self._start[0]
-        paths = [full for key, (place, full) in sorted(self.at.items()) if (place, full) != start.get(key)
+        paths = [full for _, (place, full) in sorted(self.at.items()) if place != self.stand_in(full, start) and not self.without(full)
                  and (place is not None and _there(place) or _there(self.stand_in(full, start) or ""))]
         return [self._called(path) for path in paths if not any(_inside(path, other) for other in paths)] if self.moved else []
 
@@ -509,6 +532,9 @@ class View:
         """Note what the code asks for: what isn't there, and what it takes from the folder it runs in, which is only what
         llmproof goes by. missed: it is there, and llmproof keeps it back."""
         self.said[asked.full] = asked.text
+        if self.taken and not there and self.without(asked.full):
+            self.sought = True
+            return
         place = None if asked.text.endswith(_MODULES) else self.place(asked.text, asked.full)
         if place is None or place[1] == ".":
             return
@@ -625,6 +651,8 @@ class View:
             return self.own(asked.full, keep) if create else self.missing(asked.full)
         if only_new or _is_folder(there):
             return self.like(asked.full)  # refused
+        if not create:
+            self.needs(asked.full, there)
         if not real.access(there, os.W_OK):
             raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), asked.given)
         return self.own(asked.full, keep)
@@ -693,6 +721,8 @@ class View:
             self.note(asked, there=True, missed=True)
             return {}
         found = self.entries(asked.full)
+        self.needs(asked.full, self.stand_in(asked.full))
+        self.sought = self.sought or any(os.path.dirname(path) == _key(asked.full) for path in self.taken)
         for name in [name for name in found if self.private(os.path.join(asked.full, name))]:
             path = os.path.join(asked.full, name)
             if self.stand_in(path) == path:
@@ -722,7 +752,10 @@ def _looks(view: View, function: typing.Callable, itself: bool = False) -> typin
         asked = view.reach(path, dir_fd, itself or kwargs.get("follow_symlinks") is False)
         if asked is None:
             return function(path, *args, **({} if dir_fd is None else {"dir_fd": dir_fd}), **kwargs)
-        return _call(function, asked, view.look(asked) or view.missing(asked.full), *args, **kwargs)
+        there = view.look(asked)
+        if not itself:
+            view.needs(asked.full, there)
+        return _call(function, asked, there or view.missing(asked.full), *args, **kwargs)
     return look
 
 
@@ -765,6 +798,7 @@ def _functions(view: View) -> dict[str, typing.Callable]:
             source = view.look(first)
             if _key(first.full) != _key(second.full) or source is None:
                 view.tried(function, first, second)
+            view.needs(first.full, source)
             if view.direct(second.full):
                 if _is_folder(source):
                     shutil.copytree(first.full, second.full, dirs_exist_ok=True)
@@ -812,6 +846,7 @@ def _functions(view: View) -> dict[str, typing.Callable]:
             place = view.to_write(asked, bool(flags & os.O_CREAT), keep=not flags & os.O_TRUNC, only_new=bool(flags & os.O_EXCL))
         else:
             place = view.look(asked) or view.missing(asked.full)
+            view.needs(asked.full, view.found(asked.full))
         opened = _call(real.open, asked, place, flags, mode)
         view.descriptors.pop(opened, None)
         if os.name != "nt" and stat.S_ISDIR(os.fstat(opened).st_mode):
@@ -830,8 +865,9 @@ def _functions(view: View) -> dict[str, typing.Callable]:
         @changes(function, itself=True)
         def remove(asked):
             __tracebackhide__ = True
-            view.look(asked)
+            there = view.look(asked)
             view.tried(function, asked)
+            view.needs(asked.full, there)
             view.drop(asked.full)
             view.put(asked.full, None)
         return remove
@@ -909,7 +945,9 @@ def _opens(view: View) -> typing.Callable:
         if writes:
             place = view.to_write(asked, "r" not in mode, keep="w" not in mode, only_new="x" in mode)
         else:
-            place = view.look(asked) or view.missing(asked.full)
+            there = view.look(asked)
+            view.needs(asked.full, there)
+            place = there or view.missing(asked.full)
         opened = _call(real.file, asked, place, mode, buffering, encoding, errors, newline, closefd)
         if place != asked.given:
             under = getattr(opened, "buffer", opened)

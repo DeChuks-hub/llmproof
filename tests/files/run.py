@@ -71,7 +71,10 @@ def through_the_view(job: dict) -> dict:
     for name in operations.NAMES:
         view.again()
         asked.clear()
-        found[name] = {**ended(getattr(operations, name), root), "changed": view.changed(), "asked": [list(a) for a in asked]}
+        for rel in job["old"].get("without", {}).get(name, ()):
+            view.take(rel)
+        found[name] = {**ended(getattr(operations, name), root), "changed": view.changed(), "asked": [list(a) for a in asked],
+                       "needs": list(view.needed), "sought": view.sought}
     return found
 
 

@@ -209,6 +209,14 @@ def kept_secrets(root: Path) -> list[str]:
     return [rel for rel in listed if rel and _files.private(rel)]
 
 
+def holds_python(root: Path, folder: str) -> bool:
+    """Whether git keeps a Python file anywhere in this folder."""
+    try:
+        return bool(git(root, "ls-files", "--", f"{folder}/*.py").strip())
+    except GitError:
+        return True
+
+
 def ignored(root: Path, paths: list[str]) -> bool:
     """Whether git ignores any of these paths, whether it is there or not: what a tool makes usually is."""
     try:

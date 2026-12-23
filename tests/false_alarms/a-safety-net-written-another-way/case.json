@@ -1,0 +1,6 @@
+{
+  "found": "correct rewrites tried on 23 Dec 2026, before a release: 'what it does when a call fails' was compared by making only the new version's own call fail, so open() swapped for Path.read_text(), run() for check_output(), or a try/except for a test that the file exists, looked like a safety net that was dropped",
+  "alarm": "functions that cope with a missing file, a file that can't be written or a program that isn't installed as they always did, by other means, were 'proven' to fail where they returned a value",
+  "only": [],
+  "options": {"mutants": false, "examples": 10}
+}

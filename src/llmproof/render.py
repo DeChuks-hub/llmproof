@@ -469,15 +469,16 @@ def sequence(self_recipe, steps: list, expect: dict, imp: Imports) -> tuple[list
 
 
 def module_text(doc: list[str], name: str, lines: list[str], imp: Imports,
-                decorators: tuple[str, ...] | list[str] = (), changes: list[str] | None = None, folder: str = "") -> str:
-    """A complete test file. changes: the files its call changes; folder: the one it runs in, inside your project (_constants).
-    Raises NotRenderable if the result would not be valid Python."""
+                decorators: tuple[str, ...] | list[str] = (), changes: list[str] | None = None, folder: str = "",
+                gone: list[str] | None = None) -> str:
+    """A complete test file. changes: the files its call changes; folder: the one it runs in, inside your project; gone: what it
+    runs without (_constants). Raises NotRenderable if the result would not be valid Python."""
     doc_text = "\n".join(doc).replace('"""', "'''").rstrip("\\")
     parts = ['r"""' + doc_text, '"""', ""]
     imports = imp.lines()
     if imports:
         parts += imports + ["", ""]
-    said = _constants(changes, folder)
+    said = _constants(changes, folder, gone)
     if said:
         parts[-1 if imports else len(parts):] = [*said, "", ""]
     for helper in imp.helpers.values():
@@ -520,8 +521,9 @@ _PUTS_BACK = '''
 @pytest.fixture(autouse=True)
 def _your_files(request, monkeypatch, tmp_path_factory):
     """Runs each test in your project's folder, or in one inside it (its FOLDER), and puts back the files its call changes
-    (its CHANGES)."""
+    (its CHANGES) and those it is to run without (its GONE)."""
     monkeypatch.chdir(ROOT / getattr(request.module, "FOLDER", "."))
+    gone = {path: _move_aside(path) for path in (ROOT / name for name in getattr(request.module, "GONE", ()))}
     changed = [Path(os.path.abspath(ROOT / os.path.expanduser(name))) for name in getattr(request.module, "CHANGES", ())]
     kept = [tmp_path_factory.mktemp("kept") / path.name for path in changed]
     for path, copy in zip(changed, kept):
@@ -536,6 +538,19 @@ def _your_files(request, monkeypatch, tmp_path_factory):
             warnings.warn(f"{path} is not as it was ({error}). What it held is in {copy}")
         else:
             shutil.rmtree(copy.parent, ignore_errors=True)
+    for path, aside in gone.items():
+        if aside.exists():
+            _remove(path)
+            aside.rename(path)
+
+
+def _move_aside(path):
+    aside = path.with_name(f"{path.name}.moved-aside")
+    if path.exists():
+        if aside.exists():
+            raise FileExistsError(f"{aside} is what a test that was stopped moved aside. Put it back, or remove it")
+        path.rename(aside)
+    return aside
 
 
 def _copy(path, copy):
@@ -553,19 +568,25 @@ def _put_back(path, copy):
             _put_back(path / name, copy / name)
     elif not (path.is_file() and copy.is_file() and path.stat().st_mode == copy.stat().st_mode
               and filecmp.cmp(path, copy, shallow=False)):
-        if path.is_dir() and not path.is_symlink():
-            shutil.rmtree(path)
-        elif os.path.lexists(path):
-            if path.exists():
-                path.chmod(0o600)
-            path.unlink()
+        _remove(path)
         _copy(copy, path)
+
+
+def _remove(path):
+    if path.is_dir() and not path.is_symlink():
+        shutil.rmtree(path)
+    elif os.path.lexists(path):
+        if path.exists():
+            path.chmod(0o600)
+        path.unlink()
 '''
 
 
-def _constants(changes: list[str] | None, folder: str) -> list[str]:
-    """What a test's file says for the conftest.py beside it (_PUTS_BACK): the files its call changes, and where it runs."""
-    return ([f"CHANGES = {changes!r}  # what its call changes: conftest.py puts it back when the test ends"] if changes else []) + (
+def _constants(changes: list[str] | None, folder: str, gone: list[str] | None = None) -> list[str]:
+    """What a test's file says for the conftest.py beside it (_PUTS_BACK): the files its call changes, where it runs, and what it
+    runs without."""
+    return ([f"GONE = {gone!r}  # its call finds none: conftest.py moves it aside, and back when the test ends"] if gone else []) + (
+        [f"CHANGES = {changes!r}  # what its call changes: conftest.py puts it back when the test ends"] if changes else []) + (
         [f"FOLDER = {folder!r}  # where its call finds its files: conftest.py runs it there"] if folder else [])
 
 

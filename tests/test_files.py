@@ -47,7 +47,8 @@ def _held(folder: Path) -> dict:
 
 
 def _ran(ws: sandbox.Workspace, how: str, work: Path, project: Path, operations: str, old: dict | None = None) -> dict:
-    """How each operation ended: {name: {"value"} or {"raises", ...}}, and through the view what it "changed" and "asked" for."""
+    """How each operation ended: {name: {"value"} or {"raises", ...}}, and through the view what it "changed", "asked" for and
+    "needs", and whether it "sought" what it goes without."""
     job = {"project": str(project), "work": str(work), "operations": operations, "old": old or {}}
     run = sandbox.run([sys.executable, str(ws.bin / "run.py"), how, str(ws.file("job", job))], ws.scratch(), ws.env(), 300)
     assert run.code == 0, run.output[-3000:]
@@ -64,7 +65,7 @@ def _both(ws: sandbox.Workspace, tmp_path: Path, project: Path, operations: str,
         view = pool.submit(_ran, ws, "view", ws.dir, project, operations, old)
         wanted, found = real.result(), view.result()
     assert len(wanted) > 30 and set(wanted) == set(found)
-    said = {name: {key: ended[key] for key in ended if key not in ("changed", "asked")} for name, ended in found.items()}
+    said = {name: {key: ended[key] for key in ended if key not in ("changed", "asked", "needs", "sought")} for name, ended in found.items()}
     return {name: (wanted[name], said[name]) for name in wanted if wanted[name] != said[name]}
 
 
@@ -363,6 +364,82 @@ def call_none():
     assert not [name for call in ("call_neither", "call_none") for _, name, missed in found[call]["asked"] if missed]
 
 
+def test_a_call_says_what_it_needs_of_your_project_and_can_go_without_it(tmp_path, workspace):
+    source = """
+import json
+import os
+import shutil
+from pathlib import Path
+
+HERE = Path(__file__).parent
+
+
+def call_reads():
+    return (HERE / "data" / "a.txt").read_text()
+
+
+def call_asks():
+    return os.path.isfile("data/a.txt")
+
+
+def call_lists():
+    return sorted(os.listdir(HERE / "data"))
+
+
+def call_removes():
+    (HERE / "data" / "a.txt").unlink()
+
+
+def call_moves():
+    os.replace("data/a.txt", "b.txt")
+
+
+def call_copies():
+    shutil.copyfile("data/a.txt", "b.txt")
+
+
+def call_changes():
+    with open("data/a.txt", "r+") as fh:
+        return fh.read()
+
+
+def call_adds():  # or makes it, where there is none
+    with open("data/a.txt", "a") as fh:
+        fh.write("!")
+    return Path("data/a.txt").read_text()
+
+
+def call_makes_its_own():
+    Path("made.txt").write_text("mine")
+    return Path("made.txt").read_text()
+
+
+def call_none():
+    return 1
+"""
+    files = {"data/a.txt": "text", "data/b.txt": "b"}
+    found = _calls(workspace, tmp_path, source, files)
+    needs = {name: call["needs"] for name, call in found.items() if call["needs"]}
+    assert needs.pop("call_lists") == ["data"] and "call_makes_its_own" not in needs and "call_none" not in needs
+    assert sorted(needs) == ["call_adds", "call_asks", "call_changes", "call_copies", "call_moves", "call_reads", "call_removes"]
+    assert set(map(tuple, needs.values())) == {("data/a.txt",)}
+    assert not any(call["sought"] for call in found.values())
+
+    names = list(found)
+    file = _calls(workspace, tmp_path, source, files, without={name: ["data/a.txt"] for name in names})
+    folder = _calls(workspace, tmp_path, source, files, without={name: ["data"] for name in names})
+    for gone, rel in ((file, "data/a.txt"), (folder, "data")):
+        assert {name for name, call in gone.items() if not call["sought"]} == {"call_makes_its_own", "call_none"}
+        asked = {name for name, call in gone.items() if any(what.startswith(rel) for _, what, _ in call["asked"])}
+        assert asked == ({"call_adds"} if gone is file else set())  # your machine doesn't lack it: only the file it made is noted
+        assert {name for name, call in gone.items() if call.get("raises") == "FileNotFoundError"} == {
+            "call_reads", "call_removes", "call_moves", "call_copies", "call_changes"} | (
+            {"call_adds", "call_lists"} if gone is folder else set())
+        assert gone["call_asks"]["value"] is False
+    assert file["call_lists"]["value"] == ["b.txt"] and file["call_adds"]["value"] == "!"
+    assert file["call_adds"]["changed"] == []  # what conftest.py puts back is what it went without
+
+
 def test_the_folders_tools_keep_for_themselves_look_empty(tmp_path, workspace):
     found = _calls(workspace, tmp_path, '''
 import os
@@ -498,6 +575,109 @@ def load_dotenv():
     written = [path.read_bytes() for path in sorted((repo / ".llmproof").rglob("*")) if path.is_file()]
     assert len(written) > 3 and not any(b"hunter2" in held for held in written)
     assert "hunter2" not in json.dumps(report.to_json(result)) and "Bearer None" in result.findings[0].actual
+
+
+NETS = """import json
+import os
+from pathlib import Path
+
+HERE = Path(__file__).parent
+
+
+def settings(extra: int) -> dict:
+    path = HERE / "settings.json"
+    found = json.loads(path.read_text()) if path.exists() else {}
+    return {**found, "extra": extra}
+
+
+def limit(n: int) -> int:
+    try:
+        with open("limit.txt") as f:
+            return min(n, int(f.read()))
+    except FileNotFoundError:
+        return n
+
+
+def notes(n: int) -> list:
+    return sorted(os.listdir(HERE / "notes"))[:n] if os.path.isdir(HERE / "notes") else []
+
+
+def tidy(n: int) -> int:
+    if os.path.exists(HERE / "old.log"):
+        os.remove(HERE / "old.log")
+    return n
+
+
+def quiet(n: int) -> int:
+    return n if (HERE / "quiet.flag").exists() else n + 1
+
+
+def save(text: str) -> bool:
+    try:
+        with open(HERE / "out.txt", "w") as f:
+            f.write(text)
+    except OSError:
+        return False
+    return True
+"""
+DROPPED = {  # what each function did about what isn't there, or can't be done -> what it does since the change
+    "found = json.loads(path.read_text()) if path.exists() else {}": "found = json.loads(path.read_text())",
+    """    try:
+        with open("limit.txt") as f:
+            return min(n, int(f.read()))
+    except FileNotFoundError:
+        return n
+""": """    with open("limit.txt") as f:
+        return min(n, int(f.read()))
+""",
+    """sorted(os.listdir(HERE / "notes"))[:n] if os.path.isdir(HERE / "notes") else []""":
+        """sorted(path.name for path in (HERE / "notes").iterdir())[:n]""",
+    """    if os.path.exists(HERE / "old.log"):
+        os.remove(HERE / "old.log")
+""": """    (HERE / "old.log").unlink()
+""",
+    "else n + 1": "else n + 2",
+    """    try:
+        with open(HERE / "out.txt", "w") as f:
+            f.write(text)
+    except OSError:
+        return False
+""": """    (HERE / "out.txt").write_text(text)
+""",
+}
+
+
+def test_a_net_the_change_dropped_is_proven_and_what_the_proof_moves_aside_is_put_back(make_repo):
+    files = {"settings.json": '{"rate": 3}', "limit.txt": "5", "notes/a.txt": "a", "old.log": "x", "quiet.flag": ""}
+    changed = NETS
+    for old, new in DROPPED.items():
+        assert old in changed
+        changed = changed.replace(old, new)
+    repo = make_repo({"nets.py": NETS, **files}, {"nets.py": changed})
+    before = _yours(repo)
+    result = check(Options(path=str(repo), python=sys.executable, examples=10, jobs=1, mutants=False))
+    assert _yours(repo) == before
+    when = {f.function: dict(f.facts).get("when") for f in result.findings}
+    missing = {"settings": "settings.json", "limit": "limit.txt", "notes": "notes", "tidy": "old.log", "quiet": "quiet.flag"}
+    assert when == {**{f"nets.{name}": f"{rel} is missing (the test moves it aside)" for name, rel in missing.items()},
+                    "nets.save": "write_text() fails: the file can't be written (made to happen, as the real call fails)"}, result.notes
+    assert all(f.checked.startswith("fails on your code (2 fresh runs), passes on") for f in result.findings)
+    said = {f.function: f.test_source for f in result.findings}
+    assert all(f"\nGONE = [{rel!r}]  # its call finds none: conftest.py moves it aside" in said[f"nets.{name}"]
+               for name, rel in missing.items())
+
+    ran = _by_hand(repo, ".llmproof/findings")
+    assert ran.returncode == 1 and "6 failed" in ran.stdout, ran.stdout[-3000:]
+    assert _said(_yours(repo)) == _said(before)
+
+    # One stopped halfway left a file aside: the next puts it back, and none writes over another of that name
+    proof = next(f.test_file for f in result.findings if f.function == "nets.settings")
+    (repo / "settings.json").rename(repo / "settings.json.moved-aside")
+    assert "1 failed" in _by_hand(repo, proof).stdout and _said(_yours(repo)) == _said(before)
+    (repo / "settings.json.moved-aside").write_text("mine", encoding="utf-8")
+    ran = _by_hand(repo, proof)
+    assert "1 error" in ran.stdout and "is what a test that was stopped moved aside" in ran.stdout, ran.stdout[-3000:]
+    assert _said(_yours(repo)) == {**_said(before), "settings.json.moved-aside": b"mine"}
 
 
 def test_what_llmproof_keeps_from_your_code_is_never_the_changes_fault(make_repo):

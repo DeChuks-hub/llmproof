@@ -1743,32 +1743,32 @@ _ON_NONE = re.compile(r"'NoneType' object has no attribute '(\w+)'")
 _TEST_DEF = re.compile(r"^\s*(?:async\s+)?def test", re.M)  # roughly how many tests a file holds
 SEQUENCES = 40  # sequences of method calls tried on each class with a changed method
 FAULT_INPUTS = 8  # inputs each failure is tried on, the simplest on which both versions agree
+FAULT_MESSAGE = "made to fail by llmproof"  # what the calls that fail raise with
+_CANT = ("PermissionError", [FAULT_MESSAGE])
+_JSON = ("json.JSONDecodeError", [FAULT_MESSAGE, "", 0])
+# Calls that fail in ordinary use, by what goes wrong. A rewrite often swaps one for another of the same kind, so they fail
+# together: {what goes wrong: {the call, by its full name, or ".mkdir" for a method of any object's: (what unittest.mock.patch
+# names, the exception the real call raises, its arguments)}}. A missing file or folder needs none (_compare_faults).
+FAULTS: dict[str, dict[str, tuple[str, str, list]]] = {
+    "the JSON is malformed": {name: (name, *_JSON) for name in ("json.loads", "json.load")},
+    "the file can't be written": {
+        "open": ("{module}.open", *_CANT), ".open": ("pathlib.Path.open", *_CANT),
+        ".write_text": ("pathlib.Path.write_text", *_CANT), ".write_bytes": ("pathlib.Path.write_bytes", *_CANT)},
+    "the folder can't be made": {**{name: (name, *_CANT) for name in ("os.makedirs", "os.mkdir")},
+                                 ".mkdir": ("pathlib.Path.mkdir", *_CANT)},
+    "the program isn't installed": {f"subprocess.{name}": (f"subprocess.{name}", "FileNotFoundError", [FAULT_MESSAGE])
+                                    for name in ("run", "check_output", "check_call", "call", "Popen")},
+    "the server can't be reached": {
+        "urllib.request.urlopen": ("urllib.request.urlopen", "urllib.error.URLError", [FAULT_MESSAGE]),
+        **{f"{library}.{verb}": (f"{library}.{verb}", error, [FAULT_MESSAGE])
+           for library, error in (("requests", "requests.exceptions.ConnectionError"), ("httpx", "httpx.ConnectError"))
+           for verb in ("get", "post", "put", "patch", "delete", "request")}},
+}
 HARNESS_RESTARTS = 4  # times the harness restarts after calls that hang, for one module, before it stops
 HANG_FACTOR, HANG_FLOOR = 10, 5.0  # with a planted bug in place, a test that runs this much longer has hung
 # A shared session tries a planted bug for this share of its tests' time (and at least this long) before leaving
 # it to a run of its own. It only catches early: a bug it misses runs all its tests again on its own anyway.
 SESSION_SHARE, SESSION_FLOOR = 0.1, 5.0
-FAULT_MESSAGE = "made to fail by llmproof"  # what _harness.fault_patch raises with, so the tests say the same
-# Calls that fail in ordinary use, by their full names (_full_name), and how the real call fails: what
-# unittest.mock.patch names, the exception it raises (and its arguments, when one message isn't enough), and when.
-FAULTS = {
-    "open": ("{module}.open", "FileNotFoundError", None, "the file is missing"),
-    "read_text": ("pathlib.Path.read_text", "FileNotFoundError", None, "the file is missing"),
-    "read_bytes": ("pathlib.Path.read_bytes", "FileNotFoundError", None, "the file is missing"),
-    "write_text": ("pathlib.Path.write_text", "PermissionError", None, "the file can't be written"),
-    "json.load": ("json.load", "json.JSONDecodeError", [FAULT_MESSAGE, "", 0], "the JSON is malformed"),
-    "json.loads": ("json.loads", "json.JSONDecodeError", [FAULT_MESSAGE, "", 0], "the JSON is malformed"),
-    "os.listdir": ("os.listdir", "FileNotFoundError", None, "the folder is missing"),
-    "os.remove": ("os.remove", "FileNotFoundError", None, "the file is already gone"),
-    "os.makedirs": ("os.makedirs", "PermissionError", None, "the folder can't be made"),
-    "shutil.copyfile": ("shutil.copyfile", "FileNotFoundError", None, "the file is missing"),
-    "subprocess.run": ("subprocess.run", "FileNotFoundError", None, "the program isn't installed"),
-    "subprocess.check_output": ("subprocess.check_output", "FileNotFoundError", None, "the program isn't installed"),
-    "urllib.request.urlopen": ("urllib.request.urlopen", "urllib.error.URLError", None, "the server can't be reached"),
-    **{f"requests.{verb}": (f"requests.{verb}", "requests.exceptions.ConnectionError", None,
-                            "the server can't be reached") for verb in ("get", "post", "put", "patch", "delete", "request")},
-}
-PATH_METHODS = ("read_text", "read_bytes", "write_text")  # keys of FAULTS that any object's method may name
 SIBLING_INPUTS = 12  # inputs made for each of the class's other public methods, to use as steps
 _UNREACHED = {"status": "unreached"}  # a function none of whose inputs runs a planted bug's line: nothing to replay
 
@@ -1796,6 +1796,12 @@ def _bound(tree: ast.Module) -> dict[str, str]:
     what it names, which goes on working when the original is made to fail."""
     own = [node for node in tree.body if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
     return _imported(ast.Module(body=own, type_ignores=[]))
+
+
+def _opens_to_write(call: ast.Call, place: int) -> bool:
+    """Whether a call of open() opens a file to write it, as its mode, the argument at this place, says."""
+    mode = next((k.value for k in call.keywords if k.arg == "mode"), call.args[place] if len(call.args) > place else None)
+    return isinstance(mode, ast.Constant) and isinstance(mode.value, str) and not set("wax+").isdisjoint(mode.value)
 
 
 def _set_up_later(t: Target, outcome: dict, root: Path) -> bool:
@@ -2463,7 +2469,7 @@ class _Run:
             tried = self._ran(cur)
             if cur and self._all_out(cur) and t.key not in proven:
                 every = f"{t.name}: each input llmproof tried {self._why_out([o for _, o in tried], 'needs')}"
-                self.note(f"{every}, so it was compared only on what it does when {failed[t.key]}() fails"
+                self.note(f"{every}, so it was compared only on what it does when {failed[t.key]}"
                           if t.key in failed else f"skipped {every}")
                 continue
             then = {i: olds[i] for i, _ in tried if i < len(olds) and olds[i]}
@@ -3013,30 +3019,33 @@ class _Run:
             return
 
     @staticmethod
-    def _fault_points(tree: ast.Module, qualname: str) -> dict[str, str]:
-        """The calls in a function that fail in ordinary use, first ones first: {key of FAULTS: how its code writes it}."""
+    def _fault_points(tree: ast.Module, qualname: str) -> dict[tuple[str, str], str]:
+        """The calls in a function that fail in ordinary use, first ones first: {(what goes wrong, the call), as FAULTS has them:
+        how its code writes it}."""
         fn = next((node for name, node in mutate.functions_in(tree) if name == qualname), None)
-        found: dict[str, str] = {}
+        found: dict[tuple[str, str], str] = {}
         names = _imported(tree) if fn is not None else {}
         for node in ast.walk(fn) if fn is not None else ():
-            if isinstance(node, ast.Call):
-                written = ast.unparse(node.func)
-                full, method = _full_name(written, names), written.rpartition(".")[2]
-                key = full if full in FAULTS else method if method in PATH_METHODS and "." in written else None
-                if key:
-                    found.setdefault(key, key if key in PATH_METHODS else written)
-        return dict(list(found.items())[:4])
+            if not isinstance(node, ast.Call):
+                continue
+            written = ast.unparse(node.func)
+            method = written.rpartition(".")[2]
+            for what, calls in FAULTS.items():
+                key = next((key for key in (_full_name(written, names), f".{method}" if "." in written else "") if key in calls), "")
+                if key and (method != "open" or _opens_to_write(node, 1 if key == "open" else 0)):
+                    found.setdefault((what, key), method if key[0] == "." else written)
+        return found
 
     def _compare_faults(self) -> dict[str, str]:
-        """What a changed function does when something it calls fails, old version against new: the same
-        failure, raised as the real call raises it (a missing file, malformed JSON, a server that can't be
-        reached), on inputs where both versions agree when nothing fails. A difference is a change in how
-        the failure is handled, which a rewrite makes when it drops or narrows a try/except.
+        """What a changed function does when something goes wrong, old version against new, on inputs where both agree when
+        nothing does: a file or a folder of your project's that it reads isn't there, or something it calls fails as the real
+        call fails (malformed JSON, a file that can't be written, a server that can't be reached). A difference is a change in
+        how that is handled, which a rewrite makes when it drops or narrows a try/except, or the test for a missing file.
 
-        An input on which both versions reach for another machine counts too: what they return there can't be compared
-        (_harness.Away), but what they do when the server can't be reached can. One on which only the new version does
-        never counts: that it can fail there is what the change is, not a change in how a failure is handled. Returns
-        each function compared, with the call that failed."""
+        An input counts only where both versions met what went wrong: that the new version can fail where the old one couldn't
+        is what the change is, not a change in how a failure is handled. An input on which both reach for another machine counts
+        too: what they return there can't be compared (_harness.Away), but what they do when the server can't be reached can.
+        Returns each function compared, with what went wrong."""
         compared: dict[str, str] = {}
         for t in self.targets:
             cur, old = self.current.get(t.key), self.old.get(t.key)
@@ -3045,43 +3054,55 @@ class _Run:
             usable = self._comparable(old, cur)
             if usable is None:
                 continue
+            base_module, base_root = self._base_module(t)
             try:
                 trees = [ast.parse(path.read_text(encoding="utf-8")) for path in
                          (self.root / t.rel, self.ws.base / (t.base_rel or t.rel))]
             except (OSError, SyntaxError, UnicodeDecodeError, ValueError):
                 continue
-            points = self._fault_points(trees[0], t.qualname)
-            if not points:
-                continue
-            bound = [_bound(tree) for tree in trees]
             simplest = sorted(set(usable) - self.changed_inputs.get(t.key, set()),
                               key=lambda i: _simplicity(cur["inputs"][i], cur["inputs"][0]))
             both = [(i, cur["outcomes"][i] or {}, old["outcomes"][i] or {}) for i in simplest]
-            rows = [i for i, now, then in both if now.get("k") == "ok" and "away" not in then
-                    and not now.get("lacks") and not then.get("lacks")][:FAULT_INPUTS]
-            rows += [i for i, now, then in both if "away" in now and "away" in then][:FAULT_INPUTS]
-            if not rows:
+            same = [i for i, now, then in both if now.get("k") == "ok" and "away" not in then
+                    and not now.get("lacks") and not then.get("lacks")]
+            away = [i for i, now, then in both if "away" in now and "away" in then]
+            # What goes wrong, in words; as _harness.fault_patch takes it, but for the names it patches; and the inputs to try it on
+            faults: list[tuple[str, dict, list[int]]] = [
+                (f"{rel} is missing", {"gone": rel}, rows) for rel, rows in self._relied_on(cur, old, same)]
+            points = self._fault_points(trees[0], t.qualname)
+            for key, written in self._fault_points(trees[1], t.qualname).items():
+                points.setdefault(key, written)
+            for what in list(dict.fromkeys(what for what, _ in points))[:4]:
+                named = {call: written for (kind, call), written in points.items() if kind == what}
+                faults.append((f"{next(iter(named.values()))}() fails: {what}",
+                               {"what": what, "calls": list(named)}, same[:FAULT_INPUTS] + away[:FAULT_INPUTS]))
+            faults = [fault for fault in faults if fault[2]]
+            if not faults:
                 continue
-            base_module, base_root = self._base_module(t)
+            bound = [_bound(tree) for tree in trees]
+
+            def broken(fault: dict, module: str) -> dict:
+                return fault if "gone" in fault else {"places": self._places(fault["what"], fault["calls"], module, bound)}
 
             def specs(module: str) -> list:
-                return [self._spec(t, inputs=[cur["inputs"][i] for i in rows], key=f"F{n}/{t.qualname}",
-                                   fault=self._fault(key, module, bound)) for n, key in enumerate(points)]
+                return [self._spec(t, inputs=[cur["inputs"][i] for i in rows], key=f"F{n}/{t.qualname}", fault=broken(fault, module))
+                        for n, (_, fault, rows) in enumerate(faults)]
 
             now = self._harness(self._job(t.module, self._paths(self.root, t.import_root), specs(t.module)))
             before = self._harness(self._job(base_module, self._paths(self.root, base_root), specs(base_module), old=True))
             if now.get("error") or before.get("error"):
                 continue
             meta, declared = self._meta(t, cur), cur.get("declared", False)
-            for n, key in enumerate(points):
+            for n, (when, fault, rows) in enumerate(faults):
                 a = (before.get("targets") or {}).get(f"F{n}/{t.qualname}") or {}
                 b = (now.get("targets") or {}).get(f"F{n}/{t.qualname}") or {}
                 if a.get("status") != "ran" or b.get("status") != "ran":
                     continue
-                verdicts = [oc.same_outcome(x, y, declared) for x, y in zip(a["outcomes"], b["outcomes"])]
+                verdicts = [oc.same_outcome(x, y, declared) if x and y and x.get("met") and y.get("met") else None
+                            for x, y in zip(a["outcomes"], b["outcomes"])]
                 diffs = [j for j, same in enumerate(verdicts) if same is False]
                 if any(same is not None for same in verdicts):
-                    compared.setdefault(t.key, points[key])
+                    compared.setdefault(t.key, when.partition(":")[0])
                 for j in diffs:  # the inputs are simplest first
                     row, was, now_ = cur["inputs"][rows[j]], a["outcomes"][j], b["outcomes"][j]
                     try:
@@ -3090,24 +3111,37 @@ class _Run:
                         continue
                     self.candidates.append(_Candidate(
                         "changed", t, meta, row, was, now_, _arg_changes(was, now_), line=t.lineno,
-                        extra={"fault": self._fault(key, t.module, bound),
-                               "when": f"{points[key]}() fails: {FAULTS[key][3]}",
-                               "differs": len(diffs), "compared": sum(1 for same in verdicts if same is not None),
+                        extra={"fault": broken(fault, t.module), "when": when, "differs": len(diffs),
+                               "compared": sum(1 for same in verdicts if same is not None),
                                "away": cur["outcomes"][rows[j]].get("away")}))
                     break
                 if diffs:
                     break  # one failure is enough to show the change, for each function
         return compared
 
+    def _relied_on(self, cur: dict, old: dict, inputs: list[int]) -> list[tuple[str, list[int]]]:
+        """What of your project the function read, removed or listed in either version, on these inputs: the three files and
+        folders it did so with most, each with the simplest of those inputs. No folder with Python in it: what is imported from
+        there, as the function runs, is no data of its own."""
+        needed: dict[str, list[int]] = {}
+        for i in inputs:
+            for rel in dict.fromkeys([*(cur["outcomes"][i].get("needs") or ()), *(old["outcomes"][i].get("needs") or ())]):
+                needed.setdefault(rel, []).append(i)
+        found = sorted(needed.items(), key=lambda item: -len(item[1]))[:10]
+        folders = {rel for rel, _ in found if (self.root / rel).is_dir()}
+        return [(rel, rows[:FAULT_INPUTS]) for rel, rows in found if rel not in folders or not gitdiff.holds_python(self.root, rel)][:3]
+
     @staticmethod
-    def _fault(key: str, module: str, bound: list[dict[str, str]]) -> dict:
-        """What makes a call fail (_harness.fault_patch): the original, and each name either version of the module binds
+    def _places(what: str, calls: list[str], module: str, bound: list[dict[str, str]]) -> list[list]:
+        """What makes these calls fail (_harness.fault_patch): each original, and each name either version of the module binds
         it to (_bound), which is a copy of its own. A name one version lacks is made there, where nothing uses it."""
-        where, exception, args, _ = FAULTS[key]
-        names = dict.fromkeys(name for version in bound for name, full in version.items() if full == key)
-        places = [[where.format(module=module), key == "open"]]
-        places += [[f"{module}.{name}", any(version.get(name) != key for version in bound)] for name in names]
-        return {"places": places, "raise": exception, "args": args}
+        places = []
+        for call in calls:
+            where, *raises = FAULTS[what][call]
+            places.append([where.format(module=module), call == "open", *raises])
+            names = dict.fromkeys(name for version in bound for name, full in version.items() if full == call)
+            places += [[f"{module}.{name}", any(version.get(name) != call for version in bound), *raises] for name in names]
+        return places
 
     def _public_methods(self, rel: str, cls: str) -> list[str]:
         """The plain public methods a class defines itself: what a sequence can call besides the changed ones."""
@@ -5249,7 +5283,7 @@ class _Run:
                 facts.insert(3, ("alone", "each call behaves as before on a fresh object: the change shows only "
                                           "through what the earlier calls left in it"))
             if c.extra.get("fault"):
-                facts.insert(1, ("when", f"{c.extra['when']} (made to happen, as the real call fails)"))
+                facts.insert(1, ("when", f"{c.extra['when']} ({'the test moves it aside' if 'gone' in c.extra['fault'] else 'made to happen, as the real call fails'})"))
                 facts.insert(4, ("otherwise", _otherwise(c.extra.get("away"))))
             if c.check_args:
                 facts.insert(3, ("arguments", "it now leaves its arguments in a different state"))
@@ -5372,19 +5406,22 @@ class _Run:
                    "Update that line, or give back what it uses."]
         elif c.kind == "changed" and c.extra.get("fault"):
             fault = c.extra["fault"]
-            body, call_text = render.body(c.meta, c.row, c.expect, imp, c.check_args)
-            exc_module, _, exc_name = fault["raise"].rpartition(".")
-            raised = f"{imp.module(exc_module)}.{exc_name}" if exc_module else imp.name("builtins", exc_name)
-            args = ", ".join(repr(a) for a in (fault.get("args") or [FAULT_MESSAGE]))
-            *others, last = [f"{imp.name('unittest', 'mock')}.patch({where!r}, side_effect={raised}({args})"
-                             f"{', create=True' if create else ''})" for where, create in fault["places"]]
-            lines = [f"{'     ' if n else 'with '}{patch}, \\" for n, patch in enumerate(others)]
-            lines += [f"{'     ' if others else 'with '}{last}:", *(f"    {line}" for line in body)]
+            lines, call_text = render.body(c.meta, c.row, c.expect, imp, c.check_args)
+            if "places" in fault:
+                patches = []
+                for where, create, error, args in fault["places"]:
+                    exc_module, _, exc_name = error.rpartition(".")
+                    raised = f"{imp.module(exc_module)}.{exc_name}" if exc_module else imp.name("builtins", exc_name)
+                    patches.append(f"{imp.name('unittest', 'mock')}.patch({where!r}, side_effect={raised}({', '.join(map(repr, args))})"
+                                   f"{', create=True' if create else ''})")
+                lines = [*(f"{'     ' if n else 'with '}{patch}{':' if patch is patches[-1] else ', ' + chr(92)}"
+                           for n, patch in enumerate(patches)), *(f"    {line}" for line in lines)]
             before, now = _describe_pair(c.expect, c.other)
             doc = [f"llmproof: behaviour changed in {t.name} when {c.extra['when']}", "",
                    f"When that happens, before this change ({short}), {call_text} {before}.",
                    f"Now it {_present(now)}.", f"W{_otherwise(c.extra.get('away'))[1:]}.", "",
-                   "This test makes the same failure happen, raised the way the real call raises it, and pins the",
+                   *(["This test makes the same failure happen, raised the way the real call raises it, and pins the"]
+                     if "places" in fault else [f"This test runs without {fault['gone']}, which conftest.py moves aside for it, and pins the"]),
                    f"old behaviour: it fails on your code and passes on {short}.",
                    "If you meant to change this, delete the test. If not, it shows the regression."]
         elif c.kind == "changed" and c.extra.get("sequence"):
@@ -5464,7 +5501,8 @@ class _Run:
             doc += ["", f"Note: {t.name} reads {reads}, so this test pins what it does on the machine that",
                     "wrote it. On another operating system or setup, the expected value may differ."]
         doc += ["", f"Run it:  {command}"]
-        return render.module_text(doc, name, lines, imp, decorators, c.extra.get("changes"), c.extra.get("folder", ""))
+        gone = (c.extra.get("fault") or {}).get("gone")
+        return render.module_text(doc, name, lines, imp, decorators, c.extra.get("changes"), c.extra.get("folder", ""), [gone] if gone else None)
 
     def _finish(self) -> None:
         for c, phrase in self.intended:

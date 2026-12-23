@@ -2354,6 +2354,31 @@ def test_a_call_is_made_to_fail_however_each_version_imports_it(make_repo, befor
     assert patched == places, found[0].test_source
 
 
+# Stand-ins for two libraries this test can't count on, with their own errors for a server that isn't there
+REQUESTS = {"requests/__init__.py": "from requests import exceptions\n\n\ndef get(url):\n    return 'page'\n",
+            "requests/exceptions.py": "class ConnectionError(IOError):\n    pass\n",
+            "httpx.py": "class ConnectError(Exception):\n    pass\n\n\ndef get(url):\n    return 'page'\n"}
+
+
+@pytest.mark.parametrize("other, proven", [
+    ("import httpx\n\n\ndef page(n: int) -> str:\n    try:\n        return httpx.get('/')[:n]\n    except httpx.ConnectError:\n"
+     "        return ''\n", []),
+    ("import httpx\n\n\ndef page(n: int) -> str:\n    try:\n        return httpx.get('/')[:n]\n    except OSError:\n"
+     "        return ''\n", ["app.page"]),
+], ids=["kept", "dropped"])
+def test_each_librarys_call_fails_with_its_own_error(make_repo, other, proven):
+    # requests' error is an OSError and httpx's isn't: a rewrite that swaps one for the other and keeps the except drops it.
+    # Made to fail alone, as until 23 December, the new version's call always looked like a net that was dropped
+    old = ("import requests\n\n\ndef page(n: int) -> str:\n    try:\n        return requests.get('/')[:n]\n"
+           "    except OSError:\n        return ''\n")
+    repo = make_repo({"app.py": old, **REQUESTS}, {"app.py": other})
+    result = check(Options(path=str(repo), python=sys.executable, examples=10, jobs=1, mutants=False))
+    assert [f.function for f in result.findings] == proven, [(f.kind, f.call, f.actual) for f in result.findings]
+    if proven:
+        assert dict(result.findings[0].facts)["when"].startswith("httpx.get() fails: the server can't be reached")
+        assert result.findings[0].expected == "returned ''" and "ConnectError" in result.findings[0].actual
+
+
 def test_a_narrower_except_that_still_catches_the_real_failure_is_no_change(make_repo):
     # json.loads raises JSONDecodeError, so catching it instead of ValueError handles the real failure the
     # same way. llmproof raises what the real call raises, so it reports nothing here.

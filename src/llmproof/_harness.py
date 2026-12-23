@@ -2857,20 +2857,24 @@ FAULT_MESSAGE = "made to fail by llmproof"
 
 @contextlib.contextmanager
 def fault_patch(fault: dict):
-    """A patch under which one thing the function calls fails: each of fault["places"] (named as unittest.mock.patch
-    names it, such as "json.loads" or "app.config.open", with whether to create it where it is missing) raises
-    fault["raise"], a built-in exception or one named by its module path ("requests.exceptions.ConnectionError")."""
+    """What makes one thing go wrong for a call. fault["gone"]: a file or a folder of your project's isn't there. Else each of
+    fault["places"] fails, as unittest.mock.patch names it ("json.loads", "app.config.open"): (its name, whether to create it
+    where it is missing, the exception it raises, a built-in one or one named by its module path, and that one's arguments).
+    Gives a function that says whether the call met it."""
     from unittest import mock
 
-    name = fault["raise"]
-    exc = getattr(builtins, name, None) if "." not in name else pkgutil.resolve_name(name)
-    if not (isinstance(exc, type) and issubclass(exc, BaseException)):
-        raise _Skip(f"{name} is not an exception")
-    args = fault.get("args") or [FAULT_MESSAGE]  # json.JSONDecodeError takes (msg, doc, pos)
+    if "gone" in fault:
+        FILES.take(fault["gone"])
+        yield lambda: FILES.sought
+        return
     with contextlib.ExitStack() as patches:
-        for where, create in fault["places"]:
-            patches.enter_context(mock.patch(where, side_effect=exc(*args), create=create))
-        yield
+        made = []
+        for where, create, name, args in fault["places"]:
+            exc = getattr(builtins, name, None) if "." not in name else pkgutil.resolve_name(name)
+            if not (isinstance(exc, type) and issubclass(exc, BaseException)):
+                raise _Skip(f"{name} is not an exception")
+            made.append(patches.enter_context(mock.patch(where, side_effect=exc(*args), create=create)))
+        yield lambda: any(one.called for one in made)
 
 
 def call_once(target: Target, row, watchdog: Watchdog, timeout: float, trace: str | None = None, only=None,
@@ -2889,10 +2893,9 @@ def call_once(target: Target, row, watchdog: Watchdog, timeout: float, trace: st
 
 
 def _wrote(outcome: dict) -> dict:
-    """The outcome, with the files the call changed, made or removed (_files.View.changed)."""
-    changed = [] if FILES is None or outcome["k"] not in ("ok", "raise", "seq") else FILES.changed()
-    if changed:
-        outcome["wrote"] = changed
+    """The outcome, with the files the call changed, made or removed (_files.View.changed), and those it needed."""
+    if FILES is not None and outcome["k"] in ("ok", "raise", "seq"):
+        outcome.update({name: found for name, found in (("wrote", FILES.changed()), ("needs", list(FILES.needed)[:20])) if found})
     return outcome
 
 
@@ -2931,21 +2934,21 @@ def _stayed(outcome: dict, before: tuple) -> dict:
 def call_with(target: Target, values: list, watchdog: Watchdog, timeout: float, trace: str | None = None,
               only=None, fault: dict | None = None, state: bool = True, keep: dict | None = None) -> dict:
     """One call on values already built: what it returned or raised, as call_once records it. With
-    ``fault``, one thing the function calls fails while it runs (see fault_patch). With ``state`` False, what
-    the call left in its arguments is not recorded."""
-    patch: contextlib.AbstractContextManager = contextlib.nullcontext()
+    ``fault``, one thing goes wrong for it while it runs (see fault_patch), and "met" says whether it met that. With
+    ``state`` False, what the call left in its arguments is not recorded."""
+    patch: contextlib.AbstractContextManager = contextlib.nullcontext(lambda: False)
     if fault is not None:
-        try:
-            patch = fault_patch(fault)
-            patch.__enter__()
-        except BaseException as exc:  # the fault could not be set up: no outcome of the function's own
-            return {"k": "skip", "why": f"could not make {fault['places'][0][0]} fail: {type(exc).__name__}: {_safe_str(exc)}"}
+        patch = fault_patch(fault)
+    try:
+        met = patch.__enter__()
+    except BaseException as exc:  # the fault could not be set up: no outcome of the function's own
+        return {"k": "skip", "why": f"could not make it go wrong ({fault}): {type(exc).__name__}: {_safe_str(exc)}"}
     before = Away.times, Lacks.tick
     try:
-        return _stayed(_call_with(target, values, watchdog, timeout, trace, only, state, keep), before)
+        outcome = _stayed(_call_with(target, values, watchdog, timeout, trace, only, state, keep), before)
+        return dict(outcome, met=True) if met() else outcome
     finally:
-        if fault is not None:
-            patch.__exit__(None, None, None)
+        patch.__exit__(None, None, None)
 
 
 def _call_with(target: Target, values: list, watchdog: Watchdog, timeout: float, trace, only,
