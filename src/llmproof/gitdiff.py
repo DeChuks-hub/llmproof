@@ -45,13 +45,17 @@ _TOP_LEVEL_EXCLUDES = (".venv", "venv", "env", ".tox", ".nox", "__pypackages__")
 
 
 SOURCE_SUFFIXES = (".py", ".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".go")
+# JavaScript and TypeScript that Node runs only after the project's build step, which llmproof can't run yet, and
+# what each is written in. They count as changes all the same: the check compares the change that was made, and
+# names these files as not checked.
+UNRUNNABLE = {".tsx": "JSX", ".jsx": "JSX", ".vue": "Vue", ".svelte": "Svelte"}
 
 
 def _python_files(exclude=()) -> list[str]:
-    """Pathspecs for the project's source files (Python, JavaScript, TypeScript, Go), leaving out
-    virtualenvs, installed packages, vendored code, build output and ``exclude`` folders."""
+    """Pathspecs for the project's source files (Python, JavaScript, TypeScript, Go, and those in UNRUNNABLE),
+    leaving out virtualenvs, installed packages, vendored code, build output and ``exclude`` folders."""
     folders = [f.strip("/\\") for f in (*_TOP_LEVEL_EXCLUDES, *exclude) if f.strip("/\\")]
-    return [*[f"*{suffix}" for suffix in SOURCE_SUFFIXES], *[f":(exclude,glob){f}/**" for f in folders],
+    return [*[f"*{suffix}" for suffix in (*SOURCE_SUFFIXES, *UNRUNNABLE)], *[f":(exclude,glob){f}/**" for f in folders],
             ":(exclude,glob)**/site-packages/**", ":(exclude,glob)**/node_modules/**", ":(exclude,glob)**/vendor/**", ":(exclude,glob)**/*.min.js",
             ":(exclude,glob)**/*.d.ts"]
 
@@ -66,8 +70,8 @@ class Base:
 def resolve_base(root: Path, requested: str | None = None, exclude=()) -> Base:
     """What to compare against.
 
-    --base wins. Otherwise uncommitted Python changes are compared with HEAD (the
-    coding-agent case). A clean branch is compared with where it left main, and a
+    --base wins. Otherwise uncommitted changes to source files are compared with HEAD
+    (the coding-agent case). A clean branch is compared with where it left main, and a
     clean main with its previous commit.
     """
     if requested:
@@ -148,7 +152,7 @@ def parse_diff(text: str) -> list[ChangedFile]:
 
 
 def changed_files(root: Path, base_sha: str, exclude=()) -> list[ChangedFile]:
-    """Python files that differ between ``base_sha`` and the working tree, including new untracked files."""
+    """Source files that differ between ``base_sha`` and the working tree, including new untracked files."""
     specs = _python_files(exclude)
     diff = git(root, "diff", "--no-color", "--no-ext-diff", "--unified=0", "-M", base_sha, "--", *specs)
     files = parse_diff(diff)

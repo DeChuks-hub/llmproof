@@ -48,6 +48,15 @@
   transforms it (`--experimental-transform-types`), finds each function on the lines it is written on through the
   transform's source map, and writes each finding's command with the flag. Two of the ten JavaScript/TypeScript
   commits on the real-repositories benchmark stopped this way (`aps-vscode-extension`, `vscode-python-environments`).
+  Both are VS Code extensions: they now stop at their import of `vscode`, a module only VS Code provides (run
+  51207821110), and the other eight gave the same results as before.
+- **A change to JSX, Vue or Svelte is the change compared, and named as not checked.** llmproof counted only the
+  files it runs as changes, so a change to `.tsx`, `.jsx`, `.vue` or `.svelte` files went unseen: with only those
+  uncommitted, the check compared the last commit or where the branch left main instead, or stopped, saying there
+  were no uncommitted changes. They now count, so an uncommitted React edit is what the check compares. Node runs
+  none of them without your build step, so llmproof can't check them yet, and says so: each is named in a note and
+  in the JSON report (`stats.unrunnable`), and when nothing else changed, the verdict line says "nothing llmproof
+  can check yet changed" and how many of these files were not checked.
 
 ## 0.2.0 (22 December 2026)
 

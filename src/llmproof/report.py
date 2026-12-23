@@ -9,6 +9,7 @@ from dataclasses import asdict
 from . import __version__
 from .engine import TITLES, Finding, Result, plural
 from .history import fingerprint
+from .jsengine import written_in
 from .outcomes import present
 
 
@@ -37,7 +38,13 @@ def summary(result: Result, quote=plain) -> str:
     if result.stopped:
         return f"STOPPED: {quote(result.stopped)}"
     if not result.changed:
-        return f"HELD: nothing to check; no Python functions changed since {quote(result.base)}."
+        unrunnable = result.stats.unrunnable
+        if unrunnable:
+            return (f"HELD: nothing llmproof can check yet changed since {quote(result.base)}; "
+                    f"{plural(len(unrunnable), 'changed file')} in {written_in(unrunnable)} "
+                    f"{'was' if len(unrunnable) == 1 else 'were'} not checked (see the notes).")
+        return (f"HELD: nothing to check; no Python, JavaScript, TypeScript or Go functions changed since "
+                f"{quote(result.base)}.")
     seconds = f"{result.stats.seconds:.1f}s"
     counted = result.counted_task_checks
     failing = (f"{plural(len(counted), 'task check')} that {'fails' if len(counted) == 1 else 'fail'} on your change "
@@ -360,6 +367,7 @@ def from_json(data) -> Result:
     result.stats.unwritten = {_text(name, 60): _number(count) for name, count in list(unwritten.items())[:12]}
     result.stats.related_files = _texts(stats.get("related_files"), 100, 300)
     result.stats.related_unrun = _texts(stats.get("related_unrun"), 100, 300)
+    result.stats.unrunnable = _texts(stats.get("unrunnable"), 100, 300)
     left_out = _object(stats.get("left_out"))  # each failing test left out -> why: a reason that is no text, left out
     result.stats.left_out = {_text(nodeid, 300): _text(why, 200) for nodeid, why in list(left_out.items())[:100]
                              if isinstance(why, str)}

@@ -48,6 +48,7 @@ def test_a_saved_result_keeps_its_stats_and_the_other_test_files_it_ran_as_texts
     original.stats.related, original.stats.related_files = 2, ["tests/test_a.py", "tests/test_b.py"]
     original.stats.related_unrun, original.stats.unwritten = ["tests/test_c.py"], {"Node": 3, "Quantity": 1}
     original.stats.left_out = {"tests/test_d.py::test_x": "fails on the old code too"}  # and why, which it shows too
+    original.stats.unrunnable = ["src/App.tsx", "src/Card.vue"]  # changed files llmproof can't run yet
     again = report.from_json(json.loads(json.dumps(report.to_json(original))))
     assert again.stats == original.stats
     data = report.to_json(original)
@@ -61,6 +62,11 @@ def test_a_saved_result_keeps_its_stats_and_the_other_test_files_it_ran_as_texts
     assert len(back.left_out) == 99
     data["stats"]["left_out"] = ["tests/test_d.py::test_x"]
     assert report.from_json(data).stats.left_out == {}
+    data.update(changed=[])  # a report that names a file llmproof can't run, though no such file: read, then summed up
+    data["stats"]["unrunnable"] = ["notes.txt", 3]
+    odd = report.from_json(data)
+    assert odd.stats.unrunnable == ["notes.txt"]
+    assert report.summary(odd).startswith("HELD: nothing llmproof can check yet changed since")
 
 
 def test_a_hostile_result_cannot_choose_the_comments_text(tmp_path):

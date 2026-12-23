@@ -111,6 +111,18 @@ def test_a_clean_branch_is_compared_with_where_it_left_the_main_line_by_any_of_i
     assert gitdiff.resolve_base(repo) == gitdiff.Base(main_line, fork, label)
 
 
+def test_an_uncommitted_change_llmproof_cant_run_is_still_the_change_compared(tmp_path):
+    # Only the files llmproof runs counted, so an uncommitted React edit was passed over: the check compared the
+    # previous commit instead and never named the edit. Now the edit is the change, and the check names it unchecked.
+    repo = _repo(tmp_path, {"m.py": "x = 1\n", "src/App.tsx": "export const App = () => <h1>hi</h1>;\n"})
+    (repo / "m.py").write_text("x = 2\n", encoding="utf-8")
+    git(repo, "commit", "-q", "-am", "second")
+    head = git(repo, "rev-parse", "HEAD").strip()
+    (repo / "src" / "App.tsx").write_text("export const App = () => <h1>hello</h1>;\n", encoding="utf-8")
+    assert gitdiff.resolve_base(repo) == gitdiff.Base("HEAD", head, f"HEAD ({head[:7]})")
+    assert [(c.path, c.lines) for c in gitdiff.changed_files(repo, head)] == [("src/App.tsx", {1})]
+
+
 def test_a_clean_main_is_compared_with_its_previous_commit(tmp_path):
     repo = _repo(tmp_path, {"m.py": "x = 1\n"})
     first = git(repo, "rev-parse", "HEAD").strip()
@@ -158,7 +170,8 @@ def test_new_files_count_in_every_language_llmproof_reads_and_installed_built_or
     # mutmut: any of these names could be lost, and a new file's lines miscounted, and no test noticed
     repo = _repo(tmp_path, {"m.py": "x = 1\n", ".gitignore": "build/\n"})
     head = git(repo, "rev-parse", "HEAD").strip()
-    sources = ["a.py", "b.js", "c.mjs", "d.cjs", "e.ts", "f.mts", "g.cts", "h.go", "café.py"]
+    sources = ["a.py", "b.js", "c.mjs", "d.cjs", "e.ts", "f.mts", "g.cts", "h.go", "café.py",
+               "i.tsx", "j.jsx", "k.vue", "l.svelte"]  # these four llmproof can't run yet, and names as not checked
     left_out = [".venv/lib/x.py", "venv/x.py", "env/x.py", ".tox/x.py", ".nox/x.py", "node_modules/x/index.js",
                 "__pypackages__/3.13/lib/x.py", "lib/site-packages/x.py", "web/node_modules/x.js", "third/vendor/x.go",
                 "static/app.min.js", "types/index.d.ts", "build/gen.py", "generated/g.py", "X/x.py"]

@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 
 import pytest
 
-from llmproof import jsengine
+from llmproof import jsengine, report
 from llmproof.engine import Options, check
 
 NODE, WHY = jsengine.find_node(None)
@@ -45,6 +46,27 @@ def test_a_check_of_javascript_typescript_or_go_is_no_longer_called_a_preview(ma
 ])
 def test_a_file_a_tool_built_is_told_from_one_a_person_wrote(text, built):
     assert jsengine.machine_made(text) is built
+
+
+def test_changed_jsx_vue_or_svelte_is_named_as_not_checked_and_never_as_no_change(make_repo):
+    # Node runs neither JSX nor Vue nor Svelte without the project's build step, so llmproof can't check them yet.
+    # They weren't even counted as changes: with only them changed, the check compared something else (the last
+    # commit, or where the branch left main) or stopped, saying there were no uncommitted changes.
+    old = {"src/App.tsx": "export function App() {\n  return <h1>hi</h1>;\n}\n",
+           "src/Button.jsx": "export const Button = () => <button>ok</button>;\n",
+           "src/Card.vue": "<template><p>card</p></template>\n",
+           "src/App.test.tsx": "test('renders', () => {});\n", "README.md": "# app\n"}
+    new = {"src/App.tsx": old["src/App.tsx"].replace("hi", "hello"), "src/Button.jsx": old["src/Button.jsx"].replace("ok", "go"),
+           "src/Card.vue": old["src/Card.vue"].replace("card", "a card"),
+           "src/App.test.tsx": "test('renders App', () => {});\n", "README.md": "# the app\n"}
+    result = _check(make_repo(old, new))
+    assert result.verdict == "held" and not result.findings and not result.stopped
+    assert result.stats.unrunnable == ["src/App.tsx", "src/Button.jsx", "src/Card.vue"]  # a test file is no source
+    assert "3 changed files were not checked: llmproof can't run JSX or Vue without your build step yet: " \
+           "src/App.tsx, src/Button.jsx and src/Card.vue" in result.notes, result.notes
+    assert report.summary(result) == (f"HELD: nothing llmproof can check yet changed since {result.base}; "
+                                      "3 changed files in JSX or Vue were not checked (see the notes).")
+    assert report.from_json(json.loads(json.dumps(report.to_json(result)))).stats.unrunnable == result.stats.unrunnable
 
 
 def test_a_changed_bundle_built_by_a_tool_is_left_out_and_named_in_a_note(make_repo):

@@ -71,6 +71,33 @@ def is_source(path: str) -> bool:
     return path.endswith(JS_SUFFIXES) and not _TESTS.search(path) and not _GENERATED.search(path)
 
 
+_UNRUNNABLE_TESTS = re.compile(r"(^|/)(__tests__|tests?|spec|e2e|stories)/|\.(test|spec|stories)\.[jt]sx$")
+
+
+def unrunnable(path: str) -> str | None:
+    """What a changed source file is written in (JSX, Vue, Svelte) when Node runs it only after the project's
+    build step, which llmproof can't run yet; None for any other file, and for a test, a story or a built file."""
+    kind = gitdiff.UNRUNNABLE.get(os.path.splitext(path)[1])
+    if kind is None or _UNRUNNABLE_TESTS.search(path) or _GENERATED.search(path):
+        return None
+    return kind
+
+
+def written_in(paths: list[str]) -> str:
+    """'JSX', 'JSX or Vue', 'JSX, Vue or Svelte': what the unrunnable ``paths`` are written in (all three for paths
+    that are none of them, as a report read back may hold)."""
+    kinds = list(dict.fromkeys(gitdiff.UNRUNNABLE.values()))
+    found = [kind for kind in kinds if any(unrunnable(p) == kind for p in paths)] or kinds
+    return found[0] if len(found) == 1 else ", ".join(found[:-1]) + " or " + found[-1]
+
+
+def unrunnable_note(paths: list[str]) -> str:
+    names = (paths[0] if len(paths) == 1 else ", ".join(paths[:-1]) + " and " + paths[-1]) if len(paths) <= 3 \
+        else ", ".join(paths[:3]) + f" and {len(paths) - 3} more"
+    return (f"{len(paths)} changed file{'s were' if len(paths) > 1 else ' was'} not checked: llmproof can't run "
+            f"{written_in(paths)} without your build step yet: {names}")
+
+
 def machine_made(text: str) -> bool:
     """A file a tool built rather than a person wrote, wherever it sits: minified (its lines average over 110
     characters), compiled (it ends by naming its source map), or marked "@generated" or "DO NOT EDIT" in its

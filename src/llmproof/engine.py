@@ -177,6 +177,7 @@ class Stats:
     related: int = 0  # your other test files run for tests the change breaks there (--related-tests)
     related_files: list = field(default_factory=list)  # those files, the likeliest to use the changed code first
     related_unrun: list = field(default_factory=list)  # files chosen too, none of whose tests ended: out of time, say
+    unrunnable: list = field(default_factory=list)  # changed files in JSX, Vue or Svelte, which llmproof can't run yet
     left_out: dict = field(default_factory=dict)  # each failing test of yours left out, not proven broken -> why
     cached: int = 0  # planted-bug results reused from the cache
     skipped: int = 0  # planted bugs that changed no result on any input, so no test run could make them a finding
@@ -307,6 +308,9 @@ def _check(options: Options, say: Callable[[str], None]) -> Result:
     python = [c for c in changes if c.path.endswith(".py")]
     scripts = [c for c in changes if jsengine.is_source(c.path) and c.lines]
     gofiles = [c for c in changes if goengine.is_source(c.path) and c.lines]
+    result.stats.unrunnable = [c.path for c in changes if c.lines and jsengine.unrunnable(c.path)]
+    if result.stats.unrunnable:
+        result.notes.append(jsengine.unrunnable_note(result.stats.unrunnable))
     for change in python + scripts + gofiles:  # OneDrive's Files On-Demand: read now, or say which and why not
         reason = sandbox.unavailable(root / change.path)
         if reason:
@@ -329,7 +333,8 @@ def _check(options: Options, say: Callable[[str], None]) -> Result:
     result.changed = [t.name for t in earlier + todo]
     completed: list[str] = []
     if not targets and not scripts and not gofiles:
-        result.notes.append("No changed Python, JavaScript, TypeScript or Go functions to check.")
+        if not result.stats.unrunnable:  # those files have a note of their own
+            result.notes.append("No changed Python, JavaScript, TypeScript or Go functions to check.")
     else:
         intent = intent_mod.gather(root, base.sha, options.intent)
         result.intent_sources = intent.sources
