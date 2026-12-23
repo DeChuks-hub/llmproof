@@ -2,7 +2,7 @@
 // writes for findings, which find it in their folder as llmproof-resolve.mjs. Run them with:
 //   node --import ./.llmproof/findings/llmproof-resolve.mjs --test .llmproof/findings/<file>
 //
-// It does three things Node doesn't:
+// It does four things Node doesn't:
 // - './price' and './price.js' reach price.ts, and './services' reaches services/index.ts, the way TypeScript
 //   projects write their imports;
 // - a package only the program that runs the code provides gets a stand-in. That is a package the project has
@@ -11,7 +11,9 @@
 //   those names, each a plain identifier, and quoted strings: nothing in the types file ever runs;
 // - a name a TypeScript module exports only as a type gets a value there, undefined, after the module's own text. tsc
 //   drops an import of such a name, and Node keeps it, then finds no such export; with the value, it links. Nothing
-//   in the module moves, and what is added holds only those names and bindings of llmproof's own.
+//   in the module moves, and what is added holds only those names and bindings of llmproof's own;
+// - a .ts file written as an ES module runs as one in a package whose package.json says "type": "commonjs", where
+//   tsc builds it to CommonJS and Node, reading it as CommonJS, stops at its first import.
 //
 // It uses only Node's own modules.
 
@@ -91,6 +93,11 @@ export function standIn(name, types, names) {
 const TYPE_ONLY = /^export\s+(?:declare\s+)?(?:interface|type)\s+([A-Za-z_$][\w$]*)/gm;
 const VALUE = /^export\s+(?:declare\s+)?(?:default\s+)?(?:abstract\s+)?(?:async\s+)?(?:const\s+enum|class|function\*?|const|let|var|enum|namespace|module)\s+([A-Za-z_$][\w$]*)/gm;
 const LISTED = /^export\s+(type\s+)?\{([^}]*)\}/gm;
+// Written as an ES module: import or export where a line starts, and none of what only a CommonJS file holds
+// (`module.exports`, `exports.x`, and TypeScript's `import fs = require('fs')` and `export = value`): in one of
+// those, such a line is in a comment or a template.
+const MODULE_SYNTAX = /^(?:import\s*(?:[\w$*{]|['"])|export\s*[\w$*{])/m;
+const COMMONJS_SYNTAX = /^(?:import\s+[\w$]+\s*=\s*require\b|export\s*=|(?:module\s*\.\s*)?exports\b)/m;
 
 export function typeOnlyNames(source) {
   // The names a TypeScript module exports only as types, at its top level (where a line starts): `export interface X`,
@@ -178,10 +185,14 @@ module.registerHooks?.({
   load(url, context, nextLoad) {
     if (!url.startsWith(STAND_IN)) {
       const loaded = nextLoad(url, context);
-      if (loaded.format !== 'module-typescript' || loaded.source === undefined || loaded.source === null) return loaded;
+      const typescript = loaded.format === 'module-typescript' || loaded.format === 'commonjs-typescript';
+      if (!typescript || loaded.source === undefined || loaded.source === null) return loaded;
       const source = typeof loaded.source === 'string' ? loaded.source : Buffer.from(loaded.source).toString('utf8');
+      const written = loaded.format === 'commonjs-typescript' && MODULE_SYNTAX.test(source)
+        && !COMMONJS_SYNTAX.test(source) ? 'module-typescript' : loaded.format;
+      if (written !== 'module-typescript') return loaded;
       const names = typeOnlyNames(source);
-      return names.length ? { ...loaded, source: withTypeValues(source, names) } : loaded;
+      return { ...loaded, format: written, source: names.length ? withTypeValues(source, names) : source };
     }
     const found = new URL(url);
     const name = decodeURIComponent(found.pathname);

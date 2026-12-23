@@ -370,6 +370,27 @@ def test_a_type_imported_without_the_type_keyword_is_imported_as_typescript_comp
         assert run.returncode == 1, run.stdout[-800:]
 
 
+@needs_node
+def test_typescript_written_as_a_module_in_a_commonjs_package_runs_as_one_as_tsc_builds_it(make_repo):
+    # A package.json that says "type": "commonjs" (npm init writes it) makes Node read every .ts file as CommonJS, and
+    # one written with import and export, which tsc builds to CommonJS, stops at its first import: "Cannot use import
+    # statement outside a module". llmproof runs such a file as the module it is written as; one written as CommonJS
+    # stays CommonJS, even with an import in a comment.
+    util = "export function double(n: number): number {\n  return n * 2;\n}\n"
+    legacy = ("/* once:\nimport * as path from 'node:path';\n*/\nconst path = require('node:path');\n\n"
+              "function base(p: string): string {\n  return path.basename(p);\n}\n\nmodule.exports = { base };\n")
+    repo = make_repo({"package.json": '{"name": "pkg", "type": "commonjs"}\n', "src/util.ts": util, "src/legacy.ts": legacy},
+                     {"src/util.ts": util.replace("n * 2", "n * 3"),
+                      "src/legacy.ts": legacy.replace("path.basename(p)", "path.basename(p).toUpperCase()")})
+    result = _check(repo)
+    assert sorted(f.function for f in result.findings) == ["src/legacy.ts:base", "src/util.ts:double"], (result.stopped,
+                                                                                                       result.notes)
+    for finding in result.findings:  # their tests read each file the same way
+        node, *args = finding.command.split()
+        run = subprocess.run([NODE, *args], cwd=str(repo), capture_output=True, text=True, timeout=120)
+        assert run.returncode == 1, run.stdout[-800:]
+
+
 @pytest.mark.parametrize("old, new", [(True, 1), (False, 0), ({"a": [{"v": True}]}, {"a": [{"v": 1}]})])
 def test_true_is_not_1_nor_false_0_as_javascript_compares_them(old, new):
     # Found while testing jsengine (G4): Python's True == 1 decided, so a function that returned 1 where it had returned

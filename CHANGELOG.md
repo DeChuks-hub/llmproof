@@ -92,6 +92,10 @@
   provide an export named 'Deferred'"). A TypeScript module now gets a value, `undefined`, for each name it exports
   only as a type, added after its own text, so every line stays where it is written. The other VS Code extension on
   the real-repositories benchmark stopped there (run 51223773522).
+- **TypeScript written as a module in a CommonJS package runs as one.** With `"type": "commonjs"` in package.json,
+  Node read every `.ts` file as CommonJS and stopped at the first `import` of one written as a module ("Cannot use
+  import statement outside a module"), though tsc builds it to CommonJS. Such a file now runs as the module it is
+  written as; one written with `require` and `module.exports` stays CommonJS.
 
 ## 0.2.0 (22 December 2026)
 
