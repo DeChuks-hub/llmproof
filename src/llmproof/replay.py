@@ -19,7 +19,7 @@ from pathlib import Path
 from . import gitdiff, render, sandbox
 from . import session as session_mod
 
-REPLAYABLE = ("changed", "law", "crash", "contract")
+REPLAYABLE = ("caller", "changed", "law", "crash", "contract")
 
 
 @dataclass

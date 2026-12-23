@@ -135,6 +135,15 @@
   on each version like any test: one for each cause, which names the other files it stops, and the module's own finding
   names them when llmproof has shown that the module no longer imports. So is a `conftest.py` the change breaks, which
   stops pytest before any test. A file that can't be loaded on the old code either proves nothing, and the notes say so.
+- **A caller the change forgot is proven.** A function renamed or deleted while another file still calls it, a dropped
+  import the code still needs, a parameter a call now must give, a function made `async`: the change breaks code it
+  never touches, which llmproof never ran, so without a test of yours for it the change was HELD. llmproof now reads
+  your other files for code that uses a name the change removed, or calls a function, a method or a class in a way its
+  new version doesn't take, runs it on both versions, and proves it where it worked before and doesn't now: a new kind
+  of finding, "Breaks a caller it didn't update" (`caller` in the JSON report, whose `callers` lists the code it ran).
+  Everything that breaks for one reason is one finding, which names the rest. A caller llmproof can't run, such as a
+  script no other file imports, is named in a note. Of 14 such changes to small projects with no test, tried on
+  23 December, llmproof had proven none; it proves all 14.
 
 ## 0.2.0 (22 December 2026)
 

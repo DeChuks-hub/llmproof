@@ -43,6 +43,7 @@ from . import intent as intent_mod
 from . import outcomes as oc
 from . import seeds as seeds_mod
 from . import session as session_mod
+from . import callers as callers_mod
 from . import uses as uses_mod
 from .targets import (DELETED, UNPARSED, Target, changed_tests, changes_loose_code, code_targets, find_targets,
                       is_test_file, module_name, top_level_names)
@@ -52,10 +53,13 @@ def plural(n: int, word: str, many: str | None = None) -> str:
     return f"{n} {word if n == 1 else (many or word + 's')}"
 
 
-def count_changed(functions: int, modules: int, word: str = "changed ") -> str:
-    """What a check is about, for a message: "2 changed functions", "1 changed function and 1 changed module"."""
+def count_changed(functions: int, modules: int, callers: int = 0, word: str = "changed ") -> str:
+    """What a check is about, for a message: "2 changed functions", "1 changed function, 1 changed module and 2 callers"
+    (code the change didn't touch that uses what it took away: callers.py)."""
     said = [plural(functions, f"{word}function")] if functions or not modules else []
-    return " and ".join(said + ([plural(modules, f"{word}module")] if modules else []))
+    said += [plural(modules, f"{word}module")] if modules else []
+    said += [plural(callers, "caller")] if callers else []
+    return " and ".join(([", ".join(said[:-1])] if len(said) > 1 else []) + said[-1:])
 
 
 @dataclass
@@ -102,11 +106,12 @@ class Options:
     isolate: bool = False  # run your code in the system's sandbox: no network, writes only in the workspace (isolate.py)
 
 
-KIND_ORDER = ("breaks", "changed", "law", "crash", "contract", "cant-fail", "weak-tests", "untested")
+KIND_ORDER = ("breaks", "caller", "changed", "law", "crash", "contract", "cant-fail", "weak-tests", "untested")
 # The end of each test's name says what it shows: test_bulk_price_changed, test_average_order_crash, ...
-SUFFIXES = {"changed": "changed", "law": "keeps_law", "crash": "crash", "contract": "returns_declared_type",
-            "cant-fail": "new_behaviour", "weak-tests": "catches_bug", "untested": "covers_change"}
-TITLES = {"breaks": "Your change breaks one of your tests", "changed": "Behaviour changed",
+SUFFIXES = {"caller": "still_works", "changed": "changed", "law": "keeps_law", "crash": "crash",
+            "contract": "returns_declared_type", "cant-fail": "new_behaviour", "weak-tests": "catches_bug", "untested": "covers_change"}
+TITLES = {"breaks": "Your change breaks one of your tests", "caller": "Breaks a caller it didn't update",
+          "changed": "Behaviour changed",
           "law": "Breaks a law the old code kept",
           "crash": "Crashes on a valid input", "contract": "Returns a type it does not declare",
           "cant-fail": "Your new test can't fail", "weak-tests": "Your tests miss a bug",
@@ -203,6 +208,7 @@ class Result:
     changed: list = field(default_factory=list)  # the changed functions checked, by name
     # the changed modules in which llmproof can call nothing that changed (targets.code_targets), which your tests run
     modules: list = field(default_factory=list)
+    callers: list = field(default_factory=list)  # code the change never touched that uses what it took away (callers.py)
     findings: list = field(default_factory=list)
     intended: list = field(default_factory=list)  # behaviour changes the intent asked for: listed, not counted
     stats: Stats = field(default_factory=Stats)
@@ -335,20 +341,25 @@ def _check(options: Options, say: Callable[[str], None]) -> Result:
     targets, notes = find_targets(root, python, base.sha)
     result.notes += notes
     targets += code_targets(root, python, removed, base.sha, targets)
+    forgotten, said = callers_mod.find(root, python, base.sha, targets)
+    targets += forgotten
+    result.notes += said
     store = _store(root, options, result) if targets else None  # sessions and remembered findings
     session = _open_session(root, store, base, python, removed, options, result) if store and options.session else None
     earlier = [t for t in targets if session is not None and t.name in session.done]
     todo = [t for t in targets if t not in earlier]
-    called = [t for t in todo if t.qualname]  # what --max-functions counts: for a module's own code, only your tests run
+    # What --max-functions counts: for a module's own code, only your tests run, and callers have a limit of their own
+    called = [t for t in todo if t.qualname and not t.uses]
     if len(called) > options.max_functions:
-        left = f" of the {len(called)} left" if any(t.qualname for t in earlier) else ""
+        left = f" of the {len(called)} left" if any(t.qualname and not t.uses for t in earlier) else ""
         again = "; run llmproof again to check the next ones" if session is not None else ""
-        result.notes.append(f"{sum(1 for t in targets if t.qualname)} functions changed; this run checked "
+        result.notes.append(f"{sum(1 for t in targets if t.qualname and not t.uses)} functions changed; this run checked "
                             f"{options.max_functions}{left} (see --max-functions){again}")
         called = called[: options.max_functions]
-        todo = [t for t in todo if t in called or not t.qualname]
-    result.changed = [t.name for t in earlier + todo if t.qualname]
-    result.modules = [t.name for t in earlier + todo if not t.qualname]
+        todo = [t for t in todo if t in called or not t.qualname or t.uses]
+    result.changed = [t.name for t in earlier + todo if t.qualname and not t.uses]
+    result.modules = [t.name for t in earlier + todo if not t.qualname and not t.uses]
+    result.callers = [t.name for t in earlier + todo if t.uses]
     completed: list[str] = []
     if not targets and not scripts and not gofiles:
         if not result.stats.unrunnable:  # those files have a note of their own
@@ -1340,6 +1351,12 @@ _HEADED = (ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith, as
            ast.ClassDef, ast.ExceptHandler)
 
 
+def _signed(t: Target, now: dict | None) -> bool:
+    """Whether what a caller the change forgot does now can be put down to what it uses: always, where the source alone
+    says that it broke, and otherwise where the failure says so (Target.sign)."""
+    return not t.sign or ((now or {}).get("k") == "raise" and t.sign in ((now or {}).get("msg") or ""))
+
+
 def _regions(fn: ast.FunctionDef | ast.AsyncFunctionDef, changed: set[int]) -> dict[int, tuple[int, int]]:
     """{changed line: (first, last)}, the lines of the innermost statement that holds it, one of which a call that
     runs it reports: a statement's every line, or a header's (an if's test, a for's, a with's, an except's), not
@@ -1556,8 +1573,8 @@ def _open_session(root: Path, path: Path, base, changes, removed: list, options:
 
 
 def _count(targets: list[Target], word: str = "changed ") -> str:
-    functions = sum(1 for t in targets if t.qualname)
-    return count_changed(functions, len(targets) - functions, word)
+    callers, functions = sum(1 for t in targets if t.uses), sum(1 for t in targets if t.qualname and not t.uses)
+    return count_changed(functions, len(targets) - functions - callers, callers, word)
 
 
 def _add_stats(stats: Stats, earlier: dict) -> None:
@@ -1796,8 +1813,10 @@ class _Run:
                  options: Options, ws: sandbox.Workspace, say, result: Result, removed: list[str] | None = None):
         self.root, self.base, self.changes, self.intent = root, base, changes, intent
         self.o, self.ws, self.say, self.result = options, ws, say, result
-        self.targets = [t for t in targets if t.qualname]  # the changed functions: llmproof calls each
-        self.modules = [t for t in targets if not t.qualname]  # changes it can call nothing of (code_targets)
+        # the changed functions, and those the change never touched that use what it took away (callers.py): it calls each
+        self.targets = [t for t in targets if t.qualname]
+        self.modules = [t for t in targets if not t.qualname]  # changes it can call nothing of (code_targets), and
+        # untouched modules that use, as they load, what the change took away
         self.scope = [*self.targets, *self.modules]
         self.removed = removed or []  # the Python files the change took away
         self.scripts: set[str] = set()  # of the modules, those no file of yours imports: compiled, never run
@@ -1843,6 +1862,7 @@ class _Run:
         self.hung: set[str] = set()  # planted bugs a test ran too long with in a shared session: its own run decides
         self.failing: list[str] = []  # your tests that failed on the change, in the baseline, and the test files that
         # could not be loaded there, each by its path
+        self.skipped: dict[str, str] = {}  # each caller llmproof couldn't call: why
         self.failures: dict[str, str] = {}  # each of your tests that failed: its failure, in the run that found it
         self.unstarted: sandbox.Run | None = None  # the baseline, when pytest stopped before any test
         self.away: dict[str, str] = {}  # those that reached for another machine first: the machine (_away)
@@ -1887,7 +1907,7 @@ class _Run:
 
     def go(self) -> None:
         self.say(f"Checking {_count(self.scope)} against {self.base.label}")
-        if self.o.deep and self.targets:
+        if self.o.deep and any(not t.uses for t in self.targets):
             with self.clock("deep"):
                 self._deep()
         with self.clock("inputs"):
@@ -1905,6 +1925,7 @@ class _Run:
         with self.clock("inputs"):
             self._run_base()
             self._compare()
+            self._note_callers()
             with self.clock("sequences"):
                 self._compare_sequences()
             with self.clock("faults"):
@@ -1949,7 +1970,8 @@ class _Run:
             self.note("--deep needs CrossHair in the Python that runs your tests (pip install crosshair-tool), "
                       "so it was left out")
             return
-        self.say(f"Searching the paths of {plural(len(self.targets), 'changed function')} with CrossHair")
+        targets = [t for t in self.targets if not t.uses]
+        self.say(f"Searching the paths of {plural(len(targets), 'changed function')} with CrossHair")
 
         def search(t: Target):
             if self._out_of_time():
@@ -1958,12 +1980,12 @@ class _Run:
 
         found = 0
         with ThreadPoolExecutor(max_workers=self._workers()) as pool:
-            for t, seeds in pool.map(search, self.targets):
+            for t, seeds in pool.map(search, targets):
                 if seeds:
                     self.seeds[t.key] = seeds + [s for s in self.seeds.get(t.key, []) if s not in seeds]
                     found += len(seeds)
         self.note(f"--deep: CrossHair proposed {plural(found, 'input')} for the paths of "
-                  f"{plural(len(self.targets), 'changed function')}; each was run like any other")
+                  f"{plural(len(targets), 'changed function')}; each was run like any other")
 
     # ---------------------------------------------------------------- running the harness
 
@@ -2098,7 +2120,7 @@ class _Run:
             lines = self._lines_to_trace(group)
             searches = {t.key: self._search_for(t, lines) for t in group}
             specs = [self._spec(t, repeat=25, seeds=self.seeds.get(t.key, []), replay=self.replays.get(t.name, []),
-                                trace_lines=lines, laws=True, **searches[t.key]) for t in group]
+                                trace_lines=lines, laws=not t.uses, **searches[t.key]) for t in group]
             out, module, import_root = self._load(group, specs)
             if out.get("error"):
                 detail = out["error"]["detail"]
@@ -2128,7 +2150,9 @@ class _Run:
                     self.note(f"{t.name}: checked on {done} of {len(entry['outcomes'])} inputs; the rest were not "
                               "tried, after calls that kept hanging")
                     self.incomplete.add(t.key)
-                if entry["status"] != "ran":
+                if t.uses and (entry["status"] != "ran" or entry.get("nondeterministic")):
+                    self.skipped[t.key] = entry.get("reason") or "it gives different results for the same input"
+                elif entry["status"] != "ran":
                     self.note(f"skipped {t.name}: {entry.get('reason')}")
                 elif entry.get("nondeterministic"):
                     self.note(f"skipped {t.name}: it gives different results for the same input "
@@ -2169,7 +2193,7 @@ class _Run:
         files = [*seeds_mod.source_files(self.root), *seeds_mod.test_files(self.root, "conftest.py", _MAX_SCANNED)]
         used = [(use.name, use.rel) for use in uses_mod.users(self.root, {t.module for t in left}, files)]
         for t in left:
-            if not any(name == t.module and rel != t.rel for name, rel in used):
+            if not t.uses and not any(name == t.module and rel != t.rel for name, rel in used):
                 if t.reason != UNPARSED:
                     continue
                 self.scripts.add(t.key)
@@ -2177,6 +2201,8 @@ class _Run:
             if out.get("error"):
                 detail = out["error"]["detail"]
                 self.import_errors.append((module, import_root, [t], detail))
+                if t.uses:
+                    continue  # a finding says it (_import_regressions)
                 self.note(f"could not {'compile' if t.key in self.scripts else 'import'} {module}: {_last_line(detail)}"
                           f"{_raised_at(detail, self.root)}")
 
@@ -2218,9 +2244,11 @@ class _Run:
                           f"{_reached_for(_named(gone))}, so they were left out")
 
     def _lines_to_trace(self, group: list) -> list | None:
-        """For functions of one file, the lines each call records it runs: the file's changed lines, and the lines of
-        the statements that hold them, to tell the changed lines no call ran. None where the file has none."""
-        lines = {os.path.normcase(c.path): c.lines for c in self.changes}.get(os.path.normcase(group[0].rel))
+        """For functions of one file, the lines each call records it runs: the file's changed lines, those a caller uses
+        what is gone on (Target.aim), and the lines of the statements that hold them, to tell those no call ran. None
+        where the file has none."""
+        lines = {os.path.normcase(c.path): c.lines for c in self.changes}.get(os.path.normcase(group[0].rel), set())
+        lines = lines.union(*(t.aim for t in group))
         if not lines:
             return None
         return sorted(set(lines).union(*(range(first, last + 1) for t in group
@@ -2259,14 +2287,14 @@ class _Run:
         return {"search": self.o.search, "goals": [list(g) for g in goals], "body": self.bodies[t.key]}
 
     def _regions_of(self, t: Target) -> dict[int, tuple[int, int]]:
-        """_regions for t's changed lines, read from its file once."""
+        """_regions for t's changed lines, and those of its aim, read from its file once."""
         if t.key not in self.regions:
             try:
                 tree = ast.parse((self.root / t.rel).read_text(encoding="utf-8"))
             except (OSError, SyntaxError, UnicodeDecodeError, ValueError):
                 tree = ast.Module(body=[], type_ignores=[])
             fn = next((node for name, node in mutate.functions_in(tree) if name == t.qualname), None)
-            self.regions[t.key] = _regions(fn, t.changed) if fn is not None and fn.body else {}
+            self.regions[t.key] = _regions(fn, t.changed | t.aim) if fn is not None and fn.body else {}
             if fn is not None and fn.body:
                 self.bodies[t.key] = [fn.body[0].lineno, fn.end_lineno or fn.body[-1].lineno]
                 self.spans[t.key] = [min([d.lineno for d in fn.decorator_list] + [fn.lineno]),
@@ -2274,14 +2302,18 @@ class _Run:
         return self.regions[t.key]
 
     def _missed(self, t: Target) -> set:
-        """The statements of t's changed lines (their first and last lines) that none of its inputs has run."""
-        ran = set(self.reach.get(t.key, {}).get("by_line", ()))
-        return {(first, last) for first, last in self._regions_of(t).values() if ran.isdisjoint(range(first, last + 1))}
+        """The statements of t's changed lines (their first and last lines) that none of its inputs has run: for a caller,
+        those of its aim."""
+        ran, lines = set(self.reach.get(t.key, {}).get("by_line", ())), t.aim if t.uses else t.changed
+        return {(first, last) for line, (first, last) in self._regions_of(t).items()
+                if line in lines and ran.isdisjoint(range(first, last + 1))}
 
     def _note_unreached(self) -> None:
         """Say which changed lines none of llmproof's inputs ran: there, a function that held was never tried."""
         missed = []
         for t in self.targets:
+            if t.uses:
+                continue  # _note_callers
             if t.key in self.current and not self._all_away(self.current[t.key]):  # _note_away says why for those
                 missed += [(t, first) for first in sorted({first for first, last in self._missed(t)})]
         self.result.stats.unreached = len(missed)
@@ -2354,8 +2386,9 @@ class _Run:
             name, _, message = error.partition(": ")
             exc_module, _, exc_name = name.rpartition(".")
             now = {"k": "raise", "x": [exc_module or "builtins", exc_name], "msg": message}
+            forgot = bool(olds) and bool(olds[0].uses) and where[0] == olds[0].rel and where[1] in olds[0].aim
             self.candidates.append(_Candidate(
-                "changed" if olds else "crash", olds[0] if olds else group[0],
+                "caller" if forgot else "changed" if olds else "crash", olds[0] if olds else group[0],
                 {"module": module, "qualname": "", "kind": "import", "params": []}, [],
                 {"k": "ok", "r": {"v": None}} if olds else now, now if olds else None,
                 line=where[1], suspect=self._line(where[0], where[1]),
@@ -2397,7 +2430,7 @@ class _Run:
         for t in olds:
             groups.setdefault(self._base_module(t), []).append(t)
         for (module, import_root), group in groups.items():
-            specs = [self._spec(t, inputs=self.current[t.key]["inputs"], repeat=10, laws=True) for t in group]
+            specs = [self._spec(t, inputs=self.current[t.key]["inputs"], repeat=10, laws=not t.uses) for t in group]
             out = self._harness(self._job(module, self._paths(self.ws.base, import_root), specs))
             if out.get("error"):
                 in_place = self._base_in_place(group, specs)
@@ -2458,7 +2491,9 @@ class _Run:
             cur = self.current.get(t.key)
             if cur is None:
                 continue
-            if t.in_base:
+            if t.uses:
+                self._compare_caller(t, cur)
+            elif t.in_base:
                 self._compare_versions(t, cur)
             elif cur.get("declared"):
                 self._check_new_function(t, cur)
@@ -2543,6 +2578,47 @@ class _Run:
             extra={"differs": len(diffs), "compared": sum(1 for v in verdicts if v is not None), "diffs": diffs,
                    "crash": len(crashes) if pick in crashes else 0}))
 
+    def _compare_caller(self, t: Target, cur: dict) -> None:
+        """A function the change never touched that uses what it took away (callers.py): broken where it returned on the
+        old code and does something else now, on an input that ran a line it uses that on. Where the source doesn't say
+        that it is what the change took (x.total(), and nothing says what x is), the failure has to. The functions that
+        changed are compared by themselves, so any other difference is theirs to show."""
+        old, by_line = self.old.get(t.key), (self.reach.get(t.key) or {}).get("by_line") or {}
+        if old is None:
+            return
+        reached = {i for first, last in self._regions_of(t).values() for line in range(first, last + 1)
+                   for i in by_line.get(line, ())}
+        meta, rows, declared = self._meta(t, cur), cur["inputs"], cur.get("declared", False)
+        pairs = list(zip(old["outcomes"], cur["outcomes"]))
+        diffs = [i for i, (then, now) in enumerate(pairs) if i in reached and (then or {}).get("k") == "ok"
+                 and oc.same_outcome(then, now, declared) is False and _signed(t, now)]
+        pick = self._pick(rows, diffs, lambda i, imp: render.body(meta, rows[i], pairs[i][0], imp, _arg_changes(*pairs[i])))
+        if pick is None:
+            return
+        self.candidates.append(_Candidate(
+            "caller", t, meta, rows[pick], *pairs[pick], _arg_changes(*pairs[pick]), line=min(t.aim),
+            suspect=self._line(t.rel, min(t.aim)), extra={"differs": len(diffs), "compared": len(reached), "diffs": diffs}))
+
+    def _note_callers(self) -> None:
+        """Name each caller llmproof couldn't show broken by running it, where the source alone says that it is, unless
+        one that breaks for the same reason is proven: that proof names the rest."""
+        proven = {c.target.uses for c in self.candidates if c.kind == "caller"}
+        said = []
+        for t in self.targets:
+            if not t.uses or not t.certain or t.uses in proven:
+                continue
+            if t.key in self.skipped or t.key not in self.current:
+                why = f"and llmproof couldn't call it: {self.skipped.get(t.key, 'see the notes')}"
+            elif self._missed(t):
+                why = "and no input llmproof tried ran that line"
+            else:
+                continue  # it ran, and does what it did
+            said.append(f"{t.name}, line {min(t.aim)}, still uses {t.uses}, {why}")
+        for line in said[:5]:
+            self.note(line)
+        if len(said) > 5:
+            self.note(f"and {plural(len(said) - 5, 'more caller')} like these, which llmproof couldn't show broken")
+
     def _trusted(self, t: Target, cur: dict, index: int) -> bool:
         """Whether an input's values are ones the function is known to take, not llmproof's guess: a call your
         tests made, or values of the types its parameters declare, default to, or are used as in its code."""
@@ -2588,7 +2664,7 @@ class _Run:
         classes: dict[tuple, list] = {}
         for t in self.targets:
             cur, old = self.current.get(t.key), self.old.get(t.key)
-            if cur and old and cur.get("kind") == "method" and t.key not in self.in_place \
+            if cur and old and not t.uses and cur.get("kind") == "method" and t.key not in self.in_place \
                     and self._comparable(old, cur) is not None and self._laid_alike(old, cur):
                 classes.setdefault((t.module, t.import_root, t.qualname.split(".")[0]), []).append(t)
         for (module, import_root, cls), changed in classes.items():
@@ -2729,7 +2805,7 @@ class _Run:
         compared: dict[str, str] = {}
         for t in self.targets:
             cur, old = self.current.get(t.key), self.old.get(t.key)
-            if not cur or not old or t.key in self.in_place:
+            if not cur or not old or t.uses or t.key in self.in_place:
                 continue
             usable = self._comparable(old, cur)
             if usable is None:
@@ -3455,7 +3531,7 @@ class _Run:
         found = []
         for t in self.targets:
             name = os.path.normcase(os.path.abspath(self.root / t.rel))
-            if t.key in self.current and any(f == name and t.lineno <= n <= t.end_lineno for f, n in lines):
+            if t.key in self.current and not t.uses and any(f == name and t.lineno <= n <= t.end_lineno for f, n in lines):
                 found.append(t)
         return found
 
@@ -3766,8 +3842,9 @@ class _Run:
             return any(p == t.rel or p.endswith("/" + t.rel) for p in paths) or \
                 re.search(rf"(?<![\w.]){re.escape(t.module)}(?!\w)", failure) is not None
 
-        if self.modules:
-            return next((t for t in self.modules if named(t)), self.modules[0])
+        changed = [t for t in self.modules if not t.uses]
+        if changed:
+            return next((t for t in changed if named(t)), changed[0])
         return next((t for t in self.targets if t.changed), self.targets[0])
 
     def _related_round(self) -> list[str]:
@@ -4561,7 +4638,7 @@ class _Run:
     def _references(self, c: _Candidate) -> tuple | None:
         """Where the version a candidate is compared against lives: (module, paths, replacement, file)."""
         t = c.target
-        if c.kind in ("changed", "cant-fail", "law") and self.base_dir is not None:
+        if c.kind in ("caller", "changed", "cant-fail", "law") and self.base_dir is not None:
             if t.key in self.in_place:
                 return t.module, tuple(self._paths(self.root, t.import_root)), OLD_IN_PLACE, None
             module, import_root = self._base_module(t)
@@ -4578,7 +4655,9 @@ class _Run:
         declared = self.current[c.target.key].get("declared", False)
         imp = render.Imports()
         try:
-            if c.kind == "changed" and ref is not None and oc.same_outcome(ref, cur, declared) is False:
+            if c.kind in ("caller", "changed") and ref is not None and oc.same_outcome(ref, cur, declared) is False \
+                    and (c.kind == "changed" or (ref["k"] == "ok" and _signed(c.target, cur) and (cur["k"], cur.get("x")) == (
+                        (c.other or {}).get("k"), (c.other or {}).get("x")))):  # a caller: still broken in the same way
                 render.body(c.meta, row, ref, imp, _arg_changes(ref, cur))
                 return ref, cur, _arg_changes(ref, cur)
             if c.kind == "law" and ref is not None and _law(ref, c.extra["law"]) in ("held", "trivial") \
@@ -4654,7 +4733,7 @@ class _Run:
         """The suspect line of each finding: the changed line its breaking input runs."""
         traced: dict = {}
         for n, c in enumerate(self.candidates):
-            if c.extra.get("import") or c.extra.get("sequence") or c.extra.get("fault"):
+            if c.kind == "caller" or c.extra.get("import") or c.extra.get("sequence") or c.extra.get("fault"):
                 continue  # its suspect is the line the import failed on; a sequence has no one call to trace
             if c.kind in ("weak-tests", "untested"):
                 c.suspect = self._line(c.bug.rel, c.bug.line)
@@ -4727,12 +4806,16 @@ class _Run:
                 name, file = c.extra["deleted"]
                 facts.append(("deleted", f"this change removed {name} from {file}, but the import still needs it"))
             facts += [("your tests", said) for said, _ in c.extra.get("unloaded", [])]
-            return facts
+            return facts + self._caller_facts(c)
         call = self._call_text(c)
 
         def say(outcome):
             return oc.describe(outcome, render.text)
 
+        if c.kind == "caller":
+            before, now = _describe_pair(c.expect, c.other, c.meta.get("params"))
+            return [("input", call), ("before", before), ("now", now), *self._caller_facts(c),
+                    ("differs on", f"{c.extra['differs']} of {plural(c.extra['compared'], 'input')} that ran that line")]
         if c.kind == "changed":
             before, now = _describe_pair(c.expect, c.other, c.meta.get("params"))
             unit = c.extra.get("unit", "input")
@@ -4798,6 +4881,17 @@ class _Run:
             facts.insert(1, ("also catches", f"{plural(len(c.also), 'more planted bug')} ({more})"))
         return facts
 
+    @staticmethod
+    def _caller_facts(c: _Candidate) -> list:
+        """Why a caller the change forgot broke, and where else your code uses what it broke on."""
+        t = c.target
+        if c.kind != "caller":
+            return []
+        lines = f"line {min(t.aim)}" + (f" and {len(t.aim) - 1} more" if len(t.aim) > 1 else "")
+        return [("because", f"it uses {t.uses} ({t.rel}, {lines})")] + \
+            ([("used too", ", ".join(t.also[:8]) + (f" and {len(t.also) - 8} more places" if len(t.also) > 8 else ""))]
+             if t.also else [])
+
     def _expected_actual(self, c: _Candidate) -> tuple[str, str]:
         if c.extra.get("import"):
             return f"{'compiles' if c.extra.get('script') else 'imports'} without an error", f"raised {c.extra['error']}"
@@ -4843,6 +4937,14 @@ class _Run:
                         f"({c.extra['old_error']}), so this test was only run on your code, where it fails."]
             else:
                 doc += [f"This test imports it, so it fails on your code and passes on {short}."]
+        elif c.kind == "caller":
+            lines, call_text = render.body(c.meta, c.row, c.expect, imp, c.check_args)
+            before, now = _describe_pair(c.expect, c.other, c.meta.get("params"))
+            doc = [f"llmproof: the change breaks {t.name}, which it didn't update", "",
+                   f"{t.rel}, line {min(t.aim)}, uses {t.uses}.",
+                   f"Before this change ({short}), {call_text} {before}.", f"Now it {_present(now)}.", "",
+                   f"This test pins what it did, so it fails on your code and passes on {short}.",
+                   "Update that line, or give back what it uses."]
         elif c.kind == "changed" and c.extra.get("fault"):
             fault = c.extra["fault"]
             body, call_text = render.body(c.meta, c.row, c.expect, imp, c.check_args)
@@ -4974,8 +5076,13 @@ class _Run:
         if written:
             self.say(f"Checking each of the {plural(len(written), 'finding')} by running its test twice")
         checked = self._verify(written)
-        told = 0
+        told, causes = 0, set()
         for c, path, rel, command in written:
+            if c.kind == "caller" and rel in checked:
+                if c.target.uses in causes:  # broken for the same reason as one just reported, which names it
+                    path.unlink()
+                    continue
+                causes.add(c.target.uses)
             if rel not in checked:
                 path.unlink()
                 self.result.stats.dropped += 1
@@ -5259,7 +5366,7 @@ class _Run:
             return {}
         rels = [rel for _, _, rel, _ in written]
         against_old = [(rel, c.target.key in self.in_place) for c, _, rel, _ in written
-                       if c.kind in ("changed", "cant-fail", "law")]
+                       if c.kind in ("caller", "changed", "cant-fail", "law")]
         exported = [rel for rel, in_place in against_old if not in_place]
         in_place = [rel for rel, here in against_old if here]
         jobs: dict[str, tuple[list, dict]] = {"first": (rels, {}), "second": (rels, {})}
@@ -5291,7 +5398,7 @@ class _Run:
             before, was = old.get(rel, ("missing", ""))
             self.why_dropped[rel] = (f"{state} on your code" + (f" and {before} on {short}" if rel in old else "")
                                      + (f" ({_last_line(failure or was)})" if failure or was else ""))
-            if c.kind in ("changed", "law"):
+            if c.kind in ("caller", "changed", "law"):
                 if state == "failed" and before == "passed":
                     checked[rel] = f"fails on your code (2 fresh runs), passes on {short}"
                 elif state == "failed" and c.extra.get("deleted") and c.extra.get("old_error") \

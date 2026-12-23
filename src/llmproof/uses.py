@@ -9,8 +9,9 @@ from __future__ import annotations
 
 import ast
 import re
-from collections.abc import Iterable
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 
 from .targets import module_name
@@ -22,19 +23,30 @@ class Use:
     line: int
     name: str  # what it uses, in full: shop.prices, or shop.prices.total
     function: str  # the function that uses it, as total or Cart.total; "" for code that runs as the file is imported
+    sure: bool = True  # False where only the attribute's name says so: cart.total, where the source doesn't say what cart is
+    guarded: bool = False  # in a try that catches what a missing name raises: the code can do without it
+    call: ast.Call | None = field(default=None, compare=False)  # the call, where what it uses is what is called
+    awaited: bool = field(default=False, compare=False)
 
 
+# What Python raises for a name that isn't there, or a call that no longer fits: code that catches one expects it
+_EXPECTS = {"ImportError", "ModuleNotFoundError", "AttributeError", "NameError", "TypeError", "Exception", "BaseException"}
 _DOTTED = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+(?::[A-Za-z_]\w*)?")  # "shop.settings", "shop.wsgi:app"
 
 
-def users(root: Path, wanted: Iterable[str], files: Iterable[str]) -> list[Use]:
+def users(root: Path, wanted: Iterable[str], files: Iterable[str], members: Mapping[str, list[str]] | None = None) -> list[Use]:
     """Where these files use a module or a name (in full: shop.prices, shop.prices.total), in the order given. A file
     that doesn't parse uses nothing. A module counts as used where a name of it is imported or a module inside it, and
-    where a text is its whole name, as in a framework's settings ("shop.settings")."""
-    names = set(wanted)
-    if not names:
+    where a text is its whole name, as in a framework's settings ("shop.settings"). What only a type checker reads
+    (under "if TYPE_CHECKING") uses nothing.
+
+    ``members``: what classes have, by its own name ({"total": ["shop.cart.Cart.total"]}). cart.total is a use of each,
+    and sure of one only where the source says that cart is a Cart."""
+    names, members = set(wanted), members or {}
+    last = {n.rpartition(".")[2] for n in names} | set(members)
+    if not last:
         return []
-    written = re.compile(r"(?<!\w)(?:{0})(?!\w)".format("|".join(sorted({re.escape(n.rpartition(".")[2]) for n in names}))))
+    written = re.compile(r"(?<!\w)(?:{0})(?!\w)".format("|".join(sorted(re.escape(n) for n in last))))
     found: list[Use] = []
     for rel in files:
         try:
@@ -48,25 +60,143 @@ def users(root: Path, wanted: Iterable[str], files: Iterable[str]) -> list[Use]:
         except (SyntaxError, ValueError):
             continue
         module, _ = module_name(root, rel)
-        found += _uses(tree, rel, module, rel.endswith("__init__.py"), names)
+        found += _uses(tree, rel, module, rel.endswith("__init__.py"), names, members)
     return found
 
 
-def _uses(tree: ast.Module, rel: str, module: str, package: bool, wanted: set[str]) -> list[Use]:
+def _uses(tree: ast.Module, rel: str, module: str, package: bool, wanted: set[str],
+          members: Mapping[str, list[str]]) -> list[Use]:
     home = module if package else module.rpartition(".")[0]  # where its relative imports start
     top = _imported(_outside_functions(tree), home)
-    found: dict[Use, None] = {}
+    own = {node.name: members_of(node) for node in tree.body if isinstance(node, ast.ClassDef)} if members else {}
+    never, guarded = _conditions(tree)
+    called = {id(node.func): node for node in ast.walk(tree) if isinstance(node, ast.Call)}
+    awaited = {id(node.value) for node in ast.walk(tree) if isinstance(node, ast.Await)}
+    found: list[Use] = []
 
-    def look(nodes: Iterable[ast.AST], bound: dict[str, str], function: str) -> None:
+    def by_member(node: ast.AST, function: str, bound: dict[str, str], typed: dict[str, set[str]]) -> list[tuple[str, bool]]:
+        if not isinstance(node, ast.Attribute) or node.attr not in members or not isinstance(node.ctx, ast.Load):
+            return []
+        cls = function.rpartition(".")[0]
+        itself = f"{module}.{cls}.{node.attr}" if cls and isinstance(node.value, ast.Name) and \
+            node.value.id in ("self", "cls") else ""
+        if itself and node.attr in own.get(cls, ()):  # its class has its own: no other class's
+            return [(name, True) for name in members[node.attr] if name == itself]
+        said = typed.get(node.value.id, set()) if isinstance(node.value, ast.Name) else \
+            _names(node.value.func, bound, home, module) if isinstance(node.value, ast.Call) else set()
+        only = next(iter(said)) if len(said) == 1 else ""
+        return [(name, name == itself or (bool(only) and _same(only, name.rpartition(".")[0]))) for name in members[node.attr]]
+
+    def look(nodes: Iterable[ast.AST], bound: dict[str, str], function: str, typed: dict[str, set[str]]) -> None:
         for node in nodes:
-            for name in _names(node, bound, home, module):
-                if name in wanted:
-                    found[Use(rel, getattr(node, "lineno", 1), name, function)] = None
+            if id(node) in never:
+                continue
+            names = [(name, True) for name in _names(node, bound, home, module) if name in wanted]
+            for name, sure in names or by_member(node, function, bound, typed):
+                call = called.get(id(node))
+                found.append(Use(rel, getattr(node, "lineno", 1), name, function, sure, id(node) in guarded, call,
+                                 call is not None and id(call) in awaited))
 
-    look(_outside_functions(tree), top, "")
+    look(_outside_functions(tree), top, "", {})
     for qualname, fn in _functions(tree):
-        look(_inside(fn), {**top, **_bound_in(fn, home)}, qualname)
-    return sorted(found, key=lambda use: (use.line, use.name))
+        bound = {**top, **_bound_in(fn, home)}
+        look(_inside(fn), bound, qualname, _typed(fn, partial(_names, bound=bound, home=home, module=module)) if members else {})
+    return sorted(dict.fromkeys(found), key=lambda use: (use.line, use.name))
+
+
+def _same(one: str, other: str) -> bool:
+    """Whether two names in full are one: a file with no __init__.py above it has a name for each folder it can be
+    imported from (app.cart.Cart and cart.Cart)."""
+    return one == other or one.endswith(f".{other}") or other.endswith(f".{one}")
+
+
+def _typed(fn: ast.FunctionDef | ast.AsyncFunctionDef, names: Callable[[ast.AST], set[str]]) -> dict[str, set[str]]:
+    """{a parameter or a variable of a function: the classes the source says it is an object of, in full}, from its
+    annotation, or from what makes it (cart = Cart())."""
+    args = fn.args
+    found = {a.arg: _types(a.annotation, names) for a in (*args.posonlyargs, *args.args, *args.kwonlyargs)}
+    for node in _inside(fn):
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            found[node.target.id] = _types(node.annotation, names)
+        elif isinstance(node, ast.Assign):
+            made = names(node.value.func) if isinstance(node.value, ast.Call) else set()
+            for target in node.targets:
+                if isinstance(target, ast.Name):  # given something else too, it may be either
+                    found[target.id] = found.get(target.id, set()) | (made or {""})
+    return found
+
+
+def _types(note: ast.expr | None, names: Callable[[ast.AST], set[str]]) -> set[str]:
+    """The classes an annotation says a value may be: Cart, for Cart, "Cart", Cart | None or Optional[Cart]."""
+    if isinstance(note, ast.Constant) and isinstance(note.value, str):
+        try:
+            note = ast.parse(note.value, mode="eval").body
+        except (SyntaxError, ValueError):
+            return set()
+    if isinstance(note, ast.BinOp):
+        return _types(note.left, names) | _types(note.right, names)
+    if isinstance(note, ast.Subscript) and last_name(note.value) in ("Optional", "Union"):
+        parts = note.slice.elts if isinstance(note.slice, ast.Tuple) else [note.slice]
+        return set().union(*(_types(part, names) for part in parts))
+    return names(note) if isinstance(note, (ast.Name, ast.Attribute)) else set()
+
+
+def _conditions(tree: ast.Module) -> tuple[set[int], set[int]]:
+    """The nodes (by id) that never run, as only a type checker reads them, and those whose failure the code around
+    them expects (_EXPECTS)."""
+    never: set[int] = set()
+    guarded: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.If) and last_name(node.test) == "TYPE_CHECKING":
+            into, body = never, node.body
+        elif isinstance(node, ast.Try) and any(h.type is None or _caught(h.type) & _EXPECTS for h in node.handlers):
+            into, body = guarded, node.body
+        elif isinstance(node, ast.With) and any(isinstance(i.context_expr, ast.Call) and last_name(i.context_expr.func) ==
+                                                "suppress" and _caught(*i.context_expr.args) & _EXPECTS for i in node.items):
+            into, body = guarded, node.body
+        else:
+            continue
+        into.update(id(inner) for statement in body for inner in ast.walk(statement))
+    return never, guarded
+
+
+def last_name(node: ast.AST) -> str:
+    return node.attr if isinstance(node, ast.Attribute) else node.id if isinstance(node, ast.Name) else ""
+
+
+def _caught(*types: ast.expr) -> set[str]:
+    return {last_name(one) for node in types for one in (node.elts if isinstance(node, ast.Tuple) else [node])}
+
+
+def bound(body: Iterable[ast.stmt]) -> set[str]:
+    """The names code binds as it runs, in an if, a try or a loop too, and not those a function in it binds."""
+    found: set[str] = set()
+    queue: list[ast.AST] = list(body)
+    while queue:
+        node = queue.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            found.add(node.name)
+            continue
+        if isinstance(node, (ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            continue
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            found |= {alias.asname or alias.name.split(".")[0] for alias in node.names} - {"*"}
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            found.add(node.id)
+        queue += ast.iter_child_nodes(node)
+    return found
+
+
+def members_of(cls: ast.ClassDef) -> set[str]:
+    """What a class's own body gives its objects: its methods, the names it sets, and what its methods set through
+    self."""
+    found = bound(cls.body)
+    for fn in cls.body:
+        first = [a.arg for a in fn.args.posonlyargs + fn.args.args][:1] if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)) \
+            else []
+        found |= {node.attr for node in ast.walk(fn) if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store)
+                  and isinstance(node.value, ast.Name) and [node.value.id] == first}
+    return found
 
 
 def _functions(tree: ast.Module) -> list[tuple[str, ast.FunctionDef | ast.AsyncFunctionDef]]:
@@ -90,15 +220,24 @@ def _functions(tree: ast.Module) -> list[tuple[str, ast.FunctionDef | ast.AsyncF
     return found
 
 
-def _outside_functions(tree: ast.AST) -> list[ast.AST]:
-    """Every node of the code that runs as the module is imported: a function's decorators and defaults among it, its
-    body not."""
-    found, queue = [], [tree]
+def _outside_functions(tree: ast.Module) -> list[ast.AST]:
+    """Every node of the code that runs as the module is imported: a function's decorators, defaults and annotations
+    among it (unless "from __future__ import annotations" leaves those unread), its body not."""
+    unread = any(isinstance(node, ast.ImportFrom) and node.module == "__future__" and
+                 any(alias.name == "annotations" for alias in node.names) for node in tree.body)
+    found: list[ast.AST] = []
+    queue: list[ast.AST] = [tree]
     while queue:
         node = queue.pop()
         found.append(node)
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            queue += [*node.decorator_list, *node.args.defaults, *(d for d in node.args.kw_defaults if d is not None)]
+            args = node.args
+            queue += [*node.decorator_list, *args.defaults, *(d for d in args.kw_defaults if d is not None)]
+            typed = [*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg]
+            queue += [] if unread else [note for note in (*(a.annotation for a in typed if a is not None), node.returns)
+                                        if note is not None]
+        elif isinstance(node, ast.AnnAssign) and unread:
+            queue += [node.target, *([node.value] if node.value is not None else [])]
         elif not isinstance(node, ast.Lambda):
             queue += ast.iter_child_nodes(node)
     return found
@@ -155,7 +294,7 @@ def _names(node: ast.AST, bound: dict[str, str], home: str, module: str) -> set[
     if isinstance(node, ast.ImportFrom):
         source = _absolute(node, home)
         return _with_parents(source) | {f"{source}.{alias.name}" for alias in node.names if source}
-    if isinstance(node, (ast.Name, ast.Attribute)):
+    if isinstance(node, (ast.Name, ast.Attribute)) and isinstance(node.ctx, ast.Load):
         parts = []
         inner: ast.AST = node
         while isinstance(inner, ast.Attribute):

@@ -132,8 +132,9 @@ EARLY = "from helpers import slug\n\n\ndef url(title: str) -> str:\n    return '
 
 def test_a_test_file_the_change_stops_from_loading_is_proven_once_for_each_cause(make_repo):
     # posts.py still imports the function the change deleted: neither test file that imports posts can be loaded, and
-    # nothing of llmproof's own ran. A test file that can't be loaded on either version proves nothing.
-    files = {"helpers.py": HELPERS, "posts.py": EARLY, "test_posts.py": POSTS_TEST,
+    # nothing of llmproof's own ran, as posts.py does something as it loads and only your tests import it (callers.py).
+    # A test file that can't be loaded on either version proves nothing.
+    files = {"helpers.py": HELPERS, "posts.py": EARLY + "\n\nprint('loaded')\n", "test_posts.py": POSTS_TEST,
              "test_urls.py": POSTS_TEST.replace("test_url", "test_again"),
              "test_missing.py": "import not_installed_anywhere\n\n\ndef test_it():\n    assert True\n"}
     result = _check(make_repo(files, {"helpers.py": KEPT}))
@@ -158,6 +159,14 @@ def test_a_module_that_no_longer_imports_names_the_test_files_it_stops(make_repo
     result = _check(make_repo(files, {"calc.py": "def double(x: int) -> int:\n    return x *\n"}))
     assert [(f.kind, f.function, f.line) for f in result.findings] == [("changed", "calc", 2)], result.notes
     assert ("your tests", "test_calc.py can't be loaded, so none of its tests can run") in result.findings[0].facts
+
+
+def test_an_untouched_module_the_change_breaks_names_the_test_files_it_stops(make_repo):
+    # posts.py is in no diff: its finding is that it still imports what the change deleted (callers.py)
+    files = {"helpers.py": HELPERS, "posts.py": EARLY, "test_posts.py": POSTS_TEST}
+    result = _check(make_repo(files, {"helpers.py": KEPT}))
+    assert [(f.kind, f.function, f.file, f.line) for f in result.findings] == [("caller", "posts", "posts.py", 1)], result.notes
+    assert ("your tests", "test_posts.py can't be loaded, so none of its tests can run") in result.findings[0].facts
 
 
 def test_a_conftest_the_change_stops_from_loading_is_proven(make_repo):

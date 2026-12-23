@@ -42,6 +42,15 @@ class Target:
     base_rel: str | None = None
     reason: str = "changed"
     used_as: dict = field(default_factory=dict)  # what the old version's code does with each parameter (used_as)
+    # For a caller the change forgot (callers.py): what it uses that the change took away or altered, as "shop.total,
+    # which the change removed"; the lines it does so on, which the search for inputs heads for; where else your code
+    # does ("feeds.py:9"); whether the source alone says those lines break; and, where it doesn't, what the failure must
+    # say to be put down to that ("total", for "'Cart' object has no attribute 'total'").
+    uses: str = ""
+    aim: set[int] = field(default_factory=set)
+    also: list[str] = field(default_factory=list)
+    certain: bool = False
+    sign: str = ""
 
     @property
     def name(self) -> str:
@@ -247,6 +256,15 @@ def _uses(node, names: set[str]) -> str | None:
         if isinstance(n, ast.Name) and n.id in names:
             return n.id
     return None
+
+
+def untouched(rel: str, module: str, import_root: str, qualname: str, node) -> Target | None:
+    """A function the change never touched, as a target; None for one llmproof can't call."""
+    if _skip(qualname, node):
+        return None
+    start = min([node.lineno] + [d.lineno for d in node.decorator_list])
+    return Target(rel, module, import_root, qualname, start, node.end_lineno or node.lineno, set(), constants(node),
+                  in_base=True, base_rel=rel, reason="uses", used_as=_used_in(node))
 
 
 def _touches(node, lines: set[int]) -> bool:

@@ -13,6 +13,10 @@ from .jsengine import written_in
 from .outcomes import present
 
 
+def _counted(result: Result) -> str:
+    return count_changed(len(result.changed), len(result.modules), len(result.callers))
+
+
 def _tried(result: Result) -> str:
     s = result.stats
     parts = [plural(s.inputs, "input")]
@@ -37,7 +41,7 @@ def summary(result: Result, quote=plain) -> str:
     """One line: the verdict, and what it rests on. ``quote`` marks up the parts that come from the project."""
     if result.stopped:
         return f"STOPPED: {quote(result.stopped)}"
-    if not result.changed and not result.modules:
+    if not result.changed and not result.modules and not result.callers:
         unrunnable = result.stats.unrunnable
         if unrunnable:
             return (f"HELD: nothing llmproof can check yet changed since {quote(result.base)}; "
@@ -85,7 +89,7 @@ def text(result: Result) -> str:
     """The report for people, in a terminal: every value from the project on one line, shown as it is."""
     if result.stopped:
         return summary(result) + "\n"
-    lines = [f"llmproof {__version__}: {count_changed(len(result.changed), len(result.modules))}, "
+    lines = [f"llmproof {__version__}: {_counted(result)}, "
              f"compared with {plain(result.base)}"]
     if result.intent_sources:
         lines.append(f"intent from: {plain(', '.join(result.intent_sources))}")
@@ -266,7 +270,7 @@ def markdown(result: Result, with_tests: bool = True) -> str:
     out = [f"### llmproof: {verdict}", "", rest]
     if result.stopped:
         return "\n".join(out) + "\n"
-    out += ["", f"{count_changed(len(result.changed), len(result.modules))}, compared with {_code(result.base)}."]
+    out += ["", f"{_counted(result)}, compared with {_code(result.base)}."]
     for n, f in enumerate(result.findings, 1):
         out += ["", f"#### {n}. {TITLES.get(f.kind, 'Finding')}: {_code(f.function)} ({_code(f'{f.file}:{f.line}')})",
                 "", "| | |", "|---|---|"]
@@ -359,6 +363,7 @@ def from_json(data) -> Result:
     result = Result(base=_text(data.get("base"), 200), stopped=_text(data.get("stopped"), 500) or None,
                     changed=[_text(c, 300) for c in list(data.get("changed") or [])[:200]],
                     modules=_texts(data.get("modules"), 200, 300),
+                    callers=_texts(data.get("callers"), 200, 300),
                     notes=[_text(n, 500) for n in list(data.get("notes") or [])[:20]],
                     intent_sources=[_text(s, 40) for s in list(data.get("intent_sources") or [])[:5]])
     for item in list(data.get("intended") or [])[:20]:
@@ -406,6 +411,8 @@ def from_json(data) -> Result:
 SARIF_RULES = {  # kind -> (level in code scanning, what it means)
     "breaks": ("error", "One of your tests passes on the base version and fails on the change. If the change is "
                         "what you wanted, update the test; otherwise it is a regression."),
+    "caller": ("error", "Code the change didn't touch uses a name it removed, or calls a function in a way its new version "
+                        "doesn't take: it works on the base version and not on the change."),
     "changed": ("warning", "The changed code gives a different result than the base version on this input. If "
                            "that is what you wanted, say so with --intent; otherwise it is a regression."),
     "law": ("error", "The base version kept a law on every input tried (applied again to its result it changed "
@@ -458,7 +465,8 @@ def sarif(result: Result) -> dict:
 def to_json(result: Result) -> dict:
     return {"schema": 2, "tool": "llmproof", "version": __version__, "verdict": result.verdict,
             "summary": summary(result), "base": result.base, "stopped": result.stopped,
-            "changed": result.changed, "modules": result.modules, "intent_sources": result.intent_sources,
+            "changed": result.changed, "modules": result.modules, "callers": result.callers,
+            "intent_sources": result.intent_sources,
             "findings": [f.to_json() for f in result.findings], "intended": result.intended,
             "stats": asdict(result.stats), "notes": result.notes, "planted": result.planted,
             "task_checks": result.task_checks, "task_examples": result.task_examples}
