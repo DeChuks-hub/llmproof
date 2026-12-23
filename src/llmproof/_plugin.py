@@ -450,6 +450,7 @@ _failures: dict = {}
 _away: dict = {}  # each test that reached for another machine -> the last one it named (Away)
 _reaches = [0]  # Away.times as the test running now began
 _broken: dict = {}  # test files that could not be collected -> why
+_files: dict = {}  # each test file (or folder) -> whether it loaded, {"outcome": "passed"} or "failed" with its "failure"
 _properties: dict = {}  # in a guarded run, what each test recorded with record_property: a task example's outputs
 _failed = [False]  # whether a test has failed since a switched run last cleared it
 
@@ -707,11 +708,14 @@ def pytest_runtest_logreport(report):
 
 
 def pytest_collectreport(report):
+    if report.passed and report.nodeid.endswith(".py"):
+        _files.setdefault(report.nodeid, {"outcome": "passed"})
     if report.failed:
         text = getattr(report, "longreprtext", "") or ""
         lines = [line.strip() for line in text.splitlines() if line.strip()]
         errors = [line[1:].strip() for line in lines if line.startswith("E ")]
         _broken[report.nodeid or "."] = ((errors or lines or ["no details"])[-1])[:200]
+        _files[report.nodeid or "."] = {"outcome": "failed", "failure": text[-1500:]}
         if _GUARDED and report.nodeid and _BLOCKED in text:  # a check's file took a blocked step as it loaded
             _outcomes[report.nodeid] = "failed"
             _failures[report.nodeid] = text[-1500:]
@@ -726,7 +730,7 @@ def pytest_sessionfinish(session, exitstatus):
              for nodeid, outcome in _outcomes.items()}
     if _OUTCOMES:
         with open(_OUTCOMES, "w", encoding="utf-8") as fh:
-            _write_json({"tests": tests}, fh)
+            _write_json({"tests": tests, "files": _files}, fh)
     if _TRACE and _recorder is not None:
         hits = [[name, line, sorted(ids)] for (name, line), ids in _recorder.hits.items()]
         with open(_TRACE + ".out", "w", encoding="utf-8") as fh:
@@ -734,7 +738,7 @@ def pytest_sessionfinish(session, exitstatus):
                     for nodeid, d in _recorder.deps.items()}
             captured = _recorder.captured
             json.dump({"tests": tests, "hits": hits, "broken": _broken, "reached": _recorder.reached, "deps": deps,
-                       "captured": captured}, fh)
+                       "captured": captured, "files": {name: f for name, f in _files.items() if name in _broken}}, fh)
     _status.append(int(exitstatus))
 
 

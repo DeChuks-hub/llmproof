@@ -125,6 +125,54 @@ def test_a_module_the_change_stops_from_importing_is_proven_with_no_function_cha
         assert "import settings" in result.findings[0].test_source
 
 
+HELPERS = SLUG + "\n\ndef keep(x: int) -> int:\n    return x\n"
+KEPT = "def keep(x: int) -> int:\n    return x\n"  # slug deleted
+EARLY = "from helpers import slug\n\n\ndef url(title: str) -> str:\n    return '/p/' + slug(title)\n"
+
+
+def test_a_test_file_the_change_stops_from_loading_is_proven_once_for_each_cause(make_repo):
+    # posts.py still imports the function the change deleted: neither test file that imports posts can be loaded, and
+    # nothing of llmproof's own ran. A test file that can't be loaded on either version proves nothing.
+    files = {"helpers.py": HELPERS, "posts.py": EARLY, "test_posts.py": POSTS_TEST,
+             "test_urls.py": POSTS_TEST.replace("test_url", "test_again"),
+             "test_missing.py": "import not_installed_anywhere\n\n\ndef test_it():\n    assert True\n"}
+    result = _check(make_repo(files, {"helpers.py": KEPT}))
+    assert _broken(result) == [("test_posts.py", "helpers")], result.notes
+    found = result.findings[0]
+    facts = dict(found.facts)
+    assert len(result.findings) == 1 and found.command == "python -m pytest test_posts.py"
+    assert found.actual.startswith("ImportError: cannot import name 'slug' from 'helpers'")
+    assert facts["your tests"] == "test_posts.py can't be loaded, so none of its tests can run"
+    assert facts["on the old code"].startswith("it loads, and 1 test in it passes (")
+    assert facts["where"] == "posts.py, line 1" and facts["stops too"] == "1 more test file: test_urls.py"
+    assert facts["deleted"] == "this change removed slug from helpers.py, but the import still needs it"
+    assert result.stats.left_out == {"test_missing.py": "fails on the old code too"}
+    assert any(n.startswith("1 test file could not be imported here, so its tests were left out (test_missing.py: ")
+               for n in result.notes), result.notes
+
+
+def test_a_module_that_no_longer_imports_names_the_test_files_it_stops(make_repo):
+    # one cause, one finding: the module's own
+    files = {"calc.py": "def double(x: int) -> int:\n    return x * 2\n",
+             "test_calc.py": "from calc import double\n\n\ndef test_double():\n    assert double(2) == 4\n"}
+    result = _check(make_repo(files, {"calc.py": "def double(x: int) -> int:\n    return x *\n"}))
+    assert [(f.kind, f.function, f.line) for f in result.findings] == [("changed", "calc", 2)], result.notes
+    assert ("your tests", "test_calc.py can't be loaded, so none of its tests can run") in result.findings[0].facts
+
+
+def test_a_conftest_the_change_stops_from_loading_is_proven(make_repo):
+    # pytest stops before any test, as it loads conftest.py
+    app = "def create_app() -> dict:\n    return {}\n\n\ndef version() -> int:\n    return 1\n"
+    files = {"app.py": app, "tests/test_app.py": "def test_app(app):\n    assert app == {}\n",
+             "tests/conftest.py": "import pytest\n\nfrom app import create_app\n\n\n@pytest.fixture\ndef app():\n"
+                                  "    return create_app()\n"}
+    result = _check(make_repo(files, {"app.py": app.replace("create_app", "make_app")}))
+    assert ("tests/conftest.py", "app.make_app") in _broken(result), (result.notes, result.stopped)
+    found = next(f for f in result.findings if f.kind == "breaks")
+    assert found.command == "python -m pytest" and "cannot import name 'create_app' from 'app'" in found.actual
+    assert dict(found.facts)["your tests"] == "none can run: pytest stops as it loads tests/conftest.py"
+
+
 SCRIPT = "import sys\n\nsys.exit('the script ran')\n"
 
 

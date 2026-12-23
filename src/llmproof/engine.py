@@ -828,7 +828,7 @@ class TurnCache:
 
     def merged(self, data: dict | None, reused: set) -> dict:
         """This run's baseline record with the reused results put back in, as one run of all of them would give."""
-        out: dict[str, Any] = {"tests": {}, "hits": [], "broken": {}, "reached": {}, "deps": {}, "captured": {}}
+        out: dict[str, Any] = {"tests": {}, "hits": [], "broken": {}, "reached": {}, "deps": {}, "captured": {}, "files": {}}
         if data is not None:
             out.update({k: data.get(k) or out[k] for k in out})
             out["hits"] = list(out["hits"])
@@ -1264,6 +1264,23 @@ def _unproven(nodeid: str, now: list[dict], before: list[dict], where: str = OLD
         if outcome != "passed":
             return NO_RESULT if outcome is None else f"fails {where} too" if outcome == "failed" else f"{outcome} {where}"
     return ""
+
+
+def _is_file(nodeid: str) -> bool:
+    """Whether this names a test file, or a folder of them, and not a test in one."""
+    return "::" not in nodeid
+
+
+def _quoted(nodeid: str) -> str:
+    """A test as a command line takes it."""
+    return f'"{nodeid}"' if re.search(r"[\s\[\]]", nodeid) else nodeid
+
+
+def _loading_error(failure: str) -> str:
+    """Why pytest couldn't load a test file, from its report: the exception, its last E line."""
+    lines = [line.strip() for line in (failure or "").splitlines() if line.strip()]
+    errors = [line[1:].strip() for line in lines if line.startswith("E ")]
+    return (errors[-1] if errors else lines[-1] if lines else "it can't be loaded")[:300]
 
 
 def _subject(rel: str) -> str:
@@ -1824,8 +1841,10 @@ class _Run:
         self.reused: set[str] = set()  # the tests whose baseline results came from it
         self.killers: dict[str, str] = {}  # planted bug -> the test that failed with it (unknown after a hang)
         self.hung: set[str] = set()  # planted bugs a test ran too long with in a shared session: its own run decides
-        self.failing: list[str] = []  # your tests that failed on the change, in the baseline
+        self.failing: list[str] = []  # your tests that failed on the change, in the baseline, and the test files that
+        # could not be loaded there, each by its path
         self.failures: dict[str, str] = {}  # each of your tests that failed: its failure, in the run that found it
+        self.unstarted: sandbox.Run | None = None  # the baseline, when pytest stopped before any test
         self.away: dict[str, str] = {}  # those that reached for another machine first: the machine (_away)
         self.chosen_tests: list[str] | None = None  # the tests the baseline ran, when not all of yours (_related_round)
         self.related_rank: dict[str, int] = {}  # each other test file _related_round ran: 1 for the likeliest
@@ -3050,6 +3069,10 @@ class _Run:
         """What the baseline run of your tests (_first_tests) shows: the tests the change breaks, how its new tests
         tell the versions apart, and the planted bugs no test catches."""
         suite, mutants = self.suite, self.planted
+        if self.unstarted is not None:
+            with self.clock("broken tests"):
+                if not self._broken_start(self.unstarted):
+                    self._note_unstarted(self.unstarted)
         if suite is None:
             return
         if self.failing:
@@ -3075,12 +3098,22 @@ class _Run:
             with self.clock("planted bugs"):
                 self._mutation(mutants, suite)
 
+    def _note_unstarted(self, run: sandbox.Run) -> None:
+        self.note(f"could not run your tests (pytest exit code {run.code}): {_why_pytest_stopped(run.output)}"
+                  f"{_raised_at(run.output, self.root)}")
+
     def _note_failing(self, among: list[str] | None = None) -> None:
         """Name your failing tests that _broken left out, and why (Stats.left_out): a function only these tests run is
         otherwise reported as one no test covers. Only a test that failed on the old code too already fails; a test
         the change wrote or edited is the change's own, and never one it broke."""
         proven, why = {f.call for f in self.broken}, self.result.stats.left_out
         left = [nodeid for nodeid in (self.failing if among is None else among) if nodeid not in proven]
+        files = [nodeid for nodeid in left if _is_file(nodeid) and nodeid in why]  # one the change stops: a finding's fact
+        left = [nodeid for nodeid in left if not _is_file(nodeid)]
+        if files:
+            their = "its" if len(files) == 1 else "their"
+            self.note(f"{plural(len(files), 'test file')} could not be imported here, so {their} tests were left out "
+                      f"({files[0]}: {_loading_error(self.failures.get(files[0], ''))}; {why[files[0]]})")
         own = [nodeid for nodeid in left if why.get(nodeid) == OWN_TEST]
         before = [nodeid for nodeid in left if why.get(nodeid) in (FAILS_ON_OLD, FAILS_IN_COPY)]
         away = [nodeid for nodeid in left if why.get(nodeid, "").startswith(AWAY + "reached for ")]
@@ -3259,8 +3292,10 @@ class _Run:
                 self.note(f"pytest isn't installed in {self.python}, so your tests didn't run and no bugs were planted: "
                           "install it there (python -m pip install pytest), or name a Python that has it with --python")
                 return None
-            self.note(f"could not run your tests (pytest exit code {run.code}): {_why_pytest_stopped(run.output)}"
-                      f"{_raised_at(run.output, self.root)}")
+            if select is None:
+                self.unstarted = run  # _broken_start: the change may be why
+            else:
+                self._note_unstarted(run)
             return None
         if select is None:
             self._remember_reach(data, reach if files is None else files)
@@ -3272,11 +3307,10 @@ class _Run:
         if select is None:  # said after _broken, which proves some of them broken by the change
             self.failing = sorted(nodeid for nodeid, t in data["tests"].items() if t["outcome"] == "failed")
             self._keep_failures({nodeid: data["tests"][nodeid] for nodeid in self.failing})
-        broken = data.get("broken") or {}
-        if broken and select is None:
-            first, why = next(iter(broken.items()))
-            self.note(f"{plural(len(broken), 'test file')} could not be imported here, so "
-                      f"{'its' if len(broken) == 1 else 'their'} tests were left out ({first}: {why})")
+        if select is None:  # test files that could not be loaded: _broken_files proves some of them broken by the change
+            unloaded = data.get("files") or {}
+            self.failing += sorted(unloaded)
+            self._keep_failures(unloaded)
         hits: dict[tuple, set] = {}
         by_test: dict[str, set] = {}
         ran: dict[str, set] = {}  # the changed lines each test ran, one that failed too
@@ -3323,7 +3357,7 @@ class _Run:
                  or (run.code in (0, 1) and data is None)]
         if wrong or all(run.code == 5 for run, _ in parts):  # each exits with 5 when there are no tests at all
             return (wrong or [parts[0][0]])[0], None
-        merged: dict = {"tests": {}, "broken": {}, "reached": {}, "deps": {}}
+        merged: dict = {"tests": {}, "broken": {}, "reached": {}, "deps": {}, "files": {}}
         hits: dict[tuple, set] = {}
         captured: dict = {}  # function -> the calls each share recorded, each once
         for _, data in parts:
@@ -3490,6 +3524,10 @@ class _Run:
         """Your tests that pass on the old code and fail on the change: each is proof in itself, checked as every
         proof is, twice in fresh processes on each side. Tests the change wrote or edited are its own, not yours. A
         test that reads your files runs in a copy of the old commit first (_broken_readers)."""
+        unloaded = [n for n in failing if _is_file(n)]
+        if unloaded:
+            self._broken_files(unloaded)
+            failing = [n for n in failing if n not in unloaded]
         candidates = [n for n in failing if n.split("[", 1)[0] not in self.new_tests]
         self._leave_out([n for n in failing if n not in candidates], OWN_TEST)
         for nodeid in [n for n in candidates if n in self.away]:
@@ -3537,6 +3575,99 @@ class _Run:
                 continue
             self._add_broken(suite, nodeid, str(now[0][nodeid].get("failure") or ""), f"it passes ({short})",
                              f"fails on your code (2 fresh runs), passes on {short} (2 fresh runs)")
+
+    def _broken_files(self, unloaded: list[str]) -> None:
+        """Your test files that load on the old code and can't on the change: none of their tests can run, so each is
+        proof, checked like a test (_broken). One import often stops many of them at the same line: a finding for each
+        cause, naming the rest. Where the module that no longer imports is a finding already (_import_regressions),
+        that one names them instead. Found on 23 December 2026: a change that deleted a function other code imports was
+        HELD, with a note that one test file could not be imported."""
+        own = {c.path for c in self.changes if is_test_file(c.path)}
+        self._leave_out([n for n in unloaded if n in own], OWN_TEST)
+        causes: dict[tuple, list[str]] = {}  # (its error, where it was raised) -> the files it stops
+        for nodeid in [n for n in unloaded if n not in own]:
+            if nodeid in self.away:
+                self._leave_out([nodeid], AWAY + _reached_for(self.away[nodeid]))
+                continue
+            where = _frame(self.failures[nodeid], self.root)
+            causes.setdefault((_loading_error(self.failures[nodeid]),
+                               None if where is None or where[0] == nodeid else where), []).append(nodeid)
+        first = {files[0]: (cause, files) for cause, files in causes.items()}
+        for files in [files for _, files in first.values()][BROKEN_LIMIT:]:
+            self._leave_out(files, f"llmproof checks only the first {plural(BROKEN_LIMIT, 'cause')} on the old code, in "
+                                   "four runs each")
+        first = dict(list(first.items())[:BROKEN_LIMIT])
+        if not first:
+            return
+        self._export_base()
+        swaps = self._old_source_swaps() if self.base_dir is not None else []
+        if not swaps or self._out_of_time():
+            self._leave_out([n for _, files in first.values() for n in files], NO_TIME if swaps else NO_OLD_CODE)
+            return
+        job, selection = str(self.ws.file("old-source", swaps)), self.ws.file("select", sorted(first))
+        now, before = [], []
+        for _ in range(2):  # fresh processes each time, as for a test
+            now.append(self._outcomes(sorted(first), selection, {}, self._run_limit()))
+            before.append(self._outcomes(sorted(first), selection, {"LLMPROOF_MUTANT": job}, self._run_limit()))
+        for nodeid, ((error, where), files) in first.items():
+            why = _unproven(nodeid, now, before)
+            if why:
+                self._leave_out(files, why)
+                continue
+            passed = sum(1 for n, test in before[0].items() if n.startswith(f"{nodeid}::") and test.get("outcome") == "passed")
+            for name in files:
+                self.result.stats.left_out.pop(name, None)
+            also = [f"{plural(len(files) - 1, 'more test file')}: {', '.join(files[1:4])}{', ...' if len(files) > 4 else ''}"] \
+                if len(files) > 1 else []
+            self._add_unloaded(nodeid, f"{nodeid} can't be loaded, so none of its tests can run", also, "it loads" + (
+                f", and {plural(passed, 'test')} in it pass{'es' if passed == 1 else ''}" if passed else ""), error,
+                self.failures[nodeid], f"python -m pytest {_quoted(nodeid)}")
+
+    def _broken_start(self, stopped: sandbox.Run) -> bool:
+        """Your whole test run, when pytest stops before any test on the change and not on the old code: a conftest.py
+        that imports what the change removed, say. None of your tests can run, so that is proof (whether it is)."""
+        self._export_base()
+        swaps = self._old_source_swaps() if self.base_dir is not None else []
+        if not swaps or self._out_of_time():
+            return False
+        old = {"LLMPROOF_MUTANT": str(self.ws.file("old-source", swaps))}
+
+        def codes(extra: dict) -> list[int | None]:  # fresh processes; which tests there are is all they find out
+            return [sandbox.run(self._pytest([*self.o.tests, "--collect-only"]), self.root, self._suite_env(extra),
+                                self._run_limit()).code for _ in range(2)]
+
+        if any(code in (None, 0, 1, 5) for code in codes({})) or not all(code in (0, 1, 5) for code in codes(old)):
+            return False
+        loading = re.search(r"while loading conftest '([^']+)'", stopped.output)
+        path = Path(loading.group(1)) if loading else None
+        named = path.resolve().relative_to(self.root.resolve()).as_posix() if path is not None and \
+            oc.in_project(str(path), self.root) else "pytest"
+        self._add_unloaded(named, f"none can run: pytest stops{f' as it loads {named}' if loading else ' before the first'}", [],
+                           "pytest finds and runs them", _why_pytest_stopped(stopped.output), stopped.output,
+                           "python -m pytest")
+        return True
+
+    def _add_unloaded(self, nodeid: str, said: str, also: list[str], old: str, error: str, failure: str,
+                      command: str) -> None:
+        """Tests of yours the change keeps from loading, as a finding: or as a fact of the finding about the module that
+        no longer imports (_import_regressions), when the same line of it stops them."""
+        short, t = self.base.sha[:7], self._broken_by(set(), failure)
+        where = _frame(failure, self.root) or (nodeid, 1)
+        deleted = self._deleted_by_change(error, t.import_root)
+        facts = [("your tests", said), ("on the old code", f"{old} ({short})"), ("on your code", error),
+                 ("where", f"{where[0]}, line {where[1]}")]
+        if deleted:
+            facts.append(("deleted", f"this change removed {deleted[0]} from {deleted[1]}, but the import still needs it"))
+        facts += [("stops too", name) for name in also]
+        found = Finding("breaks", t.name, t.rel, t.lineno, TITLES["breaks"], nodeid, facts, f"loads, as on {short}", error,
+                        self._line(*where), nodeid, "", "", command,
+                        f"can't be loaded on your code (2 fresh runs), loads on {short} (2 fresh runs)")
+        for c in self.candidates:
+            if c.extra.get("import") and c.suspect and (c.suspect["file"], c.suspect["line"]) == where and \
+                    (c.extra["error"].startswith(error) or error.startswith(c.extra["error"])):  # one may end "Did you
+                c.extra.setdefault("unloaded", []).append((" and ".join([said, *also]), found))  # mean 'False'?"
+                return
+        self.broken.append(found)
 
     def _broken_readers(self, suite: dict, readers: list[str]) -> set[str]:
         """Your failing tests that read your files (_reads_sources), checked against a copy of the old commit: the
@@ -3611,7 +3742,7 @@ class _Run:
         t = self._broken_by(suite["ran"].get(nodeid, set()), failure_text)
         failure = _failure_line(failure_text)
         test_file, _, test_name = nodeid.partition("::")
-        command = "python -m pytest " + (f'"{nodeid}"' if re.search(r"[\s\[\]]", nodeid) else nodeid)
+        command = f"python -m pytest {_quoted(nodeid)}"
         facts = [("your test", nodeid), ("on the old code", old), ("on your code", failure)]
         if test_file in self.related_rank:
             facts.append(("found in", f"{test_file}, file {self.related_rank[test_file]} of the "
@@ -3664,7 +3795,8 @@ class _Run:
         if batches:  # each starts in its turn, the likeliest files first, whichever ends first
             with ThreadPoolExecutor(max_workers=min(len(batches), self._workers())) as pool:
                 results = list(pool.map(run, batches))
-        ended = {nodeid.split("::")[0] for outcomes in results if outcomes for nodeid in outcomes}
+        ended = {nodeid.split("::")[0] for outcomes in results if outcomes for nodeid, test in outcomes.items()
+                 if not _is_file(nodeid) or test.get("outcome") == "failed"}  # that it loaded says none of its tests ran
         ran = [rel for batch in batches for rel in batch if rel in ended]  # a file none of whose tests ended didn't run
         failed = [nodeid for outcomes in results if outcomes
                   for nodeid in sorted(n for n, test in outcomes.items() if test.get("outcome") == "failed")]
@@ -3848,7 +3980,8 @@ class _Run:
 
     def _outcomes(self, files: list[str], selection: Path, extra: dict, timeout: float | None = None,
                   root: Path | None = None) -> dict:
-        """The selected tests of yours, run once in a fresh process: {test id: {"outcome", "failure", ...}}. A run
+        """The selected tests of yours, run once in a fresh process: {test id: {"outcome", "failure", ...}}, and each
+        of their files, by its path: "passed" when it loaded, "failed" when it couldn't be. A run
         stopped at its time limit writes no record at its end, so each test's outcome also goes to a file the moment
         the test ends, and the tests that ended before the stop keep theirs. Found on SWE-bench: a batch of
         xarray-7393's other test files that _related_round's time cut short lost every result in it, the failures
@@ -3861,7 +3994,8 @@ class _Run:
                                          LLMPROOF_ENDED=str(ended)), where),
                     self.o.suite_timeout if timeout is None else timeout)
         try:
-            return json.loads(record.read_text(encoding="utf-8"))["tests"]
+            data = json.loads(record.read_text(encoding="utf-8"))
+            return {**(data.get("files") or {}), **data["tests"]}
         except (OSError, ValueError, KeyError, TypeError):
             return _ended_tests(ended)
 
@@ -4592,6 +4726,7 @@ class _Run:
             if c.extra.get("deleted"):
                 name, file = c.extra["deleted"]
                 facts.append(("deleted", f"this change removed {name} from {file}, but the import still needs it"))
+            facts += [("your tests", said) for said, _ in c.extra.get("unloaded", [])]
             return facts
         call = self._call_text(c)
 
@@ -4844,6 +4979,7 @@ class _Run:
             if rel not in checked:
                 path.unlink()
                 self.result.stats.dropped += 1
+                self.result.findings += [found for _, found in c.extra.get("unloaded", [])]  # proof all the same
                 if told < 3 and rel in self.why_dropped:  # what llmproof saw but couldn't prove: said, never counted
                     self.note(f"{c.target.name}: left out a difference llmproof saw, as the test that shows it "
                               f"{self.why_dropped[rel]}")

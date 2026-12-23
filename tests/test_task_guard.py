@@ -170,19 +170,27 @@ def test_a_guarded_run_writes_only_in_its_temporary_folder_and_to_llmproofs_reco
 
 
 def test_a_check_file_that_takes_a_blocked_step_as_it_loads_is_recorded_as_failing(monkeypatch):
-    for name in ("_outcomes", "_failures", "_broken"):
+    for name in ("_outcomes", "_failures", "_broken", "_files"):
         monkeypatch.setattr(_plugin, name, {})
     said = "E   PermissionError: blocked by llmproof: writing a file in a task check"
-    blocked = types.SimpleNamespace(failed=True, nodeid=".llmproof/task-checks/test_task_x.py", longreprtext=said)
+
+    def loading(nodeid: str, failed: bool, text: str = ""):
+        return types.SimpleNamespace(failed=failed, passed=not failed, nodeid=nodeid, longreprtext=text)
+
+    blocked = loading(".llmproof/task-checks/test_task_x.py", True, said)
     monkeypatch.setattr(_plugin, "_GUARDED", False)
     _plugin.pytest_collectreport(blocked)
     assert _plugin._outcomes == {} and _plugin._broken == {blocked.nodeid: said[1:].strip()}
     monkeypatch.setattr(_plugin, "_GUARDED", True)
     _plugin.pytest_collectreport(blocked)
-    _plugin.pytest_collectreport(types.SimpleNamespace(failed=True, nodeid="other.py", longreprtext="E   ImportError"))
-    _plugin.pytest_collectreport(types.SimpleNamespace(failed=True, nodeid="", longreprtext=said))  # the session's
-    _plugin.pytest_collectreport(types.SimpleNamespace(failed=False, nodeid="fine.py", longreprtext=""))
+    _plugin.pytest_collectreport(loading("other.py", True, "E   ImportError"))
+    _plugin.pytest_collectreport(loading("", True, said))  # the session's
+    _plugin.pytest_collectreport(loading("fine.py", False))
     assert _plugin._outcomes == {blocked.nodeid: "failed"} and _plugin._failures == {blocked.nodeid: said}
+    # and of every file, whether it loaded: a change that stops one of yours from loading is proven by that
+    assert {name: f["outcome"] for name, f in _plugin._files.items()} == {
+        blocked.nodeid: "failed", "other.py": "failed", ".": "failed", "fine.py": "passed"}
+    assert _plugin._files["other.py"]["failure"] == "E   ImportError"
 
 
 PROJECT = """import os

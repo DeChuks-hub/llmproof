@@ -129,6 +129,12 @@
   the change alters code outside functions, every test runs.
 - **A module that no longer imports stays in the report.** A second check of the same code picks up what the first one
   found, and dropped a finding about the module itself: PROVEN became HELD.
+- **A test file your change stops from loading is proof.** A change that deleted a function other code still imports
+  was HELD, with a note that a test file could not be imported: a file that can't be loaded has no failing test in it
+  to prove anything by. Now a test file that loads on the old code and can't on the change is a finding, checked twice
+  on each version like any test: one for each cause, which names the other files it stops, and the module's own finding
+  names them when llmproof has shown that the module no longer imports. So is a `conftest.py` the change breaks, which
+  stops pytest before any test. A file that can't be loaded on the old code either proves nothing, and the notes say so.
 
 ## 0.2.0 (22 December 2026)
 

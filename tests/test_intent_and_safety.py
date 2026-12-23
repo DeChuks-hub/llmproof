@@ -176,7 +176,8 @@ def test_a_run_stopped_at_its_time_limit_keeps_the_outcomes_of_the_tests_that_en
         started = time.monotonic()  # a run that ends writes its record, the one read
         whole = eng._outcomes(["test_some.py"], chosen, {}, 120.0)
         took = time.monotonic() - started
-        assert {nodeid: test["outcome"] for nodeid, test in whole.items()} == every and read == []
+        assert {nodeid: test["outcome"] for nodeid, test in whole.items()} == dict(every, **{"test_some.py": "passed"})
+        assert read == [] and whole.pop("test_some.py")["outcome"] == "passed"  # the file loaded: said once a run ends
         assert "assert 7 == 6" in whole["test_some.py::test_fails"]["failure"]
         # Stopped at its time limit as a test that failed cleans up: that test failed, whatever its clean-up does
         started = time.monotonic()
