@@ -122,6 +122,7 @@ NO_RESULT = "a fresh run gave no result: out of time, or the run stopped"
 NO_TIME = "no time left to run it on the old code"
 NO_OLD_CODE = "llmproof had no old version of the changed code to run it on"
 OWN_TEST = "the change wrote or edited it"  # a failing test of the change's own is the change's to fix, not yours
+AWAY = "it "  # and _reached_for: with a network, the other machine answers the test, and it may well pass
 RELATED_BATCH = 4  # test files to a process in _related_round: a file that runs past the time left costs only its own
 RELATED_SECONDS = 60.0  # the least time _related_round gets: twice what your chosen tests took, when that is longer
 
@@ -934,7 +935,8 @@ def _ended_tests(path: Path) -> dict:
     for line in lines:
         try:
             test = json.loads(line)
-            tests[str(test["test"])] = {"outcome": str(test["outcome"]), "failure": str(test.get("failure") or "")}
+            tests[str(test["test"])] = {"outcome": str(test["outcome"]), "failure": str(test.get("failure") or ""),
+                                        **({"away": str(test["away"])} if "away" in test else {})}
         except (ValueError, KeyError, TypeError):
             continue
     return tests
@@ -1197,6 +1199,38 @@ def _paths_in(text: str) -> set[str]:
     return found
 
 
+# llmproof's own network block, as a failure tells it
+_BLOCKED = re.compile(r"llmproof blocked a network (?:connection to|lookup of) ([^\s'\")\]}]+)|network blocked by llmproof")
+
+
+def _reached_for(host: str) -> str:
+    """What code that reached for another machine did, for a note: with the machine, when it named one."""
+    return f"reached for {host + ', ' if host else ''}another machine, which llmproof doesn't let your code reach"
+
+
+def _otherwise(host: str | None) -> str:
+    """What both versions do on an input when nothing is made to fail there: behave the same, or, when the input
+    reached for another machine (host, "" when it named none), nothing llmproof can compare."""
+    if host is None:
+        return "with nothing failing, both versions behave the same on this input"
+    return (f"with nothing failing, both versions reach for {host + ', ' if host else ''}another machine, which llmproof "
+            "doesn't let your code reach")
+
+
+def _named(outcomes: list[dict]) -> str:
+    """The first machine these outcomes, each left out for reaching for one (_harness.Away), name; "" when none does."""
+    return next((str(o["away"]) for o in outcomes if o["away"]), "")
+
+
+def _away(test: dict) -> str | None:
+    """The machine a test of yours reached for ("" when it named none), or None when it stayed on this one: from the
+    plugin's record, or from its failure, as a fixture that reached out once fails every test that uses it."""
+    if isinstance(test.get("away"), str):
+        return test["away"]
+    said = _BLOCKED.search(str(test.get("failure") or ""))
+    return (said.group(1) or "") if said else None
+
+
 def _unproven(nodeid: str, now: list[dict], before: list[dict], where: str = OLD_CODE) -> str:
     """Why a failing test of yours is no proof that the change broke it, from its fresh runs on your code (now), in
     each of which it must fail, and on the old code (before, run where says), in each of which it must pass: "" when
@@ -1205,6 +1239,9 @@ def _unproven(nodeid: str, now: list[dict], before: list[dict], where: str = OLD
         outcome = run.get(nodeid, {}).get("outcome")
         if outcome != "failed":
             return NO_RESULT if outcome is None else f"{outcome} on your code in a fresh run"
+        host = _away(run[nodeid])
+        if host is not None:
+            return AWAY + _reached_for(host)
     for run in before:
         outcome = run.get(nodeid, {}).get("outcome")
         if outcome != "passed":
@@ -1734,6 +1771,7 @@ class _Run:
         self.hung: set[str] = set()  # planted bugs a test ran too long with in a shared session: its own run decides
         self.failing: list[str] = []  # your tests that failed on the change, in the baseline
         self.failures: dict[str, str] = {}  # each of your tests that failed: its failure, in the run that found it
+        self.away: dict[str, str] = {}  # those that reached for another machine first: the machine (_away)
         self.chosen_tests: list[str] | None = None  # the tests the baseline ran, when not all of yours (_related_round)
         self.related_rank: dict[str, int] = {}  # each other test file _related_round ran: 1 for the likeliest
         self.setting_words: dict[str, str] | None = None  # names with an underscore the intent asks about (_settings_named)
@@ -1804,7 +1842,8 @@ class _Run:
             with self.clock("sequences"):
                 self._compare_sequences()
             with self.clock("faults"):
-                self._compare_faults()
+                failed = self._compare_faults()
+            self._note_away(failed)
             self._apply_intent()
         if self.current:
             self._tests_phase()
@@ -2022,7 +2061,44 @@ class _Run:
                     self._count_search(entry.get("searched"), bool(searches.get(t.key)))
                     self._index_reach(t, entry, lines)
                     self.result.stats.inputs += sum(1 for o in entry["outcomes"] if o and o["k"] != "skip")
-        self.result.stats.functions = len(self.current)
+        self._count_checked()
+
+    def _count_checked(self) -> None:
+        """Count the functions checked: those with an input llmproof could judge, which one that reached for another
+        machine isn't (_harness.Away)."""
+        self.result.stats.functions = sum(1 for entry in self.current.values() if not self._all_away(entry))
+
+    @staticmethod
+    def _all_away(entry: dict) -> bool:
+        """Whether each input the function ran on reached for another machine: nothing it returned can be compared."""
+        tried = [o for o in entry["outcomes"] if o and (o["k"] != "skip" or "away" in o)]
+        return bool(tried) and all("away" in o for o in tried)
+
+    def _note_away(self, failed: dict[str, str]) -> None:
+        """Say which inputs reached for another machine: each is left out of every proof, as only llmproof's network
+        block made it end as it did (see _harness.Away). Found on 23 December: a change that read a rate from an API was
+        "proven" to change behaviour. failed: the call whose failure each function was compared on (_compare_faults)."""
+        for t in self.targets:
+            cur = self.current.get(t.key)
+            tried = [(i, o) for i, o in enumerate((cur or {}).get("outcomes") or []) if o and (o["k"] != "skip" or "away" in o)]
+            away = [o for _, o in tried if "away" in o]
+            if away and len(away) == len(tried):
+                each = f"each input llmproof tried {_reached_for(_named(away))}"
+                self.note(f"{t.name}: {each}, so it was compared only on what it does when {failed[t.key]}() fails"
+                          if t.key in failed else f"skipped {t.name}: {each}")
+                continue
+            if away:
+                self.note(f"{t.name}: {len(away)} of {len(tried)} inputs llmproof tried {_reached_for(_named(away))}, so "
+                          "they were left out")
+            # the inputs the old version reached for another machine on can't be compared either
+            usable, old = [i for i, o in tried if "away" not in o], (self.old.get(t.key) or {}).get("outcomes") or []
+            gone = [old[i] for i in usable if i < len(old) and "away" in (old[i] or {})]
+            if gone and len(gone) == len(usable):
+                self.note(f"{t.name}: on each input llmproof tried, the old version {_reached_for(_named(gone))}, so none "
+                          "was compared")
+            elif gone:
+                self.note(f"{t.name}: on {len(gone)} of {len(usable)} inputs llmproof tried, the old version "
+                          f"{_reached_for(_named(gone))}, so they were left out")
 
     def _lines_to_trace(self, group: list) -> list | None:
         """For functions of one file, the lines each call records it runs: the file's changed lines, and the lines of
@@ -2039,6 +2115,7 @@ class _Run:
         if self.result.stats.searched:
             self.note(f"llmproof's search found inputs for {plural(self.result.stats.searched, 'changed line')} its "
                       "first inputs never ran (see --search); the old code ran on each, as on any other input")
+        self._count_checked()
         self._note_unreached()
 
     def _count_search(self, searched: dict | None, asked: bool, again: bool = False) -> None:
@@ -2088,7 +2165,7 @@ class _Run:
         """Say which changed lines none of llmproof's inputs ran: there, a function that held was never tried."""
         missed = []
         for t in self.targets:
-            if t.key in self.current:
+            if t.key in self.current and not self._all_away(self.current[t.key]):  # _note_away says why for those
                 missed += [(t, first) for first in sorted({first for first, last in self._missed(t)})]
         self.result.stats.unreached = len(missed)
         if not missed:
@@ -2515,11 +2592,17 @@ class _Run:
                     found.append(key)
         return found[:4]
 
-    def _compare_faults(self) -> None:
+    def _compare_faults(self) -> dict[str, str]:
         """What a changed function does when something it calls fails, old version against new: the same
         failure, raised as the real call raises it (a missing file, malformed JSON, a server that can't be
         reached), on inputs where both versions agree when nothing fails. A difference is a change in how
-        the failure is handled, which a rewrite makes when it drops or narrows a try/except."""
+        the failure is handled, which a rewrite makes when it drops or narrows a try/except.
+
+        An input on which both versions reach for another machine counts too: what they return there can't be compared
+        (_harness.Away), but what they do when the server can't be reached can. One on which only the new version does
+        never counts: that it can fail there is what the change is, not a change in how a failure is handled. Returns
+        each function compared, with the call that failed."""
+        compared: dict[str, str] = {}
         for t in self.targets:
             cur, old = self.current.get(t.key), self.old.get(t.key)
             if not cur or not old or t.key in self.in_place:
@@ -2528,9 +2611,11 @@ class _Run:
             points = self._fault_points(t) if usable is not None else []
             if usable is None or not points:
                 continue
-            same = set(usable) - self.changed_inputs.get(t.key, set())
-            rows = sorted((i for i in same if (cur["outcomes"][i] or {}).get("k") == "ok"),
-                          key=lambda i: _simplicity(cur["inputs"][i], cur["inputs"][0]))[:FAULT_INPUTS]
+            simplest = sorted(set(usable) - self.changed_inputs.get(t.key, set()),
+                              key=lambda i: _simplicity(cur["inputs"][i], cur["inputs"][0]))
+            both = [(i, cur["outcomes"][i] or {}, old["outcomes"][i] or {}) for i in simplest]
+            rows = [i for i, now, then in both if now.get("k") == "ok" and "away" not in then][:FAULT_INPUTS]
+            rows += [i for i, now, then in both if "away" in now and "away" in then][:FAULT_INPUTS]
             if not rows:
                 continue
             base_module, base_root = self._base_module(t)
@@ -2549,8 +2634,10 @@ class _Run:
                 b = (now.get("targets") or {}).get(f"F{n}/{t.qualname}") or {}
                 if a.get("status") != "ran" or b.get("status") != "ran":
                     continue
-                diffs = [j for j, (x, y) in enumerate(zip(a["outcomes"], b["outcomes"]))
-                         if oc.same_outcome(x, y, declared) is False]
+                verdicts = [oc.same_outcome(x, y, declared) for x, y in zip(a["outcomes"], b["outcomes"])]
+                diffs = [j for j, same in enumerate(verdicts) if same is False]
+                if any(same is not None for same in verdicts):
+                    compared.setdefault(t.key, key)
                 for j in diffs:  # the inputs are simplest first
                     row, was, now_ = cur["inputs"][rows[j]], a["outcomes"][j], b["outcomes"][j]
                     try:
@@ -2560,10 +2647,12 @@ class _Run:
                     self.candidates.append(_Candidate(
                         "changed", t, meta, row, was, now_, _arg_changes(was, now_), line=t.lineno,
                         extra={"fault": self._fault(key, t.module), "when": f"{key}() fails: {FAULTS[key][3]}",
-                               "differs": len(diffs), "compared": len(rows)}))
+                               "differs": len(diffs), "compared": sum(1 for same in verdicts if same is not None),
+                               "away": cur["outcomes"][rows[j]].get("away")}))
                     break
                 if diffs:
                     break  # one failure is enough to show the change, for each function
+        return compared
 
     @staticmethod
     def _fault(key: str, module: str) -> dict:
@@ -2874,7 +2963,8 @@ class _Run:
         left = [nodeid for nodeid in (self.failing if among is None else among) if nodeid not in proven]
         own = [nodeid for nodeid in left if why.get(nodeid) == OWN_TEST]
         before = [nodeid for nodeid in left if why.get(nodeid) in (FAILS_ON_OLD, FAILS_IN_COPY)]
-        unshown = [nodeid for nodeid in left if nodeid not in own and nodeid not in before]
+        away = [nodeid for nodeid in left if why.get(nodeid, "").startswith(AWAY + "reached for ")]
+        unshown = [nodeid for nodeid in left if nodeid not in own and nodeid not in before and nodeid not in away]
         other = "other " if among is not None else ""
         if own:
             one = len(own) == 1
@@ -2886,6 +2976,12 @@ class _Run:
             names = ", ".join(before[:3]) + (", ..." if len(before) > 3 else "")
             self.note(f"{len(before)} of your {other}tests already fail{'s' if len(before) == 1 else ''}; llmproof left "
                       f"{'it' if len(before) == 1 else 'them'} out ({names})")
+        if away:
+            one = len(away) == 1
+            names = ", ".join(away[:3]) + (", ..." if len(away) > 3 else "")
+            reached = next((why[n] for n in away if why[n] != AWAY + _reached_for("")), why[away[0]])[len(AWAY):]
+            self.note(f"{len(away)} of your {other}tests fail{'s' if one else ''} on your code, having {reached}, so "
+                      f"llmproof can't tell whether the change broke {'it' if one else 'them'} ({names})")
         if unshown:
             one = len(unshown) == 1
             reasons = "; ".join(f"{nodeid}: {why.get(nodeid, 'no reason recorded')}" for nodeid in unshown[:3]) + (
@@ -3052,7 +3148,7 @@ class _Run:
         passed = {nodeid for nodeid, t in data["tests"].items() if t["outcome"] == "passed"}
         if select is None:  # said after _broken, which proves some of them broken by the change
             self.failing = sorted(nodeid for nodeid, t in data["tests"].items() if t["outcome"] == "failed")
-            self.failures.update({nodeid: str(data["tests"][nodeid].get("failure") or "") for nodeid in self.failing})
+            self._keep_failures({nodeid: data["tests"][nodeid] for nodeid in self.failing})
         broken = data.get("broken") or {}
         if broken and select is None:
             first, why = next(iter(broken.items()))
@@ -3260,6 +3356,9 @@ class _Run:
         test that reads your files runs in a copy of the old commit first (_broken_readers)."""
         candidates = [n for n in failing if n.split("[", 1)[0] not in self.new_tests]
         self._leave_out([n for n in failing if n not in candidates], OWN_TEST)
+        for nodeid in [n for n in candidates if n in self.away]:
+            self._leave_out([nodeid], AWAY + _reached_for(self.away[nodeid]))
+            candidates.remove(nodeid)
         if candidates:  # the old commit, copied out here should nothing have run on it yet: a change that only adds
             self._export_base()  # functions has none to run there (sympy-19346's patches on SWE-bench)
         # Only a failure that names a file the change made can be proof in the copy (_broken_readers): those take its
@@ -3329,6 +3428,11 @@ class _Run:
                              "your files", f"fails on your code (2 fresh runs), passes in a copy of {short} "
                              "(2 fresh runs)")
         return proven
+
+    def _keep_failures(self, failed: dict) -> None:
+        """The records of your tests that failed: what each failure says, and which reached for another machine."""
+        self.failures.update({nodeid: str(test.get("failure") or "") for nodeid, test in failed.items()})
+        self.away.update({nodeid: host for nodeid, test in failed.items() if (host := _away(test)) is not None})
 
     def _leave_out(self, nodeids: list[str], why: str) -> None:
         """Why each of these failing tests of yours is no proof (Stats.left_out), the first reason found: a test that
@@ -3411,8 +3515,8 @@ class _Run:
         failed = [nodeid for outcomes in results if outcomes
                   for nodeid in sorted(n for n, test in outcomes.items() if test.get("outcome") == "failed")]
         for outcomes in results:
-            self.failures.update({nodeid: str(test.get("failure") or "") for nodeid, test in (outcomes or {}).items()
-                                  if test.get("outcome") == "failed"})
+            self._keep_failures({nodeid: test for nodeid, test in (outcomes or {}).items()
+                                 if test.get("outcome") == "failed"})
         self.result.stats.related = len(ran)
         self.result.stats.related_files = ran
         self.result.stats.related_unrun = [rel for rel in files if rel not in ended]
@@ -4347,7 +4451,7 @@ class _Run:
                                           "through what the earlier calls left in it"))
             if c.extra.get("fault"):
                 facts.insert(1, ("when", f"{c.extra['when']} (made to happen, as the real call fails)"))
-                facts.insert(4, ("otherwise", "with nothing failing, both versions behave the same on this input"))
+                facts.insert(4, ("otherwise", _otherwise(c.extra.get("away"))))
             if c.check_args:
                 facts.insert(3, ("arguments", "it now leaves its arguments in a different state"))
             if c.extra.get("crash"):
@@ -4445,7 +4549,7 @@ class _Run:
             before, now = _describe_pair(c.expect, c.other)
             doc = [f"llmproof: behaviour changed in {t.name} when {c.extra['when']}", "",
                    f"When that happens, before this change ({short}), {call_text} {before}.",
-                   f"Now it {_present(now)}. With nothing failing, both versions behave the same on this input.", "",
+                   f"Now it {_present(now)}.", f"W{_otherwise(c.extra.get('away'))[1:]}.", "",
                    "This test makes the same failure happen, raised the way the real call raises it, and pins the",
                    f"old behaviour: it fails on your code and passes on {short}.",
                    "If you meant to change this, delete the test. If not, it shows the regression."]

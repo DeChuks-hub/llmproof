@@ -53,6 +53,7 @@ import time
 import traceback
 import types
 import typing
+import weakref
 
 # ------------------------------------------------------------------ safety
 
@@ -75,18 +76,73 @@ def _is_local(host: object) -> bool:
     return address.is_loopback or bool(mapped and mapped.is_loopback)
 
 
+class Away:
+    """How often the code under test reached for another machine, refused here or sent to the run's proxy (which
+    refuses it), and the last one it named. What a call that did returned or raised tells nothing about the code, as
+    the other machine would have answered it, so the call is left out (_stayed)."""
+
+    times = 0
+    host = ""
+
+    @classmethod
+    def reached(cls, host: object = "") -> None:
+        cls.times += 1
+        cls.named(host)
+
+    @classmethod
+    def named(cls, host: object) -> None:
+        if host:  # what names no machine never erases the name found before it
+            cls.host = (host.decode("ascii", "replace") if isinstance(host, bytes) else str(host)).strip("[]")[:100]
+
+
+PROXY_NAMES = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
+# How a request sent to a proxy starts: "CONNECT api.example.com:443 HTTP/1.1", "GET http://api.example.com/ HTTP/1.1"
+_ASKED_OF_A_PROXY = re.compile(rb"[A-Z]+ (?:[a-z][a-z0-9+.-]*://)?(?:[^\s/@]*@)?(\[[^\]\s]*\]|[^\s/:?#]+)")
+
+
+def _proxy_ports() -> set:
+    """The ports of this machine that the run's proxy settings name: what connects there asks for another machine."""
+    from urllib.parse import urlsplit
+
+    found = set()
+    for name in PROXY_NAMES:
+        try:
+            url = urlsplit(os.environ.get(name, ""))
+            if url.port and _is_local(url.hostname or ""):
+                found.add(url.port)
+        except ValueError:  # no URL
+            continue
+    return found
+
+
 def block_network() -> None:
     """Refuse connections to anything but this machine. A request sent through the run's proxy (HTTP_PROXY)
-    goes to llmproof's own listener on this machine, which refuses it at once (sandbox.Refuser).
+    goes to llmproof's own listener on this machine, which refuses it at once (sandbox.Refuser). Each is counted (Away).
 
     This stops accidental network calls from the code under test. It is not a
     security boundary: code that is trying to get around it can.
     """
     import socket
 
-    def check(address):
-        if isinstance(address, tuple) and address and not _is_local(address[0]):
+    proxies = _proxy_ports()
+    asking: weakref.WeakSet = weakref.WeakSet()  # connections to the proxy yet to say which machine they are for
+
+    def check(address, sock=None):
+        if not isinstance(address, tuple) or not address:
+            return
+        if not _is_local(address[0]):
+            Away.reached(address[0])
             raise OSError(f"llmproof blocked a network connection to {address[0]}")
+        if sock is not None and address[1] in proxies:
+            Away.reached()
+            asking.add(sock)
+
+    def asks(sock, data):
+        if sock in asking:
+            asking.discard(sock)
+            line = _ASKED_OF_A_PROXY.match(bytes(memoryview(data)[:500]))
+            if line:
+                Away.named(line.group(1))
 
     def own_name(host) -> bool:  # this machine's own, which a server asks for: its system knows it
         name = host.decode("ascii", "replace") if isinstance(host, bytes) else str(host)
@@ -94,13 +150,20 @@ def block_network() -> None:
 
     def connects(real):
         def connect(self, address):
-            check(address)
+            check(address, self)
             return real(self, address)
         return connect
+
+    def sends(real):
+        def send(self, data, *args):
+            asks(self, data)
+            return real(self, data, *args)
+        return send
 
     def looks_up(real):
         def lookup(host, *args, **kwargs):
             if host is not None and not _is_local(host) and not own_name(host):
+                Away.reached(host)
                 raise socket.gaierror(f"llmproof blocked a network lookup of {host}")
             return real(host, *args, **kwargs)
         return lookup
@@ -108,6 +171,8 @@ def block_network() -> None:
     # This process's own socket methods, replaced on purpose: the network block (mypy can't see a method set)
     socket.socket.connect = connects(socket.socket.connect)  # type: ignore[method-assign]
     socket.socket.connect_ex = connects(socket.socket.connect_ex)  # type: ignore[method-assign]
+    socket.socket.send = sends(socket.socket.send)  # type: ignore[method-assign]
+    socket.socket.sendall = sends(socket.socket.sendall)  # type: ignore[method-assign]
     socket.getaddrinfo = looks_up(socket.getaddrinfo)
     socket.gethostbyname = looks_up(socket.gethostbyname)
     socket.gethostbyname_ex = looks_up(socket.gethostbyname_ex)
@@ -130,17 +195,22 @@ def block_network() -> None:
     else:  # asyncio connects and sends there through Windows' own calls, never the socket's methods
         from asyncio.windows_events import IocpProactor
 
-        real_connect, real_send_to = IocpProactor.connect, IocpProactor.sendto
+        real_connect, real_send, real_send_to = IocpProactor.connect, IocpProactor.send, IocpProactor.sendto
 
         def connect_ex(self, conn, address):
-            check(address)
+            check(address, conn)
             return real_connect(self, conn, address)
+
+        def send(self, conn, buf, flags=0):
+            asks(conn, buf)
+            return real_send(self, conn, buf, flags)
 
         def send_to(self, conn, buf, flags=0, addr=None):
             check(addr)
             return real_send_to(self, conn, buf, flags, addr)
 
         IocpProactor.connect = connect_ex  # type: ignore[method-assign]
+        IocpProactor.send = send  # type: ignore[method-assign]
         IocpProactor.sendto = send_to  # type: ignore[method-assign]
 
 
@@ -2449,11 +2519,24 @@ def call_once(target: Target, row, watchdog: Watchdog, timeout: float, trace: st
               fault: dict | None = None, keep: dict | None = None) -> dict:
     """One call on an input row. With ``keep``, the values it was given and what it returned are kept there, for
     the laws checked after it (check_laws), and whether it left its arguments as it found them is recorded."""
+    before = Away.times
     try:
         values = [build(r) for r in row]
     except BaseException as exc:  # a constructor in the project rejected the input
-        return {"k": "skip", "why": f"could not build the input: {type(exc).__name__}: {_safe_str(exc)}"}
-    return call_with(target, values, watchdog, timeout, trace, only, fault, keep=keep)
+        return _stayed({"k": "skip", "why": f"could not build the input: {type(exc).__name__}: {_safe_str(exc)}"}, before)
+    return _stayed(call_with(target, values, watchdog, timeout, trace, only, fault, keep=keep), before)
+
+
+def _stayed(outcome: dict, before: int) -> dict:
+    """The outcome of a call, or, when the code reached for another machine since ``before`` (Away.times), a record of
+    just that: llmproof's network block, not the code, decided what the call did."""
+    if Away.times == before or "away" in outcome:
+        return outcome
+    left = {"k": "skip", "why": "it reached for another machine", "away": Away.host}
+    Away.host = ""
+    if "lines" in outcome:  # it did run them
+        left["lines"] = outcome["lines"]
+    return left
 
 
 def call_with(target: Target, values: list, watchdog: Watchdog, timeout: float, trace: str | None = None,
@@ -2468,8 +2551,9 @@ def call_with(target: Target, values: list, watchdog: Watchdog, timeout: float, 
             patch.__enter__()
         except BaseException as exc:  # the fault could not be set up: no outcome of the function's own
             return {"k": "skip", "why": f"could not make {fault['where']} fail: {type(exc).__name__}: {_safe_str(exc)}"}
+    before = Away.times
     try:
-        return _call_with(target, values, watchdog, timeout, trace, only, state, keep)
+        return _stayed(_call_with(target, values, watchdog, timeout, trace, only, state, keep), before)
     finally:
         if fault is not None:
             patch.__exit__(None, None, None)
@@ -2850,7 +2934,7 @@ def check_laws(target: Target, row: list, kept: dict, plan: dict, watchdog: Watc
     for law, check in _LAW_CHECKS.items():
         if law not in plan:
             continue
-        state["probe"] = law
+        state["probe"], before = law, Away.times
         try:
             found[law] = check(target, row, kept, plan[law], watchdog, timeout)
         except _NotApplicable:
@@ -2861,6 +2945,8 @@ def check_laws(target: Target, row: list, kept: dict, plan: dict, watchdog: Watc
             found[law] = "raised"
         finally:
             watchdog.deadline = None
+            if Away.times != before:  # an extra call reached for another machine: it says nothing (Away)
+                found.pop(law, None)
     state["probe"] = None
     return found
 

@@ -488,6 +488,81 @@ def test_node_fetch_started_by_a_test_cannot_reach_another_machine(tmp_path, mon
     assert asked and _took(run.output) < 0.5, run.output
 
 
+RATES = """import json
+import socket
+import urllib.request
+from urllib.parse import quote
+
+
+def rate(currency: str) -> float:
+    return 1.0 if currency == "USD" else 1.1
+
+
+def status(host: str) -> int:
+    return 200 if host else 404
+
+
+def convert(amount: float, currency: str) -> float:
+    with urllib.request.urlopen("http://fx.example.com/" + quote(currency), timeout=5) as answer:
+        return amount * json.load(answer)["rate"]
+"""
+UNREACHABLE = "another machine, which llmproof doesn't let your code reach"
+
+
+def test_an_input_that_reaches_another_machine_is_left_out_and_never_proven_a_change(make_repo):
+    # 23 December: a change that read a rate from an API was "proven" to change behaviour: "URLError: Tunnel connection
+    # failed: 403 network blocked by llmproof". Only llmproof's network block made the call fail; with a network it
+    # returns the API's answer. Each input that reached for another machine is now left out and named, sent through
+    # the proxy (urllib heeds HTTPS_PROXY and HTTP_PROXY) or straight to it, by the new version or by the old.
+    new = RATES.replace('    return 1.0 if currency == "USD" else 1.1\n',
+                        '    if currency == "USD":\n        return 1.0\n'
+                        '    with urllib.request.urlopen("https://api.example.com/rates/" + quote(currency), timeout=5) as answer:\n'
+                        '        return json.load(answer)["rate"]\n')
+    new = new.replace("    return 200 if host else 404\n",
+                      '    with socket.create_connection(("status.example.com", 443), timeout=5):\n        return 200\n')
+    new = new.replace('    with urllib.request.urlopen("http://fx.example.com/" + quote(currency), timeout=5) as answer:\n'
+                      '        return amount * json.load(answer)["rate"]\n',
+                      '    return amount * (1.0 if currency == "USD" else 1.1)\n')
+    result = check(Options(path=str(make_repo({"rates.py": RATES}, {"rates.py": new})), python=sys.executable,
+                           examples=40, jobs=1, mutants=False))
+    assert not result.stopped and {f.kind for f in result.findings} <= {"untested"}, \
+        [(f.kind, f.call, f.actual) for f in result.findings]
+    for f in result.findings:  # a test for a gap in your tests pins only an input that stayed on this machine
+        assert f.function == "rates.rate" and f.call == "rate('USD')", (f.function, f.call)
+    assert f"skipped rates.status: each input llmproof tried reached for status.example.com, {UNREACHABLE}" \
+        in result.notes, result.notes
+    note = next((n for n in result.notes if n.startswith("rates.rate: ")), "")
+    left = re.fullmatch(rf"rates\.rate: (\d+) of (\d+) inputs llmproof tried reached for api\.example\.com, "
+                        rf"{UNREACHABLE}, so they were left out", note)
+    assert left and 0 < int(left[1]) < int(left[2]), result.notes  # 'USD' never reaches for it, and is compared
+    assert (f"rates.convert: on each input llmproof tried, the old version reached for fx.example.com, {UNREACHABLE}, "
+            "so none was compared") in result.notes, result.notes
+    assert result.stats.functions == 2  # rate and convert: status ran on no input llmproof could compare
+
+
+def test_a_test_of_yours_that_reaches_another_machine_is_never_called_broken(make_repo):
+    # A test that passes on the old code and fails on the change is proof the change broke it, unless the failure is
+    # only llmproof's network block: with a network, the API answers the new code, and the test may well pass.
+    old = "def rate(currency):\n    return 1.0 if currency == 'USD' else 1.1\n\n\ndef double(n):\n    return n * 2\n"
+    new = ("import urllib.request\nfrom urllib.parse import quote\n\n\ndef rate(currency):\n    if currency == 'USD':\n        return 1.0\n"
+           "    with urllib.request.urlopen('https://api.example.com/rates/' + quote(currency), timeout=5) as answer:\n"
+           "        return float(answer.read())\n\n\ndef double(n):\n    return n * 3\n")
+    tests = ("import pytest\nfrom rates import double, rate\n\n\n@pytest.fixture(scope='module')\ndef euro():\n"
+             "    return rate('EUR')\n\n\ndef test_euro():\n    assert rate('EUR') == 1.1\n\n\n"
+             "def test_a_fixture_reaches_out(euro):\n    assert euro == 1.1\n\n\ndef test_the_fixture_again(euro):\n"
+             "    assert euro > 0\n\n\ndef test_double():\n    assert double(2) == 4\n")
+    result = check(Options(path=str(make_repo({"rates.py": old, "test_rates.py": tests}, {"rates.py": new})),
+                           python=sys.executable, examples=20))
+    assert [f.call for f in result.findings if f.kind == "breaks"] == ["test_rates.py::test_double"], result.notes
+    why = f"it reached for api.example.com, {UNREACHABLE}"
+    assert result.stats.left_out == {
+        "test_rates.py::test_euro": why, "test_rates.py::test_a_fixture_reaches_out": why,
+        "test_rates.py::test_the_fixture_again": f"it reached for {UNREACHABLE}"}  # it failed on the fixture's failure
+    note = next(n for n in result.notes if "3 of your tests" in n)
+    assert note.startswith(f"3 of your tests fail on your code, having reached for api.example.com, {UNREACHABLE}, so "
+                           "llmproof can't tell whether the change broke them ("), note
+
+
 # T5: the filesystem. llmproof writes only inside .llmproof/ and its workspace, and never through a link or a
 # Windows junction, which is_symlink() doesn't see and any Windows user can make.
 

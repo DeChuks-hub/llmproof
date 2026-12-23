@@ -1,0 +1,5 @@
+{
+  "found": "trying code that calls an API, 23 Dec 2026: rate() read urllib.request.urlopen(url + quote(currency))",
+  "alarm": "a behaviour change, 'URLError: Tunnel connection failed: 403 network blocked by llmproof': only llmproof's network block made the call fail",
+  "only": [["untested", "rate"]]
+}

@@ -231,6 +231,82 @@ def test_this_machine_answers_asyncio_and_its_own_name_under_the_network_block(n
         assert "llmproof" not in str(exc), exc
 
 
+def test_each_reach_for_another_machine_is_counted_and_named(network_block, monkeypatch):
+    # A call that reached for another machine is left out (Away). A request sent through the run's proxy connects to
+    # this machine, so its first line says which machine it is for; a password in it is never kept.
+    proxy, other = socket.create_server(("127.0.0.1", 0)), socket.create_server(("127.0.0.1", 0))
+    for name in h.PROXY_NAMES:
+        monkeypatch.setenv(name, f"http://127.0.0.1:{proxy.getsockname()[1]}")
+    network_block()
+
+    def sent(line, server=proxy):
+        def send():
+            with socket.create_connection(server.getsockname(), timeout=5) as conn:
+                conn.sendall(line)
+        return send
+
+    def sent_by_asyncio(line):
+        async def send():
+            _, writer = await asyncio.open_connection(*proxy.getsockname())
+            writer.write(line)
+            await writer.drain()
+            writer.close()
+        return lambda: asyncio.run(asyncio.wait_for(send(), 5))
+
+    def reached(action):
+        h.Away.host, before = "", h.Away.times
+        try:
+            action()
+        except OSError:
+            pass
+        return h.Away.host if h.Away.times != before else None
+
+    try:
+        for action, host in [
+            (lambda: socket.create_connection(("api.example.com", 443), timeout=5), "api.example.com"),
+            (lambda: socket.create_connection(("192.0.2.1", 443), timeout=5), "192.0.2.1"),
+            (lambda: socket.gethostbyname("db.example.com"), "db.example.com"),
+            (sent(b"CONNECT api.example.com:443 HTTP/1.1\r\n\r\n"), "api.example.com"),
+            (sent(b"GET http://fx.example.com/USD HTTP/1.1\r\n\r\n"), "fx.example.com"),
+            (sent(b"GET http://me:secret@fx.example.com:8080/ HTTP/1.1\r\n\r\n"), "fx.example.com"),
+            (sent(b"CONNECT [2001:db8::1]:443 HTTP/1.1\r\n\r\n"), "2001:db8::1"),
+            (sent(b"\x05\x01\x00"), ""),  # a proxy's greeting that names no machine: still a reach for one
+            (sent_by_asyncio(b"CONNECT api.example.com:443 HTTP/1.1\r\n\r\n"), "api.example.com"),
+            (sent(b"GET / HTTP/1.1\r\n\r\n", other), None),  # a server of your own, on this machine
+            (lambda: socket.gethostbyname(socket.gethostname()), None),
+        ]:
+            assert reached(action) == host
+    finally:
+        proxy.close()
+        other.close()
+
+
+def test_a_call_a_law_or_an_input_that_reaches_another_machine_is_recorded_as_just_that(network_block):
+    # Whatever such a call returns or raises, the other machine would have answered it: a fallback hides the failure
+    # just as well. The same goes for the extra call a law makes, and for an object whose making reached out.
+    network_block()
+
+    def lookup(name: str) -> str:
+        if name.isupper():  # never on the way in, always on the way back: "a" -> "A", which asks another machine
+            try:
+                return socket.gethostbyname("names.example.com")
+            except OSError:
+                return "offline"
+        return name.upper()
+
+    module = types.SimpleNamespace(lookup=lookup)
+    target = h.resolve_target(module, "lookup")
+    watchdog = h.Watchdog(lambda: None)
+    away = h.call_once(target, [{"v": "NAME"}], watchdog, 5.0)
+    assert away["k"] == "skip" and away["away"] == "names.example.com" and "r" not in away
+    kept = {}
+    plain = h.call_once(target, [{"v": "name"}], watchdog, 5.0, keep=kept)
+    assert plain["k"] == "ok" and plain["r"] == {"v": "NAME"} and "away" not in plain
+    state = {"probe": None}
+    assert h.check_laws(target, [{"v": "name"}], kept, {"idem": {}}, watchdog, 5.0, state) == {}
+    assert h.call_once(target, [{"v": "x"}], watchdog, 5.0)["k"] == "ok"  # and the next call starts afresh
+
+
 SWITCHED_TOTAL = '''_llmproof_active = None
 
 

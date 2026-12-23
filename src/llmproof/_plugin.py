@@ -43,7 +43,7 @@ import time
 
 import pytest
 
-from llmproof_harness import (SWITCH, Watchdog, block_network, capture_recipe, install_override, limit_memory,
+from llmproof_harness import (SWITCH, Away, Watchdog, block_network, capture_recipe, install_override, limit_memory,
                                limit_processes, pick_bug)
 
 _write_json = json.dump  # taken now: a check that swaps json.dump for something else can't spoil the record
@@ -447,6 +447,8 @@ _recorder = None
 _outcomes: dict = {}
 _seconds: dict = {}
 _failures: dict = {}
+_away: dict = {}  # each test that reached for another machine -> the last one it named (Away)
+_reaches = [0]  # Away.times as the test running now began
 _broken: dict = {}  # test files that could not be collected -> why
 _properties: dict = {}  # in a guarded run, what each test recorded with record_property: a task example's outputs
 _failed = [False]  # whether a test has failed since a switched run last cleared it
@@ -582,6 +584,7 @@ def pytest_runtest_call(item):
 
 @pytest.hookimpl(hookwrapper=True)
 def pytest_runtest_protocol(item, nextitem):
+    _reaches[0], Away.host = Away.times, ""
     if _recorder is not None:
         _recorder.begin(item.nodeid)
     guard = _test_guard()
@@ -687,6 +690,8 @@ def pytest_runtest_logreport(report):
     elif report.skipped and state == "passed":
         state = "skipped"
     _outcomes[report.nodeid] = state
+    if Away.times != _reaches[0]:
+        _away[report.nodeid] = Away.host
     if _GUARDED and report.user_properties:
         _properties.setdefault(report.nodeid, {}).update(
             (str(name)[:20], str(value)[-4000:]) for name, value in list(report.user_properties)[:200])
@@ -694,7 +699,8 @@ def pytest_runtest_logreport(report):
     if _ended and (report.failed or report.when == "teardown"):  # a test that fails stays failed: no need to wait
         try:
             _ended[0].write(_line({"test": report.nodeid, "outcome": state,
-                                   "failure": _failures.get(report.nodeid, "")}) + "\n")
+                                   "failure": _failures.get(report.nodeid, ""),
+                                   **({"away": _away[report.nodeid]} if report.nodeid in _away else {})}) + "\n")
             _ended[0].flush()
         except (OSError, ValueError):  # ValueError: a test of yours closed it; the record at the end still comes
             _ended.clear()
@@ -715,7 +721,7 @@ def pytest_sessionfinish(session, exitstatus):
     if _recorder is not None:
         _recorder.stop()
     tests = {nodeid: {"outcome": outcome, "seconds": round(_seconds.get(nodeid, 0.0), 4),
-                      "failure": _failures.get(nodeid, ""),
+                      "failure": _failures.get(nodeid, ""), **({"away": _away[nodeid]} if nodeid in _away else {}),
                       **({"properties": _properties[nodeid]} if nodeid in _properties else {})}
              for nodeid, outcome in _outcomes.items()}
     if _OUTCOMES:

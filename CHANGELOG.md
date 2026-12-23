@@ -77,12 +77,15 @@
   globals a browser, a worker, a browser extension or a host program provides count, and a misspelt name is still
   proven to crash.
 - **An input that reaches another machine is left out, never proven a change.** A change that fetched a rate from
-  an API was "proven" to change behaviour ("now threw TypeError: fetch failed"): only llmproof's network block made
-  the call fail, and with a network it returns the API's answer. In JavaScript and TypeScript, each call that
-  reached for another machine (a connection, lookup, fetch or http(s) request llmproof refused, or a request through
-  the run's own proxy) is now left out of every proof, and a note names the machine and how many inputs reached for
-  it. A note also says when the old version reached out, or used what only the program that runs it provides, since
-  those inputs are left out of the comparison too.
+  an API was "proven" to change behaviour ("now threw TypeError: fetch failed", "URLError: Tunnel connection failed:
+  403 network blocked by llmproof"): only llmproof's network block made the call fail, and with a network it returns
+  the API's answer. In Python, JavaScript and TypeScript, each call that reached for another machine (a connection,
+  lookup, fetch or http(s) request llmproof refused, or a request through the run's own proxy) is now left out of
+  every proof, and a note names the machine and how many inputs reached for it. A note also says when the old version
+  reached out, or used what only the program that runs it provides, since those inputs are left out of the comparison
+  too. So is a test of yours that fails on your code having reached for one: with a network, it may well pass. What
+  a Python change does when the server can't be reached is still compared, on the inputs where both versions reach
+  for it.
 - **An import of a folder reaches its index file**, as TypeScript reads it: `from './services'` for
   `./services/index.ts`, which Node's ES modules refuse ("Directory import ... is not supported resolving ES
   modules"). One of the two VS Code extensions on the real-repositories benchmark stopped there once it got past
