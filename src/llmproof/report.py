@@ -53,7 +53,13 @@ def summary(result: Result, quote=plain) -> str:
         return f"PROVEN: {failing}, each run twice on each version. Tried {_tried(result)} in {seconds}."
     if not result.findings and not result.stats.functions and not result.stats.mutants:
         which = "the changed function" if len(result.changed) == 1 else f"any of the {len(result.changed)} changed functions"
-        return f"HELD: llmproof could not run {which}, so nothing was checked; the notes say why."
+        ran, covering = result.stats.tests, result.stats.covering
+        if ran and covering:
+            return (f"HELD: llmproof could not run {which} itself; the notes say why. Your {plural(ran, 'test')} ran, "
+                    f"{covering} of them through {'it' if len(result.changed) == 1 else 'them'}, and none shows that the "
+                    "change broke it.")
+        none = f", and none of your {plural(ran, 'test')} runs {'it' if len(result.changed) == 1 else 'them'}" if ran else ""
+        return f"HELD: llmproof could not run {which}{none}, so nothing was checked; the notes say why."
     if result.findings:
         return (f"PROVEN: {plural(len(result.findings), 'proof')}, each a test llmproof ran"
                 f"{', and ' + failing if failing else ''}. Tried {_tried(result)} in {seconds}.")

@@ -173,6 +173,8 @@ class Stats:
     search_tries: int = 0  # the inputs its search tried
     search_skipped: int = 0  # functions with such statements left unsearched: out of time, or a call hung
     captured: int = 0  # inputs taken from the calls your tests make to the changed functions, recorded as they ran
+    tests: int = 0  # your tests that ran on the change, in the baseline
+    covering: int = 0  # those that passed and ran a changed line
     # the type of an argument of such a call that could not be written down to run again -> how many calls held one
     unwritten: dict = field(default_factory=dict)
     related: int = 0  # your other test files run for tests the change breaks there (--related-tests)
@@ -1844,22 +1846,13 @@ class _Run:
         with self.clock("inputs"):
             self._run_current()
             self._import_regressions()
+        stopped = None
         if not self.current and not self.candidates and self.import_errors:
-            module, import_root, _, detail = next((e for e in self.import_errors if e[0] in self.old_import_errors),
-                                                  self.import_errors[0])
-            error = _last_line(detail)
-            missing = re.match(r"(?:ModuleNotFoundError: )?No module named '([\w.]+)'", error)
-            if missing and not self._project_module(missing.group(1), import_root):
-                then = (f" Install your project's dependencies in the Python llmproof runs it with ({self.python}), "
-                        "or choose one with --python.")
-            elif module in self.old_import_errors:  # your code is broken in both versions: nothing to compare
-                then = f" Its old version doesn't import either ({self.old_import_errors[module]})."
-            else:
-                then = " The error comes from your code, not from a missing package."
-            self.result.stopped = f"could not import the changed code: {module}: {error}{_raised_at(detail, self.root)}.{then}"
-            return
-        if self.current:
-            self._first_tests()
+            stopped, missing = self._why_not_imported()
+            if missing:  # your tests can't import the changed code either
+                self.result.stopped = stopped
+                return
+        self._first_tests()
         self._note_reach()
         with self.clock("inputs"):
             self._run_base()
@@ -1870,8 +1863,10 @@ class _Run:
                 failed = self._compare_faults()
             self._note_away(failed)
             self._apply_intent()
-        if self.current:
-            self._tests_phase()
+        self._tests_phase()
+        if stopped and not self.broken:  # nothing of the change ran in llmproof, and your tests prove nothing against it
+            self.result.stopped = stopped
+            return
         if self.o.shrink and not self._out_of_time():
             with self.clock("shrinking"):
                 self._shrink()
@@ -1880,6 +1875,23 @@ class _Run:
         with self.clock("checks"):
             self._locate()
             self._finish()
+
+    def _why_not_imported(self) -> tuple[str, bool]:
+        """Why none of the changed code could be imported, for the verdict, and whether a package that isn't installed is
+        why."""
+        module, import_root, _, detail = next((e for e in self.import_errors if e[0] in self.old_import_errors),
+                                              self.import_errors[0])
+        error = _last_line(detail)
+        missing = re.match(r"(?:ModuleNotFoundError: )?No module named '([\w.]+)'", error)
+        absent = bool(missing and not self._project_module(missing.group(1), import_root))
+        if absent:
+            then = (f" Install your project's dependencies in the Python llmproof runs it with ({self.python}), "
+                    "or choose one with --python.")
+        elif module in self.old_import_errors:  # your code is broken in both versions: nothing to compare
+            then = f" Its old version doesn't import either ({self.old_import_errors[module]})."
+        else:
+            then = " The error comes from your code, not from a missing package."
+        return f"could not import the changed code: {module}: {error}{_raised_at(detail, self.root)}.{then}", absent
 
     def _deep(self) -> None:
         """--deep: CrossHair's inputs for each changed function, put first in its plan (see deep.py)."""
@@ -2871,11 +2883,12 @@ class _Run:
     def _first_tests(self) -> None:
         """Make the small bugs to plant in the changed lines, and run your tests once with the line recorder on
         (_baseline), before the old code runs: the calls they make to the changed functions, recorded in that run,
-        become inputs of llmproof's own (_captured_round). Your tests run when no bug can be planted too, as a test
-        the change breaks needs none; with planted bugs off (--no-mutants, or watch), only your new tests run."""
+        become inputs of llmproof's own (_captured_round). Your tests run when no bug can be planted too, and when
+        llmproof could run none of the changed functions itself, as a test the change breaks needs neither; with
+        planted bugs off (--no-mutants, or watch), only your new tests run."""
         with self.clock("making bugs"):
             self.planted = self._mutants() if self.o.mutants else []
-        if self.o.mutants and not self.planted:
+        if self.o.mutants and not self.planted and self.current:
             self.note("no bugs were planted: llmproof knows no small edit to make in the changed lines")
         if not self.o.mutants and not self.new_tests:
             return
@@ -3165,8 +3178,8 @@ class _Run:
             return self._baseline(lines, select, files)
         if run.code == 5:
             if select is None:
-                self.note("no tests were found, so every planted bug goes unnoticed; llmproof wrote tests that "
-                          "catch some")
+                self.note("no tests were found" + (", so every planted bug goes unnoticed; llmproof wrote tests that "
+                                                   "catch some" if self.current else ""))
             return {"passed": set(), "hits": {}, "seconds": {}, "by_test": {}, "captured": {}}
         if run.code not in (0, 1) or data is None:
             if "No module named pytest" in run.output:  # pytest never ran: its "exit code" would mislead
@@ -3198,6 +3211,8 @@ class _Run:
                 if nodeid in passed:
                     hits.setdefault((name, line), set()).add(nodeid)
                     by_test.setdefault(nodeid, set()).add((name, line))
+        if select is None:
+            self.result.stats.tests, self.result.stats.covering = len(data["tests"]), len(by_test)
         seconds = {nodeid: t["seconds"] for nodeid, t in data["tests"].items()}
         return {"passed": passed, "hits": hits, "seconds": seconds, "by_test": by_test,
                 "captured": data.get("captured") or {}}

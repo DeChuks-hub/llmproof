@@ -109,6 +109,13 @@
   asyncio.open_connection("192.0.2.1", 80)` got out: a connection to a name was refused, as its lookup is, and one to
   a numeric address wasn't. It is refused now, as are `socket.gethostbyaddr` and, on Linux and macOS, `sendmsg`.
   This machine's own name, which a server asks for, is no longer refused.
+- **Your tests run whatever llmproof could call.** They ran only when llmproof could call a changed function itself,
+  so a change to one that gives random results was HELD with no test run, though a test of yours that fails on it is
+  proof. They now run on every change to a function, and when llmproof could call none of the changed ones, the
+  verdict line says how many of your tests ran, how many of them run the changed code, and that none shows a break.
+  An import error in your own code stops the check only after your tests ran and proved nothing; a package that
+  isn't installed still stops it at once, as your tests need it too. Of 13 small changes that each break a project in
+  a blatant way, tried on 23 December, llmproof had proven one.
 
 ## 0.2.0 (22 December 2026)
 
