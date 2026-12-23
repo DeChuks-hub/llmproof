@@ -3,7 +3,8 @@
 //   node --import ./.llmproof/findings/llmproof-resolve.mjs --test .llmproof/findings/<file>
 //
 // It does two things Node doesn't:
-// - './price' and './price.js' reach price.ts, the way TypeScript projects write their imports;
+// - './price' and './price.js' reach price.ts, and './services' reaches services/index.ts, the way TypeScript
+//   projects write their imports;
 // - a package only the program that runs the code provides gets a stand-in. That is a package the project has
 //   types for (@types/vscode, say) and no code. The stand-in has each name its types export, and any use of one
 //   throws, and is counted, so llmproof leaves out each input that used one. The stand-in's source holds only
@@ -124,7 +125,8 @@ module.registerHooks?.({
       return nextResolve(specifier, context);
     } catch (error) {
       const code = error?.code;
-      if (code === 'ERR_MODULE_NOT_FOUND' && /^\.\.?\//.test(specifier)) {
+      // a missing file, or a folder, which Node's ES modules refuse and TypeScript reads as its index file
+      if ((code === 'ERR_MODULE_NOT_FOUND' || code === 'ERR_UNSUPPORTED_DIR_IMPORT') && /^\.\.?(\/|$)/.test(specifier)) {
         for (const candidate of candidates(specifier)) {
           try {
             return nextResolve(candidate, context);

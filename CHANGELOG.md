@@ -83,6 +83,10 @@
   the run's own proxy) is now left out of every proof, and a note names the machine and how many inputs reached for
   it. A note also says when the old version reached out, or used what only the program that runs it provides, since
   those inputs are left out of the comparison too.
+- **An import of a folder reaches its index file**, as TypeScript reads it: `from './services'` for
+  `./services/index.ts`, which Node's ES modules refuse ("Directory import ... is not supported resolving ES
+  modules"). One of the two VS Code extensions on the real-repositories benchmark stopped there once it got past
+  `vscode` (run 51223773522).
 
 ## 0.2.0 (22 December 2026)
 

@@ -308,6 +308,24 @@ def test_an_input_that_reaches_another_machine_is_left_out_and_never_proven_a_ch
     assert result.stats.functions == 2  # rate and convert: ping ran on no input llmproof could compare
 
 
+@needs_node
+def test_an_import_of_a_folder_reaches_its_index_file_as_typescript_reads_it(make_repo):
+    # Real-repos run 51223773522 (23 December): aps-vscode-extension stopped at "Directory import ... is not supported
+    # resolving ES modules". TypeScript reads `from './services'` as ./services/index.ts, and `from './limits/'` as
+    # ./limits/index.ts; Node's ES modules refuse both.
+    fees = ("import { rate } from './services';\nimport { floor } from './limits/';\n\n"
+            "export function fee(n: number): number {\n  return Math.max(floor, n * rate);\n}\n")
+    repo = make_repo({"src/services/index.ts": "export const rate = 2;\n", "src/limits/index.ts": "export const floor = 1;\n",
+                      "src/fees.ts": fees},
+                     {"src/fees.ts": fees.replace("n * rate", "n * rate + 1")})
+    result = _check(repo)
+    assert [(f.kind, f.function) for f in result.findings] == [("changed", "src/fees.ts:fee")], (result.stopped,
+                                                                                               result.notes)
+    node, *args = result.findings[0].command.split()  # the finding's test imports the folder the same way
+    run = subprocess.run([NODE, *args], cwd=str(repo), capture_output=True, text=True, timeout=120)
+    assert run.returncode == 1, run.stdout[-800:]
+
+
 @pytest.mark.parametrize("old, new", [(True, 1), (False, 0), ({"a": [{"v": True}]}, {"a": [{"v": 1}]})])
 def test_true_is_not_1_nor_false_0_as_javascript_compares_them(old, new):
     # Found while testing jsengine (G4): Python's True == 1 decided, so a function that returned 1 where it had returned
