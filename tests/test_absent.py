@@ -85,8 +85,9 @@ PERHAPS = {
     "no-dependencies-here": ({"requirements.txt": "nothere\n", "calc.py": CALC, "old.py": "import nothere\n"},
                              {"maths.py": "import fastmathx" + URL}),
     "handed-its-names-by-your-code": (
-        {"settings/__init__.py": "from pathlib import Path\n\nBASE_DIR = Path(__file__).parent\nfor _part in BASE_DIR.glob('*_part.py'):\n"
-                                 "    exec(_part.read_text())\n", "calc.py": CALC},
+        {"settings/__init__.py": "from pathlib import Path\nfrom runpy import run_path\n\nBASE_DIR = Path(__file__).parent\n"
+                                 "for _part in BASE_DIR.glob('*_part.py'):\n"
+                                 "    globals().update(run_path(str(_part), {'BASE_DIR': BASE_DIR}))\n", "calc.py": CALC},
         {"settings/urls_part.py": "STATIC = BASE_DIR / 'static'" + URL}),
     "handed-its-names-by-a-program": ({"calc.py": CALC}, {"macro.py": "SHEET = workbook.active" + URL}),
     "handed-a-constant-by-libreoffice": ({"calc.py": CALC}, {"macro.py": "DOC = XSCRIPTCONTEXT.getDocument()" + URL}),
