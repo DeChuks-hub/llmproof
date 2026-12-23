@@ -205,7 +205,8 @@ def test_each_test_gets_its_line_as_it_ends_and_a_line_that_cannot_be_written_st
         return types.SimpleNamespace(nodeid=nodeid, when=when, failed=failed, skipped=False, user_properties=[],
                                      longreprtext="E   assert 7 == 6" if failed else "", duration=0.25)
 
-    for name, value in (("_outcomes", {}), ("_failures", {}), ("_seconds", {}), ("_failed", [False])):
+    for name, value in (("_outcomes", {}), ("_failures", {}), ("_seconds", {}), ("_failed", [False]), ("_away", {}),
+                        ("_reaches", [_plugin.Away.times])):  # as a test starts: none reached another machine yet
         monkeypatch.setattr(_plugin, name, value)
     written = io.StringIO()
     monkeypatch.setattr(_plugin, "_ended", [written])
