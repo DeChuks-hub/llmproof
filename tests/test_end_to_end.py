@@ -1404,7 +1404,7 @@ def test_a_deleted_name_is_proof_even_where_the_old_version_cannot_be_imported(m
 
 def test_changed_modules_that_a_deleted_name_stops_at_one_line_are_one_finding_and_each_has_its_note(make_repo):
     # The package's __init__ imports what the change deleted, so every changed module of the package fails on its
-    # line: one cause, which was one finding for each module changed.
+    # line: one cause, which was one finding for each module changed. The module that lost the name has its note too.
     util = "def helper() -> int:\n    return 1\n\n\ndef scale(x: int) -> int:\n    return x * 2\n"
     files = {"src/pkg/__init__.py": "from ._util import helper, scale\n", "src/pkg/_util.py": util,
              "src/pkg/_app.py": "def run(x: int) -> int:\n    return x\n", "src/pkg/lake/__init__.py": "",
@@ -1418,7 +1418,7 @@ def test_changed_modules_that_a_deleted_name_stops_at_one_line_are_one_finding_a
     assert (finding.kind, finding.function, finding.call) == ("changed", "pkg._app", "import pkg._app")
     assert finding.suspect == {"file": "src/pkg/__init__.py", "line": 1, "code": "from ._util import helper, scale"}
     stopped = [note.split(":")[0] for note in result.notes if note.startswith("could not import ")]
-    assert stopped == ["could not import pkg._app", "could not import pkg.lake.blobs"]
+    assert stopped == ["could not import pkg._app", "could not import pkg.lake.blobs", "could not import pkg._util"]
 
 
 def test_code_broken_in_both_versions_stops_with_both_reasons_and_no_install_advice(make_repo):
