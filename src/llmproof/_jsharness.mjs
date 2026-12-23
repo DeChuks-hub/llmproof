@@ -1,5 +1,6 @@
 // llmproof's harness for JavaScript and TypeScript. It runs in your project's own Node (22.18 or
-// later, which runs TypeScript by removing its types).
+// later, which runs TypeScript by removing its types, or by transforming the TypeScript that has no
+// JavaScript under it: enums, namespaces and parameter properties).
 //
 //   node llmproof_harness.mjs JOB.json
 //
@@ -268,6 +269,44 @@ function lineOf(text, at) {
   return line;
 }
 
+function lineStarts(text) {
+  const starts = [0];
+  for (let i = 0; i < text.length; i++) if (text.charCodeAt(i) === 10) starts.push(i + 1);
+  return starts;
+}
+
+function layout(file, source) {
+  // The code Node runs for a module, and where each place in it sits in the file as written. Removing
+  // types leaves every place where it was. Transforming them (--experimental-transform-types, for enums,
+  // namespaces and parameter properties) rewrites the code, and its source map says where each place came from.
+  const same = (at) => at;
+  if (!/\.[cm]?ts$/.test(file) || typeof module.stripTypeScriptTypes !== 'function') return { code: source, at: same };
+  if (process.features?.typescript !== 'transform') return { code: module.stripTypeScriptTypes(source), at: same };
+  const full = module.stripTypeScriptTypes(source, { mode: 'transform', sourceMap: true });
+  const marker = '\n//# sourceMappingURL=data:application/json;base64,';
+  const cut = full.lastIndexOf(marker);
+  if (cut < 0) return { code: full, at: () => -1 };
+  const map = new module.SourceMap(JSON.parse(Buffer.from(full.slice(cut + marker.length), 'base64').toString('utf8')));
+  const code = full.slice(0, cut);
+  const made = lineStarts(code);
+  const written = lineStarts(source);
+  return {
+    code,
+    at(i) {
+      let low = 0;
+      let high = made.length - 1;
+      while (low < high) {
+        const mid = (low + high + 1) >> 1;
+        if (made[mid] <= i) low = mid;
+        else high = mid - 1;
+      }
+      const entry = map.findEntry(low, i - made[low]);
+      if (entry.originalLine === undefined || entry.originalLine >= written.length) return -1;
+      return written[entry.originalLine] + entry.originalColumn;
+    },
+  };
+}
+
 function isClass(fn) {
   return Function.prototype.toString.call(fn).startsWith('class');
 }
@@ -277,18 +316,21 @@ function exported(mod) {
   return { ...fromDefault, ...mod };
 }
 
-function discover(mod, source, stripped) {
+function discover(mod, source, view) {
   const found = [];
   const seen = new Set();
   const add = (name, kind, fn, span) => {
     const text = Function.prototype.toString.call(fn);
-    const at = span ? span[0] : stripped.indexOf(text);
+    const at = span ? span[0] : view.code.indexOf(text);
     const length = span ? span[1] - span[0] : text.length;
     if (at < 0) return; // defined in another file (a re-export), or not plain source
-    const { params, returns } = signature(source, at, length);
+    const from = view.at(at);
+    if (from < 0) return;
+    const to = Math.max(from, view.at(at + length - 1));
+    const { params, returns } = signature(source, from, to - from + 1);
     found.push({
       name, kind, params, returns,
-      start: lineOf(stripped, at), end: lineOf(stripped, at + length - 1),
+      start: lineOf(source, from), end: lineOf(source, to),
       async: fn.constructor?.name === 'AsyncFunction',
     });
   };
@@ -300,7 +342,7 @@ function discover(mod, source, stripped) {
       continue;
     }
     const classText = Function.prototype.toString.call(value);
-    const classAt = stripped.indexOf(classText);
+    const classAt = view.code.indexOf(classText);
     const ctor = classAt < 0 ? null : constructorSpan(classText);
     if (ctor) add(name, 'class', value, [classAt + ctor[0], classAt + ctor[1]]);
     for (const [owner, kind, prefix] of [[value.prototype, 'method', `${name}.prototype.`], [value, 'static', `${name}.`]]) {
@@ -360,15 +402,16 @@ async function main(jobPath) {
   try {
     mod = await import(pathToFileURL(job.file).href);
   } catch (error) {
-    result.error = { kind: 'import', detail: `${error?.name ?? 'Error'}: ${error?.message ?? error}\n${error?.stack ?? ''}`.slice(0, 3000) };
+    result.error = {
+      kind: 'import', code: typeof error?.code === 'string' ? error.code : null,
+      detail: `${error?.name ?? 'Error'}: ${error?.message ?? error}\n${error?.stack ?? ''}`.slice(0, 3000),
+    };
     save();
     return;
   }
   if (job.mode === 'discover') {
     const source = readFileSync(job.file, 'utf8');
-    const stripped = /\.[cm]?ts$/.test(job.file) && typeof module.stripTypeScriptTypes === 'function'
-      ? module.stripTypeScriptTypes(source) : source;
-    result.callables = discover(mod, source, stripped);
+    result.callables = discover(mod, source, layout(job.file, source));
     save();
     return;
   }

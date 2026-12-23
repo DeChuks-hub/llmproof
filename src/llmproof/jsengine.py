@@ -2,7 +2,8 @@
 .js, .mjs, .cjs, .ts, .mts and .cts files.
 
 llmproof runs your project's own Node (22.18 or later, which runs TypeScript by removing its
-types). Its harness imports each changed module, says where every exported function, class and
+types, or transformed when it has enums, namespaces or parameter properties, which removing types
+can't run). Its harness imports each changed module, says where every exported function, class and
 method sits in the file, and calls the changed ones on planned inputs. Those come from your
 TypeScript types or JSDoc tags, from literal calls in your tests, from numbers the code compares
 against, and from values the intent names. The base commit's copy runs the same inputs:
@@ -31,6 +32,10 @@ JS_SUFFIXES = (".js", ".mjs", ".cjs", ".ts", ".mts", ".cts")
 _TESTS = re.compile(r"(^|/)(__tests__|tests?|spec|e2e)/|\.(test|spec)\.[cm]?[jt]s$")
 _GENERATED = re.compile(r"(^|/)(dist|build|out|coverage|vendor)/|\.min\.js$|\.d\.[cm]?ts$")
 MIN_NODE = (22, 18)
+# TypeScript with no JavaScript under it (an enum, a namespace, a parameter property): removing types can't run it,
+# and Node says so with this code. Node 22.7 and later run it transformed, with this flag.
+TRANSFORM_ONLY = "ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX"
+TRANSFORM_FLAG = "--experimental-transform-types"
 HOOK_FILE = "llmproof-resolve.mjs"
 RESOLVE_HOOK = """\
 // Written by llmproof: lets the tests in this folder import './price' or './price.js' when the file
@@ -685,6 +690,7 @@ class _JsRun:
         self.memory = options.memory_mb or sandbox.default_memory_mb()
         self.findings_dir = root / options.out / "findings"
         self.base_dir: Path | None = None
+        self.transform = False  # Node transforms the TypeScript, which removing types can't run (TRANSFORM_ONLY)
         self.rng = random.Random(options.seed)
         consts = intent.constants() if intent else {}
         self.intent_consts = {"numbers": [*consts.get("int", []), *consts.get("float", [])],
@@ -696,7 +702,8 @@ class _JsRun:
     # -------------------------------------------------------------- running Node
 
     def _node(self, *args: str) -> list[str]:
-        return [self.node, f"--max-old-space-size={self.memory}", "--disable-warning=ExperimentalWarning", *args]
+        return [self.node, f"--max-old-space-size={self.memory}", "--disable-warning=ExperimentalWarning",
+                *([TRANSFORM_FLAG] if self.transform else []), *args]
 
     def _env(self) -> dict:
         env = self.ws.env({"NODE_NO_WARNINGS": "1"})
@@ -705,10 +712,16 @@ class _JsRun:
 
     def _harness(self, job: dict, timeout: float):
         out, log = self.ws.file("js-out"), self.ws.file("js-log")
-        job = dict(job, out=str(out), progress=str(log), sandbox=str(self.ws.scratch()))
-        run = sandbox.run(self._node(str(self.ws.js_harness), str(self.ws.file("js-job", job))), self.ws.dir,
+        spec = dict(job, out=str(out), progress=str(log), sandbox=str(self.ws.scratch()))
+        run = sandbox.run(self._node(str(self.ws.js_harness), str(self.ws.file("js-job", spec))), self.ws.dir,
                           self._env(), timeout)
         data = json.loads(out.read_text(encoding="utf-8")) if out.exists() else None
+        error = (data or {}).get("error") or {}
+        if error.get("code") == TRANSFORM_ONLY and not self.transform:
+            self.transform = True  # from here on, every run of this check: the old code and the findings' tests too
+            self.note(f"{_last_line(error['detail']).removeprefix('SyntaxError: ')}, so llmproof ran the TypeScript "
+                      f"transformed ({TRANSFORM_FLAG}), and the findings' tests run that way too")
+            return self._harness(job, timeout)
         return data, run, log
 
     def discover(self, tree: Path, rel: str) -> tuple[list | None, str]:
@@ -969,13 +982,14 @@ class _JsRun:
                 old.unlink()
         if not candidates:
             return
-        sandbox.write_own(self.findings_dir / HOOK_FILE, RESOLVE_HOOK)
+        node = f"node {TRANSFORM_FLAG}" if self.transform else "node"
+        sandbox.write_own(self.findings_dir / HOOK_FILE, RESOLVE_HOOK.replace("//   node --import", f"//   {node} --import"))
         out = self.o.out.strip("/\\")
         written = []
         for c in candidates[: self.o.max_findings]:
             stem = re.sub(r"[^0-9a-zA-Z]+", "_", c.target.label).strip("_").lower() + f"_{c.kind}"
             rel = f"{out}/findings/{stem}.test.mjs"
-            command = f"node --import ./{out}/findings/{HOOK_FILE} --test {rel}"
+            command = f"{node} --import ./{out}/findings/{HOOK_FILE} --test {rel}"
             sandbox.write_own(self.root / rel, self._source(c, stem, command))
             written.append((c, rel, stem, command))
         if written:

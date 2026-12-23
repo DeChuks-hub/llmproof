@@ -68,6 +68,7 @@ def test_a_typescript_behaviour_change_is_proven_with_a_node_test(make_repo):
     assert (finding.kind, finding.function) == ("changed", "src/price.ts:bulkPrice")
     assert finding.call.startswith("bulkPrice(") and finding.call.endswith(", 10)")  # the boundary the code names
     assert finding.test_file.endswith(".test.mjs") and "passes on" in finding.checked
+    assert finding.command.startswith("node --import ") and not any(jsengine.TRANSFORM_FLAG in n for n in result.notes)
     run = subprocess.run([NODE, "--import", "./.llmproof/findings/llmproof-resolve.mjs", "--test", finding.test_file],
                          cwd=str(repo), capture_output=True, text=True, timeout=120)
     assert run.returncode == 1, run.stdout[-800:]  # it fails on the new code, as the report says
@@ -146,6 +147,52 @@ def test_an_import_named_for_the_compiled_file_reaches_the_typescript_one(make_r
     result = _check(repo)
     assert [f.function for f in result.findings] == ["src/calc.ts:triple"], (result.stopped, result.notes)
     assert result.findings[0].checked.startswith("fails on your code (2 fresh runs), passes on")
+
+
+FEES = """export enum Rounding {
+  Down = "down",
+  Up = "up",
+}
+
+type Note = { text: string };
+
+export class Fees {
+  constructor(private readonly rate: number, public rounding: Rounding = Rounding.Down) {}
+
+  fee(amount: number): number {
+    const raw = amount * this.rate;
+    return this.rounding === Rounding.Up ? Math.ceil(raw) : Math.floor(raw);
+  }
+}
+
+export function shipping(weight: number): number {
+  // the first kilo is free
+  if (weight > 1) {
+    return (weight - 1) * 3;
+  }
+  return 0;
+}
+"""
+
+
+@needs_node
+def test_typescript_node_runs_only_transformed_is_checked_where_it_is_written(make_repo):
+    # Real-repos run 51199197360 (22 December): two of the ten JavaScript/TypeScript repositories stopped at
+    # "TypeScript parameter property is not supported in strip-only mode". Enums, namespaces and parameter
+    # properties are TypeScript that removing types can't run; Node runs them transformed, which moves code, so
+    # each function is still found on the lines it is written on, and each finding's command runs that way too.
+    new = FEES.replace(": Math.floor(raw)", ": Math.round(raw)").replace("weight > 1", "weight > 2")
+    repo = make_repo({"src/fees.ts": FEES}, {"src/fees.ts": new})
+    result = _check(repo)
+    assert result.verdict == "proven" and not result.stopped, (result.stopped, result.notes)
+    assert {f.function: f.line for f in result.findings} == {"src/fees.ts:Fees#fee": 11, "src/fees.ts:shipping": 17}
+    assert sum("--experimental-transform-types" in n for n in result.notes) == 1, result.notes
+    for finding in result.findings:
+        assert "passes on" in finding.checked
+        node, *args = finding.command.split()
+        assert node == "node" and args[0] == "--experimental-transform-types", finding.command
+        run = subprocess.run([NODE, *args], cwd=str(repo), capture_output=True, text=True, timeout=120)
+        assert run.returncode == 1, run.stdout[-800:]  # it fails on the new code, as the report says
 
 
 def test_literal_calls_in_tests_are_read_as_inputs():

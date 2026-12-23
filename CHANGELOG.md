@@ -42,6 +42,12 @@
   out only to run the changed functions it already had, so when every changed function was new, each failing test
   of yours was left out with "no old version of the changed code to run it on". The copy is now made for those
   tests too. On SWE-bench, both sympy-19346 patches add only new methods.
+- **TypeScript with enums, namespaces or parameter properties is checked.** Node runs TypeScript by removing its
+  types, which can't run those, so a change to such a file, or to one that imports one, stopped the check with
+  "TypeScript enum is not supported in strip-only mode". llmproof now runs that check's TypeScript as Node
+  transforms it (`--experimental-transform-types`), finds each function on the lines it is written on through the
+  transform's source map, and writes each finding's command with the flag. Two of the ten JavaScript/TypeScript
+  commits on the real-repositories benchmark stopped this way (`aps-vscode-extension`, `vscode-python-environments`).
 
 ## 0.2.0 (22 December 2026)
 
