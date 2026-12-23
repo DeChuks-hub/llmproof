@@ -35,7 +35,8 @@ def _check_options(p: argparse.ArgumentParser) -> None:
     p.add_argument("--outputs", metavar="FILE", help="append verdict=... and findings=N lines to FILE "
                                                      "(GitHub Actions: $GITHUB_OUTPUT)")
     p.add_argument("--no-mutants", action="store_true", help="do not plant bugs: faster, but no findings about "
-                                                             "how strong your tests are")
+                                                             "how strong your tests are (they still run once, for "
+                                                             "any the change breaks)")
     p.add_argument("--tests", nargs="+", default=[], metavar="PATH",
                    help="test files or folders to run (default: your whole suite)")
     p.add_argument("--examples", type=int, default=200, help="inputs to try per function (default: 200)")
@@ -121,9 +122,10 @@ def _parser() -> argparse.ArgumentParser:
 
     w = sub.add_parser("watch", help="check again every time you save a Python file",
                        description="Re-run the check whenever a Python file in the repository changes. Planted "
-                                   "bugs are off unless you pass --mutants, so each check takes seconds.")
+                                   "bugs and your own tests are off unless you pass --mutants, so each check takes "
+                                   "seconds.")
     w.add_argument("path", nargs="?", default=".", help="the repository (default: the current folder)")
-    w.add_argument("--mutants", action="store_true", help="plant bugs too (slower)")
+    w.add_argument("--mutants", action="store_true", help="run your tests and plant bugs too (slower)")
     w.add_argument("--intent", help="what you are changing, as for check")
     w.add_argument("--examples", type=int, default=120, help="inputs to try per function (default: 120)")
     w.add_argument("--budget", type=float, default=0, metavar="SECONDS",
@@ -335,7 +337,7 @@ def main(argv=None) -> int:
         if args.command == "watch":
             from .watch import watch
             try:
-                return watch(Options(path=str(root), intent=args.intent, mutants=args.mutants,
+                return watch(Options(path=str(root), intent=args.intent, mutants=args.mutants, own_tests=args.mutants,
                                      examples=args.examples, budget=args.budget))
             except KeyboardInterrupt:
                 return EXIT_OK

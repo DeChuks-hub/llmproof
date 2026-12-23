@@ -182,6 +182,37 @@ def test_a_conftest_the_change_stops_from_loading_is_proven(make_repo):
     assert dict(found.facts)["your tests"] == "none can run: pytest stops as it loads tests/conftest.py"
 
 
+def test_your_tests_run_once_with_planted_bugs_off(make_repo):
+    # `llmproof install aider` writes --no-mutants, and MCP's mutants: false is the same: a change that breaks a test of
+    # yours was HELD there without a word, as only the tests the change added ran.
+    files = {"settings.py": SETTINGS, "client.py": CLIENT, "test_client.py": CLIENT_TEST}
+    result = _check(make_repo(files, {"settings.py": SETTINGS.replace("RETRIES = 3", "RETRIES = 0")}), mutants=False)
+    assert _broken(result) == [("test_client.py::test_waits", "settings")], result.notes
+    assert (result.stats.tests, result.stats.mutants) == (1, 0)
+    # a change they find nothing wrong with: the verdict says that they ran
+    client = CLIENT.replace("2 ** n", "1 << n")
+    held = _check(make_repo(files, {"client.py": client}, "held"), mutants=False)
+    assert held.verdict == "held" and " and your 1 test in " in report.summary(held), report.summary(held)
+    # and with none to run, nothing speaks of planted bugs
+    none = _check(make_repo({"client.py": CLIENT, "settings.py": SETTINGS}, {"client.py": client}, "none"), mutants=False)
+    assert none.verdict == "held" and "no tests were found" in none.notes, none.notes
+
+
+def test_watch_leaves_your_tests_to_a_check_and_says_so(make_repo):
+    import io
+
+    from llmproof.watch import watch
+
+    files = {"settings.py": SETTINGS, "client.py": CLIENT, "test_client.py": CLIENT_TEST}
+    repo = make_repo(files, {"settings.py": SETTINGS.replace("RETRIES = 3", "RETRIES = 0")})
+    out = io.StringIO()
+    quick = Options(path=str(repo), python=sys.executable, examples=20, jobs=1, mutants=False, own_tests=False)
+    assert watch(quick, runs=1, out=out) == 0
+    assert "It doesn't run your tests: llmproof check does." in out.getvalue() and "HELD" in out.getvalue(), out.getvalue()
+    # what it left out is no part of what a check of the same code picks up
+    assert _broken(_check(repo, mutants=False)) == [("test_client.py::test_waits", "settings")]
+
+
 SCRIPT = "import sys\n\nsys.exit('the script ran')\n"
 
 

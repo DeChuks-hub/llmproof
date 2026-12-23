@@ -50,7 +50,7 @@ CHECK_TOOL: dict = {
             "base": {"type": "string", "description": "Commit, branch or tag to compare with (default: HEAD when there are uncommitted changes, else where the branch left main)."},
             "intent": {"type": "string", "description": "What the change was meant to do, in plain words (usually the user's request). Behaviour changes in functions it names are listed, not counted as proof."},
             "strict": {"type": "boolean", "description": "Count every behaviour change, even ones the intent names (default: false)."},
-            "mutants": {"type": "boolean", "description": "Plant bugs to test how strong the tests are (default: true; false is faster)."},
+            "mutants": {"type": "boolean", "description": "Plant bugs to test how strong the tests are (default: true; false is faster, and still runs the tests once for any the change breaks)."},
             "tests": {"type": "array", "items": {"type": "string"}, "description": "Test files or folders to run (default: the whole suite)."},
             "examples": {"type": "integer", "minimum": 10, "maximum": 2000, "description": "Inputs to try per function (default: 200)."},
             "isolate": {"type": "boolean", "description": "Run the code in the system's sandbox: no network at all, writes only in llmproof's temporary folder, the home folder out of reach (default: false; always, when the server was started with --isolate)."},

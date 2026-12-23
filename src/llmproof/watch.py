@@ -43,6 +43,8 @@ def watch(options: Options, interval: float = 1.5, runs: int | None = None, out=
     options = replace(options, path=str(root))
     last, done = None, 0
     out.write(f"llmproof is watching {root} (Ctrl+C stops it)\n")
+    if not options.mutants and not options.own_tests:
+        out.write("It doesn't run your tests: llmproof check does.\n")
     out.flush()
     while runs is None or done < runs:
         state = snapshot(root, options.out)

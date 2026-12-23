@@ -172,7 +172,7 @@ The limits: one benchmark, of 27 cases, most of them sympy. The other 6 wrong pa
 llmproof check                          # your uncommitted changes, against HEAD
 llmproof check --base origin/main       # a branch, against where it left main
 llmproof check --intent "what you meant to change"
-llmproof check --no-mutants             # faster: no planted bugs
+llmproof check --no-mutants             # faster: no planted bugs; your tests run once, for any the change breaks
 llmproof check --json                   # a fix packet per finding, for agents and tools
 llmproof review --markdown              # the same check, advisory, as a pull-request comment
 ```
@@ -205,7 +205,7 @@ llmproof review --markdown              # the same check, advisory, as a pull-re
 More commands:
 
 ```text
-llmproof watch              # check again every time you save (planted bugs off, so it takes seconds)
+llmproof watch              # check again every time you save (planted bugs and your tests off, so it takes seconds)
 llmproof keep               # move the proofs that pass on your code into tests/llmproof
 llmproof replay             # run earlier findings' tests again: which bugs are still there
 llmproof browse             # page through the last check's findings: read a test, run it

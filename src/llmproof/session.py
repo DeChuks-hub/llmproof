@@ -23,7 +23,7 @@ SCHEMA = "1"
 PAST_LIMIT = 200  # findings remembered for `llmproof replay` and for the next run to try first
 # Options that change what a check finds. The rest (--budget, --jobs, --max-functions, where the
 # report goes) change only how much is checked at once, or how fast, so a session survives them.
-RESULT_OPTIONS = ("python", "examples", "seed", "mutants", "max_mutants", "mutants_per_function", "intent",
+RESULT_OPTIONS = ("python", "examples", "seed", "mutants", "own_tests", "max_mutants", "mutants_per_function", "intent",
                   "shrink", "call_timeout", "function_budget", "search", "test_calls", "related_tests", "tests",
                   "suite_timeout", "memory_mb", "deep", "strict", "keep_env")
 

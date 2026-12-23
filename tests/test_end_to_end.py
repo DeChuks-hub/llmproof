@@ -1827,6 +1827,7 @@ def test_each_command_reaches_its_job_with_what_the_user_typed(make_repo, tmp_pa
     monkeypatch.setattr("llmproof.watch.watch", watching)
     assert cli.main(["watch", str(repo), "--examples", "7", "--intent", "round up"]) == 0
     assert (seen["watch"].examples, seen["watch"].intent, seen["watch"].mutants) == (7, "round up", False)
+    assert seen["watch"].own_tests is False  # it answers in seconds
     monkeypatch.setattr("llmproof.browse.browse", lambda root, python=None: seen.update(browse=(root, python)) or 3)
     assert cli.main(["browse", str(repo), "--python", "py"]) == 3
     assert Path(seen["browse"][0]).samefile(repo) and seen["browse"][1] == "py"

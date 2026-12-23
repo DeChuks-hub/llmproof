@@ -78,6 +78,7 @@ class Options:
     # changed code, it also runs for tests your change breaks there; 0: none
     related_tests: int = 25
     mutants: bool = True
+    own_tests: bool = True  # run your tests once, for any the change breaks, with planted bugs off too (watch doesn't)
     max_mutants: int = 40
     mutants_per_function: int = 12
     tests: list = field(default_factory=list)  # paths passed to pytest for your own suite
@@ -3048,24 +3049,25 @@ class _Run:
     def _first_tests(self) -> None:
         """Make the small bugs to plant in the changed lines, and run your tests once with the line recorder on
         (_baseline), before the old code runs: the calls they make to the changed functions, recorded in that run,
-        become inputs of llmproof's own (_captured_round). Your tests run when no bug can be planted too, and when
-        llmproof could run none of the changed functions itself, as a test the change breaks needs neither; with
-        planted bugs off (--no-mutants, or watch), only your new tests run."""
+        become inputs of llmproof's own (_captured_round). Your tests run when no bug is planted too (--no-mutants), and
+        when llmproof could run none of the changed functions itself, as a test the change breaks needs neither. Only
+        your new tests run where a check has to be quick (Options.own_tests, off in watch)."""
+        every = self.o.mutants or self.o.own_tests
         with self.clock("making bugs"):
             self.planted = self._mutants() if self.o.mutants else []
         if self.o.mutants and not self.planted and self.current:
             self.note("no bugs were planted: llmproof knows no small edit to make in the changed lines")
-        if not self.o.mutants and not self.new_tests:
+        if not every and not self.new_tests:
             return
         if self.planted:
             self.say(f"Planting {plural(len(self.planted), 'small bug')} in the changed lines, one at a time, "
                      "and running your tests against each")
-        elif self.o.mutants:
+        elif every:
             self.say("Running your tests, for any your change breaks")
         lines = {str(self.root / c.path): sorted(c.lines) for c in self.changes
                  if c.lines and not is_test_file(c.path)}
         with self.clock("baseline"):
-            self.suite = self._baseline(lines, None if self.o.mutants else self.new_tests)
+            self.suite = self._baseline(lines, None if every else self.new_tests)
         if self.suite and self.suite.get("captured") and not self._out_of_time():
             with self.clock("inputs"):
                 self._captured_round(self.suite["captured"])
@@ -3349,7 +3351,8 @@ class _Run:
                           f"{plural(len(related), 'test file')} that import the changed modules")
                 self.tests_run = f"the {plural(len(related), 'test file')} that import the changed modules"
                 return self._baseline(lines, select, related)
-            self.note(f"your tests took longer than {self.o.suite_timeout:.0f}s, so no bugs were planted "
+            missed = "no bugs were planted" if self.o.mutants else "llmproof can't say which of them your change breaks"
+            self.note(f"your tests took longer than {self.o.suite_timeout:.0f}s, so {missed} "
                       "(use --tests to run fewer, or --suite-timeout)")
             return None
         if run.code == 4 and "unrecognized arguments" in run.output and not self.pytest_options:
@@ -3361,11 +3364,12 @@ class _Run:
         if run.code == 5:
             if select is None:
                 self.note("no tests were found" + (", so every planted bug goes unnoticed; llmproof wrote tests that "
-                                                   "catch some" if self.current else ""))
+                                                   "catch some" if self.current and self.o.mutants else ""))
             return {"passed": set(), "hits": {}, "seconds": {}, "by_test": {}, "captured": {}, "ran": {}}
         if run.code not in (0, 1) or data is None:
             if "No module named pytest" in run.output:  # pytest never ran: its "exit code" would mislead
-                self.note(f"pytest isn't installed in {self.python}, so your tests didn't run and no bugs were planted: "
+                self.note(f"pytest isn't installed in {self.python}, so your tests didn't run"
+                          f"{' and no bugs were planted' if self.o.mutants else ''}: "
                           "install it there (python -m pip install pytest), or name a Python that has it with --python")
                 return None
             if select is None:

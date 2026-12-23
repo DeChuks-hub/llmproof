@@ -124,6 +124,10 @@
   proven too, as long as another file of yours imports it: importing a script would run it, so one that no longer
   parses is compiled instead, and nothing of it runs. A new file that doesn't parse is a crash. A finding names the
   changed function your failing test ran, not the first one of the change.
+- **`--no-mutants` runs your tests.** With planted bugs off, which is what `llmproof install aider` sets up and what
+  MCP's `mutants: false` does, only the tests the change added ran, so a change that broke a test of yours was HELD
+  without a word. Your tests now run once there, for any the change breaks, and the verdict line says how many did.
+  `llmproof watch` still leaves them out, to answer in seconds, and now says so as it starts.
 - **A constant your tests only read is checked on every run.** From the second run on, llmproof starts with the tests
   that ran code of a changed file last time, and a test that reads `settings.RETRIES` runs none of `settings.py`. When
   the change alters code outside functions, every test runs.
