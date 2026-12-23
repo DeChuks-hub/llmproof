@@ -1,0 +1,6 @@
+{
+  "found": "correct changes tried on 23 Dec 2026, before a release: every process pool broke, as each worker was handed llmproof's own stand-in for sys.argv, and what the workers saved was not there for the process that started them",
+  "alarm": "a loop whose work a pool of processes now does was 'proven' to raise BrokenProcessPool, then FileNotFoundError",
+  "only": [],
+  "options": {"mutants": false, "examples": 10}
+}

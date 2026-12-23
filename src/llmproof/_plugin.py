@@ -30,8 +30,9 @@ LLMPROOF_NO_NETWORK=1 refuse network connections, as the harness does
 LLMPROOF_GUARD=1      tests an agent wrote (task checks): while each one runs, refuse what a
                       check may not do (see _task_guard)
 LLMPROOF_MEMORY_MB    each test process's memory cap, as the harness has (0: half this machine's)
-LLMPROOF_HOME         JSON file naming your project's folders, for a proof's run: it runs in an empty folder,
-                      and finds there the files of yours it names by a relative path (see _harness.Home)
+LLMPROOF_HOME         JSON file naming your project's folders, for a run of llmproof's own tests: the code finds your files
+                      where they are, and changes none of them (see _files.py). For the old version, it finds the old
+                      commit's
 LLMPROOF_HIDDEN       JSON list of the environment variables llmproof keeps from your tests, as they look
                       like secrets: each test's record says which of them it asked for
 """
@@ -48,6 +49,7 @@ import types
 
 import pytest
 
+import llmproof_harness as harness
 from llmproof_harness import (SWITCH, Away, Lacks, Watchdog, block_network, capture_recipe, find_files, install_override,
                                limit_memory, limit_processes, pick_bug, watch_variables)
 
@@ -125,6 +127,7 @@ if "LLMPROOF_MEMORY_MB" in os.environ:  # a run llmproof started: the same limit
 if os.environ.get("LLMPROOF_HOME"):
     with open(os.environ["LLMPROOF_HOME"], encoding="utf-8") as _fh:
         find_files(json.load(_fh))
+    harness.FILES.loading = True  # until the tests start to run (pytest_runtestloop)
 if os.environ.get("LLMPROOF_HIDDEN"):
     watch_variables(json.loads(os.environ["LLMPROOF_HIDDEN"]))
 
@@ -177,12 +180,13 @@ _SAID = {"os.kill": "signalling a process", "os.killpg": "signalling a process",
 
 
 def _in_temp(path) -> bool:  # pragma: no cover - only called from the audit hook
-    """Whether a path is inside the run's own temporary folder, which goes when the run ends."""
+    """Whether a path is inside the run's own temporary folder, or where llmproof keeps the files your code changes: both go
+    when the run ends."""
     if not isinstance(path, (str, bytes, os.PathLike)):
         return False
-    temp = _TMP
     full = _norm(os.fsdecode(path) if isinstance(path, bytes) else os.fspath(path))
-    return bool(temp) and (full + os.sep).startswith(_norm(temp) + os.sep)
+    folders = [_TMP] if harness.FILES is None else [_TMP, harness.FILES.copies]
+    return any(folder and (full + os.sep).startswith(_norm(folder) + os.sep) for folder in folders)
 
 
 def _real(path) -> str:
@@ -190,14 +194,18 @@ def _real(path) -> str:
 
 
 def _reading_roots(item) -> list:
-    """Where a task check may read: your project, the old version's copy, Python's own folders and every folder it
-    imports from, and the run's temporary and working folders. Never your home folder itself, or a folder above it."""
+    """Where a task check may read: your project, the old version's copy and those of the files your code changed, Python's own
+    folders and every folder it imports from, and the run's temporary and working folders. Never your home folder itself, or a
+    folder above it."""
     project = getattr(item.config, "rootpath", None) or item.config.rootdir  # rootpath: pytest 6.1 and later
-    roots = [str(project), os.environ.get("LLMPROOF_PROJECT_ROOT"), _TMP,
+    files = harness.FILES
+    roots = [str(project), "" if files is None else files.base, _TMP,
              os.getcwd(), sys.prefix, sys.base_prefix, sys.exec_prefix, getattr(sys, "base_exec_prefix", ""),
              *sys.path, *(os.path.dirname(path) for path in _swapped)]
     home = _real(os.path.expanduser("~"))
     real = {_real(root) for root in roots if root and os.path.isdir(root)}
+    if files is not None:  # made with the first of them
+        real.add(_real(files.copies))
     return sorted(root for root in real if not (home + os.sep).startswith(root.rstrip(os.sep) + os.sep))
 
 
@@ -229,11 +237,13 @@ def _task_guard(event: str, args: tuple) -> None:  # pragma: no cover - the audi
         return
     if event in _SPAWNS:
         raise _blocked("starting a process")
+    if event == "_winapi.CopyFile2" and all(_in_temp(path) or _may_read(path) for path in args[:1]) and _in_temp(args[1]):
+        return  # shutil.copy2, from Python 3.12 on
     if event in _REFUSED or event.startswith(("ctypes.", "winreg.", "_winapi.")):
         raise _blocked(_SAID.get(event) or ("loading native code" if event.startswith("ctypes.") else
                                             "using the Windows registry" if event.startswith("winreg.") else
                                             "making a Windows system call"))
-    if event in _PATH_CHANGES:
+    if event in _PATH_CHANGES and not (harness.FILES is not None and event.startswith("shutil.")):  # which os's functions do
         paths = [a for a in args[:2] if isinstance(a, (str, bytes, os.PathLike))]
         if not paths or not all(_in_temp(p) for p in paths):
             raise _blocked("changing a file")
@@ -496,6 +506,8 @@ _at_first: list = []  # once the first test begins, the hidden variables your co
 _broken: dict = {}  # test files that could not be collected -> why
 _files: dict = {}  # each test file (or folder) -> whether it loaded, {"outcome": "passed"} or "failed" with its "failure"
 _properties: dict = {}  # in a guarded run, what each test recorded with record_property: a task example's outputs
+_changed: dict = {}  # each of llmproof's own tests whose call changed files of yours -> which ("wrote")
+_inner: dict = {}  # and each whose call found its files in a folder inside your project -> that folder ("folder")
 _failed = [False]  # whether a test has failed since a switched run last cleared it
 
 
@@ -635,6 +647,8 @@ def pytest_runtest_call(item):
 @pytest.hookimpl(hookwrapper=True)
 def pytest_runtest_protocol(item, nextitem):
     _reaches[0], Away.host = Away.times, ""
+    if harness.FILES is not None:
+        harness.FILES.again()
     if not _at_first:
         _at_first.append(_asked_hidden(0))
     _since[0] = Lacks.tick
@@ -650,6 +664,12 @@ def pytest_runtest_protocol(item, nextitem):
             guard.deadline = None
         if _recorder is not None:
             _recorder.end()
+        if harness.FILES is not None:
+            changed = harness.FILES.changed()
+            if changed:
+                _changed[item.nodeid] = changed[:200]
+            if harness.FILES.inner:
+                _inner[item.nodeid] = harness.FILES.inner
 
 
 def _teardown_all(session) -> bool:
@@ -670,6 +690,8 @@ def pytest_runtestloop(session):
     this process's turns at a split run (_claimed_loop)."""
     if session.config.option.collectonly:
         return None
+    if harness.FILES is not None:
+        harness.FILES.settle()
     if _SHARD and not _SWITCH:
         return _claimed_loop(session)
     if not _SWITCH:
@@ -785,6 +807,8 @@ def pytest_sessionfinish(session, exitstatus):
     tests = {nodeid: {"outcome": outcome, "seconds": round(_seconds.get(nodeid, 0.0), 4),
                       "failure": _failures.get(nodeid, ""), **({"away": _away[nodeid]} if nodeid in _away else {}),
                       **({"hidden": _hidden[nodeid]} if nodeid in _hidden else {}),
+                      **({"wrote": _changed[nodeid]} if nodeid in _changed else {}),
+                      **({"folder": _inner[nodeid]} if nodeid in _inner else {}),
                       **({"properties": _properties[nodeid]} if nodeid in _properties else {})}
              for nodeid, outcome in _outcomes.items()}
     if _OUTCOMES:

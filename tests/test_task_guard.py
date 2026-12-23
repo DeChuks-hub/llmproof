@@ -118,14 +118,15 @@ def test_a_check_reads_your_project_python_and_its_own_folders_never_your_home_f
     project, base, temp = home / "project", tmp_path / "base", tmp_path / "temp"
     for folder in (project, base, temp):
         folder.mkdir(parents=True)
+    copies = tmp_path / "files-7"  # of the files your code changes: made with the first of them
     monkeypatch.setenv("HOME", str(home))  # where ~ is on Linux and macOS
     monkeypatch.setenv("USERPROFILE", str(home))  # and on Windows
-    monkeypatch.setenv("LLMPROOF_PROJECT_ROOT", str(base))
+    monkeypatch.setattr(_plugin.harness, "FILES", types.SimpleNamespace(base=str(base), copies=str(copies)))
     monkeypatch.setattr(_plugin, "_TMP", str(temp))
     monkeypatch.setattr(sys, "path", [str(tmp_path), str(home), "", str(tmp_path / "missing"), sys.prefix])
     real = _plugin._real
     roots = _plugin._reading_roots(types.SimpleNamespace(config=types.SimpleNamespace(rootpath=project)))
-    assert {real(project), real(base), real(temp), real(sys.prefix)} <= set(roots), roots
+    assert {real(project), real(base), real(copies), real(temp), real(sys.prefix)} <= set(roots), roots
     assert real(home) not in roots and real(tmp_path) not in roots  # your home folder, and the one above it
     older = types.SimpleNamespace(config=types.SimpleNamespace(rootdir=str(project)))  # pytest before 6.1
     assert real(project) in _plugin._reading_roots(older)

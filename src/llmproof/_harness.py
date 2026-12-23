@@ -52,7 +52,6 @@ import struct
 import subprocess
 import sys
 import sysconfig
-import tempfile
 import textwrap
 import threading
 import time
@@ -110,7 +109,6 @@ class Lacks:
     asked: dict = {}  # what it asked for, there or not -> the tick it last did
     missed: dict = {}  # of those, what another program or person would have answered, whatever the code did without it
     started: list = []  # (process, program) for each program the call started
-    empty: set = set()  # databases that were not there, and that asking for them made
     loading = False  # as the module loads, what only a package it uses asks for isn't noted
     hidden: frozenset = frozenset()  # environment variables that are set, which llmproof keeps from the code (sandbox.scrub)
     # Environment variables that aren't set, which your code asked for with no default of its own -> whether it can't do
@@ -295,36 +293,25 @@ def block_network() -> None:
 
 # ------------------------------------------------------------------ what this machine lacks
 
-class Home:
-    """Where the code under test finds its files when it runs for real: in its project's folder. llmproof calls it in an
-    empty one, so what it writes there never lands in the project. So a file or a folder it names by a relative path is
-    copied in the moment it asks for it, if the project has one (_look)."""
-
-    sandbox = ""  # the folder that holds the one each function is called in
-    folders: tuple = ()  # where a relative path is looked up, in order
-    trees: tuple = ()  # the project's folder; for the old version, the copy of the old commit, then the project's
-    added: frozenset = frozenset()  # what the change touched: the old version never finds the project's copy of it
-    made: set = set()  # the files the code itself wrote
-    copied = 0
-
-
-_FILE = 20_000_000  # bytes: a bigger file isn't copied in, nor more than ten times that in all
-_FOLDER = 500  # files: of a folder that holds more, none
-# Files of secrets stay where they are, as variables that look like secrets do (sandbox.scrub)
-_PRIVATE = re.compile(r"(?:^|/)(?:\.env[^/]*|\.netrc|\.pypirc|\.npmrc|id_[a-z0-9]+|[^/]*\.(?:pem|key|p12|pfx|jks|keystore)|"
-                      r"[^/]*(?:credential|secret)[^/]*)$", re.IGNORECASE)
-_MODULES = (".py", ".pyc", ".pyd", ".so")
-_LISTED = ("os.listdir", "os.scandir")
-_INSTALLED = (os.sep + "site-packages" + os.sep, os.sep + "dist-packages" + os.sep)
-_STDLIB = tuple({os.path.normcase(sysconfig.get_paths()[name]) + os.sep for name in ("stdlib", "platstdlib")})
-_looking = threading.local()
+FILES: typing.Any = None  # your project's files, as the code that runs here finds them (_files.View); None without a home
 
 
 def find_files(home: dict) -> None:
-    """Let the code that runs here, in an empty folder, find its project's files (Home)."""
-    Home.sandbox, Home.added = os.getcwd(), frozenset(os.path.normcase(rel) for rel in home["added"])
-    Home.folders, Home.trees = tuple(home["folders"]), tuple(home["trees"])
-    _watch_files()
+    """Let the code that runs here find its project's files, and change none of them (_files.install)."""
+    global FILES
+    import llmproof_files  # beside this file, where llmproof runs it
+
+    FILES = llmproof_files.install(home, Lacks.ask)
+
+
+def take_part() -> None:
+    """In a process your code started with multiprocessing, before any code of yours: what the one that started it has."""
+    import llmproof_files
+
+    home = llmproof_files.handed_down()
+    if home is not None:
+        block_network()
+        find_files(home)
 
 
 def watch_variables(hidden: list) -> None:
@@ -334,132 +321,13 @@ def watch_variables(hidden: list) -> None:
 
 
 def watch_the_machine(home: dict, name: str) -> None:
-    """Note what the code under test asks this machine for (Lacks), and let it find its project's files (Home)."""
+    """Note what the code under test asks this machine for (Lacks), and give it its project's files (FILES)."""
     find_files(home)
     _watch_programs()
     watch_variables(home.get("hidden") or [])
     sys.stdin = io.TextIOWrapper(io.BufferedReader(_Nobody()), encoding="utf-8")
     sys.argv = _Arguments([name])
     sys.meta_path.append(_NoPackage())
-
-
-def _inside(path: str, folder: str) -> str | None:
-    """A full path as one inside a folder, with / between its parts, or None when it is elsewhere."""
-    full, top = os.path.normcase(path), os.path.normcase(folder).rstrip(os.sep) + os.sep
-    return path[len(top):].replace(os.sep, "/") if full.startswith(top) else None
-
-
-def _place(path) -> tuple | None:
-    """What the code calls a file or a folder, alike for both versions: ("file", its relative path), whether written so or
-    in full; ("project file", its path in the project), for one named by where the code is; ("file", ~/its path) for any
-    other. None in the temporary folder, where what is missing is the code's own doing."""
-    text = os.fsdecode(path)
-    if not os.path.isabs(text):
-        return "file", os.path.normpath(text).replace(os.sep, "/")
-    full = os.path.abspath(text)
-    rel = _inside(full, Home.sandbox)
-    if rel is not None:
-        return "file", re.sub(r"^f\d+/", "", rel)  # each function is called in a folder of its own there
-    for tree in Home.trees:
-        rel = _inside(full, tree)
-        if rel is not None:
-            return "project file", rel
-    if _inside(full, tempfile.gettempdir()) is not None:
-        return None
-    rel = _inside(full, os.path.expanduser("~"))
-    return "file", full.replace(os.sep, "/") if rel is None else f"~/{rel}"
-
-
-def _look(event: str, args: tuple) -> None:
-    """Before the code opens a file, lists a folder, opens a database, or looks whether there is one."""
-    path, how = args[0] if args else None, args[1] if len(args) > 1 else None
-    if path is None or isinstance(path, int):
-        return
-    text = os.fsdecode(path)
-    if text.endswith(_MODULES) or event == "sqlite3.connect" and (not text or text.startswith((":", "file:"))):
-        return
-    place, full = _place(text), os.path.abspath(text)
-    if place is None or place[1] in (".", ""):
-        return
-    kind, name = place
-    there = os.path.lexists(full)
-    flags = args[2] if event == "open" and how is None and len(args) > 2 else 0  # os.open's
-    if event == "open" and (any(c in str(how or "") for c in "wxa+") or flags & (os.O_CREAT | os.O_TRUNC)):
-        Home.made.add(os.path.normcase(full))
-        if not there and (parent := name.rpartition("/")[0]) and not os.path.isdir(os.path.dirname(full)):
-            _bring(kind, parent, os.path.dirname(full), whole=False)
-    if not there and not (event == "open" and any(c in str(how or "") for c in "wx")):
-        there = _bring(kind, name, full)
-    if event == "sqlite3.connect" and not there:
-        Lacks.empty.add(name)
-    if name in Lacks.empty:
-        Lacks.ask("database", name)
-    elif not there or kind == "file" and not os.path.isabs(name) and name[:2] != "~/":
-        Lacks.ask(kind, name)
-
-
-def _bring(kind: str, name: str, full: str, whole: bool = True) -> bool:
-    """Copy in the project's file or folder of that name, if it has one: whether it did. The old version finds that of the
-    old commit first, and of the project's only what git doesn't keep. What is there and isn't copied (a file of secrets, a
-    big one) is missing only here, so whatever the code does without it says nothing."""
-    if name[:2] == "~/" or os.path.isabs(name):
-        return False
-    for folder in Home.folders if kind == "file" else Home.trees[1:]:
-        here = os.path.normpath(os.path.join(folder, name))
-        tree, rel = next(((tree, rel) for tree in Home.trees if (rel := _inside(here, tree)) is not None), ("", ""))
-        if not rel or tree != Home.trees[0] and os.path.normcase(rel) in Home.added:
-            continue
-        files, kept_back = [here], False
-        if os.path.isdir(here):
-            files = [os.path.join(top, file) for top, _, found in itertools.islice(os.walk(here), _FOLDER) for file in found]
-            if not whole or len(files) > _FOLDER:
-                files, kept_back = [], whole
-            os.makedirs(full, exist_ok=True)
-        elif not os.path.isfile(here):
-            continue
-        for file in files:
-            size, to = os.path.getsize(file), full if file == here else os.path.join(full, os.path.relpath(file, here))
-            if size > _FILE or Home.copied + size > 10 * _FILE or _PRIVATE.search(file.replace(os.sep, "/")):
-                kept_back = True
-                continue
-            os.makedirs(os.path.dirname(to), exist_ok=True)
-            shutil.copyfile(file, to)
-            Home.copied += size
-        if kept_back:
-            Lacks.ask(kind, name, missed=True)
-        return os.path.lexists(full)
-    return False
-
-
-def _asked(event: str, args: tuple) -> None:
-    """The audit hook, and what os.stat and the like call first. Whatever goes wrong here never reaches the code's own call."""
-    if event != "open" and event not in _LISTED and event not in ("sqlite3.connect", "stat") or getattr(_looking, "now", False):
-        return
-    _looking.now = True
-    try:
-        _look(event, args)
-    except Exception:
-        pass
-    finally:
-        _looking.now = False
-
-
-def _watch_files() -> None:
-    def looks(real):
-        @functools.wraps(real)
-        def look(path, *args, **kwargs):
-            _asked("stat", (path,))
-            return real(path, *args, **kwargs)
-        return look
-
-    real = os.stat  # what os.path.getsize and pathlib call; os.path.exists and its like ask Windows themselves
-    os.stat = looks(real)
-    for can in (os.supports_dir_fd, os.supports_fd, os.supports_follow_symlinks):  # what shutil goes by
-        if real in can:
-            can.add(os.stat)
-    for name in ("exists", "isfile", "isdir"):
-        setattr(os.path, name, looks(getattr(os.path, name)))
-    sys.addaudithook(_asked)
 
 
 def _program(command) -> str:
@@ -507,19 +375,8 @@ def _watch_programs() -> None:
 
 
 def _yours() -> bool:
-    """Whether it is your own code that asks: the nearest code that is neither Python's own nor this file's."""
-    frame: types.FrameType | None = sys._getframe(2)
-    while frame is not None:
-        name = frame.f_code.co_filename
-        if name != __file__ and not name.startswith("<frozen"):
-            if any(part in name for part in _INSTALLED):
-                return False
-            if any(_inside(name, tree) is not None for tree in Home.trees):
-                return True
-            if not os.path.normcase(name).startswith(_STDLIB):
-                return False
-        frame = frame.f_back
-    return False
+    """Whether it is your own code that asks."""
+    return FILES is not None and FILES.asks()
 
 
 class _Variables(os._Environ):
@@ -587,6 +444,10 @@ class _Arguments(list):
         Lacks.ask("arguments")
         return super().__len__()
 
+    def __reduce__(self):
+        """What multiprocessing hands each process your code starts: a plain list, which any process can read."""
+        return list, (super().copy(),)
+
 
 class _NoPackage(importlib.abc.MetaPathFinder):
     """The last of the finders, asked only for a module that none of the others found."""
@@ -626,12 +487,17 @@ def _want(error: BaseException, since: int) -> list:
         return [] if _known(error.name) else [("package", error.name)]
     if isinstance(error, FileNotFoundError) and isinstance(error.filename, (str, bytes, os.PathLike)):
         frames = traceback.extract_tb(error.__traceback__)
-        if frames and os.path.basename(frames[-1].filename) == "subprocess.py":
+        if FILES is None or frames and os.path.basename(frames[-1].filename) == "subprocess.py":
             return []  # the program, which its start has noted
-        place = _place(error.filename)
-        return [] if place is None or os.path.normcase(os.path.abspath(error.filename)) in Home.made else [place]
+        place = FILES.place(error.filename)
+        if place is None or FILES.made_it(error.filename):
+            return []
+        return [key for key in asked if key in (("kept file", place[1]), ("shared file", place[1]))] or [place]
     if kind == ("sqlite3", "OperationalError") and str(error).startswith("no such table"):
-        return [key for key in asked if key[0] == "database"] or [("database", name) for name in sorted(Lacks.empty)]
+        return [key for key in asked if key[0] == "database"] or \
+            [("database", name) for name in sorted(() if FILES is None else FILES.empty)]
+    if kind == ("sqlite3", "OperationalError") and "readonly database" in str(error):
+        return [("kept file", name) for name in sorted(() if FILES is None else FILES.big)]
     if isinstance(error, (IndexError, SystemExit)) and ("arguments", "") in asked:
         return [] if isinstance(error, SystemExit) and error.code in (None, 0) else [("arguments", "")]
     if kind[1] == "ZoneInfoNotFoundError" and not sys.modules["zoneinfo"].available_timezones():
@@ -649,10 +515,8 @@ def _known(module: str) -> bool:
     """Whether a missing module is one that no other machine would have either: one of your own project's, or part of a
     package that is here."""
     top, _, inner = module.partition(".")
-    for folder in Home.folders:
-        inside = os.path.join(folder, top)
-        if os.path.isfile(inside + ".py") or os.path.isdir(inside) and any(name.endswith(".py") for name in os.listdir(inside)):
-            return True
+    if FILES is not None and FILES.has_module(top):
+        return True
     return bool(inner) and getattr(sys.modules.get(top), "__file__", None) is not None
 
 
@@ -2809,6 +2673,8 @@ def _mismatch(value, tp):
 
 def _raised(exc: BaseException) -> dict:
     frames = traceback.extract_tb(exc.__traceback__)
+    while frames and FILES is not None and frames[-1].filename == FILES.source:
+        frames.pop()  # what stands in for a function of Python's own, which has no frame
     last = frames[-1] if frames else None
     line = (last.line or "").strip() if last else ""
     return {"k": "raise", "x": [type(exc).__module__, type(exc).__qualname__], "msg": _safe_str(exc),
@@ -2900,6 +2766,9 @@ class Position:
             self.view[:16] = struct.pack("<qq", number + 1, index)
 
 
+_abspath = os.path.abspath  # Python's own, which notes nothing of what it is asked (_files._from_here)
+
+
 class LineTrace:
     """Records which lines of one file run during a call: the 'suspect line' in a finding, and, with
     ``only`` (the changed lines), which planted bugs an input can show at all. On Python 3.12+ every other
@@ -2910,7 +2779,7 @@ class LineTrace:
     _kind = None  # the last one started: what to keep listening for between recorded calls
 
     def __init__(self, path: str, only=None):
-        self.path = os.path.normcase(os.path.abspath(path))
+        self.path = os.path.normcase(_abspath(path))
         self.only = frozenset(only) if only is not None else None
         self.seen: set = set()
         # Whether code is this file's, by file name. Never by code object: Python counts two functions as equal when
@@ -2920,7 +2789,7 @@ class LineTrace:
     def _mine(self, code) -> bool:
         hit = self._by_file.get(code.co_filename)
         if hit is None:
-            hit = self._by_file[code.co_filename] = os.path.normcase(os.path.abspath(code.co_filename)) == self.path
+            hit = self._by_file[code.co_filename] = os.path.normcase(_abspath(code.co_filename)) == self.path
         return hit
 
     def _local(self, frame, event, arg):
@@ -3009,11 +2878,22 @@ def call_once(target: Target, row, watchdog: Watchdog, timeout: float, trace: st
     """One call on an input row. With ``keep``, the values it was given and what it returned are kept there, for
     the laws checked after it (check_laws), and whether it left its arguments as it found them is recorded."""
     before = Away.times, Lacks.tick
+    if FILES is not None:
+        FILES.again()
     try:
         values = [build(r) for r in row]
     except BaseException as exc:  # a constructor in the project rejected the input
         return _stayed({"k": "skip", "why": f"could not build the input: {type(exc).__name__}: {_safe_str(exc)}"}, before)
-    return _said(_stayed(call_with(target, values, watchdog, timeout, trace, only, fault, keep=keep), before), row, target.params)
+    outcome = _said(_stayed(call_with(target, values, watchdog, timeout, trace, only, fault, keep=keep), before), row, target.params)
+    return _wrote(outcome)
+
+
+def _wrote(outcome: dict) -> dict:
+    """The outcome, with the files the call changed, made or removed (_files.View.changed)."""
+    changed = [] if FILES is None or outcome["k"] not in ("ok", "raise", "seq") else FILES.changed()
+    if changed:
+        outcome["wrote"] = changed
+    return outcome
 
 
 def _said(outcome: dict, row: list, params: list) -> dict:
@@ -3023,7 +2903,8 @@ def _said(outcome: dict, row: list, params: list) -> dict:
         texts = _texts([value for i, value in enumerate(row) if i >= len(params) or value != params[i].default])
         Lacks.settle(texts)
         if "lacks" in outcome:
-            outcome["lacks"] = [[kind, name, _given(name, texts)] for kind, name, *_ in outcome["lacks"]]
+            outcome["lacks"] = [[kind, name, kind not in ("kept file", "shared file") and _given(name, texts)]
+                                for kind, name, *_ in outcome["lacks"]]
     return outcome
 
 
@@ -3153,6 +3034,8 @@ _METHODS: dict = {}  # (class, method) -> its Target, for sequences
 def run_sequence(module, cls_name: str, sequence: dict, watchdog: Watchdog, timeout: float) -> dict:
     """One object, then its methods called on it in turn: {"k": "seq", "steps": [each step's outcome, as
     call_once records it]}. A step that can't be made ends the sequence there."""
+    if FILES is not None:
+        FILES.again()
     try:
         obj = build(sequence["self"])
     except BaseException as exc:  # the class's constructor rejected the input
@@ -3172,7 +3055,7 @@ def run_sequence(module, cls_name: str, sequence: dict, watchdog: Watchdog, time
         outcome = _said(call_with(method, [obj, *values], watchdog, timeout, state=False), [sequence["self"], *row], method.params)
         outcome.pop("c", None)
         steps.append(outcome)
-    return {"k": "seq", "steps": steps}
+    return _wrote({"k": "seq", "steps": steps})
 
 
 # ------------------------------------------------------------------ laws
@@ -3487,6 +3370,8 @@ def _there(name: str) -> bool:
 
 
 def main(job_path: str) -> None:
+    # The harness's own, taken before the code it calls can have others in their places
+    write, rename, go_to = open, os.replace, os.chdir
     with open(job_path, encoding="utf-8") as fh:
         job = json.load(fh)
     result: dict[str, typing.Any] = {"targets": {}, "error": None}
@@ -3495,9 +3380,9 @@ def main(job_path: str) -> None:
     def flush():
         tmp = job["out"] + ".tmp"
         result["unset"] = Lacks.unset
-        with open(tmp, "w", encoding="utf-8") as fh:
+        with write(tmp, "w", encoding="utf-8") as fh:
             json.dump(result, fh)
-        os.replace(tmp, job["out"])
+        rename(tmp, job["out"])
         state["flushed"] = time.monotonic()
 
     def save():  # after a function: at most every 2 s, so a job of many functions isn't spent writing what it found
@@ -3522,7 +3407,7 @@ def main(job_path: str) -> None:
     limit_processes()
     sys.dont_write_bytecode = True
     MAKERS.update(job.get("makers") or {})
-    os.chdir(job["sandbox"])
+    go_to(job["sandbox"])
     for path in reversed(job["paths"]):
         sys.path.insert(0, path)
     if job.get("find") is not None:  # which of these this Python has: none of them is imported (see absent.py)
@@ -3543,6 +3428,8 @@ def main(job_path: str) -> None:
     if job.get("home"):
         watch_the_machine(job["home"], job["module"].rpartition(".")[2] + ".py")
     Lacks.loading = True
+    if FILES is not None:
+        FILES.loading = True
     try:
         if job.get("compile"):  # a script: read and compiled, never run (see engine._import_modules)
             spec = importlib.util.find_spec(job["module"])
@@ -3560,6 +3447,8 @@ def main(job_path: str) -> None:
         return
     Lacks.loading = False
     Lacks.settle(set())
+    if FILES is not None:
+        FILES.settle()
     result["loaded"] = [[*key] for key in Lacks.asked]
     # Saved now, and after each function: a run that ends on its own (out of memory, or ended by the system or by the
     # code it calls) keeps what it found, and the engine knows the module imported (see engine._harness)
@@ -3570,11 +3459,11 @@ def main(job_path: str) -> None:
         name = spec.get("key") or spec["qualname"]  # a key lets one job hold several plans for a function
         if "pick" in spec:  # a switched module: one process tries several planted bugs in turn
             pick_bug(module, spec["pick"])
-        # Each function runs in an empty folder of its own: a file one function writes where it runs
-        # (a session, a cache) must not change what the next one reads.
+        # Each function runs in an empty folder of its own, for what a library written in C writes where it runs without
+        # asking Python: a file one function writes (a session, a cache) must not change what the next one reads.
         here = os.path.join(job["sandbox"], f"f{number}")
         os.makedirs(here, exist_ok=True)
-        os.chdir(here)
+        go_to(here)
         entry: dict[str, typing.Any] = {"status": "ran", "inputs": [], "outcomes": [], "params": []}
         result["targets"][name] = entry
         if spec.get("sequence"):  # a class's methods called in turn on one object (run_sequence)
@@ -3702,3 +3591,5 @@ if __name__ == "__main__":
     sys.stdout.flush()
     sys.stderr.flush()
     os._exit(0)  # do not wait for threads the code under test may have started
+elif __name__ == "__mp_main__":
+    take_part()

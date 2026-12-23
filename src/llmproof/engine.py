@@ -405,9 +405,9 @@ def _check(options: Options, say: Callable[[str], None]) -> Result:
                 # is cached, so only the checks run again.
                 tasks = run if run is not None and not earlier else \
                     _Run(root, base, earlier + todo, python, intent, options, workspace, say, result, removed)
-                if run is not None and tasks is not run:  # the base copy, and how the old code ran, are known
-                    tasks.base_dir, tasks.base_failed = run.base_dir, run.base_failed
-                    tasks.in_place, tasks.old_swaps = set(run.in_place), run.old_swaps
+                tasks.touched = touched
+                if run is not None and tasks is not run:  # the copy of the old commit is made
+                    tasks.base_dir, tasks.base_failed, tasks.left_out = run.base_dir, run.base_failed, run.left_out
                 if options.task_checks:
                     with _Clock(result.stats.phases)("task checks"):
                         tasks.task_checks()
@@ -1140,7 +1140,7 @@ class _Clock:
 
 PHASES = ("setup", "inputs", "sequences", "faults", "making bugs", "baseline", "related tests", "new tests", "replay", "planted bugs", "shrinking", "checks", "task checks",
           "task examples", "javascript", "go", "cleanup")
-OLD_IN_PLACE = "<the old version, in place>"  # a replay against the old code, run where your package is installed
+OLD = "<the old version>"  # what a replay of the old code has in the place of a planted bug's file
 # Decorators that make a method run without its name being written where it is used.
 _IMPLICIT = {"property", "cached_property", "setter", "getter", "deleter"}
 # Method names of the built-in types: a call that writes one (get, join, update) may be a dict's or a string's.
@@ -1899,6 +1899,8 @@ class _Run:
         self.switchable: dict[str, tuple] = {}  # file -> (its switched module, the planted bugs it holds)
         self.incomplete: set[str] = set()  # functions left part-checked: the next run of the session redoes them
         self.why_dropped: dict[str, str] = {}  # a finding's test file -> how its test failed to behave as claimed
+        self.wrote: dict[str, set[str]] = {}  # a finding's test file -> the files of yours its call changes, in either version
+        self.inner: dict[str, str] = {}  # and the folder inside your project where its call finds its files
         self.mention_cache: dict[str, dict] = {}  # file -> {function: the names it mentions}, for _observers
         self.named_files: list[str] | None = None  # files that define a function named by a word of the intent
         self.class_bases: dict[str, set[str]] = {}  # class -> the names of its bases, the project's classes all read
@@ -1910,9 +1912,8 @@ class _Run:
         self.planted: list = []  # the small bugs to plant in the changed lines (made in _first_tests)
         self.suite: dict | None = None  # the baseline run of your tests (made in _first_tests too)
         self.body_starts: dict[str, dict] = {}  # file -> {function: the first line of its body}
-        self.old_swaps: list | None = None  # the changed files' old versions, for running the old code in place
-        self.base_in_place = False  # whether some old code had to run that way (said once in a note)
-        self.in_place: set[str] = set()  # functions whose old version ran in place, not from the base copy
+        self.left_out: set[str] = set()  # what the old commit has and its copy doesn't (gitdiff.export_tree)
+        self.shared: list | None = None  # the files git keeps whose names say that they hold secrets (_home)
         self.replays: dict[str, list] = {}  # function -> inputs that broke it on earlier runs, tried first
         self.turn: TurnCache | None = None  # what the last check found that still holds (made with the baseline)
         self.reused: set[str] = set()  # the tests whose baseline results came from it
@@ -2153,17 +2154,20 @@ class _Run:
         return merged
 
     def _job(self, module: str, paths: list[str], specs: list[dict], old: bool = False) -> dict:
-        """What the harness is to run. old: the old version, where your project is (_base_in_place)."""
-        old = old or paths[-1] != str(self.root)
+        """What the harness is to run. old: the old version."""
         return {"module": module, "paths": paths, "seed": self.o.seed, "targets": specs, "memory_mb": self.o.memory_mb,
                 "makers": self.makers, "home": self._home(old, os.path.relpath(paths[0], paths[-1]))}
 
     def _home(self, old: bool, *inner: str) -> dict:
-        """Where the code that runs finds its project's files (_harness.Home): in the project's folder, and in those its
-        imports start from (inner). The old version finds its own in the copy of the old commit."""
-        trees = [str(tree) for tree in ([self.ws.base, self.root] if old else [self.root])]
-        folders = [os.path.normpath(os.path.join(tree, folder)) for tree in trees for folder in dict.fromkeys((".", *inner))]
-        return {"trees": trees, "folders": folders, "added": sorted(self.touched) if old else [], "hidden": self.ws.hidden}
+        """Where the code that runs finds your files (_files.install): in your project's folder, where its imports start from
+        too (inner). The old version runs there as well, so whatever git doesn't keep is there for it (what your package builds,
+        your data, your settings), and finds each file the change touched as the old commit has it."""
+        if self.shared is None:
+            self.shared = gitdiff.kept_secrets(self.root)
+        home = self.ws.home(self.root, inner, self.shared)
+        if old:
+            home.update(base=str(self.ws.base), touched=sorted(self.touched), withheld=sorted(self.left_out & self.touched))
+        return home
 
     # ---------------------------------------------------------------- what this machine lacks (lacks.py)
 
@@ -2289,10 +2293,7 @@ class _Run:
 
     def _without(self, calls: list) -> str:
         """What these calls ([kind, name] pairs each) went without, for a note."""
-        def there(name: str) -> bool:
-            return any((self.root / root / name).exists() for root in {"", *(t.import_root for t in self.scope)})
-
-        return lacks.named(calls, self.ws.hidden, there)
+        return lacks.named(calls, self.ws.hidden)
 
     def _spec(self, target: Target, inputs=None, repeat: int = 0, **extra) -> dict:
         spec = {"qualname": target.qualname, "call_timeout": self.o.call_timeout, "budget": self.o.function_budget,
@@ -2573,7 +2574,7 @@ class _Run:
         """The base version of the project, exported once into the workspace."""
         if self.base_dir is None and not self.base_failed:
             try:
-                gitdiff.export_tree(self.root, self.base.sha, self.ws.base)
+                self.left_out = gitdiff.export_tree(self.root, self.base.sha, self.ws.base)
             except (gitdiff.GitError, OSError) as exc:
                 self.note(f"could not read the base version, so behaviour was not compared: {exc}")
                 self.base_failed = True
@@ -2607,16 +2608,14 @@ class _Run:
             script, old = group[0].key in self.scripts, None
             if olds:
                 base_module, base_root = self._base_module(olds[0])
-                before = self._harness(dict(self._job(base_module, self._paths(self.ws.base, base_root), []), compile=script))
+                before = self._harness(dict(self._job(base_module, self._paths(self.root, base_root), [], old=True),
+                                            compile=script))
                 old = before["error"]
                 if not old and any(lack not in before["loaded"] for lack in self.import_lacks[module, import_root]):
                     continue  # it needs something this machine lacks, which its old version never asked for
-            if old and not script and self._base_in_place(olds, []) is not None:
-                old = None  # parts of your package are built, and the copy of the old commit lacks them
-                self.in_place.update(t.key for t in olds)
             deleted = self._deleted_by_change(error, import_root)
             if old and not deleted:
-                why = f"{_last_line(old['detail'])}{_raised_at(old['detail'], self.ws.base)}"
+                why = f"{_last_line(old['detail'])}{_raised_at(old['detail'], self.root)}"
                 self.old_import_errors[module] = why
                 self.note(f"{module} no longer imports, but its old version doesn't import here either, so llmproof "
                           f"can't tell whether the change broke it ({why})")
@@ -2692,40 +2691,15 @@ class _Run:
             groups.setdefault(self._base_module(t), []).append(t)
         for (module, import_root), group in groups.items():
             specs = [self._spec(t, inputs=self.current[t.key]["inputs"], repeat=10, laws=not t.uses) for t in group]
-            out = self._harness(self._job(module, self._paths(self.ws.base, import_root), specs))
+            out = self._harness(self._job(module, self._paths(self.root, import_root), specs, old=True))
             if out.get("error"):
-                in_place = self._base_in_place(group, specs)
-                if in_place is None:
-                    detail = out["error"]["detail"]
-                    self.note(f"could not import the base version of {module}: {_last_line(detail)}"
-                              f"{_raised_at(detail, self.ws.base)}")
-                    continue
-                out = in_place
-                self.in_place.update(t.key for t in group)
+                detail = out["error"]["detail"]
+                self.note(f"could not import the base version of {module}: {_last_line(detail)}{_raised_at(detail, self.root)}")
+                continue
             for t in group:
                 entry = out["targets"].get(t.qualname)
                 if entry and entry["status"] == "ran" and not entry.get("nondeterministic"):
                     self.old[t.key] = entry
-
-    def _base_in_place(self, group: list, specs: list) -> dict | None:
-        """The old version run where your project is installed, with each changed file swapped back to
-        its old text: for a package whose exported copy can't import, because parts of it are built
-        (compiled extensions) or generated, and git doesn't keep them. None if that fails too."""
-        if self.old_swaps is None:
-            self.old_swaps = self._old_source_swaps()
-        if not self.old_swaps:
-            return None
-        t = group[0]
-        job = dict(self._job(t.module, self._paths(self.root, t.import_root), specs, old=True), overrides=self.old_swaps)
-        out = self._harness(job)
-        if out.get("error"):
-            return None
-        if not self.base_in_place:
-            self.base_in_place = True
-            self.note("the old version can't be imported from a copy of the base commit (parts of your package are "
-                      "built or generated, and git doesn't keep them), so llmproof ran it where your package is "
-                      "installed, with the changed files swapped back to their old versions")
-        return out
 
     # ---------------------------------------------------------------- findings from behaviour
 
@@ -2925,7 +2899,7 @@ class _Run:
         classes: dict[tuple, list] = {}
         for t in self.targets:
             cur, old = self.current.get(t.key), self.old.get(t.key)
-            if cur and old and not t.uses and cur.get("kind") == "method" and t.key not in self.in_place \
+            if cur and old and not t.uses and cur.get("kind") == "method" \
                     and self._comparable(old, cur) is not None and self._laid_alike(old, cur):
                 classes.setdefault((t.module, t.import_root, t.qualname.split(".")[0]), []).append(t)
         for (module, import_root, cls), changed in classes.items():
@@ -2956,10 +2930,10 @@ class _Run:
                     made[m] = entry
             # They may call changed code, so their inputs too must behave the same in both versions alone.
             base_module, base_root = self._base_module(changed[0])
-            old = self._harness(self._job(base_module, self._paths(self.ws.base, base_root),
+            old = self._harness(self._job(base_module, self._paths(self.root, base_root),
                                           [{"qualname": f"{cls}.{m}", "inputs": entry["inputs"], "repeat": 0,
                                             "call_timeout": self.o.call_timeout, "budget": self.o.function_budget}
-                                           for m, entry in made.items()])) if made else {}
+                                           for m, entry in made.items()], old=True)) if made else {}
             for m, entry in made.items():
                 then = (old.get("targets") or {}).get(f"{cls}.{m}") or {}
                 if then.get("status") != "ran":
@@ -2996,7 +2970,7 @@ class _Run:
                 "call_timeout": self.o.call_timeout, "budget": self.o.function_budget * 2}
         base_module, base_root = self._base_module(changed[0])
         now = self._harness(self._job(module, self._paths(self.root, import_root), [spec]))
-        before = self._harness(self._job(base_module, self._paths(self.ws.base, base_root), [spec]))
+        before = self._harness(self._job(base_module, self._paths(self.root, base_root), [spec], old=True))
         mine, theirs = (now.get("targets") or {}).get(spec["key"]), (before.get("targets") or {}).get(spec["key"])
         if now.get("error") or before.get("error") or not mine or not theirs:
             return
@@ -3066,7 +3040,7 @@ class _Run:
         compared: dict[str, str] = {}
         for t in self.targets:
             cur, old = self.current.get(t.key), self.old.get(t.key)
-            if not cur or not old or t.uses or t.key in self.in_place:
+            if not cur or not old or t.uses:
                 continue
             usable = self._comparable(old, cur)
             if usable is None:
@@ -3095,7 +3069,7 @@ class _Run:
                                    fault=self._fault(key, module, bound)) for n, key in enumerate(points)]
 
             now = self._harness(self._job(t.module, self._paths(self.root, t.import_root), specs(t.module)))
-            before = self._harness(self._job(base_module, self._paths(self.ws.base, base_root), specs(base_module)))
+            before = self._harness(self._job(base_module, self._paths(self.root, base_root), specs(base_module), old=True))
             if now.get("error") or before.get("error"):
                 continue
             meta, declared = self._meta(t, cur), cur.get("declared", False)
@@ -5079,12 +5053,8 @@ class _Run:
         """Run planned inputs: {(module, paths, replacement, file): [spec, ...]} -> {key: harness entry}."""
         found: dict = {}
         for (module, paths, replacement, file), specs in groups.items():
-            job = self._job(module, list(paths), specs, old=replacement == OLD_IN_PLACE)
-            if replacement == OLD_IN_PLACE:  # the old code, run where your package is installed
-                out = self._harness(dict(job, overrides=self.old_swaps or []))
-            else:
-                out = self._harness(job, replacement=Path(replacement) if replacement else None,
-                                    file=Path(file) if file else None)
+            job, bug = self._job(module, list(paths), specs, old=replacement == OLD), replacement if replacement != OLD else None
+            out = self._harness(job, replacement=Path(bug) if bug else None, file=Path(file) if file else None)
             if not out.get("error"):
                 found.update(out["targets"])
         return found
@@ -5093,10 +5063,8 @@ class _Run:
         """Where the version a candidate is compared against lives: (module, paths, replacement, file)."""
         t = c.target
         if c.kind in ("caller", "changed", "cant-fail", "law") and self.base_dir is not None:
-            if t.key in self.in_place:
-                return t.module, tuple(self._paths(self.root, t.import_root)), OLD_IN_PLACE, None
             module, import_root = self._base_module(t)
-            return module, tuple(self._paths(self.base_dir, import_root)), None, None
+            return module, tuple(self._paths(self.root, import_root)), OLD, None
         if c.kind in ("weak-tests", "untested"):
             return (t.module, tuple(self._paths(self.root, t.import_root)), str(self._mutant_file(c.bug)),
                     str(self.root / c.bug.rel))
@@ -5496,7 +5464,7 @@ class _Run:
             doc += ["", f"Note: {t.name} reads {reads}, so this test pins what it does on the machine that",
                     "wrote it. On another operating system or setup, the expected value may differ."]
         doc += ["", f"Run it:  {command}"]
-        return render.module_text(doc, name, lines, imp, decorators)
+        return render.module_text(doc, name, lines, imp, decorators, c.extra.get("changes"), c.extra.get("folder", ""))
 
     def _finish(self) -> None:
         for c, phrase in self.intended:
@@ -5533,6 +5501,14 @@ class _Run:
         if written:
             self.say(f"Checking each of the {plural(len(written), 'finding')} by running its test twice")
         checked = self._verify(written)
+        saying = [entry for entry in written if entry[2] in checked and (self.wrote.get(entry[2]) or self.inner.get(entry[2]))]
+        for c, path, rel, command in saying:  # it says which files its call changes, and where it runs: checked again as it is now
+            c.extra.update(changes=sorted(self.wrote.get(rel) or ()), folder=self.inner.get(rel) or "")
+            sandbox.write_own(path, self._source(c, path.stem, command))
+        again = self._verify(saying)
+        for _, _, rel, _ in saying:
+            if rel not in again:
+                del checked[rel]
         told, causes = 0, set()
         for c, path, rel, command in written:
             if c.kind == "caller" and rel in checked:
@@ -5564,17 +5540,23 @@ class _Run:
         if not self.result.findings:
             _clear(self.findings_dir)
 
+    def _side(self, old: bool) -> dict:
+        """How llmproof's own tests run your code, or its old version: it finds your files as it did when llmproof called it."""
+        return {"LLMPROOF_HOME": str(self.ws.file("home", self._home(old, *sorted({t.import_root for t in self.scope}))))}
+
     def _run_tests(self, rels: list[str], extra: dict, old: bool = False) -> dict:
         """Run llmproof's own test files in a temporary folder: {file: (outcome, failure text)}. A file that said
         nothing (it didn't load, or pytest didn't start) is "missing", with what pytest said: a proof left out for it
-        said only "missing", which told no one why (Windows CI, under --isolate). The code finds the project's files there
-        as it did when llmproof called it (_home); old: the old version does."""
+        said only "missing", which told no one why (Windows CI, under --isolate). old: on the old version."""
         said: list = []
-        home = self.ws.file("home", self._home(old, *sorted({t.import_root for t in self.scope})))
-        tests = self._pytest_outcomes(rels, dict(extra, LLMPROOF_HOME=str(home)), self.findings_dir, said=said)
+        tests = self._pytest_outcomes(rels, dict(extra, **self._side(old)), self.findings_dir, said=said)
         if tests is None:
             return {rel: ("timeout", "") for rel in rels}
         found = {nodeid.split("::")[0]: (t["outcome"], t.get("failure", "")) for nodeid, t in tests.items()}
+        if "LLMPROOF_MUTANT" not in extra:  # what your code does, and not what a planted bug makes of it
+            for nodeid, t in tests.items():
+                self.wrote.setdefault(nodeid.split("::")[0], set()).update(t.get("wrote", ()))
+                self.inner.setdefault(nodeid.split("::")[0], t.get("folder", ""))
         return {**{rel: ("missing", said[0]) for rel in rels}, **found}
 
     def _pytest_outcomes(self, rels: list[str], extra: dict, folder: Path, timeout: float | None = None,
@@ -5666,8 +5648,7 @@ class _Run:
 
     def _judge_task_checks(self, rels: dict, folder: Path, found: dict) -> None:
         guard = {"LLMPROOF_GUARD": "1"}
-        before = self._old_env()
-        sides = {"new": guard, **({"old": dict(guard, **before)} if before is not None else {})}
+        sides = {"new": dict(guard, **self._side(False)), **({"old": dict(guard, **self._side(True))} if self._export_base() else {})}
         files = sorted(rels.values())
         # Two runs on each version, side by side, each of every check in one process; a run that hangs is made
         # again a check at a time, so one check that hangs costs only its own result.
@@ -5741,8 +5722,7 @@ class _Run:
         if not session.steps:
             found.update(state="none", why="the intent's example isn't Python 3")
             return
-        before = self._old_env()
-        if before is None:
+        if not self._export_base():
             found["why"] = "there is no old version to run the intent's example on"
             return
         folder = self.root / self.o.out / "task-examples"
@@ -5759,7 +5739,7 @@ class _Run:
                      file=rel)
         self.say(f"Running the intent's example ({plural(len(steps), 'line')}) twice on each version")
         guard = {"LLMPROOF_GUARD": "1"}
-        sides = {"old": dict(guard, **before), "new": guard}
+        sides = {"old": dict(guard, **self._side(True)), "new": dict(guard, **self._side(False))}
         jobs = [(side, n) for side in sides for n in range(2)]
         with ThreadPoolExecutor(max_workers=self._workers()) as pool:
             runs = dict(zip(jobs, pool.map(lambda job: self._pytest_outcomes(
@@ -5777,24 +5757,6 @@ class _Run:
                 found["stopped"].append(f"it stopped before its end on {label}")
         found.update(examples.judge(steps, [shown(runs["old", n]) for n in range(2)],
                                     [shown(runs["new", n]) for n in range(2)]))
-
-    def _old_env(self) -> dict | None:
-        """How a test runs on the old code: from the base copy, or with your package's changed files swapped back
-        when the old code had to run in place. None when there is no old version to run."""
-        if self.old_swaps and any(t.key in self.in_place for t in self.targets):
-            return {"LLMPROOF_MUTANT": str(self.ws.file("old-swaps", self.old_swaps))}
-        return self._base_env() if self._export_base() else None
-
-    def _base_env(self) -> dict:
-        """How llmproof's tests run on the base copy: LLMPROOF_PROJECT_ROOT for their conftest.py, and the copy's
-        folders first on the path, so every import finds the old version, a pytest plugin's too. pytest loads
-        plugins before any conftest.py, and astropy's import astropy: the run of astropy-14508's proof on the old
-        code ran your code, and the proof was left out."""
-        assert self.base_dir is not None
-        roots = sorted({str(self.base_dir / t.import_root) for t in self.scope})
-        rest = [p for p in self.ws.env()["PYTHONPATH"].split(os.pathsep)[1:] if p]
-        return {"LLMPROOF_PROJECT_ROOT": str(self.base_dir),
-                "PYTHONPATH": os.pathsep.join([str(self.ws.bin), *roots, *rest])}
 
     def _task_functions(self) -> tuple[list, dict]:
         """The changed functions as the agent sees them (the old code, or a new one's signature), and what a check
@@ -5824,21 +5786,16 @@ class _Run:
         if not written:
             return {}
         rels = [rel for _, _, rel, _ in written]
-        against_old = [(rel, c.target.key in self.in_place) for c, _, rel, _ in written
-                       if c.kind in ("caller", "changed", "cant-fail", "law")]
-        exported = [rel for rel, in_place in against_old if not in_place]
-        in_place = [rel for rel, here in against_old if here]
+        against_old = [rel for c, _, rel, _ in written if c.kind in ("caller", "changed", "cant-fail", "law")]
         jobs: dict[str, tuple] = {"first": (rels, {}), "second": (rels, {})}
-        if exported and self.base_dir is not None:
-            jobs["old"] = (exported, self._base_env(), True)
-        if in_place:  # your package as installed, with the changed files swapped back to their old versions
-            jobs["in place"] = (in_place, {"LLMPROOF_MUTANT": str(self.ws.file("old-swaps", self.old_swaps or []))}, True)
+        if against_old and self.base_dir is not None:
+            jobs["old"] = (against_old, {}, True)
         # Each run is a fresh process of its own, in a folder of its own: side by side, as many at once as --jobs
         # allows, the two runs on your code and the one on the old code take the time of one
         with ThreadPoolExecutor(max_workers=min(len(jobs), self._workers())) as pool:
             done = dict(zip(jobs, pool.map(lambda job: self._run_tests(*job), jobs.values())))
         runs = [done["first"], done["second"]]
-        old = {**done.get("old", {}), **done.get("in place", {})}
+        old = done.get("old", {})
         short = self.base.sha[:7]
         # Whether each test-gap test fails with its planted bug, and then with each other bug it may catch: each
         # in a fresh process of its own, as before, but side by side.

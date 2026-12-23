@@ -469,13 +469,17 @@ def sequence(self_recipe, steps: list, expect: dict, imp: Imports) -> tuple[list
 
 
 def module_text(doc: list[str], name: str, lines: list[str], imp: Imports,
-                decorators: tuple[str, ...] | list[str] = ()) -> str:
-    """A complete test file. Raises NotRenderable if the result would not be valid Python."""
+                decorators: tuple[str, ...] | list[str] = (), changes: list[str] | None = None, folder: str = "") -> str:
+    """A complete test file. changes: the files its call changes; folder: the one it runs in, inside your project (_constants).
+    Raises NotRenderable if the result would not be valid Python."""
     doc_text = "\n".join(doc).replace('"""', "'''").rstrip("\\")
     parts = ['r"""' + doc_text, '"""', ""]
     imports = imp.lines()
     if imports:
         parts += imports + ["", ""]
+    said = _constants(changes, folder)
+    if said:
+        parts[-1 if imports else len(parts):] = [*said, "", ""]
     for helper in imp.helpers.values():
         parts += [helper, "", ""]
     parts += [*decorators, f"def {name}():"] + [("    " + line) if line else "" for line in lines]
@@ -512,10 +516,71 @@ def name_for_test(qualname: str, suffix: str) -> str:
     return f"test_{slug}_{suffix}"
 
 
+_PUTS_BACK = '''
+@pytest.fixture(autouse=True)
+def _your_files(request, monkeypatch, tmp_path_factory):
+    """Runs each test in your project's folder, or in one inside it (its FOLDER), and puts back the files its call changes
+    (its CHANGES)."""
+    monkeypatch.chdir(ROOT / getattr(request.module, "FOLDER", "."))
+    changed = [Path(os.path.abspath(ROOT / os.path.expanduser(name))) for name in getattr(request.module, "CHANGES", ())]
+    kept = [tmp_path_factory.mktemp("kept") / path.name for path in changed]
+    for path, copy in zip(changed, kept):
+        _copy(path, copy)
+    yield
+    os.chdir(ROOT)  # out of any folder the call made
+    gc.collect()  # closes the files it left open
+    for path, copy in zip(changed, kept):
+        try:
+            _put_back(path, copy)
+        except OSError as error:
+            warnings.warn(f"{path} is not as it was ({error}). What it held is in {copy}")
+        else:
+            shutil.rmtree(copy.parent, ignore_errors=True)
+
+
+def _copy(path, copy):
+    if path.is_dir():
+        shutil.copytree(path, copy, symlinks=True)
+    elif path.exists():
+        copy.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(path, copy)
+
+
+def _put_back(path, copy):
+    """Leave there what the copy holds, or nothing where there is no copy. What is as it was isn't touched."""
+    if path.is_dir() and copy.is_dir():
+        for name in {entry.name for entry in (*path.iterdir(), *copy.iterdir())}:
+            _put_back(path / name, copy / name)
+    elif not (path.is_file() and copy.is_file() and path.stat().st_mode == copy.stat().st_mode
+              and filecmp.cmp(path, copy, shallow=False)):
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path)
+        elif os.path.lexists(path):
+            if path.exists():
+                path.chmod(0o600)
+            path.unlink()
+        _copy(copy, path)
+'''
+
+
+def _constants(changes: list[str] | None, folder: str) -> list[str]:
+    """What a test's file says for the conftest.py beside it (_PUTS_BACK): the files its call changes, and where it runs."""
+    return ([f"CHANGES = {changes!r}  # what its call changes: conftest.py puts it back when the test ends"] if changes else []) + (
+        [f"FOLDER = {folder!r}  # where its call finds its files: conftest.py runs it there"] if folder else [])
+
+
+def with_constants(source: str, changes: list[str], folder: str) -> str:
+    """A test's file that didn't say what its call changes, saying it."""
+    doc, end, rest = source.partition('\n"""\n')
+    return source if re.search(r"^(CHANGES|FOLDER) = ", source, re.MULTILINE) or not end else \
+        "\n".join([doc + end, *_constants(changes, folder)]) + "\n" + rest
+
+
 def conftest(relative_root: str, import_roots: list[str], preload: tuple[str, ...] | list[str] = ()) -> str:
-    """conftest.py for the findings folder: puts the project on sys.path for these tests. ``preload`` names modules to
-    import here, before any test file loads: task checks load with llmproof's guard on, and what your code does as it
-    starts (open a log file, make a cache folder) is none of a check's doing. Only plain dotted names are written."""
+    """conftest.py for the findings folder: puts the project on sys.path for these tests, runs them in its folder, and puts
+    back the files their calls change. ``preload`` names modules to import here, before any test file loads: task checks load
+    with llmproof's guard on, and what your code does as it starts (open a log file, make a cache folder) is none of a
+    check's doing. Only plain dotted names are written."""
     roots = sorted(set(import_roots))
     names = sorted({name for name in preload if all(part.isidentifier() and not keyword.iskeyword(part)
                                                     for part in name.split("."))})
@@ -523,18 +588,20 @@ def conftest(relative_root: str, import_roots: list[str], preload: tuple[str, ..
                ("try:", f"    import {name}  # noqa: F401", "except Exception:  # the check that imports it says why",
                 "    pass", "")]
     return "\n".join([
-        f'"""{MARKER} Lets these tests import your project when you run them on their own.',
+        f'"""{MARKER} Lets these tests import your project when you run them on their own, and puts back the files of',
+        'yours that their calls change."""',
         "",
-        "LLMPROOF_PROJECT_ROOT points them at another copy of the project: llmproof uses",
-        "it to check each test against the old version of your code.",
-        '"""',
-        "",
+        "import filecmp",
+        "import gc",
         "import os",
+        "import shutil",
         "import sys",
+        "import warnings",
         "from pathlib import Path",
         "",
-        "ROOT = Path(os.environ.get(\"LLMPROOF_PROJECT_ROOT\") or "
-        f"Path(__file__).resolve().parent / {relative_root.replace(chr(92), '/')!r})",
+        "import pytest",
+        "",
+        f"ROOT = Path(__file__).resolve().parent / {relative_root.replace(chr(92), '/')!r}",
         "",
         f"for folder in reversed({roots!r}):",
         "    path = str((ROOT / folder).resolve())",
@@ -543,4 +610,6 @@ def conftest(relative_root: str, import_roots: list[str], preload: tuple[str, ..
         "    sys.path.insert(0, path)",
         "",
         *imports,
+        *_PUTS_BACK.splitlines(),
+        "",
     ])

@@ -1,0 +1,6 @@
+{
+  "found": "correct changes to functions that hand back paths, tried on 23 Dec 2026: 4 of 5 were 'proven' to change behaviour",
+  "alarm": "the old version ran from a copy of the old commit and in a folder of its own, so a path made from __file__ or from the folder it ran in, and an error that names a file, were never the same as the new version's",
+  "only": [],
+  "options": {"mutants": false}
+}

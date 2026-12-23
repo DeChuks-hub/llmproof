@@ -77,11 +77,12 @@ def replay(root: Path, which=(), out: str = ".llmproof", python: str | None = No
     ws = sandbox.Workspace()
     try:
         record = ws.file("outcomes")
+        home = ws.home(root, sorted({e["import_root"] for e in chosen}), gitdiff.kept_secrets(root))
         cmd = [sandbox.find_python(root, python), "-m", "pytest", "-q", "-p", "llmproof_plugin", "-p", "no:randomly",
                "-p", "no:cacheprovider", "-c", str(ws.dir / "pytest.ini"), "--rootdir", str(root),
                "--confcutdir", str(folder), *[str(root / rel) for rel in files]]
-        sandbox.run(cmd, ws.scratch(), ws.env({"LLMPROOF_OUTCOMES": str(record), "LLMPROOF_NO_NETWORK": "1"}),
-                    60 + 15 * len(files))
+        sandbox.run(cmd, ws.scratch(), ws.env({"LLMPROOF_OUTCOMES": str(record), "LLMPROOF_NO_NETWORK": "1",
+                                               "LLMPROOF_HOME": str(ws.file("home", home))}), 60 + 15 * len(files))
         try:
             tests = json.loads(record.read_text(encoding="utf-8"))["tests"]
         except (OSError, ValueError, KeyError):
@@ -90,8 +91,13 @@ def replay(root: Path, which=(), out: str = ".llmproof", python: str | None = No
         ws.cleanup()
     results = []
     for rel, entry in files.items():
-        mine = [t["outcome"] for nodeid, t in tests.items() if nodeid.split("::")[0] == rel]
+        ran = [t for nodeid, t in tests.items() if nodeid.split("::")[0] == rel]
+        mine = [t["outcome"] for t in ran]
         status = "still fails" if "failed" in mine else "passes now" if mine and set(mine) == {"passed"} else "did not run"
+        changes, inner = sorted({name for t in ran for name in t.get("wrote", ())}), "".join(t.get("folder", "") for t in ran[:1])
+        if changes or inner:  # an earlier version's, which didn't say so: run by hand, it leaves your files as they are too
+            path = root / rel
+            path.write_text(render.with_constants(path.read_text(encoding="utf-8"), changes, inner), encoding="utf-8")
         f = entry["finding"]
         results.append(Replayed(entry["function"], f.get("title", entry["kind"]), rel, status, entry["id"]))
     return results, None

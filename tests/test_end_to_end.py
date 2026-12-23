@@ -2383,19 +2383,28 @@ def test_a_function_whose_calls_hang_never_keeps_the_next_one_from_being_checked
     assert not any("ended llmproof's harness itself" in n for n in result.notes), result.notes  # a hang, not a death
 
 
-SECOND_IMPORT_ENDS = ("import os\nimport sys\nimport time\n\nif os.path.exists('imported-once'):\n    ENDING\n"
-                      "open('imported-once', 'w').close()\n\n\ndef later(x: int) -> int:\n    return x + 1\n\n\n"
+SECOND_IMPORT_ENDS = ("import os\nimport sys\nimport time\n\nif os.path.exists('imported-once'):\n    ENDING\n\n\n"
+                      "def later(x: int) -> int:\n    return x + 1\n\n\n"
                       "def stuck(x: int) -> int:\n    time.sleep(60)\n    return x\n")
 
 
 @pytest.mark.parametrize("ending, said", [("os._exit(0)", "it ended with exit code 0"), ("sys.exit(0)", "SystemExit: 0")])
-def test_a_module_that_no_longer_imports_after_a_hang_keeps_what_the_runs_before_found(make_repo, ending, said):
+def test_a_module_that_no_longer_imports_after_a_hang_keeps_what_the_runs_before_found(make_repo, monkeypatch, ending, said):
     # real-repos #20 (usestrix/strix): after calls that hung, the harness started again in the same folder, the
     # module's import ended it there (exit code 0), and every result for the module was dropped as "could not
     # import strix.config.models", though the run before had imported it and checked its functions.
     old = SECOND_IMPORT_ENDS.replace("ENDING", ending)
     new = old.replace("return x + 1", "return 1 + x").replace("    return x\n", "    return x + 0\n")
     repo = make_repo({"m.py": old}, {"m.py": new})
+    run, folders = engine.sandbox.run, set()
+
+    def again(cmd, cwd, *rest, **options):  # a second run in the same folder is the harness, started again after a hang
+        marker = repo / "imported-once"  # the module can't leave it there itself: what it writes goes to a copy
+        marker.unlink(missing_ok=True) if cwd not in folders else marker.touch()
+        folders.add(cwd)
+        return run(cmd, cwd, *rest, **options)
+
+    monkeypatch.setattr(engine.sandbox, "run", again)
     result = check(Options(path=str(repo), python=sys.executable, examples=10, jobs=1, mutants=False,
                            call_timeout=0.5))
     assert not any("could not import" in n for n in result.notes), result.notes

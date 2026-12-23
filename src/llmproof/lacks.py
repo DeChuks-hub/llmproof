@@ -11,7 +11,7 @@ from __future__ import annotations
 import collections
 import json
 import re
-from collections.abc import Callable, Collection, Iterable
+from collections.abc import Collection, Iterable
 
 VARIABLE = re.compile(r"[A-Za-z_]\w*", re.ASCII)  # a name every system takes
 FIRST, SECOND = 41300, 52400  # an environment variable's made-up value is one of the numbers from here on: valid as a port,
@@ -73,13 +73,14 @@ _NEEDS = {
     "locale": "a locale this machine doesn't have",
     "display": "a display, which a check doesn't have",
     "context": "a web framework's {} context, which a call alone isn't given",
+    "kept file": "the file {}, which llmproof keeps from your code, as it may hold secrets or is too big to copy",
+    "shared file": "the file {}, which another process your code started may have changed",
 }
 
 
-def named(calls: Iterable[Iterable], hidden: Collection[str] = (), there: Callable[[str], bool] = lambda name: False) -> str:
+def named(calls: Iterable[Iterable], hidden: Collection[str] = ()) -> str:
     """What calls went without, for a note: "the program ffprobe, which isn't on this machine or failed". calls: the [kind,
-    name] pairs of each. The two that most of them lack are named. hidden: the variables llmproof keeps from your code.
-    there: whether your project has this file, which llmproof then keeps from it too."""
+    name] pairs of each. The two that most of them lack are named. hidden: the variables llmproof keeps from your code."""
     counts: collections.Counter = collections.Counter()  # variables, however many, are one thing
     unset: collections.Counter = collections.Counter()
     for lacks in calls:
@@ -90,7 +91,7 @@ def named(calls: Iterable[Iterable], hidden: Collection[str] = (), there: Callab
         if kind == "variable":
             said.append(variables(sorted(unset, key=lambda one: (-unset[one], one)), hidden))
         else:
-            said.append(_file(name, kind, there) if kind in ("file", "project file") else _NEEDS[kind].format(name))
+            said.append(_file(name, kind) if kind in ("file", "project file") else _NEEDS[kind].format(name))
     return ", or ".join(said)
 
 
@@ -108,9 +109,7 @@ def variables(names: list[str], hidden: Collection[str] = ()) -> str:
                    f"{' '.join(f'--keep-env {name}' for name in kept[:3])} lets {'it' if one else 'them'} through)")
 
 
-def _file(name: str, kind: str, there: Callable[[str], bool]) -> str:
+def _file(name: str, kind: str) -> str:
     if name.startswith(("~/", "/")) or name[1:2] == ":":
         return f"the file {name}, which isn't on this machine"
-    if there(name):
-        return f"the file {name}, which llmproof doesn't copy to where it runs your code, as it may hold secrets or is big"
     return f"the file {name}, which {'git ignores and ' if kind == 'project file' else ''}isn't in your project"

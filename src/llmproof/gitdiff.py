@@ -9,6 +9,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
+from . import _files
+
 
 class GitError(RuntimeError):
     """A git command failed; the message says which and why."""
@@ -198,6 +200,15 @@ def tracked(root: Path, path: str) -> bool:
         return False
 
 
+def kept_secrets(root: Path) -> list[str]:
+    """The files git keeps whose names say that they hold secrets: part of your project, whatever they are called."""
+    try:
+        listed = git(root, "ls-files", "-z").split("\0")
+    except GitError:
+        return []
+    return [rel for rel in listed if rel and _files.private(rel)]
+
+
 def ignored(root: Path, paths: list[str]) -> bool:
     """Whether git ignores any of these paths, whether it is there or not: what a tool makes usually is."""
     try:
@@ -240,8 +251,8 @@ def _inside(target: Path, folder: Path) -> bool:
 LARGEST = 20_000_000  # bytes: a bigger file is left out of a copy of a commit
 
 
-def export_tree(root: Path, sha: str, dest: Path, max_bytes: int = LARGEST) -> None:
-    """Write every file of commit ``sha`` into ``dest``, byte for byte as git stores it.
+def export_tree(root: Path, sha: str, dest: Path, max_bytes: int = LARGEST) -> set[str]:
+    """Write every file of commit ``sha`` into ``dest``, byte for byte as git stores it, and give the names of those left out.
 
     Every file comes along, not only Python files: an old version missing the templates or data it
     reads would behave differently for that reason alone. Blobs are read straight from the object
@@ -250,17 +261,19 @@ def export_tree(root: Path, sha: str, dest: Path, max_bytes: int = LARGEST) -> N
     ``max_bytes`` and names this machine can't hold are left out.
     """
     dest.mkdir(parents=True, exist_ok=True)
-    wanted = []
+    wanted, left_out = [], set()
     for record in git(root, "ls-tree", "-r", "-z", "--long", "--full-tree", sha).split("\0"):
         meta, _, name = record.partition("\t")
         fields = meta.split()
+        left_out.add(name)
         if len(fields) != 4 or fields[1] != "blob" or fields[0] not in ("100644", "100755") or not fields[3].isdigit():
             continue
         parts = PurePosixPath(name).parts
         if int(fields[3]) <= max_bytes and safe_parts(parts):  # a name from / has the part "/", never safe
             wanted.append((fields[2], parts, fields[0] == "100755"))
+    left_out.discard("")  # after the last record
     if not wanted:
-        return
+        return left_out
     try:
         proc = subprocess.Popen(["git", "cat-file", "--batch"], cwd=str(root), stdin=subprocess.PIPE,
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
@@ -287,6 +300,7 @@ def export_tree(root: Path, sha: str, dest: Path, max_bytes: int = LARGEST) -> N
                 target.write_bytes(data)
                 if executable:
                     target.chmod(0o755)
+                left_out.discard("/".join(parts))
             except OSError:
                 continue  # a name this file system can't hold, such as aux.py on Windows
     finally:
@@ -296,3 +310,4 @@ def export_tree(root: Path, sha: str, dest: Path, max_bytes: int = LARGEST) -> N
             pass
         proc.stdout.close()
         proc.wait(timeout=60)
+    return left_out

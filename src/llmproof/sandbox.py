@@ -23,6 +23,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -818,6 +819,7 @@ class Workspace:
         self.base = self.dir / "base"
         self.bin.mkdir()
         shutil.copyfile(_HERE / "_harness.py", self.bin / "llmproof_harness.py")
+        shutil.copyfile(_HERE / "_files.py", self.bin / "llmproof_files.py")
         shutil.copyfile(_HERE / "_plugin.py", self.bin / "llmproof_plugin.py")
         shutil.copyfile(_HERE / "_pytest_main.py", self.bin / "llmproof_pytest.py")
         shutil.copyfile(_HERE / "_jsharness.mjs", self.bin / "llmproof_harness.mjs")
@@ -872,6 +874,12 @@ class Workspace:
         if data is not None:
             path.write_text(json.dumps(data), encoding="utf-8")
         return path
+
+    def home(self, root: Path, inner: Iterable[str], shared: list[str]) -> dict:
+        """Where the code that runs finds your files (_files.install): in your project's folder, and in those inside it that its
+        imports start from (inner). shared: the files git keeps whose names say they hold secrets (gitdiff.kept_secrets)."""
+        folders = [os.path.normpath(os.path.join(root, folder)) for folder in dict.fromkeys((".", *inner))]
+        return {"root": str(root), "folders": folders, "workspace": str(self.dir), "shared": shared, "hidden": self.hidden}
 
     def env(self, extra: dict | None = None) -> dict:
         # llmproof's own controls are set for each process it starts, never inherited: run inside a test

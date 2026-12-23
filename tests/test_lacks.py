@@ -5,37 +5,42 @@ tests/false_alarms/what-this-machine-lacks)."""
 from __future__ import annotations
 
 import json
-import os
-import subprocess
+import sqlite3
 import sys
 from pathlib import Path
 
 import pytest
 
-from llmproof import _harness as h
-from llmproof import lacks
+from llmproof import lacks, sandbox
 from llmproof import outcomes as oc
 from llmproof.engine import Options, check
 
 CORPUS = Path(__file__).parent / "false_alarms" / "what-this-machine-lacks"
 
 
-def _ran(tmp_path, files: dict, calls: dict, home: dict | None = None, **env) -> dict:
-    """What each call did, run as a check runs it: the harness in a process and an empty folder of its own."""
-    project, box = tmp_path / "project", tmp_path / "box"
-    box.mkdir(exist_ok=True)
-    for rel, text in files.items():
-        (project / rel).parent.mkdir(parents=True, exist_ok=True)
-        (project / rel).write_text(text, encoding="utf-8")
-    home = home or {"folders": [str(project)], "trees": [str(project)], "added": []}
-    job = {"module": "app", "paths": [str(project)], "sandbox": str(box), "out": str(tmp_path / "out.json"), "home": home,
-           "targets": [{"qualname": name, "inputs": rows, "call_timeout": 10.0, "budget": 60.0} for name, rows in calls.items()]}
-    (tmp_path / "job.json").write_text(json.dumps(job), encoding="utf-8")
-    done = subprocess.run([sys.executable, h.__file__, str(tmp_path / "job.json")], cwd=box, stdin=subprocess.DEVNULL,
-                          capture_output=True, text=True, timeout=120, env=dict(os.environ, **env))
-    found = json.loads((tmp_path / "out.json").read_text(encoding="utf-8"))
-    assert found["error"] is None and found.get("done"), (found["error"], done.stderr[-2000:])
-    return {**{name: entry["outcomes"] for name, entry in found["targets"].items()}, "unset": found.get("unset")}
+def _ran(project: Path, files: dict, calls: dict, old: dict | None = None) -> dict:
+    """What each call did, run as a check runs it: the harness in a process of its own, which finds your project's files.
+    old: what the old commit had where the change touched it (None for a file it hadn't), for a run of the old version."""
+    ws = sandbox.Workspace()
+    try:
+        home = ws.home(project, ["."], [])
+        if old is not None:
+            home.update(base=str(ws.base), touched=sorted(old))
+        for folder, held in ((project, files), (ws.base, old or {})):
+            for rel, text in held.items():
+                if text is not None:
+                    (folder / rel).parent.mkdir(parents=True, exist_ok=True)
+                    (folder / rel).write_text(text, encoding="utf-8")
+        box, out = ws.scratch(), ws.file("out")
+        job = {"module": "app", "paths": [str(project)], "sandbox": str(box), "out": str(out), "home": home,
+               "targets": [{"qualname": name, "inputs": rows, "call_timeout": 10.0, "budget": 60.0} for name, rows in calls.items()]}
+        run = sandbox.run([sys.executable, str(ws.harness), str(ws.file("job", job))], box, ws.env(), 120)
+        assert out.is_file(), run.output[-3000:]
+        found = json.loads(out.read_text(encoding="utf-8"))
+        assert found["error"] is None and found.get("done"), (found["error"], run.output[-2000:])
+        return {**{name: entry["outcomes"] for name, entry in found["targets"].items()}, "unset": found.get("unset")}
+    finally:
+        ws.cleanup()
 
 
 MACHINE = '''import json
@@ -133,7 +138,7 @@ def nothing():
 
 def test_what_a_call_asked_this_machine_for_and_went_without_is_recorded_with_what_it_did(tmp_path):
     names = [line[4:-3] for line in MACHINE.splitlines() if line.startswith("def ")]
-    ran = _ran(tmp_path, {"app.py": MACHINE}, {name: [[]] for name in names})
+    ran = _ran(tmp_path / "project", {"app.py": MACHINE}, {name: [[]] for name in names})
     lacks = {name: [lack[:2] for lack in ran[name][0].get("lacks") or []] for name in names}
     assert lacks == {
         "variable": [["variable", "LLMPROOF_NOT_SET"]], "program": [["program", "llmproof-not-here"]],
@@ -149,7 +154,7 @@ def test_what_a_call_asked_this_machine_for_and_went_without_is_recorded_with_wh
 
 
 def test_a_file_your_code_names_by_a_relative_path_is_your_projects_own(tmp_path):
-    # Run for real, the code runs from your project's folder, and finds the file there. llmproof runs it in an empty one.
+    # Run for real, the code runs from your project's folder, and finds the file there.
     source = ('import json\nimport os\nimport sqlite3\nfrom pathlib import Path\n\n\ndef limit(name: str) -> int:\n'
               '    with open("conf/limits.json") as f:\n        return json.load(f)[name]\n\n\ndef names() -> list:\n'
               '    return sorted(os.listdir("conf"))\n\n\ndef users() -> int:\n    with sqlite3.connect("app.db") as db:\n'
@@ -158,34 +163,44 @@ def test_a_file_your_code_names_by_a_relative_path_is_your_projects_own(tmp_path
               '    return len(os.listdir("out"))\n')
     project = tmp_path / "project"
     project.mkdir()
-    import sqlite3
     with sqlite3.connect(project / "app.db") as db:
         db.execute("CREATE TABLE users (id INTEGER)")
         db.execute("INSERT INTO users VALUES (1)")
     db.close()
     files = {"app.py": source, "conf/limits.json": '{"a": 7}', "conf/other.json": "{}", ".env": "TOKEN=abc", "out/old.txt": "y"}
-    ran = _ran(tmp_path, files, {"limit": [[{"v": "a"}]], "names": [[]], "users": [[]], "secret": [[]], "keep": [[]]})
+    ran = _ran(project, files, {"limit": [[{"v": "a"}]], "names": [[]], "users": [[]], "secret": [[]], "keep": [[]]})
     assert ran["limit"][0]["r"] == {"v": 7} and "lacks" not in ran["limit"][0], ran["limit"]
     assert ran["names"][0]["r"] == {"l": [{"v": "limits.json"}, {"v": "other.json"}]}, ran["names"]
     assert ran["users"][0]["r"] == {"v": 1}, ran["users"]
-    assert ran["secret"][0]["k"] == "raise"  # a file of secrets stays where it is
-    assert ran["keep"][0]["r"] == {"v": 1} and not (project / "out" / "kept.txt").exists()  # it writes to its own folder
+    assert ran["secret"][0]["k"] == "raise" and "abc" not in str(ran["secret"])  # a file of secrets stays yours alone
+    assert ran["keep"][0]["r"] == {"v": 2}, ran["keep"]  # what it writes joins what is there, for that call
+    assert [path.name for path in (project / "out").iterdir()] == ["old.txt"]  # and never in your project
+
+
+def test_code_that_shares_its_work_out_to_other_processes_runs_as_it_does_for_you(tmp_path):
+    # Python hands each of them this one's sys.argv, which here notes that your code looks for a command-line argument.
+    source = ("import sys\nfrom concurrent.futures import ProcessPoolExecutor\n\n\ndef size(text: str) -> int:\n    return len(text)\n"
+              "\n\ndef total(texts: list) -> int:\n    with ProcessPoolExecutor(2) as pool:\n        return sum(pool.map(size, texts))\n"
+              "\n\ndef named() -> list:\n    with ProcessPoolExecutor(1) as pool:\n        return [len(pool.submit(given).result()), len(sys.argv)]\n"
+              "\n\ndef given() -> list:\n    return sys.argv\n")
+    texts = {"l": [{"v": "a"}, {"v": "bcd"}]}
+    ran = _ran(tmp_path / "project", {"app.py": source}, {"total": [[texts]], "named": [[]]})
+    assert ran["total"][0]["r"] == {"v": 4} and "asked" not in ran["total"][0], ran["total"]
+    assert ran["named"][0]["r"] == {"l": [{"v": 1}, {"v": 1}]}, ran["named"]
+    assert ran["named"][0]["asked"] == [["arguments", ""]], ran["named"]
 
 
 def test_the_old_version_finds_its_own_files_and_those_git_doesnt_keep(tmp_path):
     source = ('from pathlib import Path\n\n\ndef read(name: str) -> str:\n    return open(name).read()\n\n\ndef beside(name: str) -> str:\n'
               '    return (Path(__file__).parent / name).read_text()\n')
-    project = tmp_path / "now"
-    project.mkdir()
-    for name, text in {"kept.txt": "new", "ignored.txt": "a build made this", "added.txt": "the change added this"}.items():
-        (project / name).write_text(text, encoding="utf-8")
-    old = tmp_path / "project"  # where _ran puts the files: the copy of the old commit
-    home = {"folders": [str(old), str(project)], "trees": [str(old), str(project)], "added": ["added.txt", "kept.txt"]}
-    rows = [[{"v": name}] for name in ("kept.txt", "ignored.txt", "added.txt")]
-    ran = _ran(tmp_path, {"app.py": source, "kept.txt": "old"}, {"read": rows, "beside": rows}, home)
+    now = {"app.py": source + "\n# changed\n", "kept.txt": "new", "ignored.txt": "a build made this", "added.txt": "the change added this"}
+    old = {"app.py": source, "kept.txt": "old", "added.txt": None, "deleted.txt": "the change deleted this"}
+    rows = [[{"v": name}] for name in ("kept.txt", "ignored.txt", "deleted.txt", "added.txt")]
+    ran = _ran(tmp_path / "project", now, {"read": rows, "beside": rows}, old)
     for name in ("read", "beside"):
-        assert [o.get("r") for o in ran[name][:2]] == [{"v": "old"}, {"v": "a build made this"}], ran[name]
-        assert ran[name][2]["x"][1] == "FileNotFoundError", ran[name][2]
+        assert [o.get("r") for o in ran[name][:3]] == [
+            {"v": "old"}, {"v": "a build made this"}, {"v": "the change deleted this"}], ran[name]
+        assert ran[name][3]["x"][1] == "FileNotFoundError", ran[name][3]
 
 
 def test_two_results_are_compared_unless_only_one_went_without_something():
@@ -233,7 +248,9 @@ def test_a_note_names_the_two_things_most_calls_went_without():
                     "aren't set here")
     assert lacks.variables(["TOKEN", "HOME_DIR"], ["TOKEN"]) == (
         "the environment variable TOKEN, which llmproof hides from your code as it looks like a secret (--keep-env TOKEN lets it through)")
-    assert "doesn't copy" in lacks.named([[["file", ".env"]]], there=lambda name: True)
+    assert lacks.named([[["kept file", ".env"], ["shared file", "out"]]]) == (
+        "the file .env, which llmproof keeps from your code, as it may hold secrets or is too big to copy, or the file out, "
+        "which another process your code started may have changed")
 
 
 BEFORE = '''import json

@@ -1,8 +1,9 @@
 """Count what the harness and the pytest plugin ran in each check's workspace as their originals' lines (G4).
 
-A check runs them as copies, bin/llmproof_harness.py and bin/llmproof_plugin.py in its workspace (and
-bin/llmproof_pytest.py, which starts pytest), in processes of their own. Coverage measures the copies under their own names, which its [paths] setting can't map back: it maps
-folders, never file names. This folds them into src/llmproof's _harness.py, _plugin.py and _pytest_main.py, keeps only this
+A check runs them as copies, bin/llmproof_harness.py and bin/llmproof_plugin.py in its workspace (with
+bin/llmproof_files.py, the view of your files both use, and bin/llmproof_pytest.py, which starts pytest), in processes of
+their own. Coverage measures the copies under their own names, which its [paths] setting can't map back: it maps folders, never
+file names. This folds them into src/llmproof's _harness.py, _files.py, _plugin.py and _pytest_main.py, keeps only this
 repository's llmproof (a project a test checked may hold an llmproof of its own), and lists every module, so one
 that nothing ran counts as untested.
 
@@ -18,7 +19,7 @@ from pathlib import Path
 from coverage import CoverageData
 
 SRC = Path(__file__).resolve().parents[1] / "src" / "llmproof"
-COPIES = {"llmproof_harness.py": "_harness.py", "llmproof_plugin.py": "_plugin.py",
+COPIES = {"llmproof_harness.py": "_harness.py", "llmproof_files.py": "_files.py", "llmproof_plugin.py": "_plugin.py",
           "llmproof_pytest.py": "_pytest_main.py"}
 
 

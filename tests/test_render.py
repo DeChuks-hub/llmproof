@@ -479,7 +479,7 @@ def test_a_result_declared_as_one_of_several_classes_is_checked_against_all_of_t
 def test_test_names_and_the_findings_conftest():
     assert render.name_for_test("Cart.add-item", "changed") == "test_cart_add_item_changed"
     text = render.conftest("..\\..", ["src", "src", "."])
-    assert "Path(__file__).resolve().parent / '../..')" in text and "for folder in reversed(['.', 'src']):" in text
+    assert "ROOT = Path(__file__).resolve().parent / '../..'\n" in text and "for folder in reversed(['.', 'src']):" in text
     ast.parse(text)
 
 
@@ -748,17 +748,20 @@ def test_the_findings_conftest_is_written_word_for_word():
     # Only plain dotted names are imported first: not a keyword, not text that is no name.
     text = render.conftest("..\\..", ["src", "."], preload=["shop.models", "os", "class.x", "a-b", "shop..x"])
     assert text == "\n".join([
-        '"""Written by llmproof. Lets these tests import your project when you run them on their own.',
+        '"""Written by llmproof. Lets these tests import your project when you run them on their own, and puts back the files of',
+        'yours that their calls change."""',
         "",
-        "LLMPROOF_PROJECT_ROOT points them at another copy of the project: llmproof uses",
-        "it to check each test against the old version of your code.",
-        '"""',
-        "",
+        "import filecmp",
+        "import gc",
         "import os",
+        "import shutil",
         "import sys",
+        "import warnings",
         "from pathlib import Path",
         "",
-        "ROOT = Path(os.environ.get(\"LLMPROOF_PROJECT_ROOT\") or Path(__file__).resolve().parent / '../..')",
+        "import pytest",
+        "",
+        "ROOT = Path(__file__).resolve().parent / '../..'",
         "",
         "for folder in reversed(['.', 'src']):",
         "    path = str((ROOT / folder).resolve())",
@@ -775,8 +778,8 @@ def test_the_findings_conftest_is_written_word_for_word():
         "    import shop.models  # noqa: F401",
         "except Exception:  # the check that imports it says why",
         "    pass",
-        "",
-    ])
+        "", "",
+    ]) + render._PUTS_BACK  # what it does with your files is tried in test_files.py
 
 
 def test_a_test_file_is_its_doc_then_its_imports_then_its_helpers_then_the_test():

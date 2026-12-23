@@ -5,6 +5,10 @@
     [
       "changed",
       "start_session"
+    ],
+    [
+      "untested",
+      "current_session"
     ]
   ]
 }

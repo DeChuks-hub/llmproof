@@ -181,11 +181,25 @@
   again with a made-up number in its place, to see whether the result rests on it; what your code does with a default
   of its own is compared as before. Of 19 correct changes of the kinds likeliest to fool it, tried on 23 December,
   llmproof had called 8 broken; it calls none of them broken now.
-- **Your code finds its project's files.** llmproof calls your functions in an empty folder, so that nothing they write
-  lands in your project, and `open("rates.json")` failed there on both versions, though the project has the file: what
-  the function does with it was never compared. A file or a folder your code asks for by a relative path is now copied
-  in as it asks, from where your tests run and from the project's root; for the old version, as the old commit has it.
-  Files that may hold secrets, files over 20 MB and folders of more than 500 files stay out, and a note says so.
+- **A check never changes your files.** llmproof calls a changed function hundreds of times on made-up values, in an
+  empty folder, so that what it writes there goes with the folder. But a path your code makes from `__file__`, or any
+  full path, led to the real file: a check of a change to a to-do app's `add` wrote those values into its real
+  `todos.json`, and one of a function that deletes would have deleted. Versions 0.1.0 and 0.2.0 do that. Now the code
+  llmproof calls finds each file of your project where it is, by any path, a relative one too, and what it changes, it
+  changes in a copy: with `open`, `os`, `pathlib`, `shutil`, `tempfile` or `sqlite3`, or in a process it starts with
+  `multiprocessing`. The next call starts from your files as they are. A change by any other way that Python reports is
+  refused. A proof whose call changes files names them (`CHANGES`), and the `conftest.py` beside it puts them back when
+  you run it by hand, after `llmproof keep` as well.
+- **Both versions run in the same place.** The old version ran from a copy of the old commit, so a function that returns
+  a path beside its own code, or an error that names a file, was "proven" to change when nothing had. It now runs in
+  your project's folder too, and finds each file the change touched as the old commit has it. Of 5 correct changes to
+  functions like these, tried on 23 December, 4 were called broken; none is now.
+- **A `.env` file stays yours.** Code that loads one as it is imported (`load_dotenv()`) read your real tokens into its
+  results, and a proof in `.llmproof/` could hold them. Files whose names say that they hold secrets (`.env`, private
+  keys, `.netrc`) aren't there for the code llmproof calls, unless git keeps them (`.env.example`). A result that rests
+  on one is left out, and a note says so.
+- **A loop that became a pool of processes is no change of behaviour.** Each process has copies of its own, so what one
+  writes isn't there for another. A result that rests on such a file is left out, and a note names it.
 
 ## 0.2.0 (22 December 2026)
 

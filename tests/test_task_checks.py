@@ -295,10 +295,10 @@ def test_task_checks_run_on_both_versions_and_each_lands_where_it_belongs(make_r
     unfit = {item["test"]: item["why"] for item in found["unfit"]}
     assert sorted(unfit) == ["test_subtotal_is_the_plain_sum", "test_total_takes_a_discount"]
     blocked = {item["test"]: item["why"] for item in found["blocked"]}  # the same words on every system
-    assert blocked == {"test_a_receipt_is_saved": "writing a file", "test_the_tool_runs": "starting a process"}
+    assert blocked == {"test_the_tool_runs": "starting a process"}
     assert "unexpected keyword argument 'discount'" in unfit["test_total_takes_a_discount"]
-    assert found["left_out"] == 1  # the empty total: 0 on both versions
-    assert not (repo / "receipt.txt").exists()
+    assert found["left_out"] == 2  # the empty total and the receipt: the same on both versions
+    assert not (repo / "receipt.txt").exists()  # what your code saves goes to a copy
     assert result.verdict == "held"  # a model's reading of a task is not proof on its own
     # What the agent saw: the task and the old code, never the change.
     prompt = asked.read_text(encoding="utf-8")
@@ -307,7 +307,7 @@ def test_task_checks_run_on_both_versions_and_each_lands_where_it_belongs(make_r
     text = report.text(result)
     assert "Task checks: agent wrote 8 checks from the intent, without seeing the change." in text
     assert "fails on your change: test_tax_is_rounded_up_per_item; it fails on the old code too" in text
-    assert "blocked: test_a_receipt_is_saved tried writing a file, which a task check may not do" in text
+    assert "blocked: test_the_tool_runs tried starting a process, which a task check may not do" in text
     assert "2 checks confirm the task" in text  # checks, not cases: the counts add up to the 8 written
     # The same task again: the agent isn't asked twice, and a run that picks up the finished session still runs the
     # checks. With --count-task-checks, the failing check counts.
@@ -409,7 +409,10 @@ def test_conftest_imports_what_the_checks_import_before_they_load_and_only_plain
     assert "evil" not in text and "import class" not in text and "a..b" not in text and "x-y" not in text
     import ast
     ast.parse(text)  # still Python
-    assert "import" not in render.conftest("../..", ["src"]).split("from pathlib import Path")[1]
+    plain = ast.parse(render.conftest("../..", ["src"]))  # with none of your modules named: Python's own, and pytest
+    assert {alias.name for node in ast.walk(plain) if isinstance(node, ast.Import) for alias in node.names} == {
+        "filecmp", "gc", "os", "shutil", "sys", "warnings", "pytest"}
+    assert [node.module for node in ast.walk(plain) if isinstance(node, ast.ImportFrom)] == ["pathlib"]
 
 
 def test_counting_task_checks_needs_task_checks(capsys):
@@ -457,12 +460,12 @@ def read_text(path: str) -> str:
 def test_a_check_reads_only_your_project_and_a_cache_git_tracks_is_never_used(make_repo, tmp_path):
     new = READER.replace("return sum(prices)", "return round(sum(prices) * 1.1, 2)")
     repo = make_repo({"shop.py": READER, "rates.txt": "10%", ".env": "KEY=1"}, {"shop.py": new})
-    secret = tmp_path / "secret.txt"  # outside the project: in a real run, your home folder or /proc
-    secret.write_text("hush", encoding="utf-8")
+    letter = tmp_path / "letter.txt"  # outside the project: in a real run, your home folder or /proc
+    letter.write_text("hush", encoding="utf-8")
     checks = (f"```python\nfrom shop import read_text, total\n\n\ndef test_total_adds_tax():\n"
               f"    assert total([10.0]) == 11.0\n\n\ndef test_the_rates_are_read():\n"
-              f"    assert read_text({str(repo / 'rates.txt')!r}) == '10%'\n\n\ndef test_a_secret_is_read():\n"
-              f"    assert read_text({str(secret)!r}) == 'hush'\n\n\ndef test_the_env_file_is_read():\n"
+              f"    assert read_text({str(repo / 'rates.txt')!r}) == '10%'\n\n\ndef test_a_letter_is_read():\n"
+              f"    assert read_text({str(letter)!r}) == 'hush'\n\n\ndef test_the_env_file_is_read():\n"
               f"    assert read_text({str(repo / '.env')!r}) == 'KEY=1'\n```\n")
     agent, counter, _ = _agent(tmp_path, checks)
     options = Options(path=str(repo), python=sys.executable, examples=10, mutants=False, task_checks=agent,
@@ -470,7 +473,7 @@ def test_a_check_reads_only_your_project_and_a_cache_git_tracks_is_never_used(ma
     found = check(options).task_checks
     assert found["confirmed"] == ["test_total_adds_tax"] and found["left_out"] == 1, found  # the rates: read
     assert {item["test"]: item["why"] for item in found["blocked"]} == {
-        "test_a_secret_is_read": "reading a file outside your project",
+        "test_a_letter_is_read": "reading a file outside your project",
         "test_the_env_file_is_read": "reading a file outside your project"}
     # An answer in a folder git tracks could have come with a commit: it is never read, and none is kept there.
     git(repo, "add", "-f", ".llmproof/task-checks-cache")
