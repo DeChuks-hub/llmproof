@@ -227,6 +227,9 @@
   loaded: "nothing to check". Now both are loaded, and one that can load on no machine is a crash. So is one that reads a file
   the change should have brought. An old file that no longer loads is a behaviour change even where all that changed in it is a
   new function. What only this machine lacks is still no proof: a note names it.
+- **A name nothing defines is proven in a new file that no other file imports yet**, if the file is in a package of yours or the
+  name is written like a constant (`LIMIT = MAX_ITEMS`). It was only a note, as the program that runs a script may give it names.
+  It still is one for any other script, and where your own code runs the text of files (`exec`, or settings split by `include`).
 
 ## 0.2.0 (22 December 2026)
 

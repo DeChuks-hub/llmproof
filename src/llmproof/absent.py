@@ -75,9 +75,12 @@ def _no_module(root: Path, name: str, import_root: str) -> str:
     return f"your project has no {folder}/{last}.py"
 
 
-# Names a program gives the files it runs, with no import: Jupyter, Databricks, Snakemake, SCons and PlatformIO, gettext
+# Names a program gives the files it runs, with no import: Jupyter, Databricks, Snakemake, SCons and PlatformIO, LibreOffice, gettext
 _GIVEN = {"_", "ngettext", "get_ipython", "get_config", "display", "dbutils", "spark", "sc", "sqlContext", "snakemake", "Import",
-          "Export", "Return", "Environment", "DefaultEnvironment", "ARGUMENTS", "COMMAND_LINE_TARGETS", "reveal_type"}
+          "Export", "Return", "Environment", "DefaultEnvironment", "ARGUMENTS", "COMMAND_LINE_TARGETS", "BUILD_TARGETS",
+          "DEFAULT_TARGETS", "XSCRIPTCONTEXT", "reveal_type"}
+# Code that runs the text of files itself, with names of its own: django-split-settings' include("parts/urls.py"), say
+_RUNS_TEXT = re.compile(r"\b(?:exec|execfile|run_path|include|SConscript)\(")
 # Where names people forget to import come from, besides typing and the standard modules themselves
 _FROM = {"dataclass": "dataclasses", "field": "dataclasses", "Enum": "enum", "IntEnum": "enum", "StrEnum": "enum", "auto": "enum",
          "Path": "pathlib", "datetime": "datetime", "date": "datetime", "timedelta": "datetime", "timezone": "datetime",
@@ -98,10 +101,14 @@ def _not_defined(root: Path, name: str, rel: str, module: str) -> str:
     source = _FROM.get(name) or ("typing" if name in _TYPING else "")
     if source or name in _standard():
         return f"nothing in {rel} defines {name} ({f'from {source} import {name}' if source else f'import {name}'})"
-    # another program may give a script the name; a file that others import gets only what it defines
+    # A file that others import has only the names it defines. A script may be given more, by the program that runs it: seldom
+    # one written like a constant, though, or one for a file inside a package
     files = [*seeds.source_files(root), *seeds.test_files(root, "conftest.py")]
-    imported = any(use.rel != rel for use in uses.users(root, {module}, files)) if module else False
-    return f"nothing in {rel} defines {name}" if imported else ""
+    imported = bool(module) and any(use.rel != rel for use in uses.users(root, {module}, files))
+    script = not (name.isupper() and len(name) > 2 or (root / rel).with_name("__init__.py").is_file())
+    if not imported and (script or any(_RUNS_TEXT.search(_text(root / file)) for file in files)):
+        return ""
+    return f"nothing in {rel} defines {name}"
 
 
 _TYPING = {"Any", "Optional", "Union", "List", "Dict", "Set", "FrozenSet", "Tuple", "Type", "Callable", "Iterable", "Iterator",

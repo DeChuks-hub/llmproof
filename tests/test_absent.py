@@ -38,6 +38,11 @@ NEVER = {
                ("crash", "app.posts", "app/posts.py", 1), "your project has no app/text.py"),
     "undefined": ({"helpers.py": HELPERS}, {"posts.py": "def url(title: Optional[str]) -> str:\n    return title or ''\n"},
                   ("crash", "posts", "posts.py", 1), "nothing in posts.py defines Optional (from typing import Optional)"),
+    # no other file imports these yet: but no program hands a file of a package its names, or gives one a constant
+    "undefined-in-a-package": ({"app/__init__.py": "", "app/shop.py": CALC}, {"app/posts.py": "BASE = site_url + '/p'" + URL},
+                               ("crash", "app.posts", "app/posts.py", 1), "nothing in app/posts.py defines site_url"),
+    "undefined-constant": ({"helpers.py": HELPERS}, {"posts.py": "BASE = SITE_URL + '/p'" + URL},
+                           ("crash", "posts", "posts.py", 1), "nothing in posts.py defines SITE_URL"),
     # a package: the change imports it, no dependency file names it, and it isn't installed here
     "package": ({"pyproject.toml": PROJECT, "calc.py": CALC},
                 {"calc.py": "from fastmathx import multiply\n\n\ndef double(x: int) -> int:\n    return multiply(x, 2)\n"},
@@ -79,6 +84,12 @@ PERHAPS = {
     "nothing-declared-anywhere": ({"calc.py": CALC}, {"maths.py": "import fastmathx" + URL}),
     "no-dependencies-here": ({"requirements.txt": "nothere\n", "calc.py": CALC, "old.py": "import nothere\n"},
                              {"maths.py": "import fastmathx" + URL}),
+    "handed-its-names-by-your-code": (
+        {"settings/__init__.py": "from pathlib import Path\n\nBASE_DIR = Path(__file__).parent\nfor _part in BASE_DIR.glob('*_part.py'):\n"
+                                 "    exec(_part.read_text())\n", "calc.py": CALC},
+        {"settings/urls_part.py": "STATIC = BASE_DIR / 'static'" + URL}),
+    "handed-its-names-by-a-program": ({"calc.py": CALC}, {"macro.py": "SHEET = workbook.active" + URL}),
+    "handed-a-constant-by-libreoffice": ({"calc.py": CALC}, {"macro.py": "DOC = XSCRIPTCONTEXT.getDocument()" + URL}),
     "a-host-program-has-it": ({"pyproject.toml": PROJECT, "calc.py": CALC}, {"addon.py": "import bpy" + URL}),
 }
 
