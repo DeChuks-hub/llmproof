@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import sys
 
@@ -94,6 +95,105 @@ def test_a_typescript_behaviour_change_is_proven_with_a_node_test(make_repo):
     run = subprocess.run([NODE, "--import", "./.llmproof/findings/llmproof-resolve.mjs", "--test", finding.test_file],
                          cwd=str(repo), capture_output=True, text=True, timeout=120)
     assert run.returncode == 1, run.stdout[-800:]  # it fails on the new code, as the report says
+
+
+HOST_TYPES = """declare module 'fakehost' {
+  export class Disposable { dispose(): void; }
+  export interface Event<T> { (listener: (e: T) => any): Disposable; }
+  export namespace window { export function showMessage(text: string): void; }
+}
+"""
+HOST_PACKAGE = {"node_modules/@types/fakehost/index.d.ts": HOST_TYPES,
+                "node_modules/@types/fakehost/package.json": '{"name": "@types/fakehost", "types": "index.d.ts"}\n'}
+TOOL = """import { Disposable, Event, window } from 'fakehost';
+
+export function slug(title: string): string {
+  return title.trim().toLowerCase().replace(/\\s+/g, '-');
+}
+
+export function announce(title: string): string {
+  window.showMessage(title);
+  return slug(title);
+}
+"""
+
+
+@needs_node
+def test_a_module_only_the_host_program_provides_is_stood_in_for_and_its_uses_left_out(make_repo):
+    # Real-repos run 51207821110 (23 December): two VS Code extensions stopped at "Cannot find package 'vscode'". Only VS
+    # Code provides it; the project has its types (@types/vscode) but no code for it. llmproof stands in for such a
+    # module and leaves out each input that uses it, so the functions that never need it are checked.
+    new = TOOL.replace("/g, '-')", "/g, '_')").replace("return slug(title);", "return slug(title) + '!';")
+    repo = make_repo({"src/tool.ts": TOOL, **HOST_PACKAGE}, {"src/tool.ts": new})
+    result = _check(repo)
+    assert not result.stopped, result.stopped
+    assert [(f.kind, f.function) for f in result.findings] == [("changed", "src/tool.ts:slug")], result.notes
+    assert ("skipped src/tool.ts:announce: each input llmproof tried used fakehost, which only the program that runs "
+            "this code provides (the project has its types, @types/fakehost, and no code for it)") in result.notes
+    assert result.stats.functions == 1  # announce told nothing, so it isn't counted as checked
+    node, *args = result.findings[0].command.split()  # the finding's test stands in for fakehost the same way
+    run = subprocess.run([NODE, *args], cwd=str(repo), capture_output=True, text=True, timeout=120)
+    assert run.returncode == 1, run.stdout[-800:]
+
+
+@needs_node
+def test_a_module_missing_with_no_types_still_stops_the_check_and_one_used_as_code_loads_says_so(make_repo):
+    # A package that isn't installed is a setup problem, not a host's: no stand-in. A module that uses the host's as
+    # it loads (extending its class, say) can't be loaded without it, and the reason says which.
+    plain = make_repo({"src/a.ts": "import { x } from 'notinstalled';\nexport const f = (n: number): number => n + x;\n"},
+                      {"src/a.ts": "import { x } from 'notinstalled';\nexport const f = (n: number): number => n - x;\n"},
+                      name="plain")
+    assert "Cannot find package 'notinstalled'" in (_check(plain).stopped or "")
+    loads = "import { Disposable } from 'fakehost';\nexport class Item extends Disposable {\n  size(n: number): number {\n" \
+            "    return n * 2;\n  }\n}\n"
+    stopped = _check(make_repo({"src/item.ts": loads, **HOST_PACKAGE}, {"src/item.ts": loads.replace("n * 2", "n * 3")},
+                               name="loads")).stopped
+    assert stopped == ("could not import the changed code: src/item.ts: it uses fakehost.Disposable as it loads, and "
+                       "only the program that runs this code provides fakehost"), stopped
+    # Installed, with its types too, but it won't load: the project's to fix, so Node's own reason stops the check.
+    broken = {**HOST_PACKAGE, "node_modules/fakehost/package.json": '{"name": "fakehost", "main": "missing.js"}\n'}
+    stopped = _check(make_repo({"src/tool.ts": TOOL, **broken}, {"src/tool.ts": TOOL.replace("'-'", "'_'")},
+                               name="broken")).stopped or ""
+    assert "Cannot find package" in stopped and "missing.js" in stopped, stopped
+
+
+@needs_node
+def test_the_inputs_that_use_the_host_programs_module_are_left_out_and_the_rest_still_prove(make_repo):
+    label = ("import { window } from 'fakehost';\n\nexport function label(title: string, loud: boolean): string {\n"
+             "  if (loud) window.showMessage(title);\n  return title.toUpperCase();\n}\n")
+    result = _check(make_repo({"src/label.ts": label, **HOST_PACKAGE},
+                              {"src/label.ts": label.replace("toUpperCase", "toLowerCase")}))
+    assert [(f.kind, f.function) for f in result.findings] == [("changed", "src/label.ts:label")], result.notes
+    assert result.findings[0].call.endswith(", false)")  # the input that never reaches fakehost
+    note = next(n for n in result.notes if n.startswith("src/label.ts:label: "))
+    left = re.fullmatch(r"src/label\.ts:label: (\d+) of (\d+) inputs llmproof tried used fakehost, which only the program "
+                        r"that runs this code provides \(the project has its types, @types/fakehost, and no code for "
+                        r"it\), so they were left out", note)
+    assert left and 0 < int(left[1]) < int(left[2]), note
+    assert result.stats.inputs == int(left[2]) - int(left[1])  # only the inputs that told something count
+
+
+@needs_node
+def test_a_stand_in_has_only_the_names_its_types_export_and_their_text_never_runs(tmp_path):
+    # The stand-in's source is made from the declaration file's export names, each a plain identifier; the file's
+    # text itself is never run, and a name the stand-in's own source uses (stub) is no clash.
+    folder = tmp_path / "node_modules" / "@types" / "fakehost"
+    folder.mkdir(parents=True)
+    (folder / "package.json").write_text('{"name": "@types/fakehost", "types": "main.d.ts"}', encoding="utf-8")
+    (folder / "main.d.ts").write_text(
+        "declare module 'fakehost' {\n  export class Disposable {}\n  globalThis.ran = true;\n"
+        "  export const stub: number;\n  export { Disposable as Gone, type Event as Ev };\n"
+        "  export function delete(): void;\n  export const 'x; globalThis.ran = 1': number;\n}\n", encoding="utf-8")
+    (tmp_path / "probe.mjs").write_text(
+        "import * as fakehost from 'fakehost';\nimport { stub } from 'fakehost';\nlet used = null;\n"
+        "try { stub.value; } catch (error) { used = error.message; }\n"
+        "console.log(JSON.stringify({ ran: globalThis.ran ?? null, names: Object.keys(fakehost), used }));\n",
+        encoding="utf-8")
+    run = subprocess.run([NODE, "--import", jsengine.RESOLVER.as_uri(), "probe.mjs"], cwd=str(tmp_path),
+                         capture_output=True, text=True, timeout=60)
+    assert json.loads(run.stdout) == {
+        "ran": None, "names": ["Disposable", "Ev", "Gone", "default", "stub"],
+        "used": "fakehost.stub is provided by the program that runs this code, and only its types are here"}, run.stderr
 
 
 @pytest.mark.parametrize("old, new", [(True, 1), (False, 0), ({"a": [{"v": True}]}, {"a": [{"v": 1}]})])

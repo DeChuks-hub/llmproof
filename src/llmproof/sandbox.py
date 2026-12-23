@@ -821,6 +821,7 @@ class Workspace:
         shutil.copyfile(_HERE / "_plugin.py", self.bin / "llmproof_plugin.py")
         shutil.copyfile(_HERE / "_pytest_main.py", self.bin / "llmproof_pytest.py")
         shutil.copyfile(_HERE / "_jsharness.mjs", self.bin / "llmproof_harness.mjs")
+        shutil.copyfile(_HERE / "_jsresolve.mjs", self.bin / "llmproof-resolve.mjs")
         self.links: list[Path] = []  # links into your project, removed before the folder is
         (self.dir / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
         self._ids = itertools.count(1)
@@ -833,6 +834,10 @@ class Workspace:
     @property
     def js_harness(self) -> Path:
         return self.bin / "llmproof_harness.mjs"
+
+    @property
+    def js_resolve(self) -> Path:
+        return self.bin / "llmproof-resolve.mjs"
 
     def link_packages(self, root: Path, tree: Path) -> None:
         """Point ``tree``'s node_modules folders at the project's, so the old version of the code

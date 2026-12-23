@@ -46,7 +46,7 @@ Time limits, memory caps, refused connections, throwaway folders, and never edit
   - starts a process through a shell, or from a single command string instead of a list;
   - uses pickle, an unsafe YAML loader, `tempfile.mktemp`, or turns off certificate checks;
   - contains `0.0.0.0` or hidden bidirectional text;
-  - lets the harness or the pytest plugin depend on anything outside the standard library.
+  - lets the harnesses, the JavaScript resolver or the pytest plugin depend on anything outside their language's own library.
 - **Scans on every push and pull request, and every Monday.** The `security` workflow runs [Bandit](https://bandit.readthedocs.io/) (any medium or high finding fails the run), `pip-audit`, and the tests above. GitHub's CodeQL scans the Python code and the workflows.
 - **Releases wait for the scans.** `release.yml` runs the same scans and publishes to PyPI only if they pass. Releases use PyPI trusted publishing, so no upload token exists to leak.
 - **Every release file can be traced to its build.** Each wheel and source archive carries signed attestations of the commit and workflow that built it: PEP 740 attestations on PyPI, and GitHub build provenance plus a CycloneDX bill of materials (`llmproof.cdx.json`, from a clean install of the wheel). Check a file you downloaded with `gh attestation verify <file> --repo DeChuks-hub/llmproof`.
@@ -68,7 +68,8 @@ llmproof finds bugs by running code. Everything it runs, runs with your permissi
   - it uses only Node's own modules;
   - it refuses connections, lookups and UDP sends to anything but this machine;
   - its heap is capped with `--max-old-space-size`, and it runs without your `NODE_OPTIONS`;
-  - it builds every value from a JSON recipe, so no text is ever turned into code.
+  - it builds every value from a JSON recipe, so no text is ever turned into code;
+  - it loads llmproof's resolver first (`_jsresolve.mjs`, which also uses only Node's own modules), and so do the tests llmproof writes for findings. For a package your project has types for and no code (`vscode`, say), the resolver gives Node a stand-in module it writes itself. That module holds the names the declaration file exports, each checked to be a plain identifier, and quoted strings. Nothing in the declaration file runs, and any use of the stand-in throws.
 
   For the old version, llmproof links your project's `node_modules` into its temporary copy of the base commit, so the old code imports the same packages. It removes those links before it deletes the copy, so the cleanup never reaches your `node_modules`.
 - **Your Go.** llmproof builds its own small reader (`_goparse.go`, which uses only Go's own packages and only parses files) in a temporary folder. It then runs `go test` on the changed package with a test file of its own. That file reaches the package only through `go test -overlay`, so it is never written into your folder, and the same goes for the tests it writes for findings.

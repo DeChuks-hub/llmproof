@@ -36,35 +36,11 @@ MIN_NODE = (22, 18)
 # and Node says so with this code. Node 22.7 and later run it transformed, with this flag.
 TRANSFORM_ONLY = "ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX"
 TRANSFORM_FLAG = "--experimental-transform-types"
+# llmproof's own module resolution (_jsresolve.mjs): the harness runs with it, and the findings' tests with its copy,
+# HOOK_FILE in their folder. Imports reach a .ts file the way TypeScript writes them, and a package only the program
+# that runs the code provides (vscode, say) gets a stand-in; each input that used one is left out ("k": "host").
 HOOK_FILE = "llmproof-resolve.mjs"
-RESOLVE_HOOK = """\
-// Written by llmproof: lets the tests in this folder import './price' or './price.js' when the file
-// is price.ts, the way TypeScript projects write their imports. Run them with:
-//   node --import ./.llmproof/findings/llmproof-resolve.mjs --test .llmproof/findings/<file>
-import module from 'node:module';
-
-const endings = ['.ts', '.mts', '.js', '.mjs', '.cjs', '.cts', '/index.ts', '/index.js', '/index.mjs'];
-const twins = [[/\\.js$/, '.ts'], [/\\.mjs$/, '.mts'], [/\\.cjs$/, '.cts']];
-
-module.registerHooks?.({
-  resolve(specifier, context, nextResolve) {
-    try {
-      return nextResolve(specifier, context);
-    } catch (error) {
-      if (error?.code !== 'ERR_MODULE_NOT_FOUND' || !/^\\.\\.?\\//.test(specifier)) throw error;
-      const names = twins.filter(([ending]) => ending.test(specifier)).map(([ending, ts]) => specifier.replace(ending, ts));
-      for (const name of [...names, ...endings.map((ending) => specifier + ending)]) {
-        try {
-          return nextResolve(name, context);
-        } catch {
-          // try the next name
-        }
-      }
-      throw error;
-    }
-  },
-});
-"""
+RESOLVER = Path(__file__).with_name("_jsresolve.mjs")
 
 
 def is_source(path: str) -> bool:
@@ -553,7 +529,17 @@ def describe(outcome: dict | None) -> str:
     if outcome["k"] == "raise":
         message = " ".join(str(outcome.get("msg") or "").split())
         return f"threw {outcome['x'][0]}" + (f": {message[:90]}" if message else "")
+    if outcome["k"] == "host":
+        return host_use(outcome)
     return "did not finish within the time limit"
+
+
+def host_use(outcome: dict) -> str:
+    """What a call that used a stand-in did: 'used vscode, which only the program that runs this code provides
+    (the project has its types, @types/vscode, and no code for it)'."""
+    module, types = outcome.get("module") or "a module", outcome.get("types")
+    held = f"its types, {types}, and no code for it" if types and types != module else "its types and no code for it"
+    return f"used {module}, which only the program that runs this code provides (the project has {held})"
 
 
 def _canon(recipe):
@@ -588,8 +574,8 @@ def _same_value(a, b) -> bool:
 
 
 def same_outcome(a: dict | None, b: dict | None) -> bool | None:
-    if a is None or b is None:
-        return None
+    if a is None or b is None or "host" in (a["k"], b["k"]):
+        return None  # not run, or it used a stand-in: the host program's own module would have answered
     if a["k"] != b["k"]:
         return False
     if a["k"] == "ok":
@@ -740,8 +726,8 @@ class _JsRun:
     def _harness(self, job: dict, timeout: float):
         out, log = self.ws.file("js-out"), self.ws.file("js-log")
         spec = dict(job, out=str(out), progress=str(log), sandbox=str(self.ws.scratch()))
-        run = sandbox.run(self._node(str(self.ws.js_harness), str(self.ws.file("js-job", spec))), self.ws.dir,
-                          self._env(), timeout)
+        run = sandbox.run(self._node("--import", self.ws.js_resolve.as_uri(), str(self.ws.js_harness),
+                                     str(self.ws.file("js-job", spec))), self.ws.dir, self._env(), timeout)
         data = json.loads(out.read_text(encoding="utf-8")) if out.exists() else None
         error = (data or {}).get("error") or {}
         if error.get("code") == TRANSFORM_ONLY and not self.transform:
@@ -1010,7 +996,8 @@ class _JsRun:
         if not candidates:
             return
         node = f"node {TRANSFORM_FLAG}" if self.transform else "node"
-        sandbox.write_own(self.findings_dir / HOOK_FILE, RESOLVE_HOOK.replace("//   node --import", f"//   {node} --import"))
+        resolver = RESOLVER.read_text(encoding="utf-8")
+        sandbox.write_own(self.findings_dir / HOOK_FILE, resolver.replace("//   node --import", f"//   {node} --import"))
         out = self.o.out.strip("/\\")
         written = []
         for c in candidates[: self.o.max_findings]:
@@ -1084,8 +1071,16 @@ class _JsRun:
                 self.note(f"skipped {t.label}: it gives different results for the same input "
                           "(randomness, the clock, or shared state)")
             else:
+                tried = [o for o in entry["outcomes"] if o is not None]
+                hosted = [o for o in tried if o["k"] == "host"]  # each left out of every proof (same_outcome)
+                if hosted and len(hosted) == len(tried):
+                    self.note(f"skipped {t.label}: each input llmproof tried {host_use(hosted[0])}")
+                    continue
+                if hosted:
+                    self.note(f"{t.label}: {len(hosted)} of {len(tried)} inputs llmproof tried {host_use(hosted[0])}, "
+                              "so they were left out")
                 ran.append(t)
-                self.result.stats.inputs += sum(1 for o in entry["outcomes"] if o is not None)
+                self.result.stats.inputs += len(tried) - len(hosted)
         self.result.stats.functions += len(ran)
         old_paths = {c.path: c.old_path for c in self.changes}
         olds = [t for t in ran if t.in_base]

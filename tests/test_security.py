@@ -130,6 +130,16 @@ def test_the_javascript_harness_uses_only_nodes_own_modules_and_never_runs_text_
     assert not re.search(r"\beval\s*\(|new Function\b|\bvm\.|child_process|\bexecSync\b|\bspawn\b", text)
 
 
+def test_the_javascript_resolver_uses_only_nodes_own_modules_and_imports_nothing_itself():
+    # It loads before your code, in the harness and in the findings' tests, and makes a stand-in's source from the names
+    # a declaration file exports: it may depend on nothing else, and nothing in it turns text into code or imports any.
+    assert sorted(p.name for p in PACKAGE.glob("*.mjs")) == ["_jsharness.mjs", "_jsresolve.mjs"]  # each checked here
+    text = (PACKAGE / "_jsresolve.mjs").read_text(encoding="utf-8")
+    imports = re.findall(r"^import .+ from '([^']+)';$", text, re.M)
+    assert imports and all(name.startswith("node:") for name in imports), imports
+    assert not re.search(r"\beval\s*\(|new Function\b|\bvm\.|child_process|\bexecSync\b|\bspawn\b|\bimport\s*\(", text)
+
+
 def test_no_bind_all_interfaces_literal():
     hits = [
         _where(path, node)

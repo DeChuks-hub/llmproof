@@ -57,6 +57,16 @@
   none of them without your build step, so llmproof can't check them yet, and says so: each is named in a note and
   in the JSON report (`stats.unrunnable`), and when nothing else changed, the verdict line says "nothing llmproof
   can check yet changed" and how many of these files were not checked.
+- **A module only the program that runs your code provides gets a stand-in.** A VS Code extension imports
+  `vscode`, which only VS Code provides: the project has its types (`@types/vscode`) and no code for it, so the
+  import failed and stopped the check. llmproof now stands in for a package that isn't installed but whose
+  `@types` package is. The stand-in has each name the types export, and any use of one throws. Each input that
+  used it is left out of every proof, so the functions that never need the host are checked. A function whose
+  every input used it is named in a note and not counted as checked, and one that uses it as it loads (a class
+  that extends one of its classes) stops the check, and says which name. A package that is installed but won't
+  load still stops the check with Node's reason, as does one with no types at all. The harness and the findings'
+  tests now share one resolver file (`llmproof-resolve.mjs`), which only builds the stand-in's source from those
+  names, each a plain identifier, and never runs the types file.
 
 ## 0.2.0 (22 December 2026)
 

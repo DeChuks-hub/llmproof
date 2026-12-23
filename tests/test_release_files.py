@@ -44,7 +44,7 @@ def _contents(path: Path) -> dict:
 def test_the_wheel_holds_llmproof_and_its_harnesses_and_nothing_else():
     names = set(_contents(_built(".whl")))
     assert {"llmproof/_harness.py", "llmproof/_plugin.py", "llmproof/_pytest_main.py", "llmproof/_jsharness.mjs",
-            "llmproof/_goparse.go"} <= names
+            "llmproof/_jsresolve.mjs", "llmproof/_goparse.go"} <= names
     assert all(n.startswith(("llmproof/", f"llmproof-{__version__}.dist-info/")) for n in names), sorted(names)
 
 

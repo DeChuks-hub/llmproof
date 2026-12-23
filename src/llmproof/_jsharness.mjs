@@ -2,13 +2,15 @@
 // later, which runs TypeScript by removing its types, or by transforming the TypeScript that has no
 // JavaScript under it: enums, namespaces and parameter properties).
 //
-//   node llmproof_harness.mjs JOB.json
+//   node --import llmproof-resolve.mjs llmproof_harness.mjs JOB.json
 //
 // "discover" imports one module and says where each function it exports sits in the file. "run"
 // calls the changed functions on the inputs llmproof planned, and records what each call did.
 // Values travel as JSON recipes, so no text is ever turned into code. Only Node's own modules are
 // used, connections to other machines are refused, and every call is written down before it runs,
-// so a call that never returns can be told apart from the ones that did.
+// so a call that never returns can be told apart from the ones that did. llmproof-resolve.mjs
+// (_jsresolve.mjs) resolves imports the way TypeScript writes them, and stands in for a package only
+// the program that runs the code provides; a call that used a stand-in is recorded as just that.
 
 import dgram from 'node:dgram';
 import dns from 'node:dns';
@@ -69,37 +71,15 @@ function blockNetwork() {
   };
 }
 
-// ------------------------------------------------------------------ module resolution
+// ------------------------------------------------------------------ modules
 
-const EXTENSIONS = ['.ts', '.mts', '.js', '.mjs', '.cjs', '.cts', '/index.ts', '/index.js', '/index.mjs'];
-const TWINS = [[/\.js$/, '.ts'], [/\.mjs$/, '.mts'], [/\.cjs$/, '.cts']];
+// What llmproof-resolve.mjs shares: how often a stand-in was used, by which name, and the stand-ins themselves.
+const HOST = globalThis[Symbol.for('llmproof.host')] ?? { touches: 0, last: null, stubs: new WeakSet(), thrown: new WeakMap() };
 
-function candidates(specifier) {
-  // './price' for price.ts, and './price.js' for price.ts: TypeScript's own name for the file it compiles
-  const twins = TWINS.filter(([ending]) => ending.test(specifier)).map(([ending, ts]) => specifier.replace(ending, ts));
-  return [...twins, ...EXTENSIONS.map((ending) => specifier + ending)];
-}
-
-function registerResolution(swaps) {
-  // TypeScript projects often import './price' or './price.js' for price.ts; Node needs the file's
-  // own name. A swap serves another file's text for one module: the old version, or a planted bug.
+function registerSwaps(swaps) {
+  // A swap serves another file's text for one module: the old version, or a planted bug.
   if (typeof module.registerHooks !== 'function') return;
   module.registerHooks({
-    resolve(specifier, context, nextResolve) {
-      try {
-        return nextResolve(specifier, context);
-      } catch (error) {
-        if (error?.code !== 'ERR_MODULE_NOT_FOUND' || !/^\.\.?\//.test(specifier)) throw error;
-        for (const candidate of candidates(specifier)) {
-          try {
-            return nextResolve(candidate, context);
-          } catch {
-            // try the next name
-          }
-        }
-        throw error;
-      }
-    },
     load(url, context, nextLoad) {
       const loaded = nextLoad(url, context);
       const swap = swaps[url];
@@ -313,7 +293,8 @@ function isClass(fn) {
 
 function exported(mod) {
   const fromDefault = mod.default && typeof mod.default === 'object' ? mod.default : {}; // CommonJS: module.exports
-  return { ...fromDefault, ...mod };
+  // a stand-in passed on is the host program's, not the module's own
+  return Object.fromEntries(Object.entries({ ...fromDefault, ...mod }).filter(([, value]) => !HOST.stubs.has(value)));
 }
 
 function discover(mod, source, view) {
@@ -376,7 +357,7 @@ function withTimeout(promise, ms) {
     .finally(() => clearTimeout(timer));
 }
 
-async function callOnce(call, row, ms) {
+async function attempt(call, row, ms) {
   try {
     let value = call(row);
     if (value && typeof value.then === 'function') {
@@ -385,7 +366,39 @@ async function callOnce(call, row, ms) {
     }
     return { k: 'ok', r: recipe(value) };
   } catch (error) {
-    return failure(error);
+    try {
+      return failure(error);
+    } catch {
+      return { k: 'raise', x: ['Error'], msg: '', engine: false }; // what was thrown can't even be read (a stand-in)
+    }
+  }
+}
+
+async function callOnce(call, row, ms) {
+  // A call that used a stand-in tells nothing about the code: the host program's own module would have answered.
+  const touched = HOST.touches;
+  const outcome = await attempt(call, row, ms);
+  if (HOST.touches === touched) return outcome;
+  const { module: name, types, member } = HOST.last;
+  return { k: 'host', module: name, types, member };
+}
+
+function importError(error) {
+  const used = HOST.thrown.get(error);
+  if (used) {
+    const what = used.member === 'default' ? used.module : `${used.module}.${used.member}`;
+    return {
+      kind: 'import', code: 'LLMPROOF_HOST_AT_LOAD',
+      detail: `it uses ${what} as it loads, and only the program that runs this code provides ${used.module}`,
+    };
+  }
+  try {
+    return {
+      kind: 'import', code: typeof error?.code === 'string' ? error.code : null,
+      detail: `${error?.name ?? 'Error'}: ${error?.message ?? error}\n${error?.stack ?? ''}`.slice(0, 3000),
+    };
+  } catch {
+    return { kind: 'import', code: null, detail: 'it threw something that cannot be read as it loads' };
   }
 }
 
@@ -396,16 +409,13 @@ async function main(jobPath) {
   const result = { error: null };
   const save = () => writeFileSync(job.out, JSON.stringify(result));
   if (job.no_network !== false) blockNetwork();
-  registerResolution(Object.fromEntries(Object.entries(job.swaps ?? {}).map(([file, swap]) => [pathToFileURL(file).href, swap])));
+  registerSwaps(Object.fromEntries(Object.entries(job.swaps ?? {}).map(([file, swap]) => [pathToFileURL(file).href, swap])));
   process.chdir(job.sandbox);
   let mod;
   try {
     mod = await import(pathToFileURL(job.file).href);
   } catch (error) {
-    result.error = {
-      kind: 'import', code: typeof error?.code === 'string' ? error.code : null,
-      detail: `${error?.name ?? 'Error'}: ${error?.message ?? error}\n${error?.stack ?? ''}`.slice(0, 3000),
-    };
+    result.error = importError(error);
     save();
     return;
   }
