@@ -115,7 +115,7 @@
   verdict line says how many of your tests ran, how many of them run the changed code, and that none shows a break.
   An import error in your own code stops the check only after your tests ran and proved nothing; a package that
   isn't installed still stops it at once, as your tests need it too. Of 13 small changes that each break a project in
-  a blatant way, tried on 23 December, llmproof had proven one.
+  a blatant way, tried on 23 December, llmproof had proven one; with this change and those below, it proves all 13.
 - **A change outside functions is checked.** A constant set to 0, a lambda, a method of a nested class, a property's
   setter, a dropped export, a deleted or renamed module, a syntax error: when no function llmproof can call had
   changed, it said there was nothing to check. Such a change is now checked by running your tests on both versions,
@@ -148,6 +148,16 @@
   on each version like any test: one for each cause, which names the other files it stops, and the module's own finding
   names them when llmproof has shown that the module no longer imports. So is a `conftest.py` the change breaks, which
   stops pytest before any test. A file that can't be loaded on the old code either proves nothing, and the notes say so.
+- **A data file, a template or a fixture that breaks a test is proven.** A JSON file that lost a key broke a test, and
+  llmproof said there was nothing to check, as no function had changed; with a change to the code beside it, it said
+  the test already fails, since the old code reads the new file too. A changed file now counts when your Python uses
+  it: by its name, by its folder and its kind (`folder.glob("*.sql")`), or through a template that extends it. So do a
+  `conftest.py`, a module or a fixture your tests share, and what pytest reads of your settings. Your tests run for it,
+  and one that fails is proven in two copies of the old commit that differ by the change alone: it passes twice in the
+  first and fails twice in the second. The finding names the file, and `files` in the JSON report lists each one that
+  counted. The same copies prove a test that starts your code in a process of its own (a command line's test, with
+  `subprocess`): that process loads the code on disk, so the test was said to already fail. An uncommitted change to such
+  a file alone is the change compared, and one made after a clean check is checked, where the last answer was given back.
 - **A caller the change forgot is proven.** A function renamed or deleted while another file still calls it, a dropped
   import the code still needs, a parameter a call now must give, a function made `async`: the change breaks code it
   never touches, which llmproof never ran, so without a test of yours for it the change was HELD. llmproof now reads

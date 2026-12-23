@@ -14,7 +14,7 @@ from .outcomes import present
 
 
 def _counted(result: Result) -> str:
-    return count_changed(len(result.changed), len(result.modules), len(result.callers))
+    return count_changed(len(result.changed), len(result.modules), len(result.callers), len(result.files))
 
 
 def _tried(result: Result) -> str:
@@ -43,7 +43,7 @@ def summary(result: Result, quote=plain) -> str:
     """One line: the verdict, and what it rests on. ``quote`` marks up the parts that come from the project."""
     if result.stopped:
         return f"STOPPED: {quote(result.stopped)}"
-    if not result.changed and not result.modules and not result.callers:
+    if not (result.changed or result.modules or result.callers or result.files):
         unrunnable = result.stats.unrunnable
         if unrunnable:
             return (f"HELD: nothing llmproof can check yet changed since {quote(result.base)}; "
@@ -61,7 +61,8 @@ def summary(result: Result, quote=plain) -> str:
         which = "the changed function" if len(result.changed) == 1 else f"any of the {len(result.changed)} changed functions"
         ran, covering = result.stats.tests, result.stats.covering
         if not result.changed:
-            where = ", ".join(quote(name) for name in result.modules[:3]) + (", ..." if len(result.modules) > 3 else "")
+            outside = [*result.modules, *result.files]
+            where = ", ".join(quote(name) for name in outside[:3]) + (", ..." if len(outside) > 3 else "")
             said = f"HELD: the change is outside functions, in {where}, so llmproof couldn't call it"
             return (f"{said}. Your {plural(ran, 'test')} ran, and none shows that the change broke it. That is a measured "
                     "absence, not a guarantee.") if ran else (f"{said}, and no test of yours ran on it: see the notes.")
@@ -366,6 +367,7 @@ def from_json(data) -> Result:
                     changed=[_text(c, 300) for c in list(data.get("changed") or [])[:200]],
                     modules=_texts(data.get("modules"), 200, 300),
                     callers=_texts(data.get("callers"), 200, 300),
+                    files=_texts(data.get("files"), 200, 300),
                     notes=[_text(n, 500) for n in list(data.get("notes") or [])[:20]],
                     intent_sources=[_text(s, 40) for s in list(data.get("intent_sources") or [])[:5]])
     for item in list(data.get("intended") or [])[:20]:
@@ -467,7 +469,7 @@ def sarif(result: Result) -> dict:
 def to_json(result: Result) -> dict:
     return {"schema": 2, "tool": "llmproof", "version": __version__, "verdict": result.verdict,
             "summary": summary(result), "base": result.base, "stopped": result.stopped,
-            "changed": result.changed, "modules": result.modules, "callers": result.callers,
+            "changed": result.changed, "modules": result.modules, "callers": result.callers, "files": result.files,
             "intent_sources": result.intent_sources,
             "findings": [f.to_json() for f in result.findings], "intended": result.intended,
             "stats": asdict(result.stats), "notes": result.notes, "planted": result.planted,

@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
@@ -54,11 +55,12 @@ UNRUNNABLE = {".tsx": "JSX", ".jsx": "JSX", ".vue": "Vue", ".svelte": "Svelte"}
 def _python_files(exclude=()) -> list[str]:
     """Pathspecs for the project's source files (Python, JavaScript, TypeScript, Go, and those in UNRUNNABLE),
     leaving out virtualenvs, installed packages, vendored code, build output and ``exclude`` folders."""
-    return [*[f"*{suffix}" for suffix in (*SOURCE_SUFFIXES, *UNRUNNABLE)], *_not_yours(exclude),
+    return [*[f"*{suffix}" for suffix in (*SOURCE_SUFFIXES, *UNRUNNABLE)], *not_yours(exclude),
             ":(exclude,glob)**/*.min.js", ":(exclude,glob)**/*.d.ts"]
 
 
-def _not_yours(exclude=()) -> list[str]:
+def not_yours(exclude=()) -> list[str]:
+    """Pathspecs that leave out virtualenvs, installed packages, vendored code and ``exclude`` folders."""
     folders = [f.strip("/\\") for f in (*_TOP_LEVEL_EXCLUDES, *exclude) if f.strip("/\\")]
     return [*[f":(exclude,glob){f}/**" for f in folders], ":(exclude,glob)**/site-packages/**",
             ":(exclude,glob)**/node_modules/**", ":(exclude,glob)**/vendor/**"]
@@ -71,12 +73,13 @@ class Base:
     label: str  # plain words for the report
 
 
-def resolve_base(root: Path, requested: str | None = None, exclude=()) -> Base:
+def resolve_base(root: Path, requested: str | None = None, exclude=(), matters: Callable[[str], bool] | None = None) -> Base:
     """What to compare against.
 
-    --base wins. Otherwise uncommitted changes to source files are compared with HEAD
-    (the coding-agent case). A clean branch is compared with where it left main, and a
-    clean main with its previous commit.
+    --base wins. Otherwise uncommitted changes to source files, or to another file your code
+    uses (``matters``, asked with the commit HEAD names), are compared with HEAD (the coding-agent
+    case). A clean branch is compared with where it left main, and a clean main with its previous
+    commit.
     """
     if requested:
         if requested.startswith("-"):  # would reach git as an option, not a revision
@@ -90,7 +93,8 @@ def resolve_base(root: Path, requested: str | None = None, exclude=()) -> Base:
         head = _commit(root, "HEAD")
     except GitError:
         raise GitError("this repository has no commits yet; commit once so llmproof has a base to compare with") from None
-    if git(root, "status", "--porcelain", "--untracked-files=normal", "--", *_python_files(exclude)).strip():
+    if git(root, "status", "--porcelain", "--untracked-files=normal", "--", *_python_files(exclude)).strip() \
+            or matters is not None and matters(head):
         return Base("HEAD", head, f"HEAD ({head[:7]})")
     for candidate in ("origin/HEAD", "origin/main", "origin/master", "main", "master"):
         try:
@@ -103,6 +107,8 @@ def resolve_base(root: Path, requested: str | None = None, exclude=()) -> Base:
     try:
         parent = _commit(root, "HEAD~1")
     except GitError:
+        if touched_files(root, head, exclude):  # to files your code doesn't use: nothing to check, and no reason to stop
+            return Base("HEAD", head, f"HEAD ({head[:7]})")
         raise GitError("nothing to compare: no uncommitted changes and HEAD has no parent commit") from None
     return Base("HEAD~1", parent, f"the previous commit ({parent[:7]})")
 
@@ -178,7 +184,7 @@ def removed_files(root: Path, base_sha: str, exclude=()) -> list[str]:
 
 def touched_files(root: Path, base_sha: str, exclude=()) -> set[str]:
     """Every file that differs between ``base_sha`` and the working tree, whatever it holds: changed, new or deleted."""
-    specs = [".", *_not_yours(exclude)]
+    specs = [".", *not_yours(exclude)]
     names = git(root, "diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", base_sha, "--", *specs) + \
         git(root, "ls-files", "--others", "--exclude-standard", "-z", "--", *specs)
     return {rel for rel in names.split("\0") if rel}
@@ -231,7 +237,10 @@ def _inside(target: Path, folder: Path) -> bool:
     return True
 
 
-def export_tree(root: Path, sha: str, dest: Path, max_bytes: int = 20_000_000) -> None:
+LARGEST = 20_000_000  # bytes: a bigger file is left out of a copy of a commit
+
+
+def export_tree(root: Path, sha: str, dest: Path, max_bytes: int = LARGEST) -> None:
     """Write every file of commit ``sha`` into ``dest``, byte for byte as git stores it.
 
     Every file comes along, not only Python files: an old version missing the templates or data it

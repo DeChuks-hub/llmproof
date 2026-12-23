@@ -40,6 +40,7 @@ import os
 import sys
 import threading
 import time
+import types
 
 import pytest
 
@@ -135,6 +136,7 @@ def _norm(path: str) -> str:
 _SPAWNS = frozenset({"subprocess.Popen", "os.system", "os.posix_spawn", "os.spawn", "os.startfile", "os.exec",
                      "os.fork", "os.forkpty", "_winapi.CreateProcess", "pty.spawn"})
 _NOT_THE_PROJECTS = (".git", ".llmproof", "__pycache__")  # folders a test may touch without depending on them
+_INSTALLED = (os.sep + "site-packages" + os.sep, os.sep + "dist-packages" + os.sep)  # packages, in a project's own .venv too
 
 # LLMPROOF_GUARD=1 is for tests an agent wrote (task checks). From the moment the first check's file starts to load
 # until the run ends, nothing may start a process, load native code, signal a process, change a file outside the
@@ -261,6 +263,9 @@ class _LineRecorder:
         self.reached: dict = {}  # test -> the project files whose code it ran
         self.deps: dict = {}  # test -> {"opened": files, "listed": folders, "spawned": bool}, relative to the project
         self._deps: dict | None = None  # the running test's
+        # project file -> the files whose code opened it; "" when any test may use what it held: your code read it as a
+        # module loaded, or a conftest.py did, whose fixtures can keep it
+        self.readers: dict = {}
         self._seen: set = set()  # the files of the functions the current test started
         # What _info found, by file name. Never by code object: Python counts two functions as equal when their code
         # and first line are, whatever their files, so this plugin's copy (llmproof_plugin.py) and the original, or a
@@ -303,13 +308,15 @@ class _LineRecorder:
 
     def _audit(self, event: str, args: tuple) -> None:  # pragma: no cover - the audit hook
         deps = self._deps
-        if deps is None:
-            return
         try:  # whatever goes wrong here must never reach the test's own open() or listdir()
-            if event == "open" and args:
+            if event == "open" and args and (deps is not None or not str(args[0]).endswith((".py", ".pyc"))):
                 rel = self._relative(args[0])
                 if rel is not None:
-                    deps["opened"].add(rel)
+                    self._opened(rel)
+                    if deps is not None:
+                        deps["opened"].add(rel)
+            elif deps is None:
+                return
             elif event in ("os.listdir", "os.scandir") and args:
                 rel = self._relative("." if args[0] is None else args[0])
                 if rel is not None:
@@ -317,14 +324,37 @@ class _LineRecorder:
             elif event in _SPAWNS:
                 deps["spawned"] = True
         except Exception:
-            deps["spawned"] = True  # something it did that this couldn't read: never reuse its result
+            if deps is not None:
+                deps["spawned"] = True  # something it did that this couldn't read: never reuse its result
+
+    def _opened(self, rel: str) -> None:  # pragma: no cover - only called from the audit hook
+        """Note whose code opened a project file: that of the nearest file of yours, whatever it opened it through."""
+        frame: types.FrameType | None = sys._getframe(2)
+        while frame is not None:
+            name = frame.f_code.co_filename
+            by = None if name.startswith("<") or any(part in name for part in _INSTALLED) else self._relative(name)
+            if by is not None:
+                file = os.path.basename(by)
+                kept = file == "conftest.py" or (frame.f_code.co_name == "<module>" and not
+                                                 (file.startswith("test_") or file.endswith("_test.py")))
+                self.readers.setdefault(rel, set()).add("" if kept else by)
+                return
+            frame = frame.f_back
+
+    def shared(self) -> list:
+        """Add to each test the files that code it ran opened during another: a loader that keeps what it read
+        (lru_cache) opens its file once, in the first test that calls it. Returns the files any test may have used."""
+        for nodeid, deps in self.deps.items():
+            ran = {name[len(self.root or ""):] for name in self.reached.get(nodeid, ())}
+            deps["opened"].update(rel for rel, by in self.readers.items() if by & ran)
+        return sorted(rel for rel, by in self.readers.items() if "" in by)
 
     def end(self) -> None:
         # Stop recording first: reading the file names calls functions of its own, which would land in the set.
         nodeid, seen = self.current, self._seen
         self.current, self._seen, self._deps = None, set(), None
         if nodeid is not None and self.root:
-            files = {_norm(name) for name in seen}
+            files = {_norm(name) for name in seen if not name.startswith("<")}  # code with no file: <frozen os>
             self.reached[nodeid] = sorted(f for f in files if f.startswith(self.root))
 
     def _info(self, code):  # pragma: no cover - only called from the monitoring callbacks and the trace functions
@@ -733,12 +763,13 @@ def pytest_sessionfinish(session, exitstatus):
             _write_json({"tests": tests, "files": _files}, fh)
     if _TRACE and _recorder is not None:
         hits = [[name, line, sorted(ids)] for (name, line), ids in _recorder.hits.items()]
+        loaded = _recorder.shared()
         with open(_TRACE + ".out", "w", encoding="utf-8") as fh:
             deps = {nodeid: {"opened": sorted(d["opened"]), "listed": sorted(d["listed"]), "spawned": d["spawned"]}
                     for nodeid, d in _recorder.deps.items()}
             captured = _recorder.captured
             json.dump({"tests": tests, "hits": hits, "broken": _broken, "reached": _recorder.reached, "deps": deps,
-                       "captured": captured, "files": {name: f for name, f in _files.items() if name in _broken}}, fh)
+                       "loaded": loaded, "captured": captured, "files": {name: f for name, f in _files.items() if name in _broken}}, fh)
     _status.append(int(exitstatus))
 
 

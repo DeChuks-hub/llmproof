@@ -296,7 +296,8 @@ def changed_tests(root: Path, changes: list[gitdiff.ChangedFile]) -> list[str]:
     return found
 
 
-DELETED, UNPARSED = "deleted", "does not parse"  # why a file is a target of code_targets, besides "changed"
+# Why a file is a target without a function: besides "changed", of code_targets, or of beside.targets
+DELETED, UNPARSED, BESIDE = "deleted", "does not parse", "beside your code"
 
 
 def code_targets(root: Path, changes: list[gitdiff.ChangedFile], removed: list[str], base_sha: str,
@@ -331,7 +332,7 @@ def code_targets(root: Path, changes: list[gitdiff.ChangedFile], removed: list[s
                 pass
         elif tree is not None:
             continue
-        if not module or (tree is not None and old_tree is not None and _bare(tree) == _bare(old_tree)):
+        if not module or (tree is not None and old_tree is not None and same_code(tree, old_tree)):
             continue
         found.append(Target(change.path, module, import_root, "", line, line, set(change.lines),
                             in_base=change.old_path is not None, base_rel=change.old_path, reason=reason))
@@ -347,8 +348,13 @@ def code_targets(root: Path, changes: list[gitdiff.ChangedFile], removed: list[s
     return found
 
 
+def same_code(one: ast.Module, other: ast.Module) -> bool:
+    """Whether two versions of a module differ in their comments and docstrings alone."""
+    return _bare(one) == _bare(other)
+
+
 def _bare(tree: ast.Module) -> str:
-    """A module's code without its docstrings: the same for two versions that differ only in those and in comments."""
+    """A module's code without its docstrings."""
     clone = copy.deepcopy(tree)
     for node in ast.walk(clone):
         if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) \
@@ -366,8 +372,8 @@ def changes_loose_code(root: Path, changes: list[gitdiff.ChangedFile], base_sha:
         if change.old_path is None or is_test_file(change.path) or not change.path.endswith(".py"):
             continue
         try:
-            old = _loose(ast.parse(gitdiff.show(root, base_sha, change.old_path)))
-            new = _loose(ast.parse((root / change.path).read_text(encoding="utf-8")))
+            old = loose_code(ast.parse(gitdiff.show(root, base_sha, change.old_path)))
+            new = loose_code(ast.parse((root / change.path).read_text(encoding="utf-8")))
         except (gitdiff.GitError, OSError, SyntaxError, UnicodeDecodeError, ValueError):
             return True
         if any(new.get(name) != code for name, code in old.items()) or any(name.startswith("!") for name in new.keys() - old.keys()):
@@ -375,7 +381,7 @@ def changes_loose_code(root: Path, changes: list[gitdiff.ChangedFile], base_sha:
     return False
 
 
-def _loose(tree: ast.Module) -> dict[str, str]:
+def loose_code(tree: ast.Module) -> dict[str, str]:
     """A module's code outside its functions, as {the name it binds: its code}: a constant's value, what an import
     names, a class without its methods, then each name in its body (Cart.RATE). A statement that binds no plain name
     goes by its own code, after a "!"."""

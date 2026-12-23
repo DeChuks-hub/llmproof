@@ -895,6 +895,29 @@ def test_a_turn_reuses_nothing_a_change_could_have_moved(make_repo, monkeypatch)
     assert not any("from the last check" in note for note in configured.notes)
 
 
+def test_a_data_file_your_code_reads_once_makes_every_test_that_used_it_run_again(make_repo, monkeypatch):
+    # A loader that keeps what it read (lru_cache) opens the file in the first test that calls it, and a module that reads
+    # one as it loads opens it before any test runs: the results of the other tests that use it hold no longer either.
+    rates = ("import json\nfrom functools import lru_cache\nfrom pathlib import Path\n\nHERE = Path(__file__).parent\n"
+             "BASE = json.loads((HERE / 'base.json').read_text())\n\n\n@lru_cache\ndef table() -> dict:\n"
+             "    return json.loads((HERE / 'rates.json').read_text())\n\n\ndef rate(name: str) -> int:\n"
+             "    return table()[name] + BASE['more']\n")
+    tests = {f"test_{name}.py": f"from rates import rate\n\n\ndef test_{name}():\n    assert rate('{name}') == {value}\n"
+             for name, value in (("a", 1), ("b", 2))}
+    repo = make_repo({"calc.py": TURN_OLD, "test_price.py": TURN_TESTS["test_price.py"], "rates.py": rates, **tests,
+                      "rates.json": '{"a": 1, "b": 2}', "base.json": '{"more": 0}'}, {"calc.py": TURN_NEW})
+    options, ran, traced = Options(path=str(repo), python=sys.executable, examples=10, jobs=1, session=False), [], engine._Run._traced
+    monkeypatch.setattr(engine._Run, "_traced", lambda self, args, env, spec, chosen: (
+        ran.append(sorted(chosen or ["(every test)"])), traced(self, args, env, spec, chosen))[1])
+    assert not [f for f in check(options).findings if f.kind == "breaks"]
+    (repo / "rates.json").write_text('{"a": 1, "b": 3}', encoding="utf-8")
+    found = [f.call for f in check(options).findings if f.kind == "breaks"]
+    assert ran[-1] == ["test_a.py::test_a", "test_b.py::test_b"] and found == ["test_b.py::test_b"], (ran[-1], found)
+    (repo / "base.json").write_text('{"more": 1}', encoding="utf-8")
+    check(options)
+    assert ran[-1] == ["(every test)"] or len(ran[-1]) == 3, ran[-1]
+
+
 def test_a_turn_cache_that_git_tracks_is_never_trusted(make_repo, monkeypatch):
     # Like the planted-bug cache: a commit could plant results there, so a check would skip tests and bugs.
     repo, options, ran = _turn(make_repo, monkeypatch, "tracked")

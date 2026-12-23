@@ -43,10 +43,10 @@ from . import intent as intent_mod
 from . import outcomes as oc
 from . import seeds as seeds_mod
 from . import session as session_mod
-from . import absent
+from . import absent, beside
 from . import callers as callers_mod
 from . import uses as uses_mod
-from .targets import (DELETED, UNPARSED, Target, changed_tests, changes_loose_code, code_targets, find_targets,
+from .targets import (BESIDE, DELETED, UNPARSED, Target, changed_tests, changes_loose_code, code_targets, find_targets,
                       is_test_file, module_name, top_level_names)
 
 
@@ -54,11 +54,12 @@ def plural(n: int, word: str, many: str | None = None) -> str:
     return f"{n} {word if n == 1 else (many or word + 's')}"
 
 
-def count_changed(functions: int, modules: int, callers: int = 0, word: str = "changed ") -> str:
+def count_changed(functions: int, modules: int, callers: int = 0, files: int = 0, word: str = "changed ") -> str:
     """What a check is about, for a message: "2 changed functions", "1 changed function, 1 changed module and 2 callers"
-    (code the change didn't touch that uses what it took away: callers.py)."""
-    said = [plural(functions, f"{word}function")] if functions or not modules else []
+    (code the change didn't touch that uses what it took away: callers.py), "1 changed file" (beside.py)."""
+    said = [plural(functions, f"{word}function")] if functions or not (modules or files) else []
     said += [plural(modules, f"{word}module")] if modules else []
+    said += [plural(files, f"{word}file")] if files else []
     said += [plural(callers, "caller")] if callers else []
     return " and ".join(([", ".join(said[:-1])] if len(said) > 1 else []) + said[-1:])
 
@@ -211,6 +212,7 @@ class Result:
     # the changed modules in which llmproof can call nothing that changed (targets.code_targets), which your tests run
     modules: list = field(default_factory=list)
     callers: list = field(default_factory=list)  # code the change never touched that uses what it took away (callers.py)
+    files: list = field(default_factory=list)  # changed files none of your functions is in that yours use (beside.py)
     findings: list = field(default_factory=list)
     intended: list = field(default_factory=list)  # behaviour changes the intent asked for: listed, not counted
     stats: Stats = field(default_factory=Stats)
@@ -310,7 +312,8 @@ def _check(options: Options, say: Callable[[str], None]) -> Result:
     result = Result()
     try:
         root = gitdiff.repo_root(Path(options.path).resolve())
-        base = gitdiff.resolve_base(root, options.base, exclude=[options.out])
+        base = gitdiff.resolve_base(root, options.base, exclude=[options.out],
+                                    matters=lambda head: bool(_beside(root, head, options)[0]))
         changes = gitdiff.changed_files(root, base.sha, exclude=[options.out])
         removed = [rel for rel in gitdiff.removed_files(root, base.sha, exclude=[options.out]) if rel.endswith(".py")]
         sandbox.own_folder(root, options.out)
@@ -346,8 +349,10 @@ def _check(options: Options, say: Callable[[str], None]) -> Result:
     forgotten, said = callers_mod.find(root, python, base.sha, targets)
     targets += forgotten
     result.notes += said
+    asides, touched = _beside(root, base.sha, options)
+    targets += asides
     store = _store(root, options, result) if targets else None  # sessions and remembered findings
-    session = _open_session(root, store, base, python, removed, options, result) if store and options.session else None
+    session = _open_session(root, store, base, python, removed, asides, options, result) if store and options.session else None
     earlier = [t for t in targets if session is not None and t.name in session.done]
     todo = [t for t in targets if t not in earlier]
     # What --max-functions counts: for a module's own code, only your tests run, and callers have a limit of their own
@@ -360,7 +365,8 @@ def _check(options: Options, say: Callable[[str], None]) -> Result:
         called = called[: options.max_functions]
         todo = [t for t in todo if t in called or not t.qualname or t.uses]
     result.changed = [t.name for t in earlier + todo if t.qualname and not t.uses]
-    result.modules = [t.name for t in earlier + todo if not t.qualname and not t.uses]
+    result.modules = [t.name for t in earlier + todo if not t.qualname and not t.uses and t.reason != BESIDE]
+    result.files = [t.name for t in earlier + todo if t.reason == BESIDE]
     result.callers = [t.name for t in earlier + todo if t.uses]
     completed: list[str] = []
     if not targets and not scripts and not gofiles:
@@ -388,7 +394,7 @@ def _check(options: Options, say: Callable[[str], None]) -> Result:
             run: _Run | None = None
             if todo and not result.stopped:
                 run = _Run(root, base, todo, python, intent, options, workspace, say, result, removed)
-                run.touched = gitdiff.touched_files(root, base.sha, exclude=[options.out])
+                run.touched = touched
                 run.deadline = started + options.budget if options.budget > 0 else None
                 run.replays = _replays(store, todo)
                 result.stats.phases["setup"] = time.monotonic() - started  # git, the targets, the session, the workspace
@@ -443,6 +449,13 @@ def _check(options: Options, say: Callable[[str], None]) -> Result:
     history.record(root, options.out, result)  # the score behind `llmproof stats`
     _keep_last(root, options.out, result)
     return result
+
+
+def _beside(root: Path, sha: str, options: Options) -> tuple[list[Target], set[str]]:
+    """The files changed since this commit that none of your functions is in and your tests could fail on (beside.py), and
+    every file changed since."""
+    touched = gitdiff.touched_files(root, sha, exclude=[options.out])
+    return beside.targets(root, touched, sha), touched
 
 
 def _sandbox_trouble(workspace: sandbox.Workspace, root: Path, options: Options, say: Callable[[str], None]) -> str | None:
@@ -755,11 +768,12 @@ class TurnCache:
     Nothing is reused unless llmproof, the Python, the base, the options that change results, the test configuration
     (conftest.py files and what they import) and every changed source file are as they were. A test's result is
     reused only if its file and the test modules it imports are unchanged, every project file it opened and folder it
-    listed while it ran are too, and it started no process (what that reads, nothing here sees). A cache git tracks
-    is never read, nor one that isn't the shape llmproof writes (see T6 in HARDENING.md).
+    listed while it ran are too, and it started no process (what that reads, nothing here sees). A file its code opened
+    during another test counts as opened, and one read as a module of yours loaded as opened by every test. A cache git
+    tracks is never read, nor one that isn't the shape llmproof writes (see T6 in HARDENING.md).
     """
 
-    SCHEMA = 1
+    SCHEMA = 2
     LIMIT = 20_000  # test results kept; a bigger file is not one of llmproof's
 
     def __init__(self, path: Path | None, key: str, root: Path):
@@ -768,6 +782,7 @@ class TurnCache:
         self.results: dict = {}  # test id -> {"outcome", "seconds", "hits", "opened", "listed", "spawned"}
         self.verdicts: dict = {}  # planted bug (file and source) -> {"status", "tests"}
         self.imports: dict = {}  # test module -> the module names it imports (their last parts)
+        self.loaded: dict = {}  # project file any test may have used -> its hash
         self.old: dict = {}  # what the last check left, if it can be used at all
         self._hashes: dict = {}
         if path is None:
@@ -777,7 +792,7 @@ class TurnCache:
         except (OSError, ValueError):
             return
         if (isinstance(data, dict) and data.get("schema") == self.SCHEMA and data.get("key") == key
-                and all(isinstance(data.get(k), dict) for k in ("tests", "imports", "results", "verdicts"))
+                and all(isinstance(data.get(k), dict) for k in ("tests", "imports", "results", "verdicts", "loaded"))
                 and len(data["results"]) <= self.LIMIT):
             self.old = data
 
@@ -805,6 +820,8 @@ class TurnCache:
         stems = {Path(rel).stem for rel in changed}
         if stems and any(_imports_one_of(_imports(self.root / rel), stems) for rel in conftests):
             return set()  # a fixture can be built from it: anything could depend on it
+        if any(self.hash(rel) != digest for rel, digest in self.old["loaded"].items()):
+            return set()
         stale = changed | {rel for rel, names in self.old["imports"].items()
                            if not isinstance(names, list) or _imports_one_of(set(names), stems)}
         reuse = set()
@@ -825,6 +842,7 @@ class TurnCache:
                         else sorted(_imports(self.root / rel)) for rel, digest in self.tests.items()}
         data = data or {}
         results = {n: self.old["results"][n] for n in reused}
+        self.loaded = {**(self.old["loaded"] if reused else {}), **{rel: self.hash(rel) for rel in data.get("loaded") or []}}
         deps = data.get("deps") or {}
         hits: dict = {}
         for name, line, ids in data.get("hits") or []:
@@ -842,7 +860,8 @@ class TurnCache:
 
     def merged(self, data: dict | None, reused: set) -> dict:
         """This run's baseline record with the reused results put back in, as one run of all of them would give."""
-        out: dict[str, Any] = {"tests": {}, "hits": [], "broken": {}, "reached": {}, "deps": {}, "captured": {}, "files": {}}
+        out: dict[str, Any] = {"tests": {}, "hits": [], "broken": {}, "reached": {}, "deps": {}, "captured": {}, "files": {},
+                               "loaded": []}
         if data is not None:
             out.update({k: data.get(k) or out[k] for k in out})
             out["hits"] = list(out["hits"])
@@ -862,7 +881,7 @@ class TurnCache:
         if self.path is None or not self.tests:
             return
         data = {"schema": self.SCHEMA, "key": self.key, "tests": self.tests, "imports": self.imports,
-                "results": self.results, "verdicts": self.verdicts}
+                "results": self.results, "verdicts": self.verdicts, "loaded": self.loaded}
         try:
             sandbox.write_own(self.path, json.dumps(data))
         except OSError:
@@ -1280,6 +1299,19 @@ def _unproven(nodeid: str, now: list[dict], before: list[dict], where: str = OLD
     return ""
 
 
+# Reasons that the old code, run where your files are, can give for a test that a changed file, or the change's code in a
+# process of its own, breaks: the copies tell (_in_copies)
+_FILES_MAY_TELL = (FAILS_ON_OLD, NAMES_NO_CHANGE, NO_OLD_CODE)
+_IN_THE_COPY = "a copy of the old commit loads it, and with this change alone laid over it can't"
+_MAX_ASIDES = 8  # changed files laid over the copy one at a time, to say which of them breaks a test
+
+
+def _others(files: list[str]) -> list[str]:
+    """The test files the same line stops, besides the first, as a finding's fact names them."""
+    return [f"{plural(len(files) - 1, 'more test file')}: {', '.join(files[1:4])}{', ...' if len(files) > 4 else ''}"] \
+        if len(files) > 1 else []
+
+
 def _is_file(nodeid: str) -> bool:
     """Whether this names a test file, or a folder of them, and not a test in one."""
     return "::" not in nodeid
@@ -1524,11 +1556,13 @@ def _settle(stats: Stats) -> None:
         stats.phases["other"] = round(other, 1)
 
 
-def state_hash(root: Path, changes, removed=()) -> str:
-    """Everything a result depends on in your files, besides the base: every changed file, every file the change
-    removed, every test module, conftest.py files and the test configuration. Change any of them and it changes."""
+def state_hash(root: Path, changes, removed=(), asides=()) -> str:
+    """Everything a result depends on in your files, besides the base: every changed file, one your code reads too
+    (asides, beside.py), every file the change removed, every test module, conftest.py files and the test configuration.
+    Change any of them and it changes."""
     digest = hashlib.sha256(__version__.encode())
-    files = {c.path for c in changes} | set(removed) | set(seeds_mod.test_files(root, "conftest.py"))
+    files = {c.path for c in changes} | set(removed) | {t.rel for t in asides}
+    files |= set(seeds_mod.test_files(root, "conftest.py"))
     files |= {"pytest.ini", "pyproject.toml", "setup.cfg", "tox.ini"}
     for rel in sorted(files):
         digest.update(rel.encode())
@@ -1567,9 +1601,9 @@ def _replays(store: Path | None, targets: list) -> dict:
     return found
 
 
-def _open_session(root: Path, path: Path, base, changes, removed: list, options: Options, result: Result):
+def _open_session(root: Path, path: Path, base, changes, removed: list, asides: list, options: Options, result: Result):
     """The session for this exact state of your code, or None (with a note) when it can't be used."""
-    key = session_mod.key(__version__, base.sha, state_hash(root, changes, removed), options)
+    key = session_mod.key(__version__, base.sha, state_hash(root, changes, removed, asides), options)
     for _ in range(2):
         try:
             session = session_mod.Session(path, key, fresh=options.fresh)  # fresh: past findings stay
@@ -1587,7 +1621,8 @@ def _open_session(root: Path, path: Path, base, changes, removed: list, options:
 
 def _count(targets: list[Target], word: str = "changed ") -> str:
     callers, functions = sum(1 for t in targets if t.uses), sum(1 for t in targets if t.qualname and not t.uses)
-    return count_changed(functions, len(targets) - functions - callers, callers, word)
+    files = sum(1 for t in targets if t.reason == BESIDE)
+    return count_changed(functions, len(targets) - functions - callers - files, callers, files, word)
 
 
 def _add_stats(stats: Stats, earlier: dict) -> None:
@@ -1828,8 +1863,9 @@ class _Run:
         self.o, self.ws, self.say, self.result = options, ws, say, result
         # the changed functions, and those the change never touched that use what it took away (callers.py): it calls each
         self.targets = [t for t in targets if t.qualname]
-        self.modules = [t for t in targets if not t.qualname]  # changes it can call nothing of (code_targets), and
-        # untouched modules that use, as they load, what the change took away
+        # changes it can call nothing of (code_targets), and untouched modules that use, as they load, what the change took away
+        self.modules = [t for t in targets if not t.qualname and t.reason != BESIDE]
+        self.asides = [t for t in targets if t.reason == BESIDE]  # changed files none of your functions is in
         self.scope = [*self.targets, *self.modules]
         self.removed = removed or []  # the Python files the change took away
         self.touched = {c.path for c in changes}  # every file the change touched, one of another language too
@@ -1920,7 +1956,7 @@ class _Run:
         return self.deadline is not None and len(self.candidates) + survived >= self.o.max_findings
 
     def go(self) -> None:
-        self.say(f"Checking {_count(self.scope)} against {self.base.label}")
+        self.say(f"Checking {_count([*self.scope, *self.asides])} against {self.base.label}")
         if self.o.deep and any(not t.uses for t in self.targets):
             with self.clock("deep"):
                 self._deep()
@@ -3063,24 +3099,29 @@ class _Run:
 
     def _related_tests(self) -> list[str]:
         """Your test files that import a changed module: what to run when the whole suite is too slow."""
-        names = {t.module.rsplit(".", 1)[-1] for t in self.scope}
+        names = {t.module.rsplit(".", 1)[-1] for t in self.scope} | self._users_of_files()
+        own = {rel for t in self.asides for rel in (t.rel, *t.also)}  # a test file that names a changed file, say
         pattern = re.compile(r"^\s*(?:from\s+[\w.]+\s+import\s+[^\n]*\b(?:{0})\b|(?:from|import)\s+(?:[\w.]+\.)?(?:{0})\b)"
                              .format("|".join(re.escape(n) for n in sorted(names))), re.M)
         every = seeds_mod.test_files(self.root)
         related = []
         for rel in every:
             try:
-                if pattern.search((self.root / rel).read_text(encoding="utf-8", errors="replace")):
+                if rel in own or names and pattern.search((self.root / rel).read_text(encoding="utf-8", errors="replace")):
                     related.append(rel)
             except OSError:
                 continue
         return related if len(related) < len(every) else []  # running them all again would time out again
 
+    def _users_of_files(self) -> set[str]:
+        """The last part of the name of each module of yours that uses a changed file (beside.py)."""
+        return {PurePosixPath(by).stem for t in self.asides for by in t.also if not is_test_file(by)}
+
     def _suite_env(self, extra: dict, root: Path | None = None) -> dict:
         """Environment for runs of your own suite. Folders like src/ go on the path, so a project that
         is not pip-installed still imports; `python -m pytest` already puts the project folder there."""
         env = self.ws.env(extra)
-        roots = sorted({str((self.root if root is None else root) / t.import_root) for t in self.scope
+        roots = sorted({str((self.root if root is None else root) / t.import_root) for t in [*self.scope, *self.asides]
                         if t.import_root})
         env["PYTHONPATH"] = os.pathsep.join([str(self.ws.bin), *roots] +
                                             [p for p in env["PYTHONPATH"].split(os.pathsep)[1:] if p])
@@ -3267,12 +3308,16 @@ class _Run:
     def _turn_cache(self) -> TurnCache:
         """The last check's baseline and verdicts (TurnCache), under a key that changes with anything that could
         change them all: llmproof, the base, the options, the Python, the test configuration, your changed code."""
-        code = sorted((path, _file_hash(self.root / path)) for path in [*(c.path for c in self.changes), *self.removed]
-                      if not is_test_file(path))
+        code = sorted((path, _file_hash(self.root / path)) for path in {
+            rel for rel in [*(c.path for c in self.changes), *self.removed] if not is_test_file(rel)})
         state = json.dumps([code, self._config_hash(), self.python, os.path.abspath(self.root)])
         key = session_mod.key(__version__, self.base.sha, hashlib.sha256(state.encode("utf-8")).hexdigest(), self.o)
         trusted = not self.o.tests and not gitdiff.tracked(self.root, self.o.out)  # like the other caches (T6)
         return TurnCache(self.root / self.o.out / "cache" / "turn.json" if trusted else None, key, self.root)
+
+    def _read_anywhere(self) -> list[str]:
+        """The changed files none of your functions is in that any test may read: not a test file, whose own tests fail."""
+        return [t.rel for t in self.asides if not beside.holds_tests(t.rel)]
 
     def _config_hash(self) -> str:
         """llmproof's version and the test configuration: change either and the map of reached files is stale."""
@@ -3293,8 +3338,12 @@ class _Run:
             return None
         if not isinstance(data, dict) or data.get("config") != self._config_hash() or not isinstance(data.get("tests"), dict):
             return None
-        if self.removed or changes_loose_code(self.root, self.changes, self.base.sha):
-            return None  # a test can use a constant, or a file now gone, and run no code of the file it was in
+        read, loaded = {os.path.normcase(rel) for rel in self._read_anywhere()}, data.get("loaded")
+        opened = {rel for entry in data["tests"].values() if isinstance(entry, dict)
+                  for files in (entry.get("opened") or {}).values() for rel in files}
+        if self.removed or read - opened or read & set(loaded if isinstance(loaded, list) else read) or \
+                changes_loose_code(self.root, self.changes, self.base.sha):
+            return None  # a test can use a constant, a file now gone, or one nothing recorded who reads, and run no code of it
         changed = {os.path.normcase(c.path) for c in self.changes}
         chosen, whole, known = [], 0, 0
         for rel in seeds_mod.test_files(self.root):
@@ -3306,7 +3355,9 @@ class _Run:
                 whole += 1
                 continue
             known += len(tests)
-            chosen += [nodeid for nodeid, files in tests.items() if isinstance(files, list) and changed & set(files)]
+            reads = entry.get("opened") or {}
+            chosen += [nodeid for nodeid, files in tests.items() if isinstance(files, list) and
+                       (changed & set(files) or read & set(reads.get(nodeid) or ()))]
         if not chosen or (not known and whole):
             return None
         picked = len(chosen) - whole
@@ -3330,6 +3381,9 @@ class _Run:
         whole = None if chosen is None else {c for c in chosen if "::" not in c}
         broken = {nodeid.split("::")[0] for nodeid in data.get("broken") or {}}  # no record: run whole next time
         renewed: set[str] = set()  # test files whose entry this run starts again
+        deps, loaded = data.get("deps") or {}, set(data.get("loaded") or [])
+        if chosen is not None and tests:
+            loaded.update(old.get("loaded") or [])  # the tests that didn't run again may use those too
         for nodeid, files in (data.get("reached") or {}).items():
             test_file = nodeid.split("::")[0]
             if test_file in broken:
@@ -3341,12 +3395,15 @@ class _Run:
                 renewed.add(test_file)
             assert isinstance(entry, dict)  # renewed just now, or one that wasn't stale
             entry["tests"][nodeid] = sorted(f[len(root):] for f in files if f.startswith(root))
+            opened = [rel for rel in (deps.get(nodeid) or {}).get("opened") or [] if not rel.endswith((".py", ".pyc"))]
+            if opened:
+                entry.setdefault("opened", {})[nodeid] = opened
             seconds = ((data.get("tests") or {}).get(nodeid) or {}).get("seconds")
             if isinstance(seconds, (int, float)):  # for splitting the next run across workers
                 entry.setdefault("seconds", {})[nodeid] = round(seconds, 3)
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps({"config": config, "tests": tests}), encoding="utf-8")
+            path.write_text(json.dumps({"config": config, "tests": tests, "loaded": sorted(loaded)}), encoding="utf-8")
         except OSError:
             pass  # a map that can't be kept only costs time next run
 
@@ -3493,6 +3550,7 @@ class _Run:
                 for name, count in (got.get("types") or {}).items():
                     kept["types"][name] = kept["types"].get(name, 0) + count
         merged["hits"] = [[name, line, sorted(ids)] for (name, line), ids in hits.items()]
+        merged["loaded"] = sorted({rel for _, data in parts for rel in data.get("loaded") or []})
         merged["captured"] = captured
         code = 1 if any(run.code == 1 for run, _ in parts) else 0
         return sandbox.Run(code, "".join(run.output for run, _ in parts)[-20000:], max(run.seconds for run, _ in parts)), merged
@@ -3643,7 +3701,8 @@ class _Run:
     def _broken(self, suite: dict, failing: list[str]) -> None:
         """Your tests that pass on the old code and fail on the change: each is proof in itself, checked as every
         proof is, twice in fresh processes on each side. Tests the change wrote or edited are its own, not yours. A
-        test that reads your files runs in a copy of the old commit first (_broken_readers)."""
+        test that reads your files runs in a copy of the old commit first (_broken_readers), and one that fails with the
+        old code in place too runs in two copies that differ by the change alone (_in_copies)."""
         unloaded = [n for n in failing if _is_file(n)]
         if unloaded:
             self._broken_files(unloaded)
@@ -3655,6 +3714,16 @@ class _Run:
             candidates.remove(nodeid)
         if candidates:  # the old commit, copied out here should nothing have run on it yet: a change that only adds
             self._export_base()  # functions has none to run there (sympy-19346's patches on SWE-bench)
+        now = self._broken_in_place(suite, candidates)
+        short, why = self.base.sha[:7], self.result.stats.left_out
+        left = [n for n in candidates if why.get(n) in _FILES_MAY_TELL]
+        for nodeid, (t, failure) in self._in_copies(left, suite["ran"], now).items():
+            self._add_broken(suite, nodeid, failure, f"it passes in a copy of {short}, and fails there with this change alone",
+                             f"fails on your code (2 fresh runs), passes in a copy of {short} (2 fresh runs)", t)
+
+    def _broken_in_place(self, suite: dict, candidates: list[str]) -> list[dict]:
+        """Those of these tests that pass where your files are with the old code in place of the changed, each a finding.
+        What the last of them did on your code, in each of two fresh runs ([] when none ran)."""
         # Only a failure that names a file the change made can be proof in the copy (_broken_readers): those take its
         # places, the ones whose message names one first. Found on SWE-bench: about 110 tests of sympy's test_args.py,
         # which reads your files too, fail on both versions there; first by name, they took every place, and
@@ -3668,7 +3737,7 @@ class _Run:
         swaps = self._old_source_swaps() if candidates and self.base_dir is not None else []
         if not swaps or self._out_of_time():
             self._leave_out(candidates, NO_TIME if swaps else NO_OLD_CODE)
-            return
+            return []
         job = str(self.ws.file("old-source", swaps))
         if len(candidates) > BROKEN_LIMIT:  # most fail on the old code too (a package missing, say): one run there tells
             screen = self._outcomes(sorted({nodeid.split("::")[0] for nodeid in candidates}),
@@ -3680,7 +3749,7 @@ class _Run:
                                                    f"{plural(BROKEN_LIMIT, 'such test')}, in four runs each")
         candidates = candidates[:BROKEN_LIMIT]
         if not candidates:
-            return
+            return []
         selection = self.ws.file("select", candidates)
         files = sorted({nodeid.split("::")[0] for nodeid in candidates})
         now, before = [], []
@@ -3695,14 +3764,118 @@ class _Run:
                 continue
             self._add_broken(suite, nodeid, str(now[0][nodeid].get("failure") or ""), f"it passes ({short})",
                              f"fails on your code (2 fresh runs), passes on {short} (2 fresh runs)")
+        return now
+
+    def _in_copies(self, left: list[str], ran: dict, now: list[dict]) -> dict[str, tuple[Target, str]]:
+        """Which of these tests, and test files, of yours the change breaks, told by two copies of the old commit that
+        differ by the change alone: each fails twice on your code, passes twice in the copy, and fails twice there with
+        every file the change touched laid over it (now: its runs on your code, where they were made already). {the
+        test: (what of the change breaks it, its failure)}. The old code
+        run where your files are (_broken_in_place) reads the change's data, and a script or a process of its own that a
+        test starts there runs the change's code, so a test that these break fails with the old code too. Found on 23
+        December 2026: a JSON file that lost a key broke a test, which was said to already fail."""
+        if not left or self._out_of_time() or not self._export_base():
+            return {}
+        assert self.base_dir is not None
+        copy, reasons = self.base_dir, self.result.stats.left_out
+
+        def run(nodeids: list[str], root: Path) -> dict:
+            files = sorted({nodeid.split("::")[0] for nodeid in nodeids})
+            files = [rel for rel in files if (root / rel).exists()]  # pytest runs none when it can't find one of them
+            return self._outcomes(files, self.ws.file("select", nodeids), {}, self._run_limit(), root) if files else {}
+
+        def fail(nodeids: list[str], laid: set[str], times: int) -> list[str]:  # in the copy, with these files laid over it
+            with self._laid_over(laid):
+                runs = [run(nodeids, copy) for _ in range(times)]
+            return [n for n in nodeids if all(test.get(n, {}).get("outcome") == "failed" for test in runs)]
+
+        before = [run(left, copy)]  # most of these fail there as well: one run tells
+        told = [n for n in left if before[0].get(n, {}).get("outcome") == "passed"][:BROKEN_LIMIT]
+        if told:
+            before.append(run(told, copy))
+            if not now or any(n not in test for test in now for n in told):
+                now = [run(told, self.root) for _ in range(2)]
+            told = [n for n in told if not _unproven(n, now, before, OLD_COPY)]
+        told = fail(told, self.touched, 2) if told else []
+        for nodeid in left:
+            if nodeid not in told and reasons.get(nodeid) == NO_OLD_CODE and before[0].get(nodeid, {}).get("outcome") == "failed":
+                reasons[nodeid] = FAILS_IN_COPY
+        failures = {n: str(now[0][n].get("failure") or "") for n in told}
+        code = {c.path for c in self.changes if not is_test_file(c.path)} | set(self.removed)
+        blamed: dict[str, Target] = {}
+        # which of the changed files beside your code does it: each alone, those a failure names first
+        said = " ".join(failures.values()).replace("\\", "/")
+        asides = sorted(self.asides, key=lambda t: (PurePosixPath(t.rel).name not in said, t.rel))
+        for t in asides[:_MAX_ASIDES] if code or len(asides) > 1 else []:
+            waiting = [n for n in told if n not in blamed]
+            if waiting and not self._out_of_time():
+                blamed.update({n: t for n in fail(waiting, {t.rel}, 1)})
+        for nodeid in told:
+            if nodeid not in blamed:  # the code, or several of them together
+                blamed[nodeid] = self._broken_by(ran.get(nodeid, set()), failures[nodeid]) if self.scope else asides[0]
+        return {nodeid: (blamed[nodeid], failures[nodeid]) for nodeid in told}
+
+    @contextlib.contextmanager
+    def _laid_over(self, rels: set[str]):
+        """The copy of the old commit with these files as the change left them, until the block ends."""
+        assert self.base_dir is not None
+        kept: list[tuple[Path, bytes | None, int]] = []  # each file laid over, what it held (None: there was none), its mode
+        made: list[Path] = []
+        try:
+            for parts in (PurePosixPath(rel).parts for rel in sorted(rels)):
+                yours, copy = self.root.joinpath(*parts), self.base_dir.joinpath(*parts)
+                if not gitdiff.safe_parts(parts) or yours.is_symlink() or yours.is_dir() or copy.is_dir() \
+                        or yours.exists() and yours.stat().st_size > gitdiff.LARGEST:
+                    continue  # the copy of a commit holds none of these
+                old, mode = (copy.read_bytes(), copy.stat().st_mode) if copy.exists() else (None, 0o644)
+                new, runs = (yours.read_bytes(), yours.stat().st_mode & 0o111) if yours.exists() else (None, 0)
+                if new is not None and old is not None and b"\r\n" in new and b"\r\n" not in old and b"\0" not in new:
+                    new = new.replace(b"\r\n", b"\n")  # a checkout that converts line ends: a commit holds them as \n
+                if new is None and old is None or new == old and (os.name == "nt" or runs == mode & 0o111):
+                    continue
+                kept.append((copy, old, mode))
+                if new is None:
+                    copy.unlink()
+                    continue
+                for folder in [folder for folder in reversed(copy.parents) if not folder.exists()]:
+                    folder.mkdir()
+                    made.append(folder)
+                copy.write_bytes(new)
+                copy.chmod(mode & ~0o111 | runs)
+            yield
+        finally:
+            for copy, old, mode in kept:
+                for tries_left in reversed(range(20)):  # a virus scanner, say, can hold a file for a moment
+                    try:
+                        if old is None:
+                            copy.unlink(missing_ok=True)
+                        else:
+                            copy.write_bytes(old)
+                            copy.chmod(mode)
+                        break
+                    except OSError as exc:
+                        if tries_left:
+                            time.sleep(0.1)
+                        else:  # nothing more is compared with a copy that isn't the old commit any longer
+                            self.note(f"could not put back {copy.name} in the copy of the old commit ({exc}), so what was "
+                                      "left to compare wasn't")
+                            self.base_dir, self.base_failed = None, True
+            for folder in reversed(made):
+                try:
+                    folder.rmdir()
+                except OSError:
+                    pass  # a test left a file of its own there
 
     def _broken_files(self, unloaded: list[str]) -> None:
         """Your test files that load on the old code and can't on the change: none of their tests can run, so each is
         proof, checked like a test (_broken). One import often stops many of them at the same line: a finding for each
         cause, naming the rest. Where the module that no longer imports is a finding already (_import_regressions),
         that one names them instead. Found on 23 December 2026: a change that deleted a function other code imports was
-        HELD, with a note that one test file could not be imported."""
+        HELD, with a note that one test file could not be imported. A file of yours the change edited, and now can't be
+        loaded, is checked in the copies (_in_copies), as one is that reads a changed file while it loads."""
         own = {c.path for c in self.changes if is_test_file(c.path)}
+        edited = own & {t.rel for t in self.asides}
+        own -= edited
         self._leave_out([n for n in unloaded if n in own], OWN_TEST)
         causes: dict[tuple, list[str]] = {}  # (its error, where it was raised) -> the files it stops
         for nodeid in [n for n in unloaded if n not in own]:
@@ -3720,58 +3893,75 @@ class _Run:
         if not first:
             return
         self._export_base()
-        swaps = self._old_source_swaps() if self.base_dir is not None else []
-        if not swaps or self._out_of_time():
-            self._leave_out([n for _, files in first.values() for n in files], NO_TIME if swaps else NO_OLD_CODE)
-            return
-        job, selection = str(self.ws.file("old-source", swaps)), self.ws.file("select", sorted(first))
-        now, before = [], []
-        for _ in range(2):  # fresh processes each time, as for a test
-            now.append(self._outcomes(sorted(first), selection, {}, self._run_limit()))
-            before.append(self._outcomes(sorted(first), selection, {"LLMPROOF_MUTANT": job}, self._run_limit()))
+        in_place = sorted(nodeid for nodeid in first if nodeid not in edited)
+        swaps = self._old_source_swaps() if in_place and self.base_dir is not None else []
+        now: list[dict] = []
+        before: list[dict] = []
+        if swaps and not self._out_of_time():
+            job, selection = str(self.ws.file("old-source", swaps)), self.ws.file("select", in_place)
+            for _ in range(2):  # fresh processes each time, as for a test
+                now.append(self._outcomes(in_place, selection, {}, self._run_limit()))
+                before.append(self._outcomes(in_place, selection, {"LLMPROOF_MUTANT": job}, self._run_limit()))
         for nodeid, ((error, where), files) in first.items():
-            why = _unproven(nodeid, now, before)
+            why = NO_OLD_CODE if nodeid in edited or not swaps else _unproven(nodeid, now, before) if now else NO_TIME
             if why:
                 self._leave_out(files, why)
                 continue
             passed = sum(1 for n, test in before[0].items() if n.startswith(f"{nodeid}::") and test.get("outcome") == "passed")
             for name in files:
                 self.result.stats.left_out.pop(name, None)
-            also = [f"{plural(len(files) - 1, 'more test file')}: {', '.join(files[1:4])}{', ...' if len(files) > 4 else ''}"] \
-                if len(files) > 1 else []
-            self._add_unloaded(nodeid, f"{nodeid} can't be loaded, so none of its tests can run", also, "it loads" + (
+            self._add_unloaded(nodeid, f"{nodeid} can't be loaded, so none of its tests can run", _others(files), "it loads" + (
                 f", and {plural(passed, 'test')} in it pass{'es' if passed == 1 else ''}" if passed else ""), error,
                 self.failures[nodeid], f"python -m pytest {_quoted(nodeid)}")
+        left = [nodeid for nodeid in first if self.result.stats.left_out.get(nodeid) in _FILES_MAY_TELL]
+        for nodeid, (t, failure) in self._in_copies(left, {}, now).items():
+            (error, where), files = first[nodeid]
+            for name in files:
+                self.result.stats.left_out.pop(name, None)
+            self._add_unloaded(nodeid, f"{nodeid} can't be loaded, so none of its tests can run", _others(files),
+                               _IN_THE_COPY, error, failure, f"python -m pytest {_quoted(nodeid)}", t)
+        for nodeid, (_, files) in first.items():  # the copies may say more of a file that proves nothing: so of the rest
+            if nodeid in self.result.stats.left_out:
+                self.result.stats.left_out.update(dict.fromkeys(files, self.result.stats.left_out[nodeid]))
 
     def _broken_start(self, stopped: sandbox.Run) -> bool:
         """Your whole test run, when pytest stops before any test on the change and not on the old code: a conftest.py
         that imports what the change removed, say. None of your tests can run, so that is proof (whether it is)."""
         self._export_base()
         swaps = self._old_source_swaps() if self.base_dir is not None else []
-        if not swaps or self._out_of_time():
+        if self.base_dir is None or not (swaps or self.asides) or self._out_of_time():
             return False
-        old = {"LLMPROOF_MUTANT": str(self.ws.file("old-source", swaps))}
 
-        def codes(extra: dict) -> list[int | None]:  # fresh processes; which tests there are is all they find out
-            return [sandbox.run(self._pytest([*self.o.tests, "--collect-only"]), self.root, self._suite_env(extra),
-                                self._run_limit()).code for _ in range(2)]
+        def starts(extra: dict, root: Path) -> list[bool | None]:  # fresh processes; which tests there are is all they
+            codes = [sandbox.run(self._pytest([*self.o.tests, "--collect-only"], root), root, self._suite_env(extra, root),
+                                 self._run_limit()).code for _ in range(2)]  # find out. None: out of time
+            return [None if code is None else code in (0, 1, 5) for code in codes]
 
-        if any(code in (None, 0, 1, 5) for code in codes({})) or not all(code in (0, 1, 5) for code in codes(old)):
+        if any(started is not False for started in starts({}, self.root)):
             return False
+        aside: Target | None = None  # what of the change beside your code stops it, shown in the copies (_in_copies)
+        if not swaps or not all(starts({"LLMPROOF_MUTANT": str(self.ws.file("old-source", swaps))}, self.root)):
+            if not self.asides or not all(starts({}, self.base_dir)):
+                return False
+            with self._laid_over(self.touched):
+                if any(started is not False for started in starts({}, self.base_dir)):
+                    return False
+            aside = self._broken_by(set(), stopped.output, self.asides)
         loading = re.search(r"while loading conftest '([^']+)'", stopped.output)
         path = Path(loading.group(1)) if loading else None
         named = path.resolve().relative_to(self.root.resolve()).as_posix() if path is not None and \
             oc.in_project(str(path), self.root) else "pytest"
         self._add_unloaded(named, f"none can run: pytest stops{f' as it loads {named}' if loading else ' before the first'}", [],
-                           "pytest finds and runs them", _why_pytest_stopped(stopped.output), stopped.output,
-                           "python -m pytest")
+                           "pytest finds and runs them" if aside is None else _IN_THE_COPY, _why_pytest_stopped(stopped.output),
+                           stopped.output, "python -m pytest", aside)
         return True
 
     def _add_unloaded(self, nodeid: str, said: str, also: list[str], old: str, error: str, failure: str,
-                      command: str) -> None:
+                      command: str, by: Target | None = None) -> None:
         """Tests of yours the change keeps from loading, as a finding: or as a fact of the finding about the module that
-        no longer imports (_import_regressions), when the same line of it stops them."""
-        short, t = self.base.sha[:7], self._broken_by(set(), failure)
+        no longer imports (_import_regressions), when the same line of it stops them. by: what of the change does, where
+        the copies told (_in_copies)."""
+        short, t = self.base.sha[:7], by or self._broken_by(set(), failure)
         where = _frame(failure, self.root) or (nodeid, 1)
         deleted = self._deleted_by_change(error, t.import_root)
         facts = [("your tests", said), ("on the old code", f"{old} ({short})"), ("on your code", error),
@@ -3781,7 +3971,8 @@ class _Run:
         facts += [("stops too", name) for name in also]
         found = Finding("breaks", t.name, t.rel, t.lineno, TITLES["breaks"], nodeid, facts, f"loads, as on {short}", error,
                         self._line(*where), nodeid, "", "", command,
-                        f"can't be loaded on your code (2 fresh runs), loads on {short} (2 fresh runs)")
+                        f"can't be loaded on your code (2 fresh runs), loads {'on' if by is None else 'in a copy of'} {short} "
+                        "(2 fresh runs)")
         for c in self.candidates:
             if c.extra.get("import") and c.suspect and (c.suspect["file"], c.suspect["line"]) == where and \
                     (c.extra["error"].startswith(error) or error.startswith(c.extra["error"])):  # one may end "Did you
@@ -3855,11 +4046,11 @@ class _Run:
                 return True
         return False
 
-    def _add_broken(self, suite: dict, nodeid: str, failure_text: str, old: str, verified: str) -> None:
+    def _add_broken(self, suite: dict, nodeid: str, failure_text: str, old: str, verified: str, by: Target | None = None) -> None:
         """A test of yours the change broke, as a finding: what it did on the old code (old), how that was checked
-        (verified)."""
+        (verified), and what of the change broke it, where that is known (by)."""
         self.result.stats.left_out.pop(nodeid, None)
-        t = self._broken_by(suite["ran"].get(nodeid, set()), failure_text)
+        t = by or self._broken_by(suite["ran"].get(nodeid, set()), failure_text)
         failure = _failure_line(failure_text)
         test_file, _, test_name = nodeid.partition("::")
         command = f"python -m pytest {_quoted(nodeid)}"
@@ -3871,10 +4062,10 @@ class _Run:
             "breaks", t.name, t.rel, t.lineno, TITLES["breaks"], nodeid, facts,
             f"passes, as on {self.base.sha[:7]}", failure, None, test_file, test_name, "", command, verified))
 
-    def _broken_by(self, lines: set, failure: str) -> Target:
+    def _broken_by(self, lines: set, failure: str, among: list[Target] | None = None) -> Target:
         """What of the change a test it broke is about, for the finding to name: a changed function whose changed
-        lines the test ran; else a changed module llmproof can call nothing of, one the failure names first; else the
-        first changed function."""
+        lines the test ran; else a changed module llmproof can call nothing of (or one of these: among), one the failure
+        names first; else the first changed function."""
         ran = {name for name, _ in lines}
         for t in self.targets:
             name = os.path.normcase(os.path.abspath(self.root / t.rel))
@@ -3886,10 +4077,10 @@ class _Run:
             return any(p == t.rel or p.endswith("/" + t.rel) for p in paths) or \
                 re.search(rf"(?<![\w.]){re.escape(t.module)}(?!\w)", failure) is not None
 
-        changed = [t for t in self.modules if not t.uses]
+        changed = among or [t for t in self.modules if not t.uses]
         if changed:
             return next((t for t in changed if named(t)), changed[0])
-        return next((t for t in self.targets if t.changed), self.targets[0])
+        return next((t for t in self.targets if t.changed), (self.targets or self.scope or self.asides)[0])
 
     def _related_round(self) -> list[str]:
         """Your other test files likeliest to use the changed code (_related_files), run a few to a process, as many
@@ -3965,9 +4156,10 @@ class _Run:
         changed. Found on SWE-bench: two wrong patches (sympy-13877 and sympy-20801) end a file with a blank line,
         which that test fails on; it scored nothing, and never ran."""
         every = [rel for rel in seeds_mod.test_files(self.root, limit=_MAX_SCANNED) if rel not in ran]
-        if not every or not self.scope:
+        if not every or not (self.scope or self.asides):
             return []
-        last = sorted({t.module.rsplit(".", 1)[-1] for t in self.scope if t.module})
+        last = sorted({t.module.rsplit(".", 1)[-1] for t in self.scope if t.module} | self._users_of_files())
+        using = {by for t in self.asides for by in t.also}  # the test files among them name a changed file themselves
         importing = re.compile(r"^\s*(?:from\s+[\w.]+\s+import\s+[^\n]*\b(?:{0})\b|(?:from|import)\s+(?:[\w.]+\.)?(?:{0})\b)"
                                .format("|".join(re.escape(n) for n in last)), re.M) if last else None
         names = {name for t in self.targets for name in _named_in_tests(t)[0]} | set(self._settings_named().values())
@@ -3988,7 +4180,7 @@ class _Run:
         titling = re.compile(r"(?:^|_)(?:{0})s?(?:_|$)".format("|".join(re.escape(p) for p in phrases))) if phrases \
             else None  # test_gettext_glossary_terms, never test_glossary_terminal
         importers = self._importers({_subject(rel) for rel in every} - {""}, last)
-        homes = sorted({str(PurePosixPath(t.rel).parent) for t in self.scope})
+        homes = sorted({str(PurePosixPath(t.rel).parent) for t in [*self.scope, *self.asides]})
         readers: list[str] = []
         scored: list[tuple[int, str]] = []
         for rel in every:
@@ -3999,7 +4191,7 @@ class _Run:
             if len(readers) < _MAX_READERS and _reads_sources(text):
                 readers.append(rel)
                 continue
-            score = 4 * bool(importing is not None and importing.search(text)) + _nearness(rel, homes)
+            score = 4 * bool(rel in using or importing is not None and importing.search(text)) + _nearness(rel, homes)
             if naming is not None:
                 score += 2 * min(2, len(set(naming.findall(text))))
             if classing is not None and classing.search(text):
@@ -4403,7 +4595,7 @@ class _Run:
 
     def _state_hash(self) -> str:
         """Everything a cached planted-bug result depends on, besides the bug itself (see state_hash)."""
-        return state_hash(self.root, self.changes, self.removed)
+        return state_hash(self.root, self.changes, self.removed, self.asides)
 
     def _replay_bug(self, m: mutate.Mutant) -> dict | None:
         """Your inputs replayed with the planted bug in place: {target key: (target, {input: (yours, with
