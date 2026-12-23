@@ -133,8 +133,9 @@ def test_a_test_file_that_said_nothing_is_missing_with_what_pytest_said():
     from llmproof import engine
 
     class Run:
-        findings_dir, scope = Path("."), ()
+        findings_dir, scope, wrote, inner = Path("."), (), {}, {}
         ws = types.SimpleNamespace(file=lambda stem, data: Path(f"{stem}.json"))
+        _side = engine._Run._side
 
         def _home(self, old, *inner):
             return {}
@@ -2148,16 +2149,17 @@ def test_a_planted_bug_is_replayed_on_its_function_and_the_ones_that_call_it(tmp
     assert watched("Box.__eq__") == list(names)  # == runs it without its name being written
 
 
-def test_old_code_whose_built_parts_git_doesnt_keep_runs_where_the_package_is_installed(make_repo):
+def test_old_code_finds_the_built_parts_git_doesnt_keep(make_repo):
     # From the SWE-bench pilot: scikit-learn's and matplotlib's old versions wouldn't import from a copy
     # of the base commit, since their compiled parts aren't in git. A generated module plays that part.
+    # Until 23 December the old version ran from that copy first, and where the package is only then, which a note said.
     calc = "from _native import SCALE\n\n\ndef scaled(x: int) -> int:\n    return x * SCALE\n"
     repo = make_repo({".gitignore": "_native.py\n", "calc.py": calc}, {"calc.py": calc.replace("x * SCALE", "x * SCALE + 1")})
     (repo / "_native.py").write_text("SCALE = 3\n", encoding="utf-8")  # built where it's installed, never committed
     result = check(Options(path=str(repo), python=sys.executable, examples=10, jobs=1, mutants=False))
     assert [f.kind for f in result.findings] == ["changed"], result.notes
     assert "passes on" in result.findings[0].checked  # its test ran against the old code, in place
-    assert any("ran it where your package is installed" in note for note in result.notes)
+    assert [note for note in result.notes if "secret-looking" not in note] == ["no tests were found"], result.notes
 
 
 def test_an_outer_runs_controls_never_reach_the_runs_llmproof_starts(make_repo, monkeypatch, tmp_path):
