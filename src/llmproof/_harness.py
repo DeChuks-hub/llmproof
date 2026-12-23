@@ -84,47 +84,64 @@ def block_network() -> None:
     """
     import socket
 
-    real_connect = socket.socket.connect
-    real_connect_ex = socket.socket.connect_ex
-    real_getaddrinfo = socket.getaddrinfo
-
     def check(address):
         if isinstance(address, tuple) and address and not _is_local(address[0]):
             raise OSError(f"llmproof blocked a network connection to {address[0]}")
 
-    def connect(self, address):
-        check(address)
-        return real_connect(self, address)
+    def own_name(host) -> bool:  # this machine's own, which a server asks for: its system knows it
+        name = host.decode("ascii", "replace") if isinstance(host, bytes) else str(host)
+        return name.lower() == socket.gethostname().lower()
 
-    def connect_ex(self, address):
-        check(address)
-        return real_connect_ex(self, address)
+    def connects(real):
+        def connect(self, address):
+            check(address)
+            return real(self, address)
+        return connect
 
-    def getaddrinfo(host, *args, **kwargs):
-        if host is not None and not _is_local(host):
-            raise socket.gaierror(f"llmproof blocked a network lookup of {host}")
-        return real_getaddrinfo(host, *args, **kwargs)
+    def looks_up(real):
+        def lookup(host, *args, **kwargs):
+            if host is not None and not _is_local(host) and not own_name(host):
+                raise socket.gaierror(f"llmproof blocked a network lookup of {host}")
+            return real(host, *args, **kwargs)
+        return lookup
 
     # This process's own socket methods, replaced on purpose: the network block (mypy can't see a method set)
-    socket.socket.connect = connect  # type: ignore[method-assign]
-    socket.socket.connect_ex = connect_ex  # type: ignore[method-assign]
-    socket.getaddrinfo = getaddrinfo
+    socket.socket.connect = connects(socket.socket.connect)  # type: ignore[method-assign]
+    socket.socket.connect_ex = connects(socket.socket.connect_ex)  # type: ignore[method-assign]
+    socket.getaddrinfo = looks_up(socket.getaddrinfo)
+    socket.gethostbyname = looks_up(socket.gethostbyname)
+    socket.gethostbyname_ex = looks_up(socket.gethostbyname_ex)
+    socket.gethostbyaddr = looks_up(socket.gethostbyaddr)
     real_sendto = socket.socket.sendto
 
     def sendto(self, data, *args):  # UDP: sendto(data, address) or sendto(data, flags, address)
         check(args[-1] if args else None)
         return real_sendto(self, data, *args)
 
-    def lookup(real):
-        def blocked(host, *args, **kwargs):
-            if not _is_local(host):
-                raise socket.gaierror(f"llmproof blocked a network lookup of {host}")
-            return real(host, *args, **kwargs)
-        return blocked
-
     socket.socket.sendto = sendto  # type: ignore[method-assign]  # as connect, above
-    socket.gethostbyname = lookup(socket.gethostbyname)
-    socket.gethostbyname_ex = lookup(socket.gethostbyname_ex)
+    if sys.platform != "win32":
+        real_sendmsg = socket.socket.sendmsg
+
+        def sendmsg(self, buffers, ancdata=(), flags=0, address=None):
+            check(address)
+            return real_sendmsg(self, buffers, ancdata, flags, address)
+
+        socket.socket.sendmsg = sendmsg  # type: ignore[method-assign]
+    else:  # asyncio connects and sends there through Windows' own calls, never the socket's methods
+        from asyncio.windows_events import IocpProactor
+
+        real_connect, real_send_to = IocpProactor.connect, IocpProactor.sendto
+
+        def connect_ex(self, conn, address):
+            check(address)
+            return real_connect(self, conn, address)
+
+        def send_to(self, conn, buf, flags=0, addr=None):
+            check(addr)
+            return real_send_to(self, conn, buf, flags, addr)
+
+        IocpProactor.connect = connect_ex  # type: ignore[method-assign]
+        IocpProactor.sendto = send_to  # type: ignore[method-assign]
 
 
 def _physical_memory() -> int:

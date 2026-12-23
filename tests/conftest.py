@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import socket
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -49,6 +51,23 @@ def _own_temporary_folder(tmp_path_factory):
     patch.undo()
     left = sorted(p.name for p in folder.iterdir() if p.name.startswith("llmproof-"))
     assert not left, f"tests left llmproof's folders behind: {left}"
+
+
+@pytest.fixture
+def network_block(monkeypatch):
+    """The harness's block_network, for a test to switch on: everything it replaces is put back after the test."""
+    from llmproof import _harness
+
+    replaced = [(socket.socket, name) for name in ("connect", "connect_ex", "send", "sendall", "sendto", "sendmsg")]
+    replaced += [(socket, name) for name in ("getaddrinfo", "gethostbyname", "gethostbyname_ex", "gethostbyaddr")]
+    if sys.platform == "win32":
+        from asyncio.windows_events import IocpProactor
+
+        replaced += [(IocpProactor, name) for name in ("connect", "send", "sendto")]
+    for owner, name in replaced:
+        if hasattr(owner, name):
+            monkeypatch.setattr(owner, name, getattr(owner, name))
+    return _harness.block_network
 
 
 def git(repo: Path, *args: str) -> str:

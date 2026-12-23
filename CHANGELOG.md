@@ -96,6 +96,11 @@
   Node read every `.ts` file as CommonJS and stopped at the first `import` of one written as a module ("Cannot use
   import statement outside a module"), though tsc builds it to CommonJS. Such a file now runs as the module it is
   written as; one written with `require` and `module.exports` stays CommonJS.
+- **asyncio is refused other machines on Windows too.** The harness and your test runs refuse Python's connections to
+  other machines, but on Windows asyncio connects and sends through Windows' own calls, so `await
+  asyncio.open_connection("192.0.2.1", 80)` got out: a connection to a name was refused, as its lookup is, and one to
+  a numeric address wasn't. It is refused now, as are `socket.gethostbyaddr` and, on Linux and macOS, `sendmsg`.
+  This machine's own name, which a server asks for, is no longer refused.
 
 ## 0.2.0 (22 December 2026)
 

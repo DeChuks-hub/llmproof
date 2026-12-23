@@ -183,11 +183,8 @@ def test_names_that_only_look_local_are_not_local():
     assert not h._is_local("127.attacker.example") and not h._is_local("10.0.0.8")
 
 
-def test_udp_and_old_style_lookups_are_blocked_too(monkeypatch):
-    for owner, name in ((socket.socket, "connect"), (socket.socket, "connect_ex"), (socket.socket, "sendto"),
-                        (socket, "getaddrinfo"), (socket, "gethostbyname"), (socket, "gethostbyname_ex")):
-        monkeypatch.setattr(owner, name, getattr(owner, name))  # restored after the test
-    h.block_network()
+def test_udp_and_old_style_lookups_are_blocked_too(network_block):
+    network_block()
     with pytest.raises(socket.gaierror, match="llmproof blocked"):
         socket.gethostbyname("example.com")
     udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -434,14 +431,11 @@ def test_a_flood_of_connections_to_the_proxy_never_makes_a_request_wait():
         ws.cleanup()
 
 
-def test_python_in_a_run_is_refused_at_once_through_the_proxy(monkeypatch):
+def test_python_in_a_run_is_refused_at_once_through_the_proxy(network_block):
     # In the harness and your test runs, a request to another machine is refused in the process itself; one sent
     # through the proxy (urllib heeds HTTP_PROXY) reaches llmproof's listener. Through the old proxy Windows took
     # 2 s to refuse each one: on llmshift's edit the planted bugs took 386 s instead of 241 s.
-    for owner, name in ((socket.socket, "connect"), (socket.socket, "connect_ex"), (socket.socket, "sendto"),
-                        (socket, "getaddrinfo"), (socket, "gethostbyname"), (socket, "gethostbyname_ex")):
-        monkeypatch.setattr(owner, name, getattr(owner, name))  # restored after the test
-    h.block_network()
+    network_block()
     ws = sandbox.Workspace()
     try:
         proxy = ws.env()["HTTP_PROXY"]

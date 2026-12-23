@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import abc
+import asyncio
 import dataclasses
 import enum
 import importlib
@@ -165,10 +166,8 @@ def test_a_swap_installed_again_moves_ahead_of_the_import_hooks_added_since(monk
     assert len([f for f in sys.meta_path if isinstance(f, h._SwapFinder)]) == 2
 
 
-def test_network_is_blocked_but_this_machine_is_not(monkeypatch):
-    for owner, name in ((socket.socket, "connect"), (socket.socket, "connect_ex"), (socket, "getaddrinfo")):
-        monkeypatch.setattr(owner, name, getattr(owner, name))  # restored after the test
-    h.block_network()
+def test_network_is_blocked_but_this_machine_is_not(network_block):
+    network_block()
     with pytest.raises(OSError, match="llmproof blocked"):
         socket.create_connection(("example.com", 80), timeout=1)
     server = socket.socket()
@@ -178,6 +177,58 @@ def test_network_is_blocked_but_this_machine_is_not(monkeypatch):
         socket.create_connection(server.getsockname(), timeout=2).close()
     finally:
         server.close()
+
+
+def test_asyncio_and_the_other_ways_out_of_this_machine_are_blocked_too(network_block):
+    # 23 December: on Windows asyncio connects with ConnectEx and sends with WSASendTo, never through the socket's own
+    # methods, so `await asyncio.open_connection("192.0.2.1", 80)` left the machine (nothing answers at 192.0.2.1: that
+    # range is for documents). gethostbyaddr, and sendmsg where a system has it, weren't refused anywhere.
+    network_block()
+
+    async def connects():
+        await asyncio.open_connection("192.0.2.1", 80)
+
+    async def sends():
+        refused = asyncio.get_running_loop().create_future()
+
+        class Sender(asyncio.DatagramProtocol):
+            def error_received(self, exc):
+                if not refused.done():
+                    refused.set_exception(exc)
+
+        transport, _ = await asyncio.get_running_loop().create_datagram_endpoint(Sender, local_addr=("127.0.0.1", 0))
+        try:
+            transport.sendto(b"x", ("192.0.2.1", 9))
+            await refused
+        finally:
+            transport.close()
+
+    for attempt in (connects, sends):
+        with pytest.raises(OSError, match="llmproof blocked a network connection to 192.0.2.1"):
+            asyncio.run(asyncio.wait_for(attempt(), 5))
+    with pytest.raises(OSError, match="llmproof blocked a network lookup of 192.0.2.1"):
+        socket.gethostbyaddr("192.0.2.1")
+    if hasattr(socket.socket, "sendmsg"):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp, pytest.raises(OSError, match="llmproof blocked"):
+            udp.sendmsg([b"x"], [], 0, ("192.0.2.1", 9))
+
+
+def test_this_machine_answers_asyncio_and_its_own_name_under_the_network_block(network_block):
+    network_block()
+
+    async def answered():
+        server = await asyncio.start_server(lambda _, writer: writer.close(), "127.0.0.1", 0)
+        async with server:
+            reader, writer = await asyncio.open_connection(*server.sockets[0].getsockname())
+            said = await reader.read()
+            writer.close()
+            return said
+
+    assert asyncio.run(asyncio.wait_for(answered(), 5)) == b""
+    try:  # a server asks for the name of the machine it runs on: that is no other machine
+        socket.gethostbyname(socket.gethostname())
+    except OSError as exc:  # a system that can't resolve its own name says so itself
+        assert "llmproof" not in str(exc), exc
 
 
 SWITCHED_TOTAL = '''_llmproof_active = None
