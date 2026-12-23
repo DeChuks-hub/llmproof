@@ -297,7 +297,7 @@ def changed_tests(root: Path, changes: list[gitdiff.ChangedFile]) -> list[str]:
 
 
 # Why a file is a target without a function: besides "changed", of code_targets, or of beside.targets
-DELETED, UNPARSED, BESIDE = "deleted", "does not parse", "beside your code"
+DELETED, UNPARSED, BESIDE, ADDED = "deleted", "does not parse", "beside your code", "a new file"
 
 
 def code_targets(root: Path, changes: list[gitdiff.ChangedFile], removed: list[str], base_sha: str,
@@ -306,7 +306,7 @@ def code_targets(root: Path, changes: list[gitdiff.ChangedFile], removed: list[s
     whose functions is a target (``functions``, find_targets' own), and for each file the change took away. What changed
     there is the module's own code: a constant, a lambda, a nested class, an import, a name now gone. Your tests run on
     it, and llmproof sees whether the module still imports. A file whose comments and docstrings alone changed is no
-    target, nor is a new one, unless it doesn't parse: nothing of yours used it before.
+    target. Nothing of yours used a new one before: it only has to load (ADDED).
 
     Found on 23 December 2026: a syntax error, a deleted module and a constant set to 0 were each HELD, with "nothing
     to check", though a test of the project's failed on every one."""
@@ -331,7 +331,9 @@ def code_targets(root: Path, changes: list[gitdiff.ChangedFile], removed: list[s
             except (gitdiff.GitError, SyntaxError, ValueError):
                 pass
         elif tree is not None:
-            continue
+            reason = ADDED
+            if all(isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) for node in tree.body):
+                continue  # empty, or no more than a docstring
         if not module or (tree is not None and old_tree is not None and same_code(tree, old_tree)):
             continue
         found.append(Target(change.path, module, import_root, "", line, line, set(change.lines),

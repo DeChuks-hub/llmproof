@@ -221,6 +221,11 @@
   it had proven none, and now proves all 7. So is an error a package raises for how your code uses it (a second route of the
   same name). One that may be about this machine is still no proof (a package that can't load, no network, a missing library or
   graphics card), and a note says what it needs. A module nothing imports is now loaded too, if it only defines things.
+- **A new file that can't load is proven.** It has no old version to compare with, so a new file whose own code is wrong was at
+  most named in a note, beside a change that is fine, and one with no function in it (dataclasses, models, settings) was never
+  loaded: "nothing to check". Now both are loaded, and one that can load on no machine is a crash. So is one that reads a file
+  the change should have brought. An old file that no longer loads is a behaviour change even where all that changed in it is a
+  new function. What only this machine lacks is still no proof: a note names it.
 
 ## 0.2.0 (22 December 2026)
 

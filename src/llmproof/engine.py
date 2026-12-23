@@ -46,7 +46,7 @@ from . import session as session_mod
 from . import absent, beside, lacks
 from . import callers as callers_mod
 from . import uses as uses_mod
-from .targets import (BESIDE, DELETED, UNPARSED, Target, changed_tests, changes_loose_code, code_targets, find_targets,
+from .targets import (ADDED, BESIDE, DELETED, UNPARSED, Target, changed_tests, changes_loose_code, code_targets, find_targets,
                       is_test_file, module_name, top_level_names)
 
 
@@ -262,6 +262,20 @@ class _Candidate:
 
 
 @dataclass
+class _Unloaded:
+    """A module of yours that didn't import."""
+
+    module: str
+    import_root: str
+    targets: list[Target]
+    detail: str  # the traceback
+    lacks: list  # what it needs to load that this machine lacks, as [kind, name] pairs (lacks.py)
+    elsewhere: bool  # whether this machine may be why, whatever the change did (_harness._not_loaded)
+    own: bool  # whether it can load on no machine
+    alone: bool = False  # whether no file of yours imports it
+
+
+@dataclass
 class _Survivor:
     """A planted bug your tests missed, and the inputs on which it changes behaviour."""
 
@@ -365,14 +379,11 @@ def _check(options: Options, say: Callable[[str], None]) -> Result:
         called = called[: options.max_functions]
         todo = [t for t in todo if t in called or not t.qualname or t.uses]
     result.changed = [t.name for t in earlier + todo if t.qualname and not t.uses]
-    result.modules = [t.name for t in earlier + todo if not t.qualname and not t.uses and t.reason != BESIDE]
+    result.modules = [t.name for t in earlier + todo if not t.qualname and not t.uses and t.reason not in (ADDED, BESIDE)]
     result.files = [t.name for t in earlier + todo if t.reason == BESIDE]
     result.callers = [t.name for t in earlier + todo if t.uses]
     completed: list[str] = []
-    if not targets and not scripts and not gofiles:
-        if not result.stats.unrunnable:  # those files have a note of their own
-            result.notes.append("No changed Python, JavaScript, TypeScript or Go functions to check.")
-    else:
+    if targets or scripts or gofiles:
         intent = intent_mod.gather(root, base.sha, options.intent)
         result.intent_sources = intent.sources
         try:
@@ -435,6 +446,10 @@ def _check(options: Options, say: Callable[[str], None]) -> Result:
     _settle(result.stats)
     if session is not None and not result.stopped:
         _resume(session, earlier, completed, root, options, targets, result)
+    found = {f.function for f in result.findings}  # a new file with no function in it that loads is nothing to check
+    result.modules += [t.name for t in earlier + todo if t.reason == ADDED and t.name in found]
+    if not found and all(t.reason == ADDED for t in targets) and not scripts and not gofiles and not result.stats.unrunnable:
+        result.notes.append("No changed Python, JavaScript, TypeScript or Go functions to check.")  # those have a note of their own
     if store is not None and not result.stopped:
         try:
             session_mod.remember(store, [f for f in result.findings if f.row is not None],
@@ -1148,6 +1163,7 @@ _BUILTIN_METHODS = frozenset(name for kind in (dict, list, str, bytes, set, froz
                              for name in dir(kind) if not name.startswith("_"))
 _DEF_NAME = re.compile(r"^[ \t]*(?:async[ \t]+)?def[ \t]+(\w+)", re.M)
 _MAX_SCANNED = 20000  # Python files read to find the functions an intent names, at most
+_MOST_ADDED = 30  # new files with no function in them, each loaded in a process of its own, at most
 
 
 def _called_as(qualname: str) -> str | None:
@@ -1874,7 +1890,8 @@ class _Run:
         # the changed functions, and those the change never touched that use what it took away (callers.py): it calls each
         self.targets = [t for t in targets if t.qualname]
         # changes it can call nothing of (code_targets), and untouched modules that use, as they load, what the change took away
-        self.modules = [t for t in targets if not t.qualname and t.reason != BESIDE]
+        self.modules = [t for t in targets if not t.qualname and t.reason not in (ADDED, BESIDE)]
+        self.added = [t for t in targets if t.reason == ADDED]  # new files with no function in them, which only have to load
         self.asides = [t for t in targets if t.reason == BESIDE]  # changed files none of your functions is in
         self.scope = [*self.targets, *self.modules]
         self.removed = removed or []  # the Python files the change took away
@@ -1892,11 +1909,8 @@ class _Run:
         self.base_failed = False
         self.reader_files: dict[str, bool] = {}  # test file -> whether it reads your files (_reads_sources)
         self.pytest_options: list[str] = []  # set when your pytest settings must be left out
-        self.import_errors: list[tuple] = []  # (module, import root, its targets, traceback) for modules that did not import
+        self.import_errors: list[_Unloaded] = []
         self.old_import_errors: dict[str, str] = {}  # module -> why its old version doesn't import either
-        self.import_lacks: dict[tuple, list] = {}  # (module, import root) -> what it needs to load that this machine lacks
-        self.import_elsewhere: set[tuple] = set()  # those whose error this machine may be why of (_harness._not_loaded)
-        self.import_alone: set[tuple] = set()  # those no file of yours imports
         self.met: dict[str, set] = {}  # function -> what it asked for that its input didn't name (_settle)
         self.lacking: dict[tuple, bool] = {}  # (kind, name) -> whether it is this machine that lacks it (_lacks)
         self.beside_it: set[str] | None = None  # the file names the old version of your changed code writes (_runs_from)
@@ -1974,7 +1988,8 @@ class _Run:
         return self.deadline is not None and len(self.candidates) + survived >= self.o.max_findings
 
     def go(self) -> None:
-        self.say(f"Checking {_count([*self.scope, *self.asides])} against {self.base.label}")
+        checked = [*self.scope, *self.asides]
+        self.say(f"Checking {_count(checked) if checked else plural(len(self.added), 'new file')} against {self.base.label}")
         if self.o.deep and any(not t.uses for t in self.targets):
             with self.clock("deep"):
                 self._deep()
@@ -1982,9 +1997,11 @@ class _Run:
             self._run_current()
             self._import_modules()
             self._import_regressions()
+        if not checked and not self.candidates:
+            return  # new files that load: nothing of yours used them before
         stopped = None
         if not self.candidates:  # one that nothing imports keeps the rest from nothing: a note says why it can't load here
-            self.import_errors = [error for error in self.import_errors if error[:2] not in self.import_alone]
+            self.import_errors = [lost for lost in self.import_errors if not lost.alone]
         if not self.current and not self.candidates and self.import_errors:
             stopped, missing = self._why_not_imported()
             if missing:  # your tests can't import the changed code either
@@ -2019,23 +2036,22 @@ class _Run:
     def _why_not_imported(self) -> tuple[str, bool]:
         """Why none of the changed code could be imported, for the verdict, and whether a package that isn't installed is
         why."""
-        module, import_root, _, detail = next((e for e in self.import_errors if e[0] in self.old_import_errors),
-                                              self.import_errors[0])
-        error = _last_line(detail)
+        lost = next((e for e in self.import_errors if e.module in self.old_import_errors), self.import_errors[0])
+        module, error = lost.module, _last_line(lost.detail)
         missing = re.match(r"(?:ModuleNotFoundError: )?No module named '([\w.]+)'", error)
-        absent = bool(missing and not self._project_module(missing.group(1), import_root))
+        absent = bool(missing and not self._project_module(missing.group(1), lost.import_root))
         if absent:
             then = (f" Install your project's dependencies in the Python llmproof runs it with ({self.python}), "
                     "or choose one with --python.")
         elif module in self.old_import_errors:  # your code is broken in both versions: nothing to compare
             then = f" Its old version doesn't import either ({self.old_import_errors[module]})."
-        elif self.import_lacks.get((module, import_root)):
-            then = f" It needs {self._without([self.import_lacks[module, import_root]])}."
-        elif (module, import_root) in self.import_elsewhere:
+        elif lost.lacks:
+            then = f" It needs {self._without([lost.lacks])}."
+        elif lost.elsewhere:
             then = " The error was raised outside your code, so llmproof can't tell whether the change or this machine is why."
         else:
             then = " The error comes from your code, not from a missing package."
-        return f"could not import the changed code: {module}: {error}{_raised_at(detail, self.root)}.{then}", absent
+        return f"could not import the changed code: {module}: {error}{_raised_at(lost.detail, self.root)}.{then}", absent
 
     def _deep(self) -> None:
         """--deep: CrossHair's inputs for each changed function, put first in its plan (see deep.py)."""
@@ -2301,6 +2317,10 @@ class _Run:
             again = self._run_harness(dict(job, targets=[]), variables=lacks.stand_ins(names, lacks.FIRST))["error"]
             if again is None or _last_line(again["detail"]) != _last_line(error["detail"]):
                 found = [["variable", name] for name in names]
+        if found:
+            error["own"] = False
+        elif error["lacks"]:  # a file or a package the change should have brought, or took away: missing on every machine
+            error["own"], error["elsewhere"] = True, False
         error["lacks"] = found
 
     def _without(self, calls: list) -> str:
@@ -2354,7 +2374,7 @@ class _Run:
                                 trace_lines=lines, laws=not t.uses, **searches[t.key]) for t in group]
             out, module, import_root = self._load(group, specs)
             if out.get("error"):
-                self.note(f"could not import {self._not_imported(module, import_root, group, out['error'])}")
+                self._not_imported(module, import_root, group, out["error"])
                 continue
             if out.get("ended"):
                 self.note(f"{module}: after a call that hung, the module no longer imported when llmproof's harness "
@@ -2408,22 +2428,20 @@ class _Run:
                 return again, *lifted
         return out, module, import_root
 
-    def _not_imported(self, module: str, import_root: str, group: list, error: dict) -> str:
-        """Keep why a module doesn't import. Returns it as a note says it."""
-        detail, needs = error["detail"], error["lacks"]
-        self.import_errors.append((module, import_root, group, detail))
-        self.import_lacks[module, import_root] = needs
-        if error["elsewhere"]:
-            self.import_elsewhere.add((module, import_root))
-        return (f"{module}: {_last_line(detail)}{_raised_at(detail, self.root)}"
-                + (f". It needs {self._without([needs])}" if needs else ""))
+    def _not_imported(self, module: str, import_root: str, group: list, error: dict, alone: bool = False) -> None:
+        """Keep why a module doesn't import, for a finding (_import_regressions), and say it in a note."""
+        lost = _Unloaded(module, import_root, group, error["detail"], error["lacks"], error["elsewhere"], error["own"], alone)
+        self.import_errors.append(lost)
+        if group[0].qualname or not group[0].uses:  # of an untouched module, the finding says it
+            self.note(f"could not {'compile' if group[0].key in self.scripts else 'import'} {module}: {_last_line(lost.detail)}"
+                      f"{_raised_at(lost.detail, self.root)}" + (f". It needs {self._without([lost.lacks])}" if lost.lacks else ""))
 
     def _only_defines(self, t: Target) -> bool:
         """Whether a module only defines things as it loads, and did before the change."""
-        if not t.in_base:
-            return False
         try:
-            texts = gitdiff.show(self.root, self.base.sha, t.base_rel or t.rel), (self.root / t.rel).read_text(encoding="utf-8")
+            texts = [(self.root / t.rel).read_text(encoding="utf-8")]
+            if t.in_base:
+                texts.append(gitdiff.show(self.root, self.base.sha, t.base_rel or t.rel))
             return all(map(callers_mod.only_defines, texts))
         except (OSError, SyntaxError, ValueError, gitdiff.GitError):
             return False
@@ -2431,12 +2449,14 @@ class _Run:
     def _import_modules(self) -> None:
         """See whether each changed module with nothing in it to call still imports, as _run_current sees of the others:
         one that another file of yours imports, or that only defines things, as importing a script would run it. A script
-        that no longer parses is compiled instead, which runs nothing."""
+        that no longer parses is compiled instead, which runs nothing. A new file with no function in it is seen to the same way."""
         for (module, import_root), (higher, root) in list(self.lifts.items()):
             for t in self.modules:  # found while its neighbours ran: your code imports them all from there
                 if t.import_root == import_root:
                     t.module, t.import_root = higher[: -len(module)] + t.module, root
-        left = [t for t in self.modules if t.reason != DELETED]
+        left = [*(t for t in self.modules if t.reason != DELETED), *self.added[:_MOST_ADDED]]
+        if len(self.added) > _MOST_ADDED:
+            self.note(f"loaded {_MOST_ADDED} of the {len(self.added)} new files with no function in them, to see that each does")
         if not left:
             return
         files = [*seeds_mod.source_files(self.root), *seeds_mod.test_files(self.root, "conftest.py", _MAX_SCANNED)]
@@ -2449,11 +2469,7 @@ class _Run:
                 continue
             out, module, import_root = self._load([t], [], compile=t.key in self.scripts)
             if out.get("error"):
-                said = self._not_imported(module, import_root, [t], out["error"])
-                if alone and t.key not in self.scripts:
-                    self.import_alone.add((module, import_root))
-                if not t.uses:  # a finding says it of those (_import_regressions)
-                    self.note(f"could not {'compile' if t.key in self.scripts else 'import'} {said}")
+                self._not_imported(module, import_root, [t], out["error"], alone and t.key not in self.scripts)
 
     def _count_checked(self) -> None:
         """Count the functions checked: those with an input llmproof could judge, which one that reached for another
@@ -2618,28 +2634,32 @@ class _Run:
         """A changed module that no longer imports is a behaviour change: when its old version imports
         here, or when what the import fails on is something the change deleted. Changed modules that fail on the same
         line for the same reason (a package __init__ they all import) are one finding, the first: the notes name each.
-        One the change adds has no old version, and is a crash where what it needs is on no machine (absent.py)."""
+        One the change adds has no old version, and is a crash where it can load on no machine: what it needs is on none
+        (absent.py), or its own code is wrong (_harness._not_loaded)."""
         proven: set = set()
-        for module, import_root, group, detail in self.import_errors:
-            olds = [t for t in group if t.in_base]
+        for lost in self.import_errors:
+            module, import_root, group, detail = lost.module, lost.import_root, lost.targets, lost.detail
+            before = next((c.old_path for c in self.changes if c.path == group[0].rel), None)  # a new function, in an old file
+            olds = [t for t in group if t.in_base] or ([dataclasses.replace(group[0], base_rel=before)] if before else [])
             error = _last_line(detail)
             missing = re.match(r"(?:ModuleNotFoundError: )?No module named '([\w.]+)'", error)
             unparsed = group[0].reason == UNPARSED  # a new file that doesn't parse is broken whatever came before it
             gone = "" if unparsed else self._not_there(module, import_root, detail)
-            if not (olds or unparsed or gone) or (
-                    missing and not gone and not self._project_module(missing.group(1), import_root)):
-                continue  # new code, or a package that isn't installed here: not something the change broke
+            own = lost.own and not olds
+            if not (olds or unparsed or gone or own) or (
+                    missing and not gone and not own and not self._project_module(missing.group(1), import_root)):
+                continue  # a package that isn't installed here, or new code this machine lacks something for
             frames, where = _frames(detail, self.root), _frame(detail, self.root)
-            if where is None or not self._export_base() or not oc.in_project(str(frames[-1][0]), self.root) and (
-                    not olds or (module, import_root) in self.import_elsewhere):
-                continue  # raised outside your project, where this machine may be why, and not the change
+            if where is None or not self._export_base() or own and where[0] not in self.touched or \
+                    lost.elsewhere and not oc.in_project(str(frames[-1][0]), self.root):
+                continue  # raised by a file the change never touched, or outside your project, where this machine may be why
             script, old = group[0].key in self.scripts, None
             if olds:
                 base_module, base_root = self._base_module(olds[0])
-                before = self._harness(dict(self._job(base_module, self._paths(self.root, base_root), [], old=True),
-                                            compile=script))
-                old = before["error"]
-                if not old and any(lack not in before["loaded"] for lack in self.import_lacks[module, import_root]):
+                then = self._harness(dict(self._job(base_module, self._paths(self.root, base_root), [], old=True),
+                                          compile=script))
+                old = then["error"]
+                if not old and any(lack not in then["loaded"] for lack in lost.lacks):
                     continue  # it needs something this machine lacks, which its old version never asked for
             deleted = self._deleted_by_change(error, import_root)
             if old and not deleted:
@@ -2651,6 +2671,9 @@ class _Run:
             if (error, where) in proven:
                 continue
             proven.add((error, where))
+            if group[0].reason == ADDED:
+                self.modules.append(group[0])
+                self.scope.append(group[0])
             name, _, message = error.partition(": ")
             exc_module, _, exc_name = name.rpartition(".")
             now = {"k": "raise", "x": [exc_module or "builtins", exc_name], "msg": message}

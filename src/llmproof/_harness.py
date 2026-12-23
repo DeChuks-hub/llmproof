@@ -539,14 +539,19 @@ def _reached() -> list:
     return [["machine", Away.host or "another machine"]] if Away.times else []
 
 
+# Errors a system raises, or that end a program, which another machine may not: a port that is taken, no thread to be had
+_OF_THE_MACHINE = (OSError, ImportError, RuntimeError, MemoryError, EOFError, SystemExit, KeyboardInterrupt)
+
+
 def _not_loaded(error: BaseException) -> dict:
-    """Why a module didn't load: the traceback ("detail"), what it asked for that this machine lacks ("lacks"), and whether
-    this machine may be why, whatever the change did ("elsewhere"). It is your code's doing where a line of yours raised the
-    error, or used Python's own library or a package in a way it refuses: a dataclass whose fields are in the wrong order. It may
-    not be where a package raised it as it loaded, or the system did (OSError), or it is of a kind a package keeps for itself."""
+    """Why a module didn't load: the traceback ("detail"), what it asked for that this machine lacks ("lacks"), whether this
+    machine may be why, whatever the change did ("elsewhere"), and whether it could load on none ("own"). It is your code's doing
+    where a line of yours raised the error, or used Python's own library or a package in a way it refuses: a dataclass whose
+    fields are in the wrong order. It may not be where a package raised it as it loaded, or the system did (OSError), or it is
+    of a kind a package keeps for itself."""
     text = "".join(traceback.format_exception(type(error), error, error.__traceback__))
     if FILES is None:
-        return {"detail": text[-3000:], "lacks": [], "elsewhere": True}
+        return {"detail": text[-3000:], "lacks": [], "elsewhere": True, "own": False}
     Lacks.loading = False
     Lacks.ended()
     Lacks.blank.update({name: True for name in Lacks.elsewhere if name in _safe_str(error)})  # "set OPENAI_API_KEY", say
@@ -561,8 +566,21 @@ def _not_loaded(error: BaseException) -> dict:
         all(FILES.is_pythons(frame.filename) for frame in after)
     unread = isinstance(error, SyntaxError) and os.path.isabs(error.filename or "") and not FILES.is_yours(error.filename)
     elsewhere = not yours or unread or any(frame.name == "<module>" for frame in after) or bool(after) and (
-        not of_use or isinstance(error, (OSError, ImportError, RuntimeError, MemoryError, EOFError, SystemExit, KeyboardInterrupt)))
-    return {"detail": text[-3000:], "lacks": lacks, "elsewhere": elsewhere}
+        not of_use or isinstance(error, _OF_THE_MACHINE))
+    said = bool(yours) and not after and (frames[-1].line or "").startswith("raise")  # your own code's word for what is wrong
+    own = not elsewhere and not said and not isinstance(error, (*_OF_THE_MACHINE, NameError)) and not _of_a_version(error)
+    return {"detail": text[-3000:], "lacks": lacks, "elsewhere": elsewhere, "own": own}
+
+
+def _of_a_version(error: BaseException) -> bool:
+    """Whether something has no such attribute in the version of its package that is here, or may be given it as the code runs. A
+    module's missing names are the engine's to judge, as undefined ones are (absent.py)."""
+    if not isinstance(error, AttributeError):
+        return False
+    held = getattr(error, "obj", None)  # Python 3.9 doesn't say
+    kind = held if isinstance(held, type) else type(held)
+    home = getattr(sys.modules.get(kind.__module__), "__file__", None)
+    return held is None or isinstance(held, types.ModuleType) or home is not None and FILES.installed(home)
 
 
 def _known(module: str) -> bool:

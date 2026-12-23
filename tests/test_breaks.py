@@ -221,6 +221,51 @@ def test_a_check_that_stops_says_when_it_cant_tell_whose_error_it_was(make_repo,
                                    "outside your code, so llmproof can't tell whether the change or this machine is why."), result.stopped
 
 
+ADD = "\n\n\ndef add(items: list, item: str) -> list:\n    return items + [item]\n"
+ITEM = "from dataclasses import dataclass\n\n\n@dataclass\nclass Item:\n    name: str = ''\n    sku: str\n"
+
+
+def test_a_new_file_that_cannot_load_is_proven(make_repo, packages):
+    # Found on 23 December 2026: a new file with no function in it was "nothing to check", and one with functions was at most
+    # named in a note, beside a change that is fine. Neither has an old version to be compared with.
+    app = "import argparse\n\nOPTIONS = argparse.ArgumentParser()\n\n\ndef price(n: int) -> int:\n    return n * 2\n"
+    twice = "OPTIONS = argparse.ArgumentParser()\nOPTIONS.add_argument('-v')\nOPTIONS.add_argument('-v')\n"
+    new = {"schemas.py": ITEM,  # no function in it
+           "cart.py": "from collections import namedtuple\n\nLine = namedtuple('Line', 'item item')" + ADD,
+           "words.py": "from pathlib import Path\n\nWORDS = (Path(__file__).parent / 'words.txt').read_text()" + ADD,  # not in the change
+           "app.py": app.replace("OPTIONS = argparse.ArgumentParser()\n", twice) + ADD,  # an old file, with a new function only
+           "limits.py": "LIMITS = {'a': 1}\n",
+           # This machine may be why these can't load: a variable, a package, and what your own code says it needs
+           "key.py": "import os\n\nKEY = os.environ['LLMPROOF_NOT_SET_KEY']" + ADD,
+           "drives.py": "import driver" + ADD,
+           "ready.py": "import os\n\nif not os.environ.get('LLMPROOF_NOT_SET_URL'):\n    raise ValueError('set LLMPROOF_NOT_SET_URL first')" + ADD,
+           # Nothing imports this one, which does something as it loads: it is never run
+           "tool.py": "import shelf\n\nshelf.table()\n"}
+    result = _check(make_repo({"app.py": app}, new), mutants=False)
+    assert sorted((f.kind, f.function, f.file) for f in result.findings) == [
+        ("changed", "app", "app.py"), ("crash", "cart", "cart.py"), ("crash", "schemas", "schemas.py"),
+        ("crash", "words", "words.py")], (result.stopped, result.notes, [f.actual for f in result.findings])
+    found = {f.function: f for f in result.findings}
+    assert [found[name].line for name in ("app", "cart", "words")] == [5, 3, 3] and found["schemas"].line in (4, 5)
+    assert "TypeError: non-default argument 'sku' follows default argument" in found["schemas"].actual
+    assert ("before", "not there: the change adds this file") in found["schemas"].facts
+    assert "import schemas" in found["schemas"].test_source and result.modules == ["schemas"]
+    notes = "\n".join(result.notes)
+    assert "could not import key: KeyError: 'LLMPROOF_NOT_SET_KEY' (raised at key.py:3). It needs the environment variable" in notes, notes
+    assert "could not import drives: RuntimeError: no driver on this machine" in notes, notes
+    assert "could not import ready: ValueError: set LLMPROOF_NOT_SET_URL first" in notes and "tool" not in notes, notes
+
+
+def test_a_change_of_one_new_file_with_no_function_is_checked_by_loading_it(make_repo):
+    repo = make_repo({"app.py": "NAME = 'x'\n"}, {"schemas.py": ITEM})
+    for _ in range(2):  # the second run picks the finding up from the first one's session
+        broken = _check(repo)
+        assert [(f.kind, f.function) for f in broken.findings] == [("crash", "schemas")], (broken.stopped, broken.notes)
+        assert report.summary(broken).startswith("PROVEN: 1 proof") and broken.modules == ["schemas"], report.summary(broken)
+    fine = _check(make_repo({"app.py": "NAME = 'x'\n"}, {"schemas.py": ITEM.replace(" = ''", "")}, "fine"))
+    assert not fine.findings and not fine.stopped and report.summary(fine).startswith("HELD: nothing to check"), fine.notes
+
+
 HELPERS = SLUG + "\n\ndef keep(x: int) -> int:\n    return x\n"
 KEPT = "def keep(x: int) -> int:\n    return x\n"  # slug deleted
 EARLY = "from helpers import slug\n\n\ndef url(title: str) -> str:\n    return '/p/' + slug(title)\n"
