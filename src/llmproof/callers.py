@@ -139,9 +139,7 @@ def _old_tree(root: Path, base_sha: str, rel: str) -> ast.Module | None:
 def _between(module: str, rel: str, old: ast.Module, new: ast.Module) -> dict[str, Lost]:
     """What a module had that its new version hasn't, or gives in another way."""
     now = uses.bound(new.body)
-    open_ended = "__getattr__" in now or any(isinstance(node, ast.ImportFrom) and node.names[0].name == "*"
-                                             for node in ast.walk(new))
-    found = [Lost(f"{module}.{name}", REMOVED, rel, certain=not open_ended)
+    found = [Lost(f"{module}.{name}", REMOVED, rel, certain=not uses.open_ended(new))
              for name in uses.bound(old.body) - now - {"__all__"}]
     after = {node.name: node for node in new.body if isinstance(node, (*_Function, ast.ClassDef))}
     classes = {node.name: node for node in old.body if isinstance(node, ast.ClassDef)}

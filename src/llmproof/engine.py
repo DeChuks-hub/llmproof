@@ -43,6 +43,7 @@ from . import intent as intent_mod
 from . import outcomes as oc
 from . import seeds as seeds_mod
 from . import session as session_mod
+from . import absent
 from . import callers as callers_mod
 from . import uses as uses_mod
 from .targets import (DELETED, UNPARSED, Target, changed_tests, changes_loose_code, code_targets, find_targets,
@@ -387,6 +388,7 @@ def _check(options: Options, say: Callable[[str], None]) -> Result:
             run: _Run | None = None
             if todo and not result.stopped:
                 run = _Run(root, base, todo, python, intent, options, workspace, say, result, removed)
+                run.touched = gitdiff.touched_files(root, base.sha, exclude=[options.out])
                 run.deadline = started + options.budget if options.budget > 0 else None
                 run.replays = _replays(store, todo)
                 result.stats.phases["setup"] = time.monotonic() - started  # git, the targets, the session, the workspace
@@ -1352,6 +1354,16 @@ _HEADED = (ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith, as
            ast.ClassDef, ast.ExceptHandler)
 
 
+_NOT_IMPORTED = (("builtins", "ImportError"), ("builtins", "ModuleNotFoundError"))
+
+
+def _failed_import(outcome: dict | None, root: Path) -> bool:
+    """Whether a call failed on an import a line of your project's makes."""
+    if not outcome or outcome["k"] != "raise" or tuple(outcome["x"]) not in _NOT_IMPORTED or not outcome.get("at"):
+        return False
+    return oc.in_project(outcome["at"][0], root)
+
+
 def _signed(t: Target, now: dict | None) -> bool:
     """Whether what a caller the change forgot does now can be put down to what it uses: always, where the source alone
     says that it broke, and otherwise where the failure says so (Target.sign)."""
@@ -1820,6 +1832,7 @@ class _Run:
         # untouched modules that use, as they load, what the change took away
         self.scope = [*self.targets, *self.modules]
         self.removed = removed or []  # the Python files the change took away
+        self.touched = {c.path for c in changes}  # every file the change touched, one of another language too
         self.scripts: set[str] = set()  # of the modules, those no file of yours imports: compiled, never run
         self.python = sandbox.find_python(root, options.python)
         self.new_tests = changed_tests(root, changes)
@@ -2352,14 +2365,17 @@ class _Run:
     def _import_regressions(self) -> None:
         """A changed module that no longer imports is a behaviour change: when its old version imports
         here, or when what the import fails on is something the change deleted. Changed modules that fail on the same
-        line for the same reason (a package __init__ they all import) are one finding, the first: the notes name each."""
+        line for the same reason (a package __init__ they all import) are one finding, the first: the notes name each.
+        One the change adds has no old version, and is a crash where what it needs is on no machine (absent.py)."""
         proven: set = set()
         for module, import_root, group, detail in self.import_errors:
             olds = [t for t in group if t.in_base]
             error = _last_line(detail)
             missing = re.match(r"(?:ModuleNotFoundError: )?No module named '([\w.]+)'", error)
             unparsed = group[0].reason == UNPARSED  # a new file that doesn't parse is broken whatever came before it
-            if not (olds or unparsed) or (missing and not self._project_module(missing.group(1), import_root)):
+            gone = "" if unparsed else self._not_there(module, import_root, detail)
+            if not (olds or unparsed or gone) or (
+                    missing and not gone and not self._project_module(missing.group(1), import_root)):
                 continue  # new code, or a package that isn't installed here: not something the change broke
             frames = _frames(detail, self.root)
             if not frames or not oc.in_project(str(frames[-1][0]), self.root) or not self._export_base():
@@ -2393,8 +2409,26 @@ class _Run:
                 {"module": module, "qualname": "", "kind": "import", "params": []}, [],
                 {"k": "ok", "r": {"v": None}} if olds else now, now if olds else None,
                 line=where[1], suspect=self._line(where[0], where[1]),
-                extra={"import": module, "error": error, "differs": 1, "compared": 1, "deleted": deleted,
+                extra={"import": module, "error": error, "differs": 1, "compared": 1, "deleted": deleted, "absent": gone,
                        "script": script, "old_error": _last_line(old["detail"]) if old else None}))
+
+    def _not_there(self, module: str, import_root: str, detail: str) -> str:
+        """What a module that didn't import needs that isn't there, on any machine (absent.py), as a finding says it. ""
+        where something else may be why, or where a file the change didn't touch is the one that needs it."""
+        error, where, frames = _last_line(detail), _frame(detail, self.root), _frames(detail, self.root)
+        if where is None or where[0] not in self.touched or not oc.in_project(str(frames[-1][0]), self.root):
+            return ""
+        return absent.yours(self.root, error, import_root, where[0], module) or \
+            absent.not_asked_for(self.root, error, self.touched, self._installed)
+
+    def _installed(self, names: list[str]) -> set[str]:
+        """Which of these packages the Python that runs your code has: looked up, never imported."""
+        if not names:
+            return set()
+        out_file, cwd = self.ws.file("harness-out"), self.ws.scratch()
+        job = {"find": names, "paths": [str(self.root)], "sandbox": str(cwd), "out": str(out_file), "module": "", "targets": []}
+        sandbox.run([self.python, str(self.ws.harness), str(self.ws.file("harness-job", job))], cwd, self.ws.env(), 30)
+        return set((_read_out(out_file) or {}).get("found") or [])
 
     def _module_files(self, module: str, import_root: str) -> list[str]:
         """Where a dotted module would live in this project: pkg/mod.py or pkg/mod/__init__.py."""
@@ -2892,11 +2926,14 @@ class _Run:
         crashes = [i for i, o in enumerate(outcomes) if oc.is_crash(o, self.root) and not _invented(o, rows[i])
                    and not _set_up_later(t, o, self.root)
                    and not (forwards and o["x"][1] == "TypeError" and _ARGUMENT_ERROR.search(o.get("msg") or ""))]
+        # and one that imports, as it runs, something your own code doesn't have: no machine can run it
+        gone = {i: self._needs(t, o) for i, o in enumerate(outcomes) if _failed_import(o, self.root)}
+        crashes += [i for i, said in gone.items() if said]
         pick = self._pick(rows, crashes, lambda i, imp: render.crash_lines(meta, rows[i], outcomes[i], imp))
         if pick is not None:
             line = (outcomes[pick].get("at") or [None, t.lineno])[1]
             self.candidates.append(_Candidate("crash", t, meta, rows[pick], outcomes[pick], line=int(line or t.lineno),
-                                              extra={"count": len(crashes), "total": len(rows)}))
+                                              extra={"count": len(crashes), "total": len(rows), "absent": gone.get(pick, "")}))
         declared = cur.get("returns") or ""
         wrong = [i for i, o in enumerate(outcomes) if o and o["k"] == "ok" and o.get("c")]
         pick = self._pick(rows, wrong, lambda i, imp: render.contract_lines(meta, rows[i], outcomes[i]["c"],
@@ -2904,6 +2941,9 @@ class _Run:
         if pick is not None:
             self.candidates.append(_Candidate("contract", t, meta, rows[pick], outcomes[pick], line=t.lineno,
                                               extra={"declared": declared}))
+
+    def _needs(self, t: Target, outcome: dict) -> str:
+        return absent.yours(self.root, f"{outcome['x'][1]}: {outcome.get('msg') or ''}", t.import_root)
 
     def _apply_intent(self) -> None:
         """Set aside the behaviour changes the task asked for: in a function the intent names, in one that a
@@ -4809,6 +4849,8 @@ class _Run:
             if c.extra.get("deleted"):
                 name, file = c.extra["deleted"]
                 facts.append(("deleted", f"this change removed {name} from {file}, but the import still needs it"))
+            elif c.extra.get("absent"):
+                facts.append(("not there", c.extra["absent"]))
             facts += [("your tests", said) for said, _ in c.extra.get("unloaded", [])]
             return facts + self._caller_facts(c)
         call = self._call_text(c)
@@ -4863,6 +4905,7 @@ class _Run:
             where = c.suspect or {}
             return [("input", call), ("now", say(c.expect)),
                     ("where", f"{where.get('file', c.target.rel)}, line {where.get('line', c.line)}"),
+                    ("not there", c.extra["absent"]) if c.extra.get("absent") else
                     ("why it counts", "every argument matches the function's type hints"),
                     ("crashes on", f"{c.extra['count']} of {c.extra['total']} inputs tried")]
         if c.kind == "contract":

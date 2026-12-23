@@ -54,10 +54,14 @@ UNRUNNABLE = {".tsx": "JSX", ".jsx": "JSX", ".vue": "Vue", ".svelte": "Svelte"}
 def _python_files(exclude=()) -> list[str]:
     """Pathspecs for the project's source files (Python, JavaScript, TypeScript, Go, and those in UNRUNNABLE),
     leaving out virtualenvs, installed packages, vendored code, build output and ``exclude`` folders."""
+    return [*[f"*{suffix}" for suffix in (*SOURCE_SUFFIXES, *UNRUNNABLE)], *_not_yours(exclude),
+            ":(exclude,glob)**/*.min.js", ":(exclude,glob)**/*.d.ts"]
+
+
+def _not_yours(exclude=()) -> list[str]:
     folders = [f.strip("/\\") for f in (*_TOP_LEVEL_EXCLUDES, *exclude) if f.strip("/\\")]
-    return [*[f"*{suffix}" for suffix in (*SOURCE_SUFFIXES, *UNRUNNABLE)], *[f":(exclude,glob){f}/**" for f in folders],
-            ":(exclude,glob)**/site-packages/**", ":(exclude,glob)**/node_modules/**", ":(exclude,glob)**/vendor/**", ":(exclude,glob)**/*.min.js",
-            ":(exclude,glob)**/*.d.ts"]
+    return [*[f":(exclude,glob){f}/**" for f in folders], ":(exclude,glob)**/site-packages/**",
+            ":(exclude,glob)**/node_modules/**", ":(exclude,glob)**/vendor/**"]
 
 
 @dataclass
@@ -172,11 +176,27 @@ def removed_files(root: Path, base_sha: str, exclude=()) -> list[str]:
     return [rel for rel in names.split("\0") if rel and not (root / rel).exists()]
 
 
+def touched_files(root: Path, base_sha: str, exclude=()) -> set[str]:
+    """Every file that differs between ``base_sha`` and the working tree, whatever it holds: changed, new or deleted."""
+    specs = [".", *_not_yours(exclude)]
+    names = git(root, "diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", base_sha, "--", *specs) + \
+        git(root, "ls-files", "--others", "--exclude-standard", "-z", "--", *specs)
+    return {rel for rel in names.split("\0") if rel}
+
+
 def tracked(root: Path, path: str) -> bool:
     """Whether git tracks any file at or below ``path``."""
     try:
         return bool(git(root, "ls-files", "-z", "--", path).strip("\0"))
     except GitError:
+        return False
+
+
+def ignored(root: Path, paths: list[str]) -> bool:
+    """Whether git ignores any of these paths, whether it is there or not: what a tool makes usually is."""
+    try:
+        return bool(git(root, "check-ignore", "--", *paths).strip())
+    except GitError:  # its answer when none of them is
         return False
 
 

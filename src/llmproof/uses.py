@@ -187,6 +187,32 @@ def bound(body: Iterable[ast.stmt]) -> set[str]:
     return found
 
 
+def open_ended(tree: ast.Module) -> bool:
+    """Whether a module has names its source doesn't show: from a star import, or a __getattr__ of its own."""
+    return "__getattr__" in bound(tree.body) or any(isinstance(node, ast.ImportFrom) and node.names[0].name == "*"
+                                                    for node in ast.walk(tree))
+
+
+def packages(tree: ast.Module) -> tuple[set[str], set[str]]:
+    """The top names of what a file imports: those it can't be loaded without, and every one, those in a function, in a
+    try that catches the error, or for a type checker alone too."""
+    never, guarded = _conditions(tree)
+    as_it_loads = {id(node) for node in _outside_functions(tree)}
+    needed: set[str] = set()
+    every: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names = {alias.name.split(".")[0] for alias in node.names}
+        elif isinstance(node, ast.ImportFrom) and not node.level and node.module:
+            names = {node.module.split(".")[0]}
+        else:
+            continue
+        every |= names
+        if id(node) in as_it_loads and id(node) not in never and id(node) not in guarded:
+            needed |= names
+    return needed, every
+
+
 def members_of(cls: ast.ClassDef) -> set[str]:
     """What a class's own body gives its objects: its methods, the names it sets, and what its methods set through
     self."""

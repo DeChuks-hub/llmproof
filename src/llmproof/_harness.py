@@ -2991,6 +2991,13 @@ def same(a: dict, b: dict) -> bool:
 
 # ------------------------------------------------------------------ main
 
+def _there(name: str) -> bool:
+    try:
+        return importlib.util.find_spec(name) is not None
+    except (ImportError, ValueError):
+        return False
+
+
 def main(job_path: str) -> None:
     with open(job_path, encoding="utf-8") as fh:
         job = json.load(fh)
@@ -3029,6 +3036,10 @@ def main(job_path: str) -> None:
     os.chdir(job["sandbox"])
     for path in reversed(job["paths"]):
         sys.path.insert(0, path)
+    if job.get("find") is not None:  # which of these this Python has: none of them is imported (see absent.py)
+        result["found"] = [name for name in job["find"] if _there(name)]
+        flush()
+        return
     override = job.get("override")
     if override:
         install_override(job["module"], override["file"], override["replacement"])

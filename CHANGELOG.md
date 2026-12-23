@@ -124,6 +124,15 @@
   proven too, as long as another file of yours imports it: importing a script would run it, so one that no longer
   parses is compiled instead, and nothing of it runs. A new file that doesn't parse is a crash. A finding names the
   changed function your failing test ran, not the first one of the change.
+- **An import of something that isn't there is proven.** An agent writes imports from memory, and some name what never
+  existed. In a new file, `from helpers import slugify`, where `helpers.py` has only `slug`, got a note at most, and an
+  import of a package nobody asked for stopped the check, as if this machine were why. llmproof now reads whether it
+  can be. A name your module doesn't have, a module your package doesn't have, a name nothing defines (`Optional`, with
+  no import from typing) and a package that isn't installed and that no dependency file of yours asks for are each a
+  finding, which says what is missing ("helpers.py has no slugify; the closest name it has is slug"). It is still a note
+  where something else may be why: a file git ignores or a tool makes, a name a module makes as it runs, a package
+  your files ask for, a module only a host program has (Blender's `bpy`), or packages missing here that your other
+  files need.
 - **`--no-mutants` runs your tests.** With planted bugs off, which is what `llmproof install aider` sets up and what
   MCP's `mutants: false` does, only the tests the change added ran, so a change that broke a test of yours was HELD
   without a word. Your tests now run once there, for any the change breaks, and the verdict line says how many did.
