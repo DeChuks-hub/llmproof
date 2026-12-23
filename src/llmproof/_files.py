@@ -500,6 +500,12 @@ class View:
         """This file, as a traceback names it."""
         return __file__
 
+    @staticmethod
+    def is_pythons(filename: str) -> bool:
+        """Whether a frame of a traceback runs Python's own library, some of which is frozen into it."""
+        return filename.startswith("<frozen ") or \
+            _key(filename).startswith(_STDLIB) and not any(part in filename for part in _INSTALLED)
+
     def has_module(self, name: str) -> bool:
         """Whether a folder your imports start from has a module, or a package, of this name."""
         return any(self.found(os.path.join(folder, f"{name}.py")) is not None or

@@ -48,6 +48,13 @@ def test_a_new_version_raising_on_purpose_where_the_old_one_raised_too_or_by_ano
     assert not outcomes.crashes_where_it_returned(OK, None, tmp_path)
 
 
+def test_what_is_frozen_into_python_is_in_no_project_not_even_the_one_a_check_starts_in(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    for name in ("<frozen os>", str(tmp_path / "<frozen os>")):
+        assert not outcomes.in_project(name, tmp_path)
+    assert outcomes.in_project("app.py", tmp_path)
+
+
 @pytest.mark.parametrize("folder", [".venv", "venv", "env", "lib/site-packages", "node_modules/left-pad"])
 def test_an_error_from_installed_code_inside_the_project_folder_is_not_the_projects(folder, tmp_path):
     raised = _raised(("builtins", "IndexError"), tmp_path / folder)

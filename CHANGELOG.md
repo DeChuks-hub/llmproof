@@ -211,6 +211,9 @@
   input on which both versions met the failure counts. The test names what it runs without (`GONE = ['settings.json']`); the
   `conftest.py` beside it moves that aside and puts it back, also after a test that was stopped halfway. Of 8 correct
   rewrites tried on 23 December, 5 were called broken; none is now. Of 7 dropped safety nets, 3 went unseen; all 7 are proven.
+- **A crash inside Python's own library is that of your line that calls it.** `os.path.join(None)` fails in a line of Python's
+  own, where `len(None)` fails in yours. In a new function, llmproof reported such a crash only from Python 3.11 on, which
+  freezes that module, and only for a check started in the project's folder. Now it does on every Python, from any folder.
 
 ## 0.2.0 (22 December 2026)
 

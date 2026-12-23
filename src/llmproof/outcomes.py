@@ -113,6 +113,8 @@ def crashes_where_it_returned(before: dict | None, now: dict | None, root: Path)
 
 
 def in_project(filename: str, root: Path) -> bool:
+    if "<frozen " in filename:  # Python's own: a relative path, which any folder would hold
+        return False
     try:
         path = Path(filename).resolve()
         rel = path.relative_to(root.resolve())
