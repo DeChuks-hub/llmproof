@@ -500,6 +500,15 @@ class View:
         """This file, as a traceback names it."""
         return __file__
 
+    def is_yours(self, filename: str) -> bool:
+        """Whether a frame of a traceback runs code of your project's."""
+        return _inside(filename, self.root) is not None and not self.installed(filename) and not self.is_pythons(filename)
+
+    @staticmethod
+    def is_llmproofs(filename: str) -> bool:
+        """Whether it runs llmproof's own code."""
+        return _key(os.path.dirname(filename)) == _HERE
+
     @staticmethod
     def is_pythons(filename: str) -> bool:
         """Whether a frame of a traceback runs Python's own library, some of which is frozen into it."""
@@ -511,6 +520,10 @@ class View:
         return any(self.found(os.path.join(folder, f"{name}.py")) is not None or
                    self.is_folder(inside := os.path.join(folder, name)) and any(e.endswith(".py") for e in self.entries(inside))
                    for folder in self.folders)
+
+    def has(self, name: str) -> bool:
+        """Whether something is at a path, named as note() names it."""
+        return self.found(os.path.normpath(os.path.join(self.root, os.path.expanduser(name)))) is not None
 
     def made_it(self, path) -> bool:
         """Whether the code itself made this file, or removed it."""

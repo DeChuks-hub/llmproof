@@ -353,7 +353,12 @@ _HARMLESS = {"TypeVar", "ParamSpec", "NewType", "namedtuple", "NamedTuple", "Typ
              "itemgetter", "attrgetter", "MappingProxyType", "object", "range", "len", "sorted", "min", "max", "sum",
              "zip", "enumerate", "ContextVar", "Lock", "RLock", "local", "deque", "defaultdict", "OrderedDict", "Counter",
              "getenv", "get", "keys", "values", "items", "split", "strip", "lower", "upper", "format", "replace", "cast",
-             "NullHandler", "addHandler", "insert", "append", "update", "import_module", "chain", "from_iterable"}
+             "NullHandler", "addHandler", "insert", "append", "update", "import_module", "chain", "from_iterable",
+             "loads", "dumps", "encode", "decode", "strptime", "strftime", "fromisoformat", "escape", "literal_eval", "UUID",
+             "ArgumentParser", "add_argument", "add_subparsers", "add_parser", "add_argument_group", "set_defaults",
+             "add_mutually_exclusive_group", "StrEnum", "IntEnum", "Flag", "TypeAdapter", "Annotated", "Schema", "Field",
+             "Flask", "FastAPI", "APIRouter", "Blueprint", "Typer", "include_router", "register_blueprint", "add_typer",
+             "declarative_base", "MetaData", "Table", "Column", "ForeignKey", "sessionmaker"}
 
 
 def _runs_when_imported(root: Path, rels: set[str], files: list[str]) -> set[str]:
@@ -368,6 +373,11 @@ def _runs_when_imported(root: Path, rels: set[str], files: list[str]) -> set[str
         return set()
     taken = {(use.name, use.rel) for use in uses.users(root, set().union(*doing.values()), files)}
     return {rel for rel, names in doing.items() if not any(name in names and other != rel for name, other in taken)}
+
+
+def only_defines(source: str) -> bool:
+    """Whether a module only defines things as it loads, as far as its text says: loading it runs nothing else."""
+    return _only_defines(ast.parse(source).body)
 
 
 def _only_defines(body: list[ast.stmt]) -> bool:

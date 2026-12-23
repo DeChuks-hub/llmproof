@@ -214,6 +214,13 @@
 - **A crash inside Python's own library is that of your line that calls it.** `os.path.join(None)` fails in a line of Python's
   own, where `len(None)` fails in yours. In a new function, llmproof reported such a crash only from Python 3.11 on, which
   freezes that module, and only for a check started in the project's folder. Now it does on every Python, from any folder.
+- **A module the change stops from loading is proven wherever the error was raised.** A dataclass whose fields are in the wrong
+  order, an enum with a value twice, a regular expression that doesn't compile, a constant read from malformed JSON, an option
+  defined twice: Python's own library raises the error, and llmproof took any error raised outside your project for the
+  machine's. The check then stopped, or was HELD where nothing else imports the module. Of 7 such changes tried on 23 December,
+  it had proven none, and now proves all 7. So is an error a package raises for how your code uses it (a second route of the
+  same name). One that may be about this machine is still no proof (a package that can't load, no network, a missing library or
+  graphics card), and a note says what it needs. A module nothing imports is now loaded too, if it only defines things.
 
 ## 0.2.0 (22 December 2026)
 

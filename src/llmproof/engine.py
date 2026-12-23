@@ -1895,6 +1895,8 @@ class _Run:
         self.import_errors: list[tuple] = []  # (module, import root, its targets, traceback) for modules that did not import
         self.old_import_errors: dict[str, str] = {}  # module -> why its old version doesn't import either
         self.import_lacks: dict[tuple, list] = {}  # (module, import root) -> what it needs to load that this machine lacks
+        self.import_elsewhere: set[tuple] = set()  # those whose error this machine may be why of (_harness._not_loaded)
+        self.import_alone: set[tuple] = set()  # those no file of yours imports
         self.met: dict[str, set] = {}  # function -> what it asked for that its input didn't name (_settle)
         self.lacking: dict[tuple, bool] = {}  # (kind, name) -> whether it is this machine that lacks it (_lacks)
         self.beside_it: set[str] | None = None  # the file names the old version of your changed code writes (_runs_from)
@@ -1981,6 +1983,8 @@ class _Run:
             self._import_modules()
             self._import_regressions()
         stopped = None
+        if not self.candidates:  # one that nothing imports keeps the rest from nothing: a note says why it can't load here
+            self.import_errors = [error for error in self.import_errors if error[:2] not in self.import_alone]
         if not self.current and not self.candidates and self.import_errors:
             stopped, missing = self._why_not_imported()
             if missing:  # your tests can't import the changed code either
@@ -2027,6 +2031,8 @@ class _Run:
             then = f" Its old version doesn't import either ({self.old_import_errors[module]})."
         elif self.import_lacks.get((module, import_root)):
             then = f" It needs {self._without([self.import_lacks[module, import_root]])}."
+        elif (module, import_root) in self.import_elsewhere:
+            then = " The error was raised outside your code, so llmproof can't tell whether the change or this machine is why."
         else:
             then = " The error comes from your code, not from a missing package."
         return f"could not import the changed code: {module}: {error}{_raised_at(detail, self.root)}.{then}", absent
@@ -2348,11 +2354,7 @@ class _Run:
                                 trace_lines=lines, laws=not t.uses, **searches[t.key]) for t in group]
             out, module, import_root = self._load(group, specs)
             if out.get("error"):
-                detail, needs = out["error"]["detail"], out["error"]["lacks"]
-                self.import_errors.append((module, import_root, group, detail))
-                self.import_lacks[module, import_root] = needs
-                self.note(f"could not import {module}: {_last_line(detail)}{_raised_at(detail, self.root)}"
-                          + (f". It needs {self._without([needs])}" if needs else ""))
+                self.note(f"could not import {self._not_imported(module, import_root, group, out['error'])}")
                 continue
             if out.get("ended"):
                 self.note(f"{module}: after a call that hung, the module no longer imported when llmproof's harness "
@@ -2406,10 +2408,30 @@ class _Run:
                 return again, *lifted
         return out, module, import_root
 
+    def _not_imported(self, module: str, import_root: str, group: list, error: dict) -> str:
+        """Keep why a module doesn't import. Returns it as a note says it."""
+        detail, needs = error["detail"], error["lacks"]
+        self.import_errors.append((module, import_root, group, detail))
+        self.import_lacks[module, import_root] = needs
+        if error["elsewhere"]:
+            self.import_elsewhere.add((module, import_root))
+        return (f"{module}: {_last_line(detail)}{_raised_at(detail, self.root)}"
+                + (f". It needs {self._without([needs])}" if needs else ""))
+
+    def _only_defines(self, t: Target) -> bool:
+        """Whether a module only defines things as it loads, and did before the change."""
+        if not t.in_base:
+            return False
+        try:
+            texts = gitdiff.show(self.root, self.base.sha, t.base_rel or t.rel), (self.root / t.rel).read_text(encoding="utf-8")
+            return all(map(callers_mod.only_defines, texts))
+        except (OSError, SyntaxError, ValueError, gitdiff.GitError):
+            return False
+
     def _import_modules(self) -> None:
-        """See whether each changed module with nothing in it to call still imports, as _run_current sees of the
-        others. Only one that another file of yours imports: importing a script would run it. A script that no longer
-        parses is compiled instead, which runs nothing."""
+        """See whether each changed module with nothing in it to call still imports, as _run_current sees of the others:
+        one that another file of yours imports, or that only defines things, as importing a script would run it. A script
+        that no longer parses is compiled instead, which runs nothing."""
         for (module, import_root), (higher, root) in list(self.lifts.items()):
             for t in self.modules:  # found while its neighbours ran: your code imports them all from there
                 if t.import_root == import_root:
@@ -2420,19 +2442,18 @@ class _Run:
         files = [*seeds_mod.source_files(self.root), *seeds_mod.test_files(self.root, "conftest.py", _MAX_SCANNED)]
         used = [(use.name, use.rel) for use in uses_mod.users(self.root, {t.module for t in left}, files)]
         for t in left:
-            if not t.uses and not any(name == t.module and rel != t.rel for name, rel in used):
-                if t.reason != UNPARSED:
-                    continue
+            alone = not t.uses and not any(name == t.module and rel != t.rel for name, rel in used)
+            if alone and t.reason == UNPARSED:
                 self.scripts.add(t.key)
+            elif alone and not self._only_defines(t):
+                continue
             out, module, import_root = self._load([t], [], compile=t.key in self.scripts)
             if out.get("error"):
-                detail = out["error"]["detail"]
-                self.import_errors.append((module, import_root, [t], detail))
-                self.import_lacks[module, import_root] = out["error"]["lacks"]
-                if t.uses:
-                    continue  # a finding says it (_import_regressions)
-                self.note(f"could not {'compile' if t.key in self.scripts else 'import'} {module}: {_last_line(detail)}"
-                          f"{_raised_at(detail, self.root)}")
+                said = self._not_imported(module, import_root, [t], out["error"])
+                if alone and t.key not in self.scripts:
+                    self.import_alone.add((module, import_root))
+                if not t.uses:  # a finding says it of those (_import_regressions)
+                    self.note(f"could not {'compile' if t.key in self.scripts else 'import'} {said}")
 
     def _count_checked(self) -> None:
         """Count the functions checked: those with an input llmproof could judge, which one that reached for another
@@ -2608,9 +2629,10 @@ class _Run:
             if not (olds or unparsed or gone) or (
                     missing and not gone and not self._project_module(missing.group(1), import_root)):
                 continue  # new code, or a package that isn't installed here: not something the change broke
-            frames = _frames(detail, self.root)
-            if not frames or not oc.in_project(str(frames[-1][0]), self.root) or not self._export_base():
-                continue  # raised outside your project: more likely this machine than the change
+            frames, where = _frames(detail, self.root), _frame(detail, self.root)
+            if where is None or not self._export_base() or not oc.in_project(str(frames[-1][0]), self.root) and (
+                    not olds or (module, import_root) in self.import_elsewhere):
+                continue  # raised outside your project, where this machine may be why, and not the change
             script, old = group[0].key in self.scripts, None
             if olds:
                 base_module, base_root = self._base_module(olds[0])
@@ -2626,8 +2648,6 @@ class _Run:
                 self.note(f"{module} no longer imports, but its old version doesn't import here either, so llmproof "
                           f"can't tell whether the change broke it ({why})")
                 continue
-            where = _frame(detail, self.root)
-            assert where is not None  # the innermost frame is in your project: checked above
             if (error, where) in proven:
                 continue
             proven.add((error, where))

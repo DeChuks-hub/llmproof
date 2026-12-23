@@ -125,6 +125,102 @@ def test_a_module_the_change_stops_from_importing_is_proven_with_no_function_cha
         assert "import settings" in result.findings[0].test_source
 
 
+# A package outside the project, and one that needs a driver to load
+SHELF = """class Full(Exception):
+    pass
+
+
+def table(**columns):
+    if "id" not in columns:
+        raise TypeError("a table needs an id")
+    return columns
+
+
+def connect():
+    raise RuntimeError("the server isn't running")
+
+
+def room():
+    raise Full("no room left")
+
+
+def fast():
+    raise AssertionError("shelf wasn't built with CUDA")
+"""
+DRIVER = "def start():\n    raise RuntimeError('no driver on this machine')\n\n\nstart()\n"
+# Module -> its text before the change and after it, the error, and the lines a finding may name (a decorator's, or its class's).
+# Python's own library raises the error, or a package does, for how your code uses it: no line of yours.
+NO_LONGER_LOADS = {
+    "item": ("from dataclasses import dataclass\n\n\n@dataclass\nclass Item:\n    name: str\n    price: int = 0\n",
+             "from dataclasses import dataclass\n\n\n@dataclass\nclass Item:\n    name: str = ''\n    price: int = 0\n    sku: str\n",
+             "TypeError: non-default argument 'sku' follows default argument", {4, 5}),
+    "colour": ("import enum\n\n\n@enum.unique\nclass Colour(enum.Enum):\n    RED = 1\n    BLUE = 2\n",
+               "import enum\n\n\n@enum.unique\nclass Colour(enum.Enum):\n    RED = 1\n    BLUE = 1\n",
+               "ValueError: duplicate values found in <enum 'Colour'>: BLUE -> RED", {4, 5}),
+    "word": ("import re\n\nWORD = re.compile(r'(\\w+)')\n", "import re\n\nWORD = re.compile(r'(\\w+')\n",
+             "missing ), unterminated subpattern at position 0", {3}),
+    "limits": ("import json\n\nLIMITS = json.loads('{\"a\": 1}')\n", "import json\n\nLIMITS = json.loads(\"{'a': 1}\")\n",
+               "json.decoder.JSONDecodeError: Expecting property name enclosed in double quotes", {3}),
+    "options": ("import argparse\n\nOPTIONS = argparse.ArgumentParser()\nOPTIONS.add_argument('-v')\n",
+                "import argparse\n\nOPTIONS = argparse.ArgumentParser()\nOPTIONS.add_argument('-v')\nOPTIONS.add_argument('-v')\n",
+                "argparse.ArgumentError: argument -v: conflicting option string: -v", {5}),
+    "stock": ("import shelf\n\nSTOCK = shelf.table(id=1, name='')\n", "import shelf\n\nSTOCK = shelf.table(name='')\n",
+              "TypeError: a table needs an id", {3}),
+}
+# Module -> what it is changed to: this machine may be why it doesn't load, or is
+NOT_HERE = {
+    "drives": "import driver\n\nNAME = driver.__name__\n",
+    "serves": "import shelf\n\nNAME = shelf.connect()\n",
+    "holds": "import shelf\n\nNAME = shelf.room()\n",
+    "learns": "import shelf\n\nNAME = shelf.fast()\n",
+    "rates": "from urllib.request import urlopen\n\nNAME = urlopen('http://rates.example.com/latest').read()\n",
+    "config": "import configparser\n\nCONFIG = configparser.ConfigParser()\nCONFIG.read('settings.ini')\nNAME = CONFIG['app']['name']\n",
+}
+
+
+@pytest.fixture
+def packages(tmp_path, monkeypatch):
+    """Installed packages, as far as llmproof can tell: outside the project."""
+    folder = tmp_path / "lib" / "site-packages"
+    folder.mkdir(parents=True)
+    (folder / "shelf.py").write_text(SHELF, encoding="utf-8")
+    (folder / "driver.py").write_text(DRIVER, encoding="utf-8")
+    monkeypatch.setenv("PYTHONPATH", str(folder))
+
+
+def test_a_module_that_no_longer_loads_is_proven_wherever_the_error_was_raised(make_repo, packages):
+    # Nothing imports the first ones, and each only defines things, as it did before the change: loading one runs nothing else.
+    # Found on 23 December 2026: of seven changes like these, llmproof had proven none.
+    uses = "".join(f"import {name}\n" for name in ("stock", *NOT_HERE))
+    old = {"uses.py": uses, **{f"{name}.py": case[0] for name, case in NO_LONGER_LOADS.items()},
+           **{f"{name}.py": "NAME = 'x'\n" for name in NOT_HERE}}
+    new = {**{f"{name}.py": case[1] for name, case in NO_LONGER_LOADS.items()}, **{f"{name}.py": text for name, text in NOT_HERE.items()}}
+    result = _check(make_repo(old, new), mutants=False)
+    found = {f.function: f for f in result.findings}
+    assert sorted(found) == sorted(NO_LONGER_LOADS), (result.stopped, result.notes)
+    for name, (_, _, error, lines) in NO_LONGER_LOADS.items():
+        assert (found[name].kind, found[name].file) == ("changed", f"{name}.py")
+        assert error in found[name].actual and found[name].line in lines, (found[name].actual, found[name].line)
+    notes = "\n".join(result.notes)
+    # A package that can't load here, or whose own error your code meets, may be this machine's doing
+    assert "could not import drives: RuntimeError: no driver on this machine (raised at drives.py:1)" in notes, notes
+    assert "could not import serves: RuntimeError: the server isn't running (raised at serves.py:3)" in notes, notes
+    assert "could not import holds: shelf.Full: no room left (raised at holds.py:3)" in notes, notes
+    # and these are: a graphics card, another machine, which llmproof doesn't let your code reach, and a file
+    assert "(raised at learns.py:3). It needs a graphics card, which this machine lacks or which isn't set up here" in notes, notes
+    assert "It needs an answer from rates.example.com, which llmproof doesn't let your code reach" in notes, notes
+    assert "could not import config: KeyError: 'app' (raised at config.py:5). It needs the file settings.ini" in notes, notes
+
+
+def test_a_check_that_stops_says_when_it_cant_tell_whose_error_it_was(make_repo, packages):
+    double = "def double(n: int) -> int:\n    return n * 2\n"
+    serves = "import shelf\n\nSERVER = shelf.connect()\n\n\n" + double.replace("n * 2", "n + n")
+    result = _check(make_repo({"app.py": double}, {"app.py": serves}))
+    assert not result.findings and result.stopped, result.findings
+    assert result.stopped.endswith("app: RuntimeError: the server isn't running (raised at app.py:3). The error was raised "
+                                   "outside your code, so llmproof can't tell whether the change or this machine is why."), result.stopped
+
+
 HELPERS = SLUG + "\n\ndef keep(x: int) -> int:\n    return x\n"
 KEPT = "def keep(x: int) -> int:\n    return x\n"  # slug deleted
 EARLY = "from helpers import slug\n\n\ndef url(title: str) -> str:\n    return '/p/' + slug(title)\n"

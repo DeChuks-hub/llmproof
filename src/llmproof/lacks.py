@@ -65,6 +65,9 @@ def rests_on(bare: dict, first: dict | None, second: dict | None, numbers: dict[
 _NEEDS = {
     "program": "the program {}, which isn't on this machine or failed",
     "package": "the package {}, which isn't installed here",
+    "library": "the library {}, which isn't on this machine",
+    "graphics card": "a graphics card, which this machine lacks or which isn't set up here",
+    "machine": "an answer from {}, which llmproof doesn't let your code reach",
     "service": "a service at {}, which doesn't answer here",
     "database": "the database {}, which has no tables here",
     "keyboard": "an answer at the keyboard, which a check can't give",

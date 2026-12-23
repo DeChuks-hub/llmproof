@@ -355,7 +355,7 @@ def _watch_programs() -> None:
             if name:
                 Lacks.ask("program", name, missed=True)
             raise
-        if name:
+        if name and (not Lacks.loading or _yours()):
             Lacks.started.append((self, name))
 
     @functools.wraps(system)
@@ -504,11 +504,65 @@ def _want(error: BaseException, since: int) -> list:
         return [("time zones", "")]
     if isinstance(error, locale.Error):
         return [("locale", "")]
+    step = error.__traceback__
+    while step is not None and step.tb_next is not None:
+        step = step.tb_next
+    raised = "" if step is None else step.tb_frame.f_code.co_filename
+    if FILES is not None and not FILES.is_yours(raised) and _FOR_A_GPU.search(str(error)):
+        return [("graphics card", "")]
+    if FILES is not None and os.path.basename(raised) == "configparser.py":  # it reads a file that isn't there as an empty one
+        return [key for key in asked if key[0] in ("kept file", "shared file") or
+                key[0] in ("file", "project file") and not FILES.has(key[1])]
+    if isinstance(error, OSError) and step is not None and FILES is not None and FILES.is_pythons(raised) and "ctypes" in raised:
+        return [("library", str(step.tb_frame.f_locals.get("name")))]
     if kind[1] == "TclError" and "display" in str(error):
         return [("display", "")]
     if isinstance(error, RuntimeError) and str(error).startswith("Working outside of "):  # Flask's: a request or an application
         return [("context", str(error)[len("Working outside of "):].split(" context")[0])]
     return []
+
+
+_FOR_A_GPU = re.compile(r"\b(?:CUDA|NVIDIA|NVML|GPUs?\b)")
+# Errors about how your code uses a package, which it raises as your module loads: a second route of the same name, a class with
+# a field it can't read. Any other error of a package's own may be about this machine.
+_OF_USE = {*(("builtins", name) for name in ("TypeError", "ValueError", "AttributeError", "NameError", "KeyError", "IndexError",
+                                             "AssertionError")),
+           *(("pydantic", name) for name in ("PydanticUserError", "PydanticSchemaGenerationError", "ConfigError")),
+           ("pydantic_core", "SchemaError"), ("fastapi", "FastAPIError"), ("jinja2", "TemplateSyntaxError"),
+           ("attr", "UnannotatedAttributeError"), ("django", "FieldError"),
+           *(("sqlalchemy", name) for name in ("ArgumentError", "InvalidRequestError", "NoForeignKeysError",
+                                               "AmbiguousForeignKeysError", "DuplicateColumnError"))}
+
+
+def _reached() -> list:
+    """The other machine your module reached for as it loaded, which llmproof doesn't let it do."""
+    return [["machine", Away.host or "another machine"]] if Away.times else []
+
+
+def _not_loaded(error: BaseException) -> dict:
+    """Why a module didn't load: the traceback ("detail"), what it asked for that this machine lacks ("lacks"), and whether
+    this machine may be why, whatever the change did ("elsewhere"). It is your code's doing where a line of yours raised the
+    error, or used Python's own library or a package in a way it refuses: a dataclass whose fields are in the wrong order. It may
+    not be where a package raised it as it loaded, or the system did (OSError), or it is of a kind a package keeps for itself."""
+    text = "".join(traceback.format_exception(type(error), error, error.__traceback__))
+    if FILES is None:
+        return {"detail": text[-3000:], "lacks": [], "elsewhere": True}
+    Lacks.loading = False
+    Lacks.ended()
+    Lacks.blank.update({name: True for name in Lacks.elsewhere if name in _safe_str(error)})  # "set OPENAI_API_KEY", say
+    lacks = _wanting(error, 0)
+    lacks += [lack for lack in [*([*key] for key in sorted(Lacks.missed)), *_reached()] if lack not in lacks]
+    frames = [frame for frame in traceback.extract_tb(error.__traceback__) if not FILES.is_llmproofs(frame.filename)]
+    yours = [place for place, frame in enumerate(frames) if FILES.is_yours(frame.filename)]
+    if yours and len(text) > 3000:  # what a package did after it can take pages
+        text = f"{traceback.format_list([frames[yours[-1]]])[0]}  ...\n{text[-2500:]}"
+    after = frames[yours[-1] + 1:] if yours else frames
+    of_use = (type(error).__module__.partition(".")[0], type(error).__name__) in _OF_USE or \
+        all(FILES.is_pythons(frame.filename) for frame in after)
+    unread = isinstance(error, SyntaxError) and os.path.isabs(error.filename or "") and not FILES.is_yours(error.filename)
+    elsewhere = not yours or unread or any(frame.name == "<module>" for frame in after) or bool(after) and (
+        not of_use or isinstance(error, (OSError, ImportError, RuntimeError, MemoryError, EOFError, SystemExit, KeyboardInterrupt)))
+    return {"detail": text[-3000:], "lacks": lacks, "elsewhere": elsewhere}
 
 
 def _known(module: str) -> bool:
@@ -3445,16 +3499,16 @@ def main(job_path: str) -> None:
         else:
             module = importlib.import_module(job["module"])
     except BaseException as exc:  # includes SystemExit from module-level code
-        detail = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))[-3000:]
-        result["error"] = {"kind": "import", "detail": detail, "lacks": _wanting(exc, 0) if job.get("home") else []}
+        result["error"] = {"kind": "import", **_not_loaded(exc)}
         Lacks.settle(set())
         flush()
         return
     Lacks.loading = False
+    Lacks.ended()
     Lacks.settle(set())
     if FILES is not None:
         FILES.settle()
-    result["loaded"] = [[*key] for key in Lacks.asked]
+    result["loaded"] = [*([*key] for key in Lacks.asked), *_reached()]
     # Saved now, and after each function: a run that ends on its own (out of memory, or ended by the system or by the
     # code it calls) keeps what it found, and the engine knows the module imported (see engine._harness)
     result["imported"] = True
