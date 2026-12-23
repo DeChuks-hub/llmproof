@@ -334,6 +334,8 @@ class _LineRecorder:
             name = frame.f_code.co_filename
             by = None if name.startswith("<") or any(part in name for part in _INSTALLED) else self._relative(name)
             if by is not None:
+                if self.current is not None and frame.f_code.co_name == self.current.rpartition("::")[2].partition("[")[0]:
+                    return  # the test itself, which keeps nothing of it for another
                 file = os.path.basename(by)
                 kept = file == "conftest.py" or (frame.f_code.co_name == "<module>" and not
                                                  (file.startswith("test_") or file.endswith("_test.py")))
