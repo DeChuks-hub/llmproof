@@ -322,6 +322,7 @@ def test_what_a_process_of_the_codes_own_does_with_files_says_nothing(tmp_path, 
     # Each process has copies of its own: work done in turn before, and in several processes now, is no change of behaviour
     found = _calls(workspace, tmp_path, '''
 import multiprocessing
+import os
 from concurrent.futures import ProcessPoolExecutor
 
 SPAWN = multiprocessing.get_context("spawn")
@@ -350,18 +351,31 @@ def call_hands_over():
         return pool.submit(_text, "todo.txt").result()
 
 
+def call_lists():
+    with ProcessPoolExecutor(1, mp_context=SPAWN) as pool:
+        pool.submit(_part, 7).result()
+    return os.listdir("parts")
+
+
 def call_neither():
     with ProcessPoolExecutor(1, mp_context=SPAWN) as pool:
         return pool.submit(_text, "data.txt").result()
 
 
+def call_looks():  # that a folder is there, which each step of a path asks (os.path.realpath)
+    with ProcessPoolExecutor(1, mp_context=SPAWN) as pool:
+        pool.submit(_text, "data.txt").result()
+    return os.path.isdir("parts") and os.path.isdir(os.path.dirname(os.path.realpath(__file__)))
+
+
 def call_none():
     return _text("data.txt")
-''', {"data.txt": "kept"})
+''', {"data.txt": "kept", "parts/1.txt": "1"})
     for name, file in (("call_gathers", "part-0.txt"), ("call_hands_over", "todo.txt")):
         assert found[name]["raises"] == "FileNotFoundError" and ["shared file", file, True] in found[name]["asked"], found[name]
-    assert (found["call_neither"]["value"], found["call_none"]["value"]) == ("kept", "kept")
-    assert not [name for call in ("call_neither", "call_none") for _, name, missed in found[call]["asked"] if missed]
+    assert found["call_lists"]["value"] == ["1.txt"] and ["shared file", "parts", True] in found["call_lists"]["asked"]
+    assert [found[name]["value"] for name in ("call_neither", "call_looks", "call_none")] == ["kept", True, "kept"]
+    assert not [name for call in ("call_neither", "call_looks", "call_none") for _, name, missed in found[call]["asked"] if missed]
 
 
 def test_a_call_says_what_it_needs_of_your_project_and_can_go_without_it(tmp_path, workspace):

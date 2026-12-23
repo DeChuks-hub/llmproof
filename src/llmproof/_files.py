@@ -528,9 +528,9 @@ class View:
             return "file" if self.from_here or not os.path.isabs(text) else "project file", rel
         return "file", self._called(full)
 
-    def note(self, asked: _Asked, there: bool, missed: bool = False) -> None:
+    def note(self, asked: _Asked, there: bool, missed: bool = False, inside: bool = False) -> None:
         """Note what the code asks for: what isn't there, and what it takes from the folder it runs in, which is only what
-        llmproof goes by. missed: it is there, and llmproof keeps it back."""
+        llmproof goes by. missed: it is there, and llmproof keeps it back. inside: it asks what a folder holds."""
         self.said[asked.full] = asked.text
         if self.taken and not there and self.without(asked.full):
             self.sought = True
@@ -539,7 +539,7 @@ class View:
         if place is None or place[1] == ".":
             return
         kind, name = place
-        if missed or self.others:
+        if missed or self.others and (inside or not there or not self.is_folder(asked.full)):  # that a folder is there is no news
             self.ask("kept file" if missed else "shared file", name, True)
         elif not there or kind == "file" and not os.path.isabs(name) and name[:2] != "~/":
             self.ask(kind, name)
@@ -551,12 +551,12 @@ class View:
         if place is not None:
             self.ask(kind, place[1], True)
 
-    def look(self, asked: _Asked) -> str | None:
-        """Where to look at what the code names, and None where there is nothing for it."""
+    def look(self, asked: _Asked, inside: bool = False) -> str | None:
+        """Where to look at what the code names, or at what it holds (inside), and None where there is nothing for it."""
         place = self.found(asked.full)
         kept_back = place is None and (_key(asked.full) in self.withheld or
                                        self.stand_in(asked.full) == asked.full and _there(asked.full))
-        self.note(asked, place is not None, missed=kept_back)
+        self.note(asked, place is not None, missed=kept_back, inside=inside)
         return place
 
     def missing(self, full: str) -> str:
@@ -713,7 +713,7 @@ class View:
 
     def listed(self, asked: _Asked) -> dict[str, _Entry]:
         """A folder's entries, less what llmproof keeps back. pytest, which looks for the proofs in one of _APART, finds them."""
-        if self.look(asked) is None:
+        if self.look(asked, inside=True) is None:
             real.listdir(self.missing(asked.full))  # raises
         rel = _inside(asked.full, self.root)
         if rel is not None and not self.installed(asked.full + os.sep) and not _of(_caller(), "_pytest") and (
