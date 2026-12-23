@@ -899,7 +899,7 @@ def _functions(view: View) -> dict[str, typing.Callable]:
         return view.links[place] if place in view.links else reads(path, dir_fd=dir_fd)
 
     def runs_in():
-        if not _of(_caller(), "ntpath", "posixpath") and view.asks():
+        if not _of(_caller(), "ntpath") and view.asks():  # whose realpath asks whatever the path is
             view.from_here = True
         return view.cwd
 
@@ -1034,7 +1034,7 @@ def _in_the_end(view: View, function: typing.Callable) -> typing.Callable:
 
 
 def _from_here(view: View, function: typing.Callable) -> typing.Callable:
-    """For os.path.abspath and realpath: a relative path is one from the folder the code runs in."""
+    """For what makes a full path of a relative one: that starts from the folder the code runs in."""
     @functools.wraps(function)
     def full(path, *args, **kwargs):
         path = os.fspath(path)
@@ -1139,7 +1139,9 @@ def install(home: dict, ask: typing.Callable) -> View:
             swap(os.path, name, _looks(view, found, itself=name in ("lexists", "islink", "isjunction")))
     if hasattr(os.path, "_getfinalpathname"):
         swap(os.path, "_getfinalpathname", _in_the_end(view, getattr(os.path, "_getfinalpathname")))
-    for name in ("abspath", "realpath"):
+    # Windows says itself where a path leads. Elsewhere realpath asks lstat, readlink, getcwd and abspath, all stood in for here:
+    # handed a full path, it would name what isn't there in full, which Python 3.12 and older don't
+    for name in ("abspath", "realpath") if os.name == "nt" else ("abspath",):
         setattr(os.path, name, _from_here(view, getattr(os.path, name)))
     swap(io, "open_code", _looks(view, io.open_code))
     swap(io, "open", _opens(view))

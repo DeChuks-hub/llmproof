@@ -177,6 +177,13 @@ def test_a_file_your_code_names_by_a_relative_path_is_your_projects_own(tmp_path
     assert [path.name for path in (project / "out").iterdir()] == ["old.txt"]  # and never in your project
 
 
+@pytest.mark.parametrize("path", ["Path('limits.json').resolve()", "os.path.realpath('limits.json')", "os.path.abspath('limits.json')",
+                                  "os.path.join(os.getcwd(), 'limits.json')"])
+def test_a_file_whose_full_path_starts_from_the_folder_the_code_runs_in_is_named_from_there(tmp_path, path):
+    source = f"import os\nfrom pathlib import Path\n\n\ndef read():\n    return open({path}).read()\n"
+    assert _ran(tmp_path / "project", {"app.py": source}, {"read": [[]]})["read"][0]["lacks"][0][:2] == ["file", "limits.json"]
+
+
 def test_code_that_shares_its_work_out_to_other_processes_runs_as_it_does_for_you(tmp_path):
     # Python hands each of them this one's sys.argv, which here notes that your code looks for a command-line argument.
     source = ("import sys\nfrom concurrent.futures import ProcessPoolExecutor\n\n\ndef size(text: str) -> int:\n    return len(text)\n"
