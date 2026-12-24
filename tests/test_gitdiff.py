@@ -375,3 +375,13 @@ class _Answers:
 
     def close(self) -> None:
         pass
+
+
+@pytest.mark.parametrize("lines, deletions, inside", [
+    ({3}, set(), True), ({5}, set(), True), ({2, 6}, set(), False), (set(), {3}, True), (set(), {4}, True),
+    (set(), {5}, False),  # gone after its last line, a closing brace
+    (set(), {2}, False), (set(), set(), False)])
+def test_a_change_edits_a_function_where_a_line_in_it_is_new_or_gone(lines, deletions, inside):
+    # In JavaScript and Go only new lines counted: a change that deleted a check at the top of a function was no change
+    change = gitdiff.ChangedFile("a.ts", "a.ts", lines, deletions)
+    assert change.edits(3, 5) is inside and change.altered is bool(lines or deletions)

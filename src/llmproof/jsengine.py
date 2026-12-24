@@ -34,7 +34,7 @@ import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import gitdiff, lacks, outcomes, sandbox
+from . import gitdiff, jsuses, lacks, outcomes, sandbox
 
 JS_SUFFIXES = (".js", ".mjs", ".cjs", ".ts", ".mts", ".cts")
 _TESTS = re.compile(r"(^|/)(__tests__|tests?|spec|e2e)/|\.(test|spec)\.[cm]?[jt]s$")
@@ -766,6 +766,7 @@ class Target:
     old_params: list[Param] | None = None
     consts: dict = field(default_factory=dict)
     declared: bool = False
+    uses: str = ""  # what it uses that the change altered, for one the change doesn't edit itself (jsuses.py)
 
     @property
     def key(self) -> str:
@@ -923,19 +924,21 @@ class _JsRun:
         drawn: list[str] = []
         for change in self.changes:
             try:
-                lines = (self.root / change.path).read_text(encoding="utf-8").splitlines()
+                text = (self.root / change.path).read_text(encoding="utf-8")
             except (OSError, UnicodeDecodeError) as exc:
                 self.note(f"could not read {change.path}: {exc}")
                 continue
+            lines = text.splitlines()
             callables, error = self.discover(change.path)
             if callables is None:
                 self.note(f"could not import {change.path}: {error}")
                 self.import_errors.append((change.path, error))
                 continue
             by_name = {c["name"]: c for c in callables}
-            before = len(found), len(drawn)
+            before = len(found)
+            beside, unused = self._beside(change, text, callables)
             for c in callables:
-                if not any(c["start"] <= n <= c["end"] for n in change.lines):
+                if not change.edits(c["start"], c["end"]) and c["name"] not in beside:
                     continue
                 if c.get("react"):
                     drawn.append(f"{change.path}:{c['name']}")
@@ -946,8 +949,13 @@ class _JsRun:
                            ctor=parse_params(owner["params"]) if owner else [],
                            ctor_doc=jsdoc_types(lines, owner["start"]) if owner else {})
                 t.consts = _code_constants(lines, c["start"], c["end"])
+                t.uses = beside.get(c["name"], "")
                 found.append(t)
-            if len(found) == before[0] and len(drawn) > before[1]:
+            if unused:
+                self.note(f"{change.path}: {', '.join(unused[:3])}{', ...' if len(unused) > 3 else ''} changed, and no function that "
+                          "this file exports uses it, so llmproof couldn't check what that does")
+            if len(found) == before and (unused or any(c.get("react") and (change.edits(c["start"], c["end"]) or c["name"] in beside)
+                                                       for c in callables)):
                 self.result.stats.unrunnable.append(change.path)
         if drawn:
             named = ", ".join(drawn[:3]) + (f" and {len(drawn) - 3} more" if len(drawn) > 3 else "")
@@ -965,6 +973,15 @@ class _JsRun:
                     if t.rel == rel and t.name in old:
                         t.in_base, t.old_params = True, parse_params(old[t.name]["params"])
         return found
+
+    def _beside(self, change, text: str, callables: list[dict]) -> tuple[dict[str, str], list[str]]:
+        """What the change to a file alters outside the functions it edits: the others that use it, and what none of them does."""
+        if not change.old_path:
+            return {}, []  # a new file: every function in it is the change's
+        try:
+            return jsuses.reached(gitdiff.show(self.root, self.base.sha, change.old_path), text, callables, change)
+        except gitdiff.GitError:
+            return {}, []
 
     def _export_base(self) -> bool:
         if self.base_dir is None:
@@ -1146,7 +1163,7 @@ class _JsRun:
             body = self._assertion(t, c.row, c.expect, waits)
             ends = "code" in c.expect
             title = f"{call} still {present(describe(c.expect))}"
-            doc = [f"llmproof: behaviour changed in {t.label}", "",
+            doc = [f"llmproof: behaviour changed in {t.label}" + (f", which uses {t.uses}" if t.uses else ""), "",
                    f"Before this change ({short}), {call} {describe(c.expect)}.", f"Now it {present(describe(c.other))}.",
                    "", f"This test pins the old behaviour, so it fails on your code and passes on {short}.",
                    "If you meant to change this, delete the test. If not, it shows the regression."]
@@ -1241,7 +1258,8 @@ class _JsRun:
             except (OSError, IndexError, ValueError):
                 suspect = None
             if c.kind == "changed":
-                facts = [("input", call), ("before", describe(c.expect)), ("now", describe(c.other)),
+                facts = [*([("uses", f"{t.uses}, which the change altered")] if t.uses else []),
+                         ("input", call), ("before", describe(c.expect)), ("now", describe(c.other)),
                          ("differs on", f"{c.extra['differs']} of {c.extra['compared']} inputs tried")]
                 expected, actual = describe(c.expect), describe(c.other)
             else:
@@ -1297,8 +1315,8 @@ class _JsRun:
                 continue
             phrase = None
             if found.kind == "changed" and not self.o.strict and self.intent:
-                phrase = (self.intent.mentions(t.member) or (self.intent.mentions(t.owner) if t.kind == "class"
-                                                             else None) or self._names_inputs(found, plans[t.key]))
+                phrase = (self.intent.mentions(t.member) or (self.intent.mentions(t.owner) if t.kind == "class" else None)
+                          or (self.intent.mentions(t.uses) if t.uses else None) or self._names_inputs(found, plans[t.key]))
             if phrase:
                 intended.append((found, phrase))
             else:
@@ -1355,7 +1373,7 @@ class _JsRun:
 
 def check(root: Path, base, changes: list, intent, options, ws, say, result, limit: int) -> None:
     """The JavaScript and TypeScript part of a check: findings, notes and counts go into ``result``."""
-    changes = skip_built(root, [c for c in changes if runs(root, c.path) and c.lines], result)
+    changes = skip_built(root, [c for c in changes if runs(root, c.path) and c.altered], result)
     if not changes:
         return
     node, why = find_node(getattr(options, "node", None))

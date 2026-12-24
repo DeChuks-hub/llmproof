@@ -302,7 +302,7 @@ class _GoRun:
                 continue
             lines = (self.root / change.path).read_text(encoding="utf-8", errors="replace").splitlines()
             for fn in info.get("functions", []):
-                if not any(fn["start"] <= n <= fn["end"] for n in change.lines):
+                if not change.edits(fn["start"], fn["end"]):
                     continue
                 label = f"{change.path}:{fn['receiver'] + '.' if fn['receiver'] else ''}{fn['name']}"
                 why = ("methods are not supported yet" if fn["receiver"] else
@@ -643,7 +643,7 @@ class _GoRun:
 
 def check(root: Path, base, changes: list, intent, options, ws, say, result, limit: int) -> None:
     """The Go part of a check: findings, notes and counts go into ``result``."""
-    changes = skip_built(root, [c for c in changes if is_source(c.path) and c.lines], result, machine_made)
+    changes = skip_built(root, [c for c in changes if is_source(c.path) and c.altered], result, machine_made)
     if not changes:
         return
     go, why = find_go(getattr(options, "go", None))

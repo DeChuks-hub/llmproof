@@ -345,9 +345,9 @@ def _check(options: Options, say: Callable[[str], None]) -> Result:
             return result
     result.base = base.label
     python = [c for c in changes if c.path.endswith(".py")]
-    scripts = [c for c in changes if c.lines and jsengine.runs(root, c.path)]
-    gofiles = [c for c in changes if goengine.is_source(c.path) and c.lines]
-    result.stats.unrunnable = [c.path for c in changes if c.lines and jsengine.unrunnable(c.path) and c not in scripts]
+    scripts = [c for c in changes if c.altered and jsengine.runs(root, c.path)]
+    gofiles = [c for c in changes if c.altered and goengine.is_source(c.path)]
+    result.stats.unrunnable = [c.path for c in changes if c.altered and jsengine.unrunnable(c.path) and c not in scripts]
     if result.stats.unrunnable:
         result.notes.append(jsengine.unrunnable_note(result.stats.unrunnable))
     for change in python + scripts + gofiles:  # OneDrive's Files On-Demand: read now, or say which and why not

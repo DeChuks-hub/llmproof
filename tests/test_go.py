@@ -103,6 +103,16 @@ def test_a_go_regression_and_a_new_crash_are_each_proven_with_a_go_test(make_rep
 
 
 @pytest.mark.skipif(shutil.which("go") is None, reason="needs Go on PATH")
+def test_a_go_change_that_only_deletes_lines_is_checked(make_repo):
+    # Only new lines counted: with its check gone, Average([]) divides by zero, and that was "nothing to check"
+    new = PRICING.replace('\tif len(xs) == 0 {\n\t\treturn 0, errors.New("empty")\n\t}\n', "").replace('import "errors"\n\n', "")
+    repo = make_repo({"go.mod": "module example.com/shop\n\ngo 1.21\n", "pricing/pricing.go": PRICING}, {"pricing/pricing.go": new})
+    result = check(Options(path=str(repo), python=sys.executable, examples=40, jobs=1))
+    assert [(f.kind, f.call) for f in result.findings] == [("changed", "Average([]int{})")], result.notes
+    assert "divide by zero" in result.findings[0].actual
+
+
+@pytest.mark.skipif(shutil.which("go") is None, reason="needs Go on PATH")
 def test_a_big_go_file_is_read_whole(make_repo):
     # 300 functions: the reader's JSON (about 55,000 characters) is more than the end of a run's output that is kept
     pad = "".join(f"\nfunc Pad{n}(alpha int, beta string) (int, error) {{ return alpha + len(beta), nil }}\n"

@@ -122,6 +122,14 @@ class ChangedFile:
     lines: set[int] = field(default_factory=set)  # added or changed lines, current numbering
     deletions: set[int] = field(default_factory=set)  # lines right after which old lines were removed
 
+    @property
+    def altered(self) -> bool:
+        return bool(self.lines or self.deletions)
+
+    def edits(self, start: int, end: int) -> bool:
+        """Whether the change is within these lines, whose last closes what the first opens: lines gone after it are outside."""
+        return any(start <= n <= end for n in self.lines) or any(start <= n < end for n in self.deletions)
+
 
 _HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 

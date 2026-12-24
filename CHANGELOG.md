@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **A JavaScript or TypeScript change outside the exported functions is checked, and so is one that only deletes
+  lines.** Only lines added or edited inside an exported function counted. A change that deleted a check at the top of
+  one, or altered a constant, an import, a class's field or a function the module keeps to itself, was "nothing to
+  check". The file's exported functions that use what changed, directly or through others in it, now run on both
+  versions, and a finding names what that is ("uses RATE, which the change altered"). What none of them uses is named
+  in a note. In Go, a change that only deletes lines is checked too.
 - **TypeScript and JSX are checked as your project's build reads them.** Node can't run most front ends and Next.js
   projects as they are written, so the check stopped at the first import: of `@/lib/price`, a stylesheet or a picture,
   at JSX, or at a type imported from a package like a value. llmproof now finds files by the `paths` of your
