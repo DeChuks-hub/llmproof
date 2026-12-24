@@ -252,9 +252,9 @@ def test_no_process_a_check_starts_ever_sees_a_secret(make_repo, monkeypatch):
         monkeypatch.setenv(name, value)
     seen, real = [], sandbox.run
 
-    def spy(cmd, cwd, env, timeout):
+    def spy(cmd, cwd, env, *more):
         seen.append((Path(cmd[0]).stem, env))
-        return real(cmd, cwd, env, timeout)
+        return real(cmd, cwd, env, *more)
 
     monkeypatch.setattr(sandbox, "run", spy)
     files = {"calc.py": CALC_OLD,
@@ -278,9 +278,9 @@ def test_a_projects_own_settings_can_never_let_a_secret_through(make_repo, monke
     monkeypatch.setenv("SERVICE_API_TOKEN", "fake-value-1a2b3c")
     seen, real = [], sandbox.run
 
-    def spy(cmd, cwd, env, timeout):
+    def spy(cmd, cwd, env, *more):
         seen.append(env)
-        return real(cmd, cwd, env, timeout)
+        return real(cmd, cwd, env, *more)
 
     monkeypatch.setattr(sandbox, "run", spy)
     settings = '[tool.llmproof]\nkeep-env = ["SERVICE_API_TOKEN"]\nkeep_env = ["SERVICE_API_TOKEN"]\n'
