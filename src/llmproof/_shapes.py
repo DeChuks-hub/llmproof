@@ -619,6 +619,16 @@ def _whole(result):
     """What a lazy result comes to: a coroutine is run, and a generator read, a little."""
     if type(result) is Stand:
         return
+    if isinstance(result, collections.abc.AsyncIterator):
+        async def read():
+            left = 20
+            async for _ in result:
+                left -= 1
+                if not left:
+                    break
+
+        asyncio.run(read())
+        return
     if inspect.isawaitable(result):
         async def wait():
             return await result

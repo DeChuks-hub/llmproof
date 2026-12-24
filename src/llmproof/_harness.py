@@ -3402,8 +3402,43 @@ def _works(called) -> bool:
     return getattr(called, "id", "") not in _ASKS
 
 
-async def _await(awaitable):
-    return await awaitable
+async def _wait_for(given, way: list):
+    """What a call comes to: awaited where it is to be, and the items of an async generator as a list, up to those canon keeps of an
+    iterator's. ``way`` is told how, for the test that shows it (render._waiting): "run" a coroutine, as asyncio.run takes it, "wait" for
+    anything else to await (a future), or read the "items"."""
+    if inspect.isawaitable(given):
+        way[:] = ["run" if inspect.iscoroutine(given) else "wait"]
+        given = await given
+    if not _streams(given):
+        return given
+    way[:], items = ["items"], []
+    async for item in given:
+        items.append(item)
+        if len(items) > 1000:
+            return iter(items)  # more than canon keeps
+    return items
+
+
+def _streams(given) -> bool:
+    return isinstance(given, cabc.AsyncIterator) and not _is_spy(given)
+
+
+def _promised(tp, way: list):
+    """What a function's annotation says of what its call came to: ``-> Awaitable[int]`` says int of the awaited value, and nothing
+    is said of it by ``-> Job``, a class of yours to await, or of a list of its items by ``-> AsyncIterator[int]``."""
+    origin, args = typing.get_origin(tp) or tp, typing.get_args(tp)
+    if not way or origin is typing.Literal:
+        return tp
+    if way == ["items"]:
+        return inspect.Parameter.empty
+    if origin is getattr(typing, "Annotated", object()):
+        return _promised(args[0], way)
+    if origin in _UNION_TYPES:
+        held = [_promised(arg, way) for arg in args]
+        return inspect.Parameter.empty if inspect.Parameter.empty in held else typing.Union[tuple(held)]
+    if isinstance(origin, type) and issubclass(origin, cabc.Awaitable):
+        return args[-1] if args and origin in (cabc.Awaitable, cabc.Coroutine, asyncio.Future, asyncio.Task) else inspect.Parameter.empty
+    return tp
 
 
 HARD_STOP = 3.0  # at most this long past its time limit, faulthandler ends a call that holds the interpreter
@@ -3718,19 +3753,20 @@ def _call_with(target: Target, values: list, watchdog: Watchdog, timeout: float,
     # The arguments a caller passes in, as they were before the call: the law that it leaves them alone (see _pure)
     found = {i: _snapshot(values[i]) for i in _passed_in(target, values)} if keep is not None and state else {}
     tracer, tick = LineTrace(trace, only) if trace else None, Lacks.tick
+    way: list[str] = []  # how what the call gave was waited for (_wait_for)
     watchdog.ready(timeout)
     watchdog.deadline = time.monotonic() + timeout
     if tracer is not None:
         tracer.start()
     try:
         result = call(*args, **kwargs)
-        if inspect.isawaitable(result):
-            result = asyncio.run(_await(result))
+        if inspect.isawaitable(result) or _streams(result):
+            result = asyncio.run(_wait_for(result, way))
         if keep is not None:
             keep.update(values=values, result=result)
         out = {"k": "ok", "r": canon(result)}
         if target.returns is not inspect.Parameter.empty and not target.is_generator:
-            wrong = check_type(result, target.returns)
+            wrong = check_type(result, _promised(target.returns, way))
             if wrong is not None:
                 out["c"] = wrong
     except KeyboardInterrupt:
@@ -3745,6 +3781,8 @@ def _call_with(target: Target, values: list, watchdog: Watchdog, timeout: float,
         if tracer is not None:
             tracer.stop()
         watchdog.deadline = None
+    if way:
+        out["awaits"] = way[0]
     if tracer is not None:
         out["lines"] = sorted(tracer.seen)[:500]
     if out["k"] == "ok" and state:
@@ -3938,6 +3976,8 @@ def law_plan(module, qualname: str, target: Target) -> dict:
     partner = _partner(module, cls, name, kind, own) if kind != "init" else None
     if partner is not None and partner[0]["at"] not in loose:
         plan["undo"] = partner
+        if inspect.iscoroutinefunction(getattr(module if kind == "function" else cls, partner[0]["partner"], None)):
+            partner[0]["awaits"] = "run"  # as a test waits for it (render._partner)
     if (kind == "init" or (kind == "method" and name in ("__eq__", "__ne__", "__hash__"))) \
             and isinstance(cls, type) and cls.__eq__ is not object.__eq__:
         plan["alike"] = ({}, None)
@@ -3973,14 +4013,12 @@ def same_role(first: str, second: str) -> bool:
 
 
 def _law_call(func, args, kwargs, watchdog: Watchdog, timeout: float):
-    """One more call a law needs, under the time limit of any call: what it returned, awaited if need be."""
+    """One more call a law needs, under the time limit of any call: what it came to (_wait_for)."""
     watchdog.ready(timeout)
     watchdog.deadline = time.monotonic() + timeout
     try:
         result = func(*args, **kwargs)
-        if inspect.isawaitable(result):
-            result = asyncio.run(_await(result))
-        return result
+        return asyncio.run(_wait_for(result, [])) if inspect.isawaitable(result) or _streams(result) else result
     finally:
         watchdog.deadline = None
 

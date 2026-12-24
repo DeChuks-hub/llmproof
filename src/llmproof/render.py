@@ -50,6 +50,13 @@ GIVEN_STATE = '''def _given_state(obj, state):
     + _GIVEN
 
 
+# Written into a test of a call that gives something else to wait for than a coroutine, which asyncio.run takes (_waiting).
+WAITED = '''async def _waited(given):
+    """What a call comes to: its answer, awaited where it is to be, or the items of an async generator."""
+    given = await given if inspect.isawaitable(given) else given
+    return [item async for item in given] if hasattr(given, "__anext__") else given'''
+
+
 class Imports:
     """The imports a generated test needs, collected while its code is written, and the helpers it defines."""
 
@@ -220,14 +227,38 @@ def _var(name: str, taken: set[str]) -> str:
     return candidate
 
 
+def _waiting(way: str, made: str, imp: Imports) -> str:
+    """The source of a call, waited for as ``way`` says (engine._awaits): "run", a coroutine, or anything else to wait for by a helper;
+    or in words, as an async function of yours would have it (said)."""
+    if way in ("", "await", "each"):
+        return f"await {made}" if way == "await" else f"[item async for item in {made}]" if way else made
+    if way != "run":
+        imp.helpers["_waited"] = WAITED
+        imp.module("inspect")
+        made = f"_waited({made})"
+    return f"{imp.module('asyncio')}.run({made})"
+
+
+def said(meta: dict) -> dict:
+    """``meta``, for a call as text: ``await total(3)`` where the test has ``asyncio.run(total(3))``."""
+    return dict(meta, awaits={"run": "await", "wait": "await", "items": "each"}.get(meta.get("awaits", ""), ""))
+
+
+def _text(meta: dict, row: list, expr: str, as_vars=()) -> str:
+    """The call as text: ``expr``, as the test makes it, or as you would await it."""
+    return call(said(meta), row, Imports(), as_vars)[1] if meta.get("awaits") else expr
+
+
 def call(meta: dict, row: list, imp: Imports, as_vars=(), given=None) -> tuple[list[str], str, dict[int, str]]:
     """Setup lines, the call expression, and variable names for the arguments listed in ``as_vars``. ``given`` maps
-    argument positions to source written in their place: a value the test has already worked out (``once``)."""
+    argument positions to source written in their place: a value the test has already worked out (``once``). A call to wait for is
+    written so (_waiting)."""
     module, qualname, kind, params = meta["module"], meta["qualname"], meta["kind"], meta["params"]
     given = given or {}
     setup: list[str] = []
     names: dict[int, str] = {}
-    taken = {"obj", "result", "pytest", "math", "once", "decoded", "programs", "contextlib"}
+    taken = {"obj", "result", "pytest", "math", "once", "decoded", "programs", "contextlib", "asyncio", "inspect"}
+    way = meta.get("awaits", "")
     start = 0
     if kind in ("method", "property"):
         cls, method = qualname.split(".")  # one name each: the harness skips the functions of nested classes
@@ -238,7 +269,7 @@ def call(meta: dict, row: list, imp: Imports, as_vars=(), given=None) -> tuple[l
             names[0], callee, start = "obj", f"obj.{_name(method)}", 1
         imp.name(module, cls)
         if kind == "property":  # read, not called
-            return setup, callee, names
+            return setup, _waiting(way, callee, imp), names
     elif kind == "init":
         callee = imp.name(module, qualname.split(".")[0])
     else:
@@ -276,7 +307,7 @@ def call(meta: dict, row: list, imp: Imports, as_vars=(), given=None) -> tuple[l
             args.append(f"{_name(param['name'], dotted=False)}={source}")
         else:
             args.append(source)
-    return setup, f"{callee}({', '.join(args)})", names
+    return setup, _waiting(way, f"{callee}({', '.join(args)})", imp), names
 
 
 def _spread(kind: str, recipe: dict, imp: Imports) -> list[str]:
@@ -402,20 +433,21 @@ def body(meta: dict, row: list, expect: dict, imp: Imports, check_args: dict | N
     asks = (check_args or {}).get("ran")
     positions = {int(k): v for k, v in (check_args or {}).items() if k != "ran"}
     setup, expr, names = call(meta, row, imp, as_vars=set(positions))  # a method's own object is `obj` (see call)
+    text = _text(meta, row, expr, set(positions))
     if asks:
         checked = _asking(expr, expect, imp, asks) if not positions else [
             *([f"result = {expr}", *assertion("result", expect, imp)] if expect["k"] == "ok" else assertion(expr, expect, imp)), _asked(asks)]
         return [*setup, *checked, *(line for index, state in sorted(positions.items())
-                                    for line in assertion(names[index], {"k": "ok", "r": state}, imp))], expr
+                                    for line in assertion(names[index], {"k": "ok", "r": state}, imp))], text
     if not positions:
-        return setup + assertion(expr, expect, imp), expr
+        return setup + assertion(expr, expect, imp), text
     if expect["k"] == "raise":  # it raised: then how it left what it was handed (how often it called a callback)
         lines = setup + assertion(expr, expect, imp)
     else:
         lines = setup + [f"result = {expr}"] + assertion("result", expect, imp)
     for index, state in sorted(positions.items()):
         lines += assertion(names[index], {"k": "ok", "r": state}, imp)
-    return lines, expr
+    return lines, text
 
 
 def _asked(asks: dict) -> str:
@@ -447,15 +479,16 @@ def law_lines(meta: dict, row: list, law: str, info: dict, imp: Imports,
     ``info`` is what the harness said of the law; ``check_args``, for "pure", the arguments the new version changes,
     each with the state the old one left it in."""
     setup, expr, _ = call(meta, row, imp)
+    text = _text(meta, row, expr)
     if law == "idem":
         _, again, _ = call(meta, row, imp, given={0: "once"})
-        return [*setup, f"once = {expr}", f"assert {again} == once"], expr
+        return [*setup, f"once = {expr}", f"assert {again} == once"], text
     if law == "undo":
         at, partner = info["at"], _partner(meta, row, info, imp)
         if info["does"]:
-            return [*setup, f"assert {partner(expr)} == {value(row[at], imp)}"], expr
+            return [*setup, f"assert {partner(expr)} == {value(row[at], imp)}"], text
         _, again, _ = call(meta, row, imp, given={at: partner("decoded")})
-        return [*setup, f"decoded = {expr}", f"assert {again} == decoded"], expr
+        return [*setup, f"decoded = {expr}", f"assert {again} == decoded"], text
     if law == "alike":
         made = expr if meta["kind"] == "init" else value(row[0], imp)
         return [f"a = {made}", f"b = {made}", "assert a == b", "assert hash(a) == hash(b)"], made
@@ -464,7 +497,7 @@ def law_lines(meta: dict, row: list, law: str, info: dict, imp: Imports,
         return [f"a = {first}", f"b = {second}", "assert not (a == b) or hash(a) == hash(b)"], f"{first} == {second}"
     if law == "comm":
         _, swapped, _ = call(meta, [row[1], row[0], *row[2:]], imp)
-        return [*setup, f"assert {expr} == {swapped}"], expr
+        return [*setup, f"assert {expr} == {swapped}"], text
     if law == "pure":
         own = {0} if meta["kind"] in ("method", "property") else set()
         positions = {int(k): v for k, v in (check_args or {}).items() if k != "ran" and int(k) not in own}
@@ -474,21 +507,22 @@ def law_lines(meta: dict, row: list, law: str, info: dict, imp: Imports,
         lines = [*setup, named]
         for index, state in sorted(positions.items()):
             lines += assertion(names[index], {"k": "ok", "r": state}, imp)
-        return lines, expr
+        return lines, text
     raise NotRenderable(f"no law named {law!r}")
 
 
 def _partner(meta: dict, row: list, info: dict, imp: Imports) -> Callable[[str], str]:
     """The call of the function that undoes the one checked, or that it undoes, around a value's source."""
     name, on = _name(info["partner"], dotted=False), info["on"]
+    way = info.get("awaits", "")
     if on == "self":
-        return lambda inner: f"{inner}.{name}()"
+        return lambda inner: _waiting(way, f"{inner}.{name}()", imp)
     if on == "object":
         made = value(row[0], imp)
-        return lambda inner: f"{made}.{name}({inner})"
+        return lambda inner: _waiting(way, f"{made}.{name}({inner})", imp)
     owner = imp.name(meta["module"], name if on == "module" else meta["qualname"].split(".")[0])
     callee = owner if on == "module" else f"{owner}.{name}"
-    return lambda inner: f"{callee}({inner})"
+    return lambda inner: _waiting(way, f"{callee}({inner})", imp)
 
 
 def sequence(self_recipe, steps: list, expect: dict, imp: Imports, asks: dict | None = None) -> tuple[list[str], str]:
@@ -499,7 +533,7 @@ def sequence(self_recipe, steps: list, expect: dict, imp: Imports, asks: dict | 
     exprs = []
     for n, (meta, args) in enumerate(steps):
         _, expr, _ = call(dict(meta, kind="method"), [self_recipe, *args], imp)
-        exprs.append(expr)
+        exprs.append(_text(dict(meta, kind="method"), [self_recipe, *args], expr))
         lines += [expr] if n < len(steps) - 1 else _asking(expr, expect, imp, asks) if asks else assertion(expr, expect, imp)
     return lines, "; ".join([lines[0], *exprs])
 
@@ -512,6 +546,9 @@ def module_text(doc: list[str], name: str, lines: list[str], imp: Imports,
     to start (_PROGRAMS). Raises NotRenderable if the result would not be valid Python."""
     if programs and imp.binds("programs"):
         raise NotRenderable("something of yours is called programs, as what conftest.py hands the test is")
+    for helper in imp.helpers:
+        if imp.binds(helper):
+            raise NotRenderable(f"something of yours is called {helper}, as a function the test defines is")
     doc_text = "\n".join(doc).replace('"""', "'''").rstrip("\\")
     parts = ['r"""' + doc_text, '"""', ""]
     imports = imp.lines()
@@ -535,7 +572,7 @@ def crash_lines(meta: dict, row: list, outcome: dict, imp: Imports) -> tuple[lis
     """A test body that just makes the call: on your code it raises, so the test fails."""
     setup, expr, _ = call(meta, row, imp)
     note = _name(outcome["x"][1]) + (f": {' '.join(outcome['msg'].split())[:70]}" if outcome.get("msg") else "")
-    return setup + [f"{expr}  # raises {note}"], expr
+    return setup + [f"{expr}  # raises {note}"], _text(meta, row, expr)
 
 
 def contract_lines(meta: dict, row: list, wrong: dict, declared: str, imp: Imports) -> tuple[list[str], str]:
@@ -548,7 +585,7 @@ def contract_lines(meta: dict, row: list, wrong: dict, declared: str, imp: Impor
              "items": f"all(isinstance(item, {kinds}) for item in result)",
              "keys": f"all(isinstance(key, {kinds}) for key in result)",
              "values": f"all(isinstance(item, {kinds}) for item in result.values())"}[wrong["where"]]
-    return setup + [f"result = {expr}", f"assert {check}, {message}"], expr
+    return setup + [f"result = {expr}", f"assert {check}, {message}"], _text(meta, row, expr)
 
 
 def name_for_test(qualname: str, suffix: str) -> str:

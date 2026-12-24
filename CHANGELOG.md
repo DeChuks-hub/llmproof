@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Changes to `async` functions are proven.** llmproof awaited each call it made, but the test it wrote as proof
+  didn't: `assert total([5, 2], 1) == 6` compared a coroutine, failed on the old version too, and was left out. So no
+  change to an `async def` was ever a finding, in any version. The test waits now, `assert asyncio.run(total([5, 2],
+  1)) == 6`, and so do those for methods, properties, calls made in turn and laws. Of an async generator llmproof ran
+  nothing at all, and counted it as checked: its items are now read and compared. A new function that says `->
+  Awaitable[int]` is no longer said to return another type than it declares.
 - **Functions that don't say what they take are tested too.** For a parameter with no type hint, or one that says only
   `dict`, `list` or `Any`, llmproof made up values without knowing what the code reads of them. Each call of
   `total(order)` ended in `KeyError: 'lines'`, in the old version too, so nothing was compared, and the report said

@@ -565,6 +565,14 @@ def _asks(ref: dict, other: dict) -> dict | None:
     return {"told": mine[:upto], "upto": upto, "sorted": "thread" in how, "looked": "" if mine else (oc.looked(ref) or [""])[0]}
 
 
+def _awaits(*versions: dict | None) -> str:
+    """How a test waits for what a function gives (render._waiting), as the calls of each version were waited for (_harness._wait_for):
+    "run" where each gave a coroutine, "items" an async generator, "wait" something else to await; "either" where they differ, as they
+    do where the change made the function async; "" for plain values."""
+    ways = {o.get("awaits", "") for entry in versions for o in (entry or {}).get("outcomes") or [] if o and (o["k"] == "ok" or "awaits" in o)}
+    return "" if not ways else ways.pop() if len(ways) == 1 else "either"
+
+
 def _law(outcome: dict | None, law: str) -> str | None:
     """What one call's checks said of a law (see _harness.check_laws): "held", "trivial", "broke", "raised", "timeout"
     or None (it says nothing about that input)."""
@@ -2919,9 +2927,9 @@ class _Run:
 
     # ---------------------------------------------------------------- findings from behaviour
 
-    @staticmethod
-    def _meta(t: Target, entry: dict) -> dict:
-        return {"module": t.module, "qualname": t.qualname, "kind": entry["kind"], "params": entry["params"]}
+    def _meta(self, t: Target, entry: dict) -> dict:
+        return {"module": t.module, "qualname": t.qualname, "kind": entry["kind"], "params": entry["params"],
+                "awaits": _awaits(entry, self.old.get(t.key))}
 
     @staticmethod
     def _pick(rows: list, indices, render_one, prefer: Callable | None = None) -> int | None:
@@ -3276,7 +3284,8 @@ class _Run:
                 rows = [row for row, o, b in zip(entry["inputs"], entry["outcomes"], then["outcomes"])
                         if (o or {}).get("k") == "ok" and oc.same_outcome(b, o, declared) is True]
                 if rows:
-                    meta = {"module": module, "qualname": f"{cls}.{m}", "kind": "method", "params": entry["params"]}
+                    meta = {"module": module, "qualname": f"{cls}.{m}", "kind": "method", "params": entry["params"],
+                            "awaits": _awaits(entry, then)}
                     pool[m] = (meta, rows, declared)
         rng, names = random.Random(f"{self.o.seed}/{module}.{cls}"), sorted(pool)
         # Every short pattern with a changed method first or second (get, put, get), taken in turn; a large
@@ -5656,7 +5665,7 @@ class _Run:
             return render.law_lines(c.meta, c.row, c.extra["law"], c.extra["info"], render.Imports(), c.check_args)[1]
         if c.extra.get("script"):
             return f"python -m py_compile {c.target.rel}"
-        return f"import {c.extra['import']}" if c.extra.get("import") else render.call(c.meta, c.row, render.Imports())[1]
+        return f"import {c.extra['import']}" if c.extra.get("import") else render.call(render.said(c.meta), c.row, render.Imports())[1]
 
     def _kind_facts(self, c: _Candidate) -> list:
         if c.extra.get("import"):
