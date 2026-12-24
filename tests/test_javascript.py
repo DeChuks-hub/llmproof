@@ -232,6 +232,22 @@ export function template(name: string): string {
 
 
 @needs_node
+def test_what_only_a_browsers_navigator_has_is_no_crash_and_what_your_code_does_without_it_is_compared(make_repo):
+    # Node has a navigator too, with six of its members. Found on 24 December 2026 on a real project: a new function that asks for
+    # the camera "crashed on a valid input", as navigator.mediaDevices is undefined in Node.
+    old = ("export async function share(text: string): Promise<string> {\n  if ('share' in navigator) return 'shared';\n"
+           "  return text + '!';\n}\n")
+    new = old.replace("'!'", "'?'") + (
+        "\nexport async function camera(): Promise<unknown> {\n  return navigator.mediaDevices.getUserMedia({ video: true });\n}\n\n"
+        "export function cores(): boolean {\n  return navigator.hardwareConcurrency > 0 && typeof navigator.userAgent === 'string';\n}\n")
+    result = _check(make_repo({"src/device.ts": old}, {"src/device.ts": new}))
+    assert [(f.kind, f.function) for f in result.findings] == [("changed", "src/device.ts:share")], report.summary(result)
+    assert ("skipped src/device.ts:camera: each input llmproof tried needs navigator.mediaDevices, which only a browser has"
+            in result.notes), result.notes
+    assert result.stats.functions == 2
+
+
+@needs_node
 def test_in_javascript_only_the_browsers_and_host_programs_globals_count_and_a_misspelt_name_still_crashes(make_repo):
     # JavaScript has no compiler to reject a name declared nowhere, so there only the globals a browser, a worker, an
     # extension or a host program provides count; any other missing name is a bug, which the old rule still proves.

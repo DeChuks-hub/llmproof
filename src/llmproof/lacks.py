@@ -81,6 +81,7 @@ _NEEDS = {
     "time zones": "the time zone database, which isn't installed here (tzdata)",
     "locale": "a locale this machine doesn't have",
     "display": "a display, which a check doesn't have",
+    "browser": "{}, which only a browser has",
     "context": "a web framework's {} context, which a call alone isn't given",
     "message": "what takes messages at {}, which llmproof doesn't let your code reach",
     "link": "the link {} to a file or a folder, which llmproof doesn't make",

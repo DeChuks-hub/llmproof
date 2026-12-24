@@ -1540,6 +1540,36 @@ function ofYourSite(input) {
   return typeof input === 'string' && !URL.canParse(input) && URL.canParse(input, SITE) ? new URL(input, SITE).href : undefined;
 }
 
+// What a browser's navigator has and Node's hasn't: code that reads one gets nothing there, as it would in Node, and a check says so
+const BROWSERS = new Set(('activeVRDisplays appCodeName appName appVersion audioSession bluetooth buildID canShare clearAppBadge clipboard '
+  + 'connection contacts cookieEnabled credentials deprecatedReplaceInURN deviceMemory devicePosture doNotTrack geolocation getBattery '
+  + 'getGamepads getInstalledRelatedApps getUserMedia globalPrivacyControl gpu hid ink javaEnabled keyboard login managed maxTouchPoints '
+  + 'mediaCapabilities mediaDevices mediaSession mimeTypes mozGetUserMedia msMaxTouchPoints msSaveBlob msSaveOrOpenBlob onLine oscpu '
+  + 'pdfViewerEnabled permissions plugins presentation product productSub registerProtocolHandler requestMIDIAccess '
+  + 'requestMediaKeySystemAccess scheduling sendBeacon serial serviceWorker setAppBadge share standalone storage '
+  + 'unregisterProtocolHandler usb userActivation userAgentData vendor vendorSub vibrate virtualKeyboard wakeLock webdriver '
+  + 'webkitGetUserMedia windowControlsOverlay xr').split(' '));
+
+function standInForNavigator() {
+  const { navigator } = globalThis;
+  if (typeof navigator !== 'object' || navigator === null) return;
+  const asked = (name) => {
+    if (BROWSERS.has(name) && !Reflect.has(navigator, name)) lack('browser', `navigator.${name}`);
+  };
+  const stand = new Proxy(navigator, {
+    get(own, name) {
+      asked(name);
+      const value = Reflect.get(own, name, own); // Node's own members are read from no other object
+      return typeof value === 'function' ? value.bind(own) : value;
+    },
+    has(own, name) {
+      asked(name);
+      return Reflect.has(own, name);
+    },
+  });
+  Object.defineProperty(globalThis, 'navigator', { ...Object.getOwnPropertyDescriptor(globalThis, 'navigator'), get: () => stand });
+}
+
 function standInForYourSite() {
   // Nothing answers there either, and a check says so: a call that ends at its first request shows nothing of what comes after it.
   const { fetch } = globalThis;
@@ -1686,6 +1716,7 @@ export function guard({ root, copies, folder = '.', shared = [], old = null, net
   standInForMessages(network);
   if (network) standInForRequests();
   standInForYourSite();
+  standInForNavigator();
   standInForSignals();
   const exit = standInForExit();
   module.syncBuiltinESMExports(); // so that `import { writeFileSync } from 'node:fs'` gets these too

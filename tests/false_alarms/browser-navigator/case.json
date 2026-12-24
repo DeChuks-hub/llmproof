@@ -1,0 +1,5 @@
+{
+  "found": "a real front end, 24 Dec 2026: a new function asked for the camera with navigator.mediaDevices.getUserMedia()",
+  "alarm": "a crash on a valid input: Node has a navigator too, without mediaDevices, and the browser that runs this code has it",
+  "only": []
+}
