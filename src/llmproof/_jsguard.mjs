@@ -1663,8 +1663,8 @@ export function guard({ root, copies, folder = '.', shared = [], old = null, net
   // and the files the change touched. network: whether other machines are refused. proxies: the ports of llmproof's own proxy.
   // Gives the function that really ends the process.
   FILES.root = real.realpathSync(root);
-  FILES.copies = path.resolve(copies);
-  real.mkdirSync(FILES.copies, { recursive: true });
+  real.mkdirSync(copies, { recursive: true });
+  FILES.copies = real.realpathSync(copies); // as follow() names what is in it: on macOS the temporary folder is reached through a link
   FILES.prefix = real.mkdirSync(path.join(FILES.copies, 'a', 'b'), { recursive: true }).startsWith('\\\\?\\') ? '\\\\?\\' : '';
   for (const rel of shared) FILES.shared.add(SAME_CASE ? rel.toLowerCase() : rel);
   if (old) {

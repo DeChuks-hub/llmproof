@@ -792,7 +792,11 @@ class Workspace:
 
     def __init__(self, keep: bool = False, keep_env=(), parent: Path | None = None, memory_mb: int = 0,
                  isolate_runs: bool = False, project: Path | None = None):
-        self.dir = Path(os.path.abspath(tempfile.mkdtemp(prefix=PREFIX, dir=parent)))  # in full before Python 3.12 too
+        made = tempfile.mkdtemp(prefix=PREFIX, dir=parent)
+        # By the name the system has for it, which is how Python, pytest and Node name the files in it: macOS's temporary folder is
+        # reached through a link (/var leads to /private/var). Windows names a folder as it was asked for (and mkdtemp doesn't
+        # give it in full before Python 3.12).
+        self.dir = Path(os.path.abspath(made) if os.name == "nt" else os.path.realpath(made))
         # --isolate: every run of this workspace goes in the system's sandbox, which may read ``project``. Made
         # first, so that on Windows all the workspace holds (the harness, the old code) can be read in it.
         self.box: isolate.Box | None = None

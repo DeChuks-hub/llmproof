@@ -134,6 +134,7 @@ def test_code_finds_and_changes_files_as_it_would_in_your_project_and_yours_stay
     project = _put(tmp_path / "project", {
         "data.json": '{"n": 1}', "settings.ini": "[a]\nb = 1\n", "sub/a.txt": "first\nsecond\n", "sub/deep/b.txt": "deep",
         "other/o.txt": "o", "locked.txt": "locked", "empty/": "", "operations.mjs": (HERE / "operations.mjs").read_bytes()})
+    os.utime(project / "data.json", (1_700_000_000, 1_700_000_000))  # a whole second, which every copy keeps to the last digit
     os.chmod(project / "locked.txt", stat.S_IREAD)
     _link(project / "sub", project / "linked")
     before = _held(project)
@@ -319,7 +320,7 @@ def _proven(result) -> dict:
 
 
 TODOS = """\
-import { readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
 const FILE = path.join(import.meta.dirname, "..", "data", "todos.json");
@@ -331,6 +332,11 @@ export function add(title: string, urgent: boolean): number {
   return all.length;
 }
 
+export function log(line: string): string {
+  appendFileSync("data/log.txt", line); // Node's own code for this opens the file by its name again
+  return `logged ${readFileSync("data/log.txt", "utf8")}`;
+}
+
 export function clear(folder: string): string {
   rmSync("data", { recursive: true, force: true });
   return `cleared ${folder}`;
@@ -338,21 +344,25 @@ export function clear(folder: string): string {
 """
 
 
-def test_a_check_changes_none_of_your_files_and_each_call_finds_them_as_they_are(make_repo):
+@pytest.mark.parametrize("temp", ["plain", "linked"])
+def test_a_check_changes_none_of_your_files_and_each_call_finds_them_as_they_are(make_repo, request, temp):
     # Found on 23 December: llmproof calls your functions on inputs it makes up, and each of those calls really wrote. One check
     # left hundreds of rows in a test app's own todos.json, for both versions and for each run of a proof.
+    if temp == "linked":  # as on macOS, where each copy was taken for a file of yours, by another name, and copied again
+        request.getfixturevalue("linked_temp")
     data = {"data/todos.json": '[{"title": "milk"}, {"title": "eggs"}]', "data/deep/kept.txt": "kept"}
-    repo = make_repo({"src/todos.ts": TODOS, **data}, {
-        "src/todos.ts": TODOS.replace("return all.length;", "return all.length + 1;").replace("`cleared ", "`emptied ")})
+    changed = TODOS.replace("all.length;", "all.length + 1;").replace("cleared ", "emptied ").replace("logged ", "noted ")
+    repo = make_repo({"src/todos.ts": TODOS, **data}, {"src/todos.ts": changed})
     before = _held(repo / "data")
     result = _check(repo)
     assert _held(repo / "data") == before
     found = _proven(result)
-    assert set(found) == {"src/todos.ts:add", "src/todos.ts:clear"}, (result.notes, result.stopped)
+    assert set(found) == {"src/todos.ts:add", "src/todos.ts:log", "src/todos.ts:clear"}, (result.notes, result.stopped)
     assert found["src/todos.ts:add"][1:] == ("returned 3", "returned 4")  # two were there, whatever the calls before it wrote
+    assert found["src/todos.ts:log"][1:] == ('returned "logged "', 'returned "noted "')
     again = subprocess.run([NODE, "--import", f"./.llmproof/findings/{jsengine.HOOK_FILE}", "--test",
                             *[f.test_file for f in result.findings]], cwd=repo, capture_output=True, text=True, timeout=120)
-    assert again.returncode == 1 and "fail 2" in again.stdout, again.stdout[-2000:]  # and a proof you run yourself
+    assert again.returncode == 1 and "fail 3" in again.stdout, again.stdout[-2000:]  # and a proof you run yourself
     assert _held(repo / "data") == before
 
 

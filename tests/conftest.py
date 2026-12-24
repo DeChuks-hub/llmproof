@@ -79,6 +79,23 @@ def _own_temporary_folder(tmp_path_factory):
 
 
 @pytest.fixture
+def linked_temp(tmp_path, monkeypatch):
+    """A temporary folder that is reached through a link, as macOS's own is (/var leads to /private/var)."""
+    held, link = tmp_path / "held", tmp_path / "temp"
+    held.mkdir()
+    if sys.platform == "win32":
+        import _winapi
+        _winapi.CreateJunction(str(held), str(link))
+    else:
+        link.symlink_to(held, target_is_directory=True)
+    for name in ("TEMP", "TMP", "TMPDIR"):
+        monkeypatch.setenv(name, str(link))
+    monkeypatch.setattr(tempfile, "tempdir", str(link))
+    yield link
+    link.rmdir() if sys.platform == "win32" else link.unlink()  # the link alone
+
+
+@pytest.fixture
 def network_block(monkeypatch):
     """The harness's block_network, for a test to switch on: everything it replaces is put back after the test."""
     from llmproof import _harness

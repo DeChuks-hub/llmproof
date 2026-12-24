@@ -81,6 +81,17 @@ def test_a_file_beside_your_code_that_breaks_a_test_is_proven(make_repo, case):
     assert result.files == [broken[2]] and "1 changed file" in report.text(result)
 
 
+def test_it_is_proven_where_the_temporary_folder_is_reached_through_a_link_too(make_repo, linked_temp):
+    # As macOS's is. llmproof went by the link's name, and Python and pytest by the folder's own: no test in a copy of the old
+    # commit had the name asked for, and your code looked like a package's where it asked for a variable (CI, 24 December 2026).
+    files, changes, broken = BROKEN["with-code"]
+    label = "import os\n\n\ndef label(name: str) -> str:\n    return name\n"
+    asks = label.replace("return name", "return name + str(os.environ.get('LLMPROOF_NOT_SET'))")
+    result = _check(make_repo({**files, "label.py": label}, {**changes, "label.py": asks}))
+    assert _broken(result) == [broken] and len(result.findings) == 1, (result.stopped, result.notes, result.stats.left_out)
+    assert any("LLMPROOF_NOT_SET" in note for note in result.notes), result.notes
+
+
 READS = "import json\nfrom pathlib import Path\n\nRATES = json.loads((Path(__file__).parent / 'rates.json').read_text())\n"
 UNLOADED = {
     "data-read-as-it-loads": ({"rates.json": RATES, "test_rates.py": READS + "EUR = RATES['EUR']\n\n\ndef test_eur():\n    assert EUR > 1\n"},
