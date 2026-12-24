@@ -282,7 +282,7 @@ def stop_programs(home: dict) -> None:
     find_files(home)
     PROGRAMS = FILES.programs = llmproof_programs.Programs
     FILES.sees = llmproof_programs.sees
-    PROGRAMS.note, PROGRAMS.began, PROGRAMS.folder = _asks_a_program, _started, lambda: FILES.cwd
+    PROGRAMS.note, PROGRAMS.began, PROGRAMS.folder, PROGRAMS.socket = _asks_a_program, _started, lambda: FILES.cwd, FILES.socket
     PROGRAMS.lacks, PROGRAMS.local, PROGRAMS.away, PROGRAMS.proxies = Lacks.ask, _is_local, Away.reached, frozenset(_proxy_ports())
     os.environ.update(llmproof_programs.UNSEEN)
     llmproof_programs.install(home["root"])

@@ -5,7 +5,9 @@ loudspeaker, a serial port. It reaches none of them, as nothing says that they a
 from __future__ import annotations
 
 import asyncio
+import errno
 import http.server
+import multiprocessing
 import os
 import signal
 import socket
@@ -17,7 +19,7 @@ from pathlib import Path
 
 import pytest
 
-from llmproof import _harness, _programs
+from llmproof import _files, _harness, _programs
 from llmproof._programs import Programs
 from llmproof.engine import Options, check
 from test_files import _by_hand
@@ -759,17 +761,108 @@ def test_a_grpc_server_that_cant_be_reached_says_nothing_of_the_change(tmp_path)
 SHARES = '''import multiprocessing
 
 
-def shares(n):
-    with multiprocessing.Manager() as manager:
+def shares(way):
+    with multiprocessing.get_context(way).Manager() as manager:
         held = manager.dict()
-        held["n"] = n
+        held["way"] = way
         return dict(held)
 '''
 
 
 def test_what_multiprocessing_starts_for_your_code_it_reaches(tmp_path):
-    ran = _ran(tmp_path / "project", {"app.py": SHARES}, {"shares": [[{"v": 5}]]})["shares"][0]
-    assert ran["k"] == "ok" and "lacks" not in ran, ran
+    ways = [way for way in multiprocessing.get_all_start_methods() if way != "fork" or sys.platform == "linux"]  # macOS advises against it
+    ran = _ran(tmp_path / "project", {"app.py": SHARES}, {"shares": [[{"v": way}] for way in ways]})
+    assert [one["k"] for one in ran["shares"]] == ["ok"] * len(ways) and not any("lacks" in one for one in ran["shares"]), (ways, ran)
+
+
+SERVES = '''import errno
+import os
+import socket
+import socketserver
+import stat
+import tempfile
+import threading
+
+
+class Answers(socketserver.BaseRequestHandler):
+    def handle(self):
+        self.request.sendall(self.request.recv(10) * 2)
+
+
+def talks(folder, name):
+    path = os.path.join(folder, name)
+    with socketserver.UnixStreamServer(path, Answers) as server:
+        os.chmod(path, 0o600)
+        threading.Thread(target=server.handle_request, daemon=True).start()
+        said = [stat.S_ISSOCK(os.stat(path).st_mode), name in os.listdir(folder or "."), os.path.exists(os.path.abspath(path))]
+        with socket.socket(socket.AF_UNIX) as client:
+            client.connect(os.path.abspath(path))
+            client.sendall(b"hi")
+            said.append(client.recv(10).decode())
+    with socket.socket(socket.AF_UNIX) as again:
+        said.append(again.connect_ex(path) != 0)
+        try:
+            again.bind(path)
+        except OSError as error:
+            said.append(errno.errorcode[error.errno])
+    os.unlink(path)
+    with socket.socket(socket.AF_UNIX) as again:
+        again.bind(path)  # there is room again
+    return said + [os.path.exists(path)]
+
+
+def here(name):
+    return talks("", name)
+
+
+def in_a_folder_of_its_own(name):
+    os.makedirs("made/" + "deep" * 30)  # longer than a socket's path may be
+    return talks("made/" + "deep" * 30, name)
+
+
+def in_a_temporary_folder(name):
+    return talks(tempfile.mkdtemp(prefix="llmproof-test-", dir="/tmp"), name)
+
+
+def nowhere(name):
+    with socket.socket(socket.AF_UNIX) as server:
+        server.bind("nowhere/" + name)
+'''
+
+
+@pytest.mark.skipif(not POSIX, reason="Python has none on Windows")
+def test_a_socket_your_code_makes_at_a_path_is_there_for_it_and_nowhere_else(tmp_path):
+    project, names = tmp_path / "project", ("here", "in_a_folder_of_its_own", "in_a_temporary_folder", "nowhere")
+    ran = _ran(project, {"app.py": SERVES}, {name: [[{"v": "app.sock"}]] * 2 for name in names})
+    for name in names[:3]:
+        for one in ran[name]:
+            assert one["k"] == "ok" and "lacks" not in one, (name, ran)
+            assert one["r"] == {"list": [{"v": v} for v in (True, True, True, "hihi", True, "EADDRINUSE", True)]}, (name, ran)
+    assert [(one["k"], one["x"][1]) for one in ran["nowhere"]] == [("raise", "FileNotFoundError")] * 2, ran
+    assert [path.name for path in project.iterdir() if path.name != "__pycache__"] == ["app.py"] and not list(Path("/tmp").glob("llmproof-test-*"))
+
+
+def test_a_socket_is_found_at_its_path_and_made_in_a_short_one(tmp_path, monkeypatch):
+    project, workspace = tmp_path / "project", tmp_path / "w"
+    for folder in (project, workspace):
+        folder.mkdir()
+    (project / "taken").write_text("", encoding="utf-8")
+    monkeypatch.chdir(workspace)
+    view = _files.View({"root": str(project), "folders": [str(project)], "workspace": str(workspace)}, lambda *asked: None)
+    place = view.socket("app.sock", True)
+    assert Path(place).parent == workspace / "s" and view.ours(place) and view.socket("app.sock") == "app.sock"  # not made yet
+    Path(place).touch()  # as the system does
+    assert view.socket("app.sock") == view.socket(str(project / "app.sock")) == place and view.found(str(project / "app.sock")) == place
+    assert view.socket("taken") == "taken" and view.socket("not there") == "not there"
+    for path in ("taken", "app.sock"):
+        with pytest.raises(OSError) as refused:
+            view.socket(path, True)
+        assert refused.value.errno == errno.EADDRINUSE
+    with pytest.raises(FileNotFoundError):
+        view.socket("no folder/app.sock", True)
+    assert view.socket(str(workspace / "own"), True) == str(workspace / "own")  # a temporary folder of the code's
+    view.again()
+    assert not Path(place).exists() and view.socket("app.sock") == "app.sock"
 
 
 def test_a_check_leaves_the_programs_that_run_alone_and_so_does_its_proof_run_by_hand(running, make_repo):

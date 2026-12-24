@@ -88,6 +88,7 @@ class Programs:
     local: typing.Any = staticmethod(lambda host: True)
     away: typing.Any = staticmethod(lambda host: None)
     proxies: frozenset = frozenset()
+    socket: typing.Any = staticmethod(lambda path, binds=False: path)  # where the socket at a path is (_files.View.socket)
 
     @classmethod
     def again(cls, ends: int | None = 0) -> list:
@@ -934,6 +935,13 @@ def _keep(sock) -> None:
         _bound.append(weakref.ref(sock))
 
 
+def _placed(address, binds: bool = False):
+    """An address as the system is to have it: where the socket is that a path names."""
+    if not isinstance(address, (str, bytes)) or not address or os.fsdecode(address)[:1] == "\0":
+        return address
+    return Programs.socket(os.fsdecode(address), binds)
+
+
 def _whole(path: str) -> str:
     """A socket's path in full. One that starts with a null is no file's."""
     return path if path[:1] == "\0" else os.path.normpath(os.path.join(Programs.folder(), path))
@@ -953,10 +961,11 @@ def _is_yours(place: int | str) -> bool:
 
 def _running(address) -> str:
     """The program of your machine's own that an address is of, by its port or its path. "" where your code may reach it: a server
-    of its own, what multiprocessing started for it, llmproof's proxy. Another machine is for the harness to refuse."""
+    of its own, a path it put something at, what multiprocessing started for it, llmproof's proxy. Another machine is for the
+    harness to refuse."""
     if isinstance(address, (str, bytes)) and address:
         path, asks = os.fsdecode(address), _caller()
-        if _is_yours(_whole(path)) or asks is not None and str(asks.f_globals.get("__name__")).startswith("multiprocessing."):
+        if _placed(path) != path or _is_yours(_whole(path)) or asks is not None and str(asks.f_globals.get("__name__")).startswith("multiprocessing."):
             return ""
         return _named(path).replace("\0", "@")
     if not (isinstance(address, tuple) and len(address) > 1 and isinstance(address[0], (str, bytes)) and isinstance(address[1], int)):
@@ -988,7 +997,7 @@ def _binds(real):
         __tracebackhide__ = True
         if self.family in (socket.AF_INET, socket.AF_INET6) and isinstance(address, tuple) and address and _is_any(address[0]):
             address = ("::1" if self.family == socket.AF_INET6 else "127.0.0.1", *address[1:])  # no other machine reaches it
-        real(self, address)
+        real(self, _placed(address, True))
         _keep(self)
     return bind
 
@@ -1005,7 +1014,7 @@ def _connects(real, gives: bool = False):
             if gives:
                 return error.errno
             raise error
-        found = real(self, address)  # for messages: none is sent yet
+        found = real(self, _placed(address))  # for messages: none is sent yet
         if name:
             _unheard[self] = name
         elif self.type == socket.SOCK_DGRAM:
@@ -1056,7 +1065,7 @@ def _sends_to(real):
         name = _running(where[-1]) if where else ""
         if name:
             return _lost(self, name, [data])
-        size = real(self, data, *where)
+        size = real(self, data, *where[:-1], *map(_placed, where[-1:]))
         _keep(self)  # and what answers it may
         return size
     return sendto
@@ -1067,7 +1076,7 @@ def _sends_parts(real):
     def sendmsg(self, buffers, ancdata=(), flags=0, address=None):
         __tracebackhide__ = True
         name = _whose(self) if address is None else _running(address)
-        return _lost(self, name, buffers) if name else real(self, buffers, ancdata, flags, address)
+        return _lost(self, name, buffers) if name else real(self, buffers, ancdata, flags, _placed(address))
     return sendmsg
 
 

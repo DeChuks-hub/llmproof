@@ -41,7 +41,7 @@ def _ran(project: Path, files: dict, calls: dict, old: dict | None = None, repea
         found = json.loads(out.read_text(encoding="utf-8"))
         assert found["error"] is None and found.get("done"), (found["error"], run.output[-2000:])
         return {**{name: entry["outcomes"] for name, entry in found["targets"].items()}, "unset": found.get("unset"),
-                "unsaid": found.get("unsaid")}
+                "unsaid": found.get("unsaid"), "output": run.output[-3000:]}
     finally:
         ws.cleanup()
 

@@ -284,6 +284,7 @@ class View:
         self.copies = os.path.join(real.getcwd(), f"files-{os.getpid()}")  # llmproof's folder for them, with
         self.numbers, self.first = itertools.count(1), 1  # a number before each name, and the first of this call's
         self.new: list[str] = []  # what this call made there
+        self.sockets: set[str] = set()  # and the sockets the code made, each in a folder of their own (socket)
         self.kept: set[str] = set()  # the folders there that are made
         if self.base:
             self._as_it_was(home["touched"], home.get("withheld") or ())
@@ -341,6 +342,8 @@ class View:
 
     def ours(self, place: str) -> bool:
         """Whether it is one that this call made."""
+        if place in self.sockets:
+            return True
         rel = _inside(place, self.copies)
         return rel is not None and int(rel.partition("-")[0]) >= self.first
 
@@ -688,6 +691,32 @@ class View:
             if end:
                 self.new.append(here)
         return made
+
+    def short(self) -> str:
+        """A folder of llmproof's for sockets: the system makes one itself, and takes no path much longer than a hundred characters."""
+        folder = os.path.join(self.workspace[0], "s")
+        self._keep(folder)
+        return folder
+
+    def socket(self, path: str, binds: bool = False) -> str:
+        """Where the socket is that the code calls by this path. binds: it makes one there, which the code finds at that path."""
+        asked = self.reach(path)
+        there = asked and self.found(asked.full)
+        if asked is None or not binds and there in (None, asked.full):
+            return path
+        if not binds:
+            return typing.cast(str, there)
+        if there is not None:
+            raise OSError(errno.EADDRINUSE, os.strerror(errno.EADDRINUSE))
+        if not self.is_folder(os.path.dirname(asked.full)):
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT))
+        if self.direct(asked.full):
+            return path
+        place = os.path.join(self.short(), f"{os.getpid()}-{next(self.numbers)}")
+        self.new.append(place)
+        self.sockets.add(place)
+        self.put(asked.full, place)
+        return place
 
     def to_write(self, asked: _Asked, create: bool, keep: bool, only_new: bool = False) -> str:
         """Where the code writes what it opens at a path."""
@@ -1222,6 +1251,8 @@ def install(home: dict, ask: typing.Callable) -> View:
         _import_from(view)
     if spawn is not None:
         _in_children(view, home, spawn)
+        if os.name != "nt":  # only on posix: where it puts its sockets, which the processes it starts reach too
+            sys.modules["multiprocessing.process"].current_process()._config["tempdir"] = view.short()
     if hasattr(os, "register_at_fork"):
         os.register_at_fork(before=view.starts_another, after_in_child=view.in_another)
     sys.addaudithook(view.guard)
