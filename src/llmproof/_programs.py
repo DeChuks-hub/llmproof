@@ -402,7 +402,7 @@ _silent: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 
 class _Silence(io.RawIOBase):
     """The output of a program that never started. Your code reading it asks for an answer nobody gave; handing it to another
-    program, or closing it, doesn't."""
+    program, or closing it, doesn't. Nor does os.popen of Python 3.9, asking for its number to learn how it is written."""
 
     def __init__(self, pipe, who: tuple):
         super().__init__()
@@ -416,7 +416,7 @@ class _Silence(io.RawIOBase):
         return 0
 
     def fileno(self) -> int:
-        if sys._getframe(1).f_globals.get("__name__") != "subprocess":
+        if sys._getframe(1).f_globals.get("__name__") not in ("subprocess", "os"):
             Programs.unsure(*self._who)
         return self._pipe.fileno()
 
