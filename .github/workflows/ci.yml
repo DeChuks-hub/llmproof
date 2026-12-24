@@ -73,6 +73,9 @@ jobs:
         with:
           node-version: "24"  # the JavaScript and TypeScript tests need Node 22.18 or later
       - run: python -m pip install -e ".[dev]"
+      - name: TypeScript, jiti and React, for the tests of JavaScript projects (tests/test_jsprojects.py)
+        working-directory: tests/js
+        run: npm ci --ignore-scripts --no-fund --no-audit
       - name: NumPy, for the tests of the arrays llmproof records and makes (tests/test_arrays.py skips without it)
         if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.13'
         run: python -m pip install --disable-pip-version-check "numpy==2.5.4"
@@ -95,6 +98,7 @@ jobs:
           PART: ${{ matrix.part }}
           # the --isolate tests fail, rather than skip, where the sandbox should be: Linux (bubblewrap) and Windows
           LLMPROOF_TEST_ISOLATE: ${{ runner.os != 'macOS' && 'require' || '' }}
+          LLMPROOF_TEST_PACKAGES: require  # the packages installed above: a missing one is an error
         run: |
           extra=()
           if [ "$COVERAGE" = "true" ]; then

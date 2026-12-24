@@ -144,15 +144,31 @@ def test_the_javascript_guard_uses_only_nodes_own_modules_and_starts_no_program(
         "before[name][promisify.custom]) continue;"], starts
 
 
-def test_the_javascript_resolver_uses_only_nodes_own_modules_and_imports_nothing_itself():
+def test_the_javascript_resolver_uses_only_nodes_own_modules_and_loads_nothing_but_your_projects_compiler():
     # It loads before your code, in the harness and in the findings' tests, and makes a stand-in's source from the names
     # a declaration file exports: it may depend on nothing else, and nothing in it turns text into code or imports any.
+    # The one thing it loads is a compiler that your project has installed, by the folder it is in (WITH).
     shipped = ["_jsguard.mjs", "_jsharness.mjs", "_jsresolve.mjs"]
     assert sorted(p.name for p in PACKAGE.glob("*.mjs")) == shipped  # each checked here
     text = (PACKAGE / "_jsresolve.mjs").read_text(encoding="utf-8")
     imports = re.findall(r"^import .+ from '([^']+)';$", text, re.M)
     assert imports and all(name.startswith("node:") for name in imports), imports
     assert not re.search(r"\beval\s*\(|new Function\b|\bvm\.|child_process|\bexecSync\b|\bspawn\b|\bimport\s*\(", text)
+    code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("//"))
+    assert re.findall(r"\brequire\([^)]*\)|\brequire\w+\([^)]*\)", code) == ["require(folder)", "require(babel)"]
+
+
+def test_the_packages_the_javascript_tests_use_are_pinned_and_come_from_npm_alone():
+    # CI installs them with npm ci, which takes what the lock file says and checks each against its hash. No script of theirs runs.
+    folder = ROOT / "tests" / "js"
+    wanted = json.loads((folder / "package.json").read_text(encoding="utf-8"))
+    lock = json.loads((folder / "package-lock.json").read_text(encoding="utf-8"))["packages"]
+    assert wanted["private"] and lock.pop("")["dependencies"] == wanted["dependencies"]
+    assert all(v[:1].isdigit() for v in wanted["dependencies"].values()), wanted["dependencies"]
+    assert all(lock[f"node_modules/{name}"]["version"] == v for name, v in wanted["dependencies"].items())
+    for name, entry in lock.items():
+        assert entry["resolved"].startswith("https://registry.npmjs.org/") and entry["integrity"].startswith("sha512-"), name
+        assert "hasInstallScript" not in entry, name
 
 
 def test_no_bind_all_interfaces_literal():

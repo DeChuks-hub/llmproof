@@ -2,9 +2,14 @@
 // writes for findings, which find it in their folder as llmproof-resolve.mjs. Run them with:
 //   node --import ./.llmproof/findings/llmproof-resolve.mjs --test .llmproof/findings/<file>
 //
-// It does five things Node doesn't:
+// It does what Node doesn't, and your build does:
 // - './price' and './price.js' reach price.ts, and './services' reaches services/index.ts, the way TypeScript
-//   projects write their imports;
+//   projects write their imports; '@/lib/price' reaches the file your tsconfig.json says it stands for ("paths");
+// - a stylesheet, a picture, a font or a text that your code imports is what a build makes of it: a class's own name,
+//   the file's address, its text;
+// - your TypeScript and JSX is compiled by your project's own compiler (typescript, or the one that jiti holds),
+//   where Node can't run it as it is written: JSX, decorators, a type imported from a package like a value. Each file
+//   becomes a CommonJS module, as tests of such code run it, with a source map, so that an error names your own line;
 // - a package only the program that runs the code provides gets a stand-in. That is a package the project has
 //   types for (@types/vscode, say) and no code. The stand-in has each name its types export, and any use of one
 //   throws, and is counted, so llmproof leaves out each input that used one. The stand-in's source holds only
@@ -19,14 +24,21 @@
 //
 // It uses only Node's own modules.
 
-import { existsSync, readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import fs, { existsSync, readFileSync, statSync } from 'node:fs';
 import module from 'node:module';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
-const ENDINGS = ['.ts', '.mts', '.js', '.mjs', '.cjs', '.cts', '/index.ts', '/index.js', '/index.mjs'];
-const TWINS = [[/\.js$/, '.ts'], [/\.mjs$/, '.mts'], [/\.cjs$/, '.cts']];
+const COMPILE = process.env.LLMPROOF_COMPILE !== undefined; // whether your project's own compiler reads your files
+const KEPT = process.env.LLMPROOF_COMPILE; // the folder that keeps what it made of each, for the other runs of one check
+delete process.env.LLMPROOF_COMPILE; // it says nothing to your code
+const { readFileSync: readKept, renameSync, writeFileSync } = fs; // Node's own, whatever llmproof's guard puts in their place
+const ENDINGS = ['.ts', '.tsx', '.mts', '.js', '.jsx', '.mjs', '.cjs', '.cts', '.json',
+  '/index.ts', '/index.tsx', '/index.js', '/index.jsx', '/index.mjs'];
+const TWINS = [[/\.js$/, '.ts'], [/\.jsx?$/, '.tsx'], [/\.mjs$/, '.mts'], [/\.cjs$/, '.cts']];
 const STAND_IN = 'llmproof-host:';
+const MADE = 'llmproof-made:';
 const SQLITE = 'llmproof-sqlite:now';
 const PACKAGE = /^(@[\w.-]+\/)?[\w.-]+$/;
 const NAME = /^[A-Za-z_$][\w$]*$/;
@@ -36,7 +48,7 @@ const RESERVED = new Set(('await break case catch class const continue debugger 
 
 // Shared with llmproof's harness, which reads it to tell the inputs that used a stand-in from the rest.
 const host = globalThis[Symbol.for('llmproof.host')] ??= {
-  touches: 0, last: null, stubs: new WeakSet(), thrown: new WeakMap(),
+  touches: 0, last: null, stubs: new WeakSet(), thrown: new WeakMap(), compiled: new Map(),
 };
 
 host.stub ??= (name, types, member) => {
@@ -57,6 +69,290 @@ host.stub ??= (name, types, member) => {
   host.stubs.add(stub);
   return stub;
 };
+
+// ---- the names your project gives its own files
+
+const CONFIGS = new Map(); // by folder, what the tsconfig.json or jsconfig.json that holds there says
+
+function loose(text) {
+  // JSON as tsconfig.json has it: with comments, and a comma after the last item
+  const kept = (part) => (part[0] === '"' ? part : '');
+  return JSON.parse(text.replace(/"(?:[^"\\]|\\.)*"|\/\/[^\n]*|\/\*[^]*?\*\/|^\uFEFF/g, kept).replace(/"(?:[^"\\]|\\.)*"|,(?=\s*[}\]])/g, kept));
+}
+
+function configAt(file, seen = new Set()) {
+  // The compilerOptions of a tsconfig.json, with those it takes from others, and the folder its "paths" start in (from).
+  let own;
+  try {
+    own = seen.has(file) ? {} : loose(readFileSync(file, 'utf8'));
+  } catch {
+    return {}; // none there, or none that can be read
+  }
+  seen.add(file);
+  const here = path.dirname(file);
+  const other = (name) => {
+    if (/^\.|^[A-Za-z]:|^\//.test(name)) {
+      const full = path.resolve(here, name);
+      return [full, `${full}.json`, path.join(full, 'tsconfig.json')].find(isFile);
+    }
+    for (const asked of [name, `${name}.json`, `${name}/tsconfig.json`]) {
+      try {
+        return module.createRequire(file).resolve(asked);
+      } catch {
+        // not by this name
+      }
+    }
+    return undefined;
+  };
+  const options = own.compilerOptions ?? {};
+  let found = {};
+  for (const name of [own.extends ?? []].flat()) found = { ...found, ...configAt(other(name) ?? '', seen) };
+  found = { ...found, ...options };
+  if (options.baseUrl) found.baseUrl = path.resolve(here, options.baseUrl);
+  if (options.paths) found.from = here;
+  for (const { path: name } of own.references ?? []) found = { ...configAt(other(name) ?? '', seen), ...found }; // Vite's own template
+  return found;
+}
+
+function configFor(folder) {
+  if (!CONFIGS.has(folder)) {
+    const file = ['tsconfig.json', 'jsconfig.json'].map((name) => path.join(folder, name)).find(isFile);
+    const above = path.dirname(folder);
+    CONFIGS.set(folder, file ? configAt(file) : above === folder ? {} : configFor(above));
+  }
+  return CONFIGS.get(folder);
+}
+
+function isFile(name) {
+  return statSync(name, { throwIfNoEntry: false })?.isFile() === true;
+}
+
+const existing = (full) => [full, ...candidates(full)].find(isFile);
+
+function aliased(specifier, parent) {
+  // The file that a name of your project's own stands for, by the "paths" of its tsconfig.json: the closest pattern first.
+  const { paths = {}, baseUrl, from } = configFor(path.dirname(parent));
+  const matches = [];
+  for (const [pattern, targets] of Object.entries(paths)) {
+    const [before, after] = pattern.split('*');
+    if (after === undefined ? specifier === pattern
+      : specifier.length >= before.length + after.length && specifier.startsWith(before) && specifier.endsWith(after)) {
+      const star = after === undefined ? '' : specifier.slice(before.length, specifier.length - after.length);
+      matches.push({ close: after === undefined ? Infinity : before.length, targets, star });
+    }
+  }
+  for (const { targets, star } of matches.sort((a, b) => b.close - a.close)) {
+    for (const target of targets) {
+      const found = existing(path.resolve(baseUrl ?? from, target.replace('*', () => star)));
+      if (found) return found;
+    }
+  }
+  return undefined;
+}
+
+function customary(specifier, parent) {
+  // A name no "paths" explain, as projects use such names: from "baseUrl", or '@/' and '~/' for the package's src folder or its own.
+  const { baseUrl } = configFor(path.dirname(parent));
+  let folder = path.dirname(parent);
+  while (!isFile(path.join(folder, 'package.json')) && path.dirname(folder) !== folder) folder = path.dirname(folder);
+  const rest = specifier.replace(/^[@~]\//, '');
+  const places = rest === specifier ? [baseUrl, folder].map((base) => base && path.join(base, specifier))
+    : ['src', '.', 'app'].map((name) => path.join(folder, name, rest));
+  return places.filter(Boolean).map(existing).find(Boolean);
+}
+
+// ---- what a build makes of files that aren't code
+
+const STYLE = /\.(?:css|scss|sass|less|styl|stylus|pcss|postcss|sss)$/i;
+const MEDIA = /\.(?:svg|png|jpe?g|gif|webp|avif|ico|bmp|mp4|webm|mov|mp3|wav|ogg|m4a|woff2?|ttf|otf|eot|pdf|glb|gltf|riv)$/i;
+const TEXT = /\.(?:txt|mdx?|html?|glsl|vert|frag|wgsl|graphql|gql|sql|csv|xml|ya?ml)$/i;
+const FONT = "const font = () => ({ className: 'font', variable: 'font-variable', style: { fontFamily: 'font' } });\n"
+  + "module.exports = new Proxy(font, { get: (own, name) => (name === '__esModule' ? undefined : font) });\n";
+const PACKAGES = { 'server-only': '', 'client-only': '', 'next/font/google': FONT, 'next/font/local': FONT }; // by name, what a build puts there
+
+function installed(name, folder) {
+  // Where a package is that your project has, from this folder or one above it; pnpm keeps the ones others need in a folder of its own.
+  for (let dir = folder; ; dir = path.dirname(dir)) {
+    for (const place of [folderOf(dir, name), folderOf(path.join(dir, 'node_modules', '.pnpm'), name)]) {
+      if (isFile(path.join(place, 'package.json'))) return place;
+    }
+    if (path.dirname(dir) === dir) return undefined;
+  }
+}
+
+function built(file, query) {
+  // The module a build makes of a file that holds no code, as text; undefined for one that does.
+  const quoted = (value) => JSON.stringify(value);
+  const name = path.basename(file);
+  if (query.has('raw') || (TEXT.test(file) && !query.has('url'))) return `module.exports = ${quoted(readFileSync(file, 'utf8'))};\n`;
+  if (STYLE.test(file)) return "module.exports = new Proxy({}, { get: (own, name) => (name === '__esModule' ? undefined : name) });\n";
+  if (!MEDIA.test(file) && !query.has('url')) return undefined;
+  return installed('next', path.dirname(file)) && !query.has('url')
+    ? `module.exports = { src: ${quoted(`/_next/static/media/${name}`)}, height: 100, width: 100 };\n` : `module.exports = ${quoted(`/assets/${name}`)};\n`;
+}
+
+// ---- your project's own compiler
+
+const WITH = {
+  // How each of these packages, by where it is, compiles a file to a CommonJS module: { code, map }; undefined where it can't
+  typescript(folder) {
+    const ts = require(folder);
+    if (typeof ts.transpileModule !== 'function') return undefined; // TypeScript 7 has no such function
+    return (file, source, how) => {
+      const target = ts.ScriptTarget[Object.keys(ts.ScriptTarget).find((name) => name.toLowerCase() === String(how.target).toLowerCase())];
+      const made = ts.transpileModule(source, {
+        fileName: file,
+        compilerOptions: {
+          module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true, allowJs: true, isolatedModules: true, sourceMap: true,
+          useDefineForClassFields: how.useDefineForClassFields ?? (target === undefined || target >= ts.ScriptTarget.ES2022),
+          experimentalDecorators: how.experimentalDecorators, emitDecoratorMetadata: how.emitDecoratorMetadata,
+          jsx: how.classic ? ts.JsxEmit.React : ts.JsxEmit.ReactJSX, jsxImportSource: how.from,
+          jsxFactory: how.jsxFactory, jsxFragmentFactory: how.jsxFragmentFactory,
+        },
+      });
+      return { code: made.outputText.replace(/\n?\/\/# sourceMappingURL=[^\n]*\s*$/, '\n'), map: JSON.parse(made.sourceMapText) };
+    };
+  },
+  jiti(folder) {
+    const babel = path.join(folder, 'dist', 'babel.cjs');
+    if (!isFile(babel)) return undefined; // jiti 1, which reads no JSX
+    const made = require(babel);
+    const compile = made.default ?? made;
+    return (file, source, how) => {
+      const jsx = how.classic ? { runtime: 'classic' } : { runtime: 'automatic', importSource: how.from ?? 'react' };
+      const { code, error } = compile({
+        source, filename: file, ts: /\.[cm]?tsx?$/.test(file), jsx, async: false, retainLines: true, babel: { sourceMaps: 'inline' },
+      });
+      if (error) throw error;
+      // Its decorators for a method's types, where reflect-metadata isn't loaded, give back the class in place of the method
+      const kept = code.replace(/(\bReflect\.metadata\?\.\("design:[^;\n]*?\) \|\| )\(\(t\) => t\)/g, '$1(() => {})');
+      return { ...unmapped(kept), interop: true };
+    };
+  },
+};
+export const COMPILERS = Object.keys(WITH);
+const require = module.createRequire(import.meta.url);
+
+function howToCompile(folder) {
+  // What a file's compiled form depends on beside its text: its tsconfig.json, and the package whose functions JSX calls
+  const { target, useDefineForClassFields, experimentalDecorators, emitDecoratorMetadata, jsx, jsxFactory, jsxFragmentFactory, jsxImportSource } = configFor(folder);
+  const react = installed('react', folder);
+  return {
+    target, useDefineForClassFields, experimentalDecorators, emitDecoratorMetadata, jsxFactory, jsxFragmentFactory,
+    from: jsxImportSource ?? (!react && installed('preact', folder) ? 'preact' : undefined),
+    classic: jsx === 'react' || (react !== undefined && !isFile(path.join(react, 'jsx-runtime.js'))), // JSX calls the React your file imports, as before React 17
+  };
+}
+
+function unmapped(code) {
+  // A compiled module without the source map at its end, and that map; none where it says nothing, as each line stayed where it was
+  const marker = '\n//# sourceMappingURL=data:application/json;';
+  const cut = code.lastIndexOf(marker);
+  if (cut < 0) return { code, map: null };
+  const map = Buffer.from(code.slice(code.indexOf('base64,', cut) + 7).trim(), 'base64').toString('utf8');
+  const { mappings, ...rest } = JSON.parse(map);
+  return { code: `${code.slice(0, cut)}\n`, map: mappings ? { ...rest, mappings } : null };
+}
+
+const known = new Map(); // by folder: { there, how }, the compilers it finds, each with its place and version, and how they are to compile
+const loaded = new Map(); // by a compiler's place, the function that compiles a file; undefined for one that can't be loaded so
+
+function compilersFor(folder) {
+  if (!known.has(folder)) {
+    const there = COMPILERS.map((name) => ({ name, place: installed(name, folder) })).filter(({ place }) => place)
+      .map((one) => ({ ...one, version: JSON.parse(readFileSync(path.join(one.place, 'package.json'), 'utf8')).version }));
+    known.set(folder, { there, how: howToCompile(folder) });
+  }
+  return known.get(folder);
+}
+
+function compilerAt({ name, place }) {
+  if (!loaded.has(place)) {
+    let found;
+    try {
+      found = WITH[name](place);
+    } catch {
+      // one that can't be loaded so: TypeScript 7, whose package holds no compiler that a program could call
+    }
+    loaded.set(place, found);
+  }
+  return loaded.get(place);
+}
+
+// `import.meta` in a CommonJS module, by a name as long, so that nothing in a line moves
+const META = '$ll$import$';
+
+host.meta ??= (file) => {
+  const url = pathToFileURL(file).href;
+  const env = { MODE: 'development', DEV: true, PROD: false, SSR: true, BASE_URL: '/' }; // Vite's own
+  for (const [name, value] of Object.entries(process.env)) if (name.startsWith('VITE_')) env[name] = value;
+  return {
+    url, filename: file, dirname: path.dirname(file), env, main: false, glob: () => ({}),
+    resolve: (name) => pathToFileURL(module.createRequire(file).resolve(name)).href,
+  };
+};
+
+host.interop ??= (needs) => Object.assign((name) => {
+  // What a CommonJS module gives has a default, itself, as in every build
+  const found = needs(name);
+  if (found === null || !['object', 'function'].includes(typeof found) || found.__esModule || 'default' in found) return found;
+  return new Proxy(found, { get: (own, key) => (key === 'default' ? own : Reflect.get(own, key)), has: (own, key) => key === 'default' || key in own });
+}, needs);
+
+function made(file, source) {
+  // What a compiler makes of a file: { code, map, interop }. It is kept by the text and all that it depends on, so that one check
+  // compiles a file once, whichever version it is of.
+  const { there, how } = compilersFor(path.dirname(file));
+  const kinds = there.map(({ name, version }) => `${name} ${version}`);
+  const key = createHash('sha256').update(JSON.stringify([kinds, how, path.extname(file), source])).digest('hex');
+  const kept = KEPT && path.join(KEPT, `${key}.json`);
+  try {
+    if (kept) return JSON.parse(readKept(kept, 'utf8'));
+  } catch {
+    // not compiled yet
+  }
+  let compile;
+  for (const one of there) compile ??= compilerAt(one);
+  if (!compile) {
+    throw Object.assign(new Error(`none of the packages that compile TypeScript and JSX can be used in your project: ${COMPILERS.join(', ')}`),
+      { code: 'LLMPROOF_NO_COMPILER' });
+  }
+  const found = compile(file, source.replace(/\bimport\.meta\b/g, META), how);
+  if (kept) {
+    writeFileSync(`${kept}.${process.pid}`, JSON.stringify(found));
+    renameSync(`${kept}.${process.pid}`, kept); // whole, or not there
+  }
+  return found;
+}
+
+function compiled(file, source) {
+  const { code, map, interop } = made(file, source);
+  const shared = "globalThis[Symbol.for('llmproof.host')]";
+  const first = `${interop ? `require = ${shared}.interop(require); ` : ''}${code.includes(META) ? `const ${META} = ${shared}.meta(__filename); ` : ''}`;
+  const whole = first + code; // on the first line, which no line of yours is moved by
+  host.compiled.set(source, { code: whole, map, moved: first.length });
+  if (!map) return whole;
+  const named = { ...map, sources: [path.basename(file)], sourcesContent: undefined, sourceRoot: '' };
+  return `${whole}//# sourceMappingURL=data:application/json;base64,${Buffer.from(JSON.stringify(named)).toString('base64')}\n`;
+}
+
+function wrapped(code) {
+  // A compiled file as an ES module that `import` can have: a package whose package.json says "type": "module" would have Node read
+  // the CommonJS as one itself. Its names are the ones the code gives (export * from another file aside), and default is all of them.
+  const names = new Set();
+  for (const match of code.matchAll(/\bexports\.([A-Za-z_$][\w$]*) *=|\bObject\.defineProperty\(exports, ["']([\w$]+)["']/g)) names.add(match[1] ?? match[2]);
+  const kept = [...names].filter((name) => NAME.test(name) && !RESERVED.has(name) && name !== '__esModule' && name !== '$llmproof');
+  return "import { createRequire } from 'node:module';\nimport { fileURLToPath } from 'node:url';\n"
+    + 'const $llmproof = createRequire(import.meta.url)(fileURLToPath(import.meta.url));\n'
+    + `export default $llmproof;\nexport const { ${kept.join(', ')} } = $llmproof;\n`;
+}
+
+function yours(url) {
+  // The file of your project's that a URL is of, and what follows its name: { file, query }; undefined for a package's, or Node's own.
+  if (!url?.startsWith('file:') || url.includes('/node_modules/')) return undefined;
+  const found = new URL(url);
+  return { file: fileURLToPath(url.replace(/[?#].*$/, '')), query: found.searchParams };
+}
 
 function candidates(specifier) {
   // './price' for price.ts, and './price.js' for price.ts: TypeScript's own name for the file it compiles
@@ -165,26 +461,52 @@ function sqliteNow() {
   return `const sqlite = process.getBuiltinModule('node:sqlite');\nexport default sqlite;\nexport const { ${names.join(', ')} } = sqlite;\n`;
 }
 
+if (COMPILE) {
+  if (module.setSourceMapsSupport) module.setSourceMapsSupport(true, { nodeModules: false });
+  else process.setSourceMapsEnabled(true);
+}
+
+const isMissing = (error) => ['ERR_MODULE_NOT_FOUND', 'MODULE_NOT_FOUND'].includes(error?.code); // what import gives, and require
+
 module.registerHooks?.({
   resolve(specifier, context, nextResolve) {
     if (specifier === 'node:sqlite' && context.conditions?.includes?.('import')) return { url: SQLITE, format: 'module', shortCircuit: true };
+    const given = { ...context }; // Node's own changes with each step
+    const byRequire = context.conditions?.includes?.('require');
+    const next = (name, conditions = given.conditions) => nextResolve(name, { ...given, conditions });
+    const parent = yours(context.parentURL)?.file;
+    const [, plain, query] = specifier.match(/^([^?]*)(\?.*)?$/s) ?? [undefined, specifier];
+    const at = (file) => { // the file a name stands for, with what followed the name
+      const found = next(byRequire ? file : pathToFileURL(file).href);
+      return query ? { ...found, url: found.url + query } : found;
+    };
+    const isName = parent !== undefined && !/^(?:[./]|[A-Za-z][\w+.-]*:)/.test(specifier);
+    if (isName) {
+      if (Object.hasOwn(PACKAGES, specifier)) return { url: MADE + specifier, format: 'commonjs', shortCircuit: true };
+      const file = aliased(plain, parent);
+      if (file) return at(file);
+    }
     try {
-      return nextResolve(specifier, context);
+      return next(specifier);
     } catch (error) {
-      const code = error?.code;
+      if (byRequire && error?.code === 'ERR_PACKAGE_PATH_NOT_EXPORTED' && parent) { // a package for `import` alone
+        return next(specifier, context.conditions.filter((name) => name !== 'require').concat('import'));
+      }
       // a missing file, or a folder, which Node's ES modules refuse and TypeScript reads as its index file
-      if ((code === 'ERR_MODULE_NOT_FOUND' || code === 'ERR_UNSUPPORTED_DIR_IMPORT') && /^\.\.?(\/|$)/.test(specifier)) {
-        for (const candidate of candidates(specifier)) {
+      if ((isMissing(error) || error?.code === 'ERR_UNSUPPORTED_DIR_IMPORT') && /^\.\.?(\/|$)/.test(specifier)) {
+        for (const candidate of query && byRequire ? [plain, ...candidates(plain)] : candidates(plain)) {
           try {
-            return nextResolve(candidate, context);
+            const found = next(candidate);
+            return query ? { ...found, url: found.url + query } : found;
           } catch {
             // try the next name
           }
         }
         throw error;
       }
-      // import gives ERR_MODULE_NOT_FOUND, require MODULE_NOT_FOUND
-      const found = code === 'ERR_MODULE_NOT_FOUND' || code === 'MODULE_NOT_FOUND' ? typesFor(specifier, context.parentURL) : null;
+      const file = isMissing(error) && isName ? customary(plain, parent) : undefined;
+      if (file) return at(file);
+      const found = isMissing(error) ? typesFor(specifier, context.parentURL) : null;
       if (!found) throw error;
       const url = new URL(STAND_IN + encodeURIComponent(specifier));
       url.searchParams.set('types', found.types);
@@ -194,7 +516,20 @@ module.registerHooks?.({
   },
   load(url, context, nextLoad) {
     if (url === SQLITE) return { format: 'module', source: sqliteNow(), shortCircuit: true };
+    if (url.startsWith(MADE)) return { format: 'commonjs', source: PACKAGES[url.slice(MADE.length)], shortCircuit: true };
     if (!url.startsWith(STAND_IN)) {
+      const [name, query = ''] = url.startsWith('file:') ? url.split('?') : [];
+      const module_ = name && (query || !/\.(?:[cm]?[jt]sx?|json|node|wasm)$/.test(name)) ? built(fileURLToPath(name), new URLSearchParams(query)) : undefined;
+      if (module_ !== undefined) return { format: 'commonjs', source: module_, shortCircuit: true };
+      const own = COMPILE ? yours(url)?.file : undefined;
+      if (own && /\.(?:[cm]?tsx?|jsx?)$/.test(own)) {
+        const source = readFileSync(own, 'utf8');
+        if (!/\.js$/.test(own) || MODULE_SYNTAX.test(source)) {
+          const code = compiled(own, source);
+          return context.conditions?.includes?.('import') ? { format: 'module', source: wrapped(code), shortCircuit: true }
+            : { format: 'commonjs', source: code, shortCircuit: true };
+        }
+      }
       const loaded = nextLoad(url, context);
       const typescript = loaded.format === 'module-typescript' || loaded.format === 'commonjs-typescript';
       if (!typescript || loaded.source === undefined || loaded.source === null) return loaded;

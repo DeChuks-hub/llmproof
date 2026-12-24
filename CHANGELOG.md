@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **TypeScript and JSX are checked as your project's build reads them.** Node can't run most front ends and Next.js
+  projects as they are written, so the check stopped at the first import: of `@/lib/price`, a stylesheet or a picture,
+  at JSX, or at a type imported from a package like a value. llmproof now finds files by the `paths` of your
+  `tsconfig.json` or `jsconfig.json`, gives a stylesheet, picture, font or text what a build makes of it, and has the
+  compiler your project has installed (`typescript` 2 to 6, or `jiti` 2) read what Node can't. Errors name the lines
+  you wrote, and a finding's test compiles the same way when you run it by hand. Of the source files in four real
+  projects, 73 of 472 loaded before, and 428 do now. Changed React components and hooks are named in a note, as llmproof
+  can't render one yet.
 - **The JSON report names the other test files llmproof ran** (`stats.related_files`, the likeliest to use the
   changed code first), and those it chose but whose tests didn't run, as the time was up, say
   (`stats.related_unrun`). A report read back keeps them, and keeps `stats.unwritten`, which came back as 0.

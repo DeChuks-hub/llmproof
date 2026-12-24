@@ -33,7 +33,8 @@ const OWN = /[\\/]llmproof[-_](?:guard|harness|resolve)\.mjs$/; // llmproof's ow
 // ------------------------------------------------------------------ modules
 
 // What llmproof-resolve.mjs shares: how often a stand-in was used, by which name, and the stand-ins themselves.
-const HOST = globalThis[Symbol.for('llmproof.host')] ?? { touches: 0, last: null, stubs: new WeakSet(), thrown: new WeakMap() };
+// The files it had your project's own compiler read are there by their text (compiled).
+const HOST = globalThis[Symbol.for('llmproof.host')] ?? { touches: 0, last: null, stubs: new WeakSet(), thrown: new WeakMap(), compiled: new Map() };
 
 // ------------------------------------------------------------------ values
 
@@ -204,24 +205,14 @@ function lineStarts(text) {
   return starts;
 }
 
-function layout(file, source) {
-  // The code Node runs for a module, and where each place in it sits in the file as written. Removing
-  // types leaves every place where it was. Transforming them (--experimental-transform-types, for enums,
-  // namespaces and parameter properties) rewrites the code, and its source map says where each place came from.
-  const same = (at) => at;
-  if (!/\.[cm]?ts$/.test(file) || typeof module.stripTypeScriptTypes !== 'function') return { code: source, at: same };
-  if (process.features?.typescript !== 'transform') return { code: module.stripTypeScriptTypes(source), at: same };
-  const full = module.stripTypeScriptTypes(source, { mode: 'transform', sourceMap: true });
-  const marker = '\n//# sourceMappingURL=data:application/json;base64,';
-  const cut = full.lastIndexOf(marker);
-  if (cut < 0) return { code: full, at: () => -1 };
-  const map = new module.SourceMap(JSON.parse(Buffer.from(full.slice(cut + marker.length), 'base64').toString('utf8')));
-  const code = full.slice(0, cut);
+function through(code, map, source, moved = 0) {
+  // Compiled code, and where each place in it sits in the file as written, by its source map, or by its line where that never
+  // moved (map: null). moved: how many characters llmproof's own code takes before the first line's. ends: for the end of a text.
   const made = lineStarts(code);
   const written = lineStarts(source);
   return {
-    code,
-    at(i) {
+    code, byLine: !map,
+    at(i, ends = false) {
       let low = 0;
       let high = made.length - 1;
       while (low < high) {
@@ -229,11 +220,29 @@ function layout(file, source) {
         if (made[mid] <= i) low = mid;
         else high = mid - 1;
       }
-      const entry = map.findEntry(low, i - made[low]);
+      if (!map) return ends ? (written[low + 1] ?? source.length + 1) - 1 : written[low] ?? -1;
+      const entry = map.findEntry(low, i - made[low] - (low ? 0 : moved));
       if (entry.originalLine === undefined || entry.originalLine >= written.length) return -1;
       return written[entry.originalLine] + entry.originalColumn;
     },
   };
+}
+
+function layout(file, source) {
+  // The code Node runs for a module, and where each place in it sits in the file as written. Removing
+  // types leaves every place where it was. Transforming them (--experimental-transform-types, for enums,
+  // namespaces and parameter properties) rewrites the code, as your project's own compiler does.
+  const own = HOST.compiled.get(source);
+  if (own) return through(own.code, own.map && new module.SourceMap(own.map), source, own.moved);
+  const same = (at) => at;
+  if (!/\.[cm]?ts$/.test(file) || typeof module.stripTypeScriptTypes !== 'function') return { code: source, at: same };
+  if (process.features?.typescript !== 'transform') return { code: module.stripTypeScriptTypes(source), at: same };
+  const full = module.stripTypeScriptTypes(source, { mode: 'transform', sourceMap: true });
+  const marker = '\n//# sourceMappingURL=data:application/json;base64,';
+  const cut = full.lastIndexOf(marker);
+  if (cut < 0) return { code: full, at: () => -1 };
+  const map = JSON.parse(Buffer.from(full.slice(cut + marker.length), 'base64').toString('utf8'));
+  return through(full.slice(0, cut), new module.SourceMap(map), source);
 }
 
 function isClass(fn) {
@@ -241,34 +250,78 @@ function isClass(fn) {
 }
 
 function exported(mod) {
+  if (mod.default?.__esModule) return exported({ ...mod.default }); // an ES module, compiled to CommonJS
   const fromDefault = mod.default && typeof mod.default === 'object' ? mod.default : {}; // CommonJS: module.exports
   // a stand-in passed on is the host program's, not the module's own
   return Object.fromEntries(Object.entries({ ...fromDefault, ...mod }).filter(([, value]) => !HOST.stubs.has(value)));
 }
 
-function discover(mod, source, view) {
+function headOf(source, from, text) {
+  // Where a function starts in the source, from the start of its line on: at its own name, or, for an arrow function, at its
+  // parameters. text: the function, compiled.
+  const [, named] = text.match(/^(?:async\s+)?(?:function\s*\*?|class)\s*([\w$]+)/) ?? [];
+  const own = named ?? text.match(/^(?:async\s+)?\*?\s*([\w$]+)\s*\(/)?.[1];
+  if (own && own !== 'async') {
+    const at = source.slice(from, from + 500).search(new RegExp(`(?:(?:async\\s+)?(?:function\\s*\\*?|class)\\s*)?(?<![\\w$])${own.replace(/\$/g, '\\$')}\\s*[<({]`));
+    return at < 0 ? from : from + at;
+  }
+  for (let i = from; i < Math.min(source.length, from + 500); i++) {
+    if (source[i] !== '(') continue;
+    const close = matching(source, i);
+    if (close > 0 && /^\s*(?::[^=]*)?=>/.test(source.slice(close + 1, close + 300))) return i;
+  }
+  return from;
+}
+
+// What React's memo() and forwardRef() give is an object, with your function in it
+const AROUND = { [Symbol.for('react.memo')]: 'type', [Symbol.for('react.forward_ref')]: 'render' };
+
+function inside(value) {
+  // The function under memo() and forwardRef(); undefined for an object that is neither
+  let inner = value;
+  try {
+    while (inner && typeof inner === 'object') inner = inner[AROUND[inner.$$typeof]];
+  } catch {
+    return undefined; // one that can't be read
+  }
+  return typeof inner === 'function' ? inner : undefined;
+}
+
+function drawnBy(name, value, inner, text, file) {
+  // 'component' for what React draws, 'hook' for a function that only a component can call; undefined for any other
+  if (value !== inner || inner.prototype?.isReactComponent) return 'component';
+  const called = name === 'default' ? inner.name : name;
+  const draws = /\b_?jsx(?:s|DEV)?\b|\bcreateElement\b/.test(text); // its JSX, compiled
+  if (/^[A-Z]/.test(called) ? draws || /\.[jt]sx$/.test(file) : draws && name === 'default') return 'component';
+  return /^use[A-Z0-9]/.test(called) && /\buse[A-Z]\w*\)?\s*\(/.test(text.replace(/^(?:async\s+)?function\s*[\w$]*/, '')) ? 'hook' : undefined;
+}
+
+function discover(mod, source, view, file) {
   const found = [];
   const seen = new Set();
-  const add = (name, kind, fn, span) => {
+  const add = (name, kind, fn, span, react) => {
     const text = Function.prototype.toString.call(fn);
     const at = span ? span[0] : view.code.indexOf(text);
     const length = span ? span[1] - span[0] : text.length;
     if (at < 0) return; // defined in another file (a re-export), or not plain source
-    const from = view.at(at);
-    if (from < 0) return;
-    const to = Math.max(from, view.at(at + length - 1));
+    const line = view.at(at);
+    if (line < 0) return;
+    const from = view.byLine ? headOf(source, line, text) : line;
+    const to = Math.max(from, view.at(at + length - 1, true));
     const { params, returns } = signature(source, from, to - from + 1);
     found.push({
       name, kind, params, returns,
       start: lineOf(source, from), end: lineOf(source, to),
-      async: fn.constructor?.name === 'AsyncFunction',
+      async: fn.constructor?.name === 'AsyncFunction', react,
     });
   };
   for (const [name, value] of Object.entries(exported(mod))) {
-    if (typeof value !== 'function' || seen.has(value)) continue;
+    const inner = inside(value);
+    if (!inner || seen.has(value)) continue;
     seen.add(value);
-    if (!isClass(value)) {
-      add(name, 'function', value);
+    const react = HOST.compiled.size ? drawnBy(name, value, inner, Function.prototype.toString.call(inner), file) : undefined;
+    if (react || !isClass(value)) {
+      add(name, 'function', inner, undefined, react);
       continue;
     }
     const classText = Function.prototype.toString.call(value);
@@ -418,7 +471,7 @@ async function main(jobPath) {
   }
   if (job.mode === 'discover') {
     const source = real.readFileSync(job.source ?? job.file, 'utf8');
-    result.callables = discover(mod, source, layout(job.file, source));
+    result.callables = discover(mod, source, layout(job.file, source), job.file);
     save();
     return leave;
   }

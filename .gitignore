@@ -14,6 +14,8 @@ dist/
 benchmarks/sample/build/
 # TypeScript's parser, installed by pick-repos.yml for benchmarks/jsfunctions.mjs
 benchmarks/node_modules/
+# The packages the tests of JavaScript projects use (npm ci --ignore-scripts, in tests/js)
+tests/js/node_modules/
 *-results.jsonl
 
 # Personal working notes for Claude Code; not part of the project

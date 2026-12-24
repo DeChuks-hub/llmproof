@@ -49,6 +49,13 @@ TRANSFORM_FLAG = "--experimental-transform-types"
 # that runs the code provides (vscode, say) gets a stand-in; each input that used one is left out ("k": "host").
 HOOK_FILE = "llmproof-resolve.mjs"
 RESOLVER = Path(__file__).with_name("_jsresolve.mjs")
+COMPILES = "const COMPILE = process.env.LLMPROOF_COMPILE !== undefined;"  # its own line, which a finding's copy settles
+# The packages it finds a compiler in, first to last, and the versions with one: TypeScript 7 has no function that compiles
+# one file, and jiti 1 reads no JSX.
+COMPILERS = {"typescript": range(2, 7), "jiti": range(2, 100)}
+# What Node says of a file it can't run as it is written, and a build can: JSX, a decorator, a type imported like a value, what
+# only a CommonJS module has. Where the compiled file fails too, its own error is the one that says why.
+_NOT_AS_WRITTEN = re.compile(r"^SyntaxError|Unknown file extension|ES module scope|not supported in strip-only mode")
 # What keeps a call off your machine (_jsguard.mjs): each finding's test imports a copy of it first, GUARD_FILE beside it,
 # which puts all in place as it loads.
 GUARD_FILE = "llmproof-guard.mjs"
@@ -110,19 +117,41 @@ _UNRUNNABLE_TESTS = re.compile(r"(^|/)(__tests__|tests?|spec|e2e|stories)/|\.(te
 
 def unrunnable(path: str) -> str | None:
     """What a changed source file is written in (JSX, Vue, Svelte) when Node runs it only after the project's
-    build step, which llmproof can't run yet; None for any other file, and for a test, a story or a built file."""
+    build step; None for any other file, and for a test, a story or a built file. llmproof can't run that step, but
+    has your project's own compiler read JSX, where one is installed (runs)."""
     kind = gitdiff.UNRUNNABLE.get(os.path.splitext(path)[1])
     if kind is None or _UNRUNNABLE_TESTS.search(path) or _GENERATED.search(path):
         return None
     return kind
 
 
+def runs(root: Path, path: str) -> bool:
+    """Whether llmproof can run a changed file: Node can, or, for TSX and JSX, what your project's own compiler makes of it."""
+    return is_source(path) or (unrunnable(path) == "JSX" and compiler(root, path) is not None)
+
+
+def compiler(root: Path, rel: str) -> str | None:
+    """The package of your project's that compiles its TypeScript and JSX (_jsresolve.mjs finds it the same way), from the folder a
+    file is in or one above it: pnpm keeps the packages that others need in a folder of its own. None where none is installed."""
+    folders = [root / rel, *(root / rel).parents][1:]
+    for name, versions in COMPILERS.items():
+        for modules in (folder / place for folder in folders for place in ("node_modules", "node_modules/.pnpm/node_modules")):
+            try:
+                meta = json.loads((modules / name / "package.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            major = str(meta.get("version")).split(".")[0] if isinstance(meta, dict) else ""
+            if major.isdigit() and int(major) in versions:
+                return name
+            break  # the one your files find
+    return None
+
+
 def written_in(paths: list[str]) -> str:
-    """'JSX', 'JSX or Vue', 'JSX, Vue or Svelte': what the unrunnable ``paths`` are written in (all three for paths
-    that are none of them, as a report read back may hold)."""
-    kinds = list(dict.fromkeys(gitdiff.UNRUNNABLE.values()))
-    found = [kind for kind in kinds if any(unrunnable(p) == kind for p in paths)] or kinds
-    return found[0] if len(found) == 1 else ", ".join(found[:-1]) + " or " + found[-1]
+    """'JSX', 'JSX or Vue', 'JSX, Vue or Svelte': what those of ``paths`` that Node can't run are written in. "" where it can run
+    them all: a hook of React's in a .ts file, or a path that is none of them, as a report read back may hold."""
+    found = [kind for kind in dict.fromkeys(gitdiff.UNRUNNABLE.values()) if any(unrunnable(p) == kind for p in paths)]
+    return " or ".join(part for part in (", ".join(found[:-1]), *found[-1:]) if part)
 
 
 def unrunnable_note(paths: list[str]) -> str:
@@ -816,6 +845,9 @@ class _JsRun:
         self.shared: list[str] = gitdiff.kept_secrets(root)
         self.touched: set[str] = gitdiff.touched_files(root, base.sha, exclude=[options.out])
         self.transform = False  # Node transforms the TypeScript, which removing types can't run (TRANSFORM_ONLY)
+        self.compiles = False  # your project's own compiler reads your files, as Node can't (_jsresolve.mjs)
+        self.compiled = ws.dir / "compiled"  # what it made of each, for the other runs of this check
+        self.compiled.mkdir(exist_ok=True)
         self.rng = random.Random(options.seed)
         consts = intent.constants() if intent else {}
         self.intent_consts = {"numbers": [*consts.get("int", []), *consts.get("float", [])],
@@ -831,7 +863,7 @@ class _JsRun:
                 *([TRANSFORM_FLAG] if self.transform else []), *permission(self.node, self.ws.dir), *args]
 
     def _env(self) -> dict:
-        env = self.ws.env({"NODE_NO_WARNINGS": "1"})
+        env = self.ws.env({"NODE_NO_WARNINGS": "1", **({"LLMPROOF_COMPILE": str(self.compiled)} if self.compiles else {})})
         env.pop("NODE_OPTIONS", None)  # nothing loads into the run that llmproof didn't ask for
         return env
 
@@ -855,12 +887,25 @@ class _JsRun:
                                      str(self.ws.file("js-job", spec))), self.ws.dir, self._env(), timeout)
         data = json.loads(out.read_text(encoding="utf-8")) if out.exists() else None
         error = (data or {}).get("error") or {}
+        if error and not self.compiles and self.compiler(rel):
+            self.compiles = True
+            again = self._harness(job, rel, timeout, old)
+            if again[0] is not None and not again[0].get("error") or _NOT_AS_WRITTEN.search(str(error.get("detail"))):
+                self._says_compiled(rel)
+                return again  # and every run of this check from here on: the old code and the findings' tests too
+            self.compiles = False
         if error.get("code") == TRANSFORM_ONLY and not self.transform:
             self.transform = True  # from here on, every run of this check: the old code and the findings' tests too
             self.note(f"{_last_line(error['detail']).removeprefix('SyntaxError: ')}, so llmproof ran the TypeScript "
                       f"transformed ({TRANSFORM_FLAG}), and the findings' tests run that way too")
             return self._harness(job, rel, timeout, old)
         return data, run, log
+
+    def compiler(self, rel: str) -> str | None:
+        return compiler(self.root, rel)
+
+    def _says_compiled(self, rel: str) -> None:
+        self.note(f"your project's own {self.compiler(rel)} compiled the files llmproof ran, as Node can't run them as they are written")
 
     def discover(self, rel: str, old: bool = False) -> tuple[list | None, str]:
         source = str((self.ws.base if old else self.root) / rel)
@@ -875,6 +920,7 @@ class _JsRun:
 
     def targets(self, limit: int) -> list[Target]:
         found: list[Target] = []
+        drawn: list[str] = []
         for change in self.changes:
             try:
                 lines = (self.root / change.path).read_text(encoding="utf-8").splitlines()
@@ -887,8 +933,12 @@ class _JsRun:
                 self.import_errors.append((change.path, error))
                 continue
             by_name = {c["name"]: c for c in callables}
+            before = len(found), len(drawn)
             for c in callables:
                 if not any(c["start"] <= n <= c["end"] for n in change.lines):
+                    continue
+                if c.get("react"):
+                    drawn.append(f"{change.path}:{c['name']}")
                     continue
                 owner = by_name.get(c["name"].split(".")[0]) if c["kind"] == "method" else None
                 t = Target(change.path, c["name"], c["kind"], c["start"], c["end"], parse_params(c["params"]),
@@ -897,6 +947,12 @@ class _JsRun:
                            ctor_doc=jsdoc_types(lines, owner["start"]) if owner else {})
                 t.consts = _code_constants(lines, c["start"], c["end"])
                 found.append(t)
+            if len(found) == before[0] and len(drawn) > before[1]:
+                self.result.stats.unrunnable.append(change.path)
+        if drawn:
+            named = ", ".join(drawn[:3]) + (f" and {len(drawn) - 3} more" if len(drawn) > 3 else "")
+            self.note(f"{self.plural(len(drawn), 'changed React component or hook', 'changed React components and hooks')} "
+                      f"{'was' if len(drawn) == 1 else 'were'} not checked, as llmproof can't render one yet: {named}")
         if len(found) > limit:
             self.note(f"{len(found)} JavaScript/TypeScript functions changed; only the first {limit} were checked")
             found = found[:limit]
@@ -1111,8 +1167,9 @@ class _JsRun:
                   f"import {'{ exitCode } from ' if ends else ''}{json.dumps(f'./{self._guard_url(t.rel)}')};",
                   f"import * as subject from {json.dumps(importer)};", "",
                   "// A CommonJS module's exports arrive as its default export.",
-                  'const exported = { ...(subject.default && typeof subject.default === "object" ? subject.default : {}),'
-                  " ...subject };",
+                  *(["const exported = subject.default;"] if self.compiles else [
+                      'const exported = { ...(subject.default && typeof subject.default === "object" ? subject.default : {}),'
+                      " ...subject };"]),
                   f"const {self._binding(t)} = exported[{json.dumps(t.owner)}];", "",
                   f"test({json.dumps(' '.join(title.split())[:200])}, {'async ' if later else ''}() => {{",
                   *[f"  {line}" for line in body], "});", ""]
@@ -1145,6 +1202,8 @@ class _JsRun:
             return
         node = f"node {TRANSFORM_FLAG}" if self.transform else "node"
         resolver = RESOLVER.read_text(encoding="utf-8")
+        if self.compiles:
+            resolver = resolver.replace(COMPILES, "const COMPILE = true;")
         sandbox.write_own(self.findings_dir / HOOK_FILE, resolver.replace("//   node --import", f"//   {node} --import"))
         root = os.path.relpath(self.root, self.findings_dir).replace(os.sep, "/")
         sandbox.write_own(self.findings_dir / GUARD_FILE, GUARD.read_text(encoding="utf-8")
@@ -1296,7 +1355,7 @@ class _JsRun:
 
 def check(root: Path, base, changes: list, intent, options, ws, say, result, limit: int) -> None:
     """The JavaScript and TypeScript part of a check: findings, notes and counts go into ``result``."""
-    changes = skip_built(root, [c for c in changes if is_source(c.path) and c.lines], result)
+    changes = skip_built(root, [c for c in changes if runs(root, c.path) and c.lines], result)
     if not changes:
         return
     node, why = find_node(getattr(options, "node", None))

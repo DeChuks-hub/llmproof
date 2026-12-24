@@ -44,10 +44,10 @@ def summary(result: Result, quote=plain) -> str:
     if result.stopped:
         return f"STOPPED: {quote(result.stopped)}"
     if not (result.changed or result.modules or result.callers or result.files):
-        unrunnable = result.stats.unrunnable
+        unrunnable, kinds = result.stats.unrunnable, written_in(result.stats.unrunnable)
         if unrunnable:
             return (f"HELD: nothing llmproof can check yet changed since {quote(result.base)}; "
-                    f"{plural(len(unrunnable), 'changed file')} in {written_in(unrunnable)} "
+                    f"{plural(len(unrunnable), 'changed file')}{f' in {kinds}' if kinds else ''} "
                     f"{'was' if len(unrunnable) == 1 else 'were'} not checked (see the notes).")
         return (f"HELD: nothing to check; no Python, JavaScript, TypeScript or Go functions changed since "
                 f"{quote(result.base)}.")

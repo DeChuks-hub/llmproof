@@ -13,7 +13,9 @@ python -m venv .venv
 
 The whole suite takes about 30 minutes on a laptop (548 tests on 14 November 2026, 9 of them for other systems or
 tools): most tests run llmproof on a small project, which starts real processes. The JavaScript and TypeScript tests need Node 22.18 or later, and the Go tests need Go on `PATH`; without
-them, those tests are skipped and say why. The VS Code extension has tests of its own: `npm test` in `vscode/`.
+them, those tests are skipped and say why. So are the tests that need a real TypeScript, jiti or React, until
+`npm ci --ignore-scripts` in `tests/js/` has installed them. The VS Code extension has tests of its own: `npm test` in
+`vscode/`.
 
 Each test session gets a temporary folder of its own, so nothing a test makes lands in your machine's temporary
 folder. If a test leaves one of llmproof's workspaces behind there, the session fails.
@@ -28,6 +30,7 @@ folder. If a test leaves one of llmproof's workspaces behind there, the session 
 | `test_hardening.py` | Each control in SECURITY.md's threat model, with an attack: secrets in the environment and in reports, the network, links and junctions in `.llmproof/`, committed caches, sessions and histories |
 | `test_files.py`, `test_programs.py` | What the code llmproof calls does to your machine: some 220 operations on files, each ending as it does for real and none reaching your files, and every way to start a program or end a process, none of which does |
 | `test_jsguard.py` | The same three for JavaScript: some 490 operations on files, databases, programs, connections and signals, each done for real and under the guard, and whole checks that must leave your project as it was |
+| `test_jsprojects.py` | JavaScript projects as their build reads them: names given in `tsconfig.json`, stylesheets and pictures, and TypeScript and JSX compiled by the project's own `typescript` or `jiti` |
 | `test_reach.py` | What your machine has running already, none of which a call reaches: a server that must see no connection, database drivers written in C, other applications, the screen, the keyboard, the clipboard |
 | `test_commands.py`, `test_lacks.py`, `test_failures.py` | What is compared where nothing real happened: the programs a call asked for, what this machine lacks, a file that is missing, a program that fails |
 | `test_limits.py` | What a process llmproof starts can do to the machine: an output flood, a memory hog, too many processes, a child that leaves its process group, Ctrl+C. Nothing a run starts may outlive it |

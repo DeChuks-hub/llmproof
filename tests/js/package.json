@@ -1,0 +1,12 @@
+{
+  "name": "llmproof-test-packages",
+  "private": true,
+  "license": "MIT",
+  "description": "What the tests of JavaScript projects use, installed with: npm ci --ignore-scripts",
+  "dependencies": {
+    "jiti": "2.7.0",
+    "react": "19.2.7",
+    "react-dom": "19.2.7",
+    "typescript": "5.9.3"
+  }
+}

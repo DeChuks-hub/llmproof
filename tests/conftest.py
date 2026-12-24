@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import socket
 import subprocess
@@ -110,6 +111,33 @@ def network_block(monkeypatch):
         if hasattr(owner, name):
             monkeypatch.setattr(owner, name, getattr(owner, name))
     return _harness.block_network
+
+
+@pytest.fixture
+def js_packages():
+    """js_packages(repo, name, ...): real npm packages, installed in a project as links to those of tests/js (npm ci --ignore-scripts
+    there; LLMPROOF_TEST_PACKAGES names another folder, or "require", which makes a missing one an error)."""
+    told = os.environ.get("LLMPROOF_TEST_PACKAGES", "")
+    packages = (Path(__file__).with_name("js") if told in ("", "require") else Path(told)) / "node_modules"
+    links: list[Path] = []
+
+    def install(repo: Path, *names: str) -> None:
+        for name in names:
+            if not (packages / name / "package.json").is_file():
+                assert told != "require", f"{name} is not in {packages}"
+                pytest.skip(f"needs {name}: npm ci --ignore-scripts, in tests/js")
+            link = repo / "node_modules" / name
+            link.parent.mkdir(parents=True, exist_ok=True)
+            if sys.platform == "win32":
+                import _winapi
+                _winapi.CreateJunction(str(packages / name), str(link))
+            else:
+                link.symlink_to(packages / name, target_is_directory=True)
+            links.append(link)
+
+    yield install
+    for link in links:  # the link alone: nothing may follow it into the packages
+        link.rmdir() if sys.platform == "win32" else link.unlink()
 
 
 def git(repo: Path, *args: str) -> str:
