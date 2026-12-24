@@ -37,6 +37,7 @@ folder. If a test leaves one of llmproof's workspaces behind there, the session 
 | `test_install.py` | `llmproof install` and `uninstall` against existing settings |
 | `test_properties.py` | Property tests (Hypothesis) on the diff parser, file-name guards, value recipes and input plans |
 | `test_release_files.py` | What the wheel and the source archive hold, when `LLMPROOF_DIST` names a folder of built files (CI builds them) |
+| `test_parts.py` | The parts CI runs these tests in, where all of them take longer than a job may: every test, once |
 | `test_harness.py`, `test_mutate.py`, `test_render.py`, ... | The parts on their own |
 
 ## How a fix is made
@@ -53,7 +54,7 @@ A test is never weakened, skipped or deleted to make something pass. A false ala
 
 | Gate | How it is checked |
 |---|---|
-| G1 | CI on every push to main, and every pull request, runs Linux (Python 3.9, 3.11, 3.13) with Node 24, the lint job, and the VS Code extension when it changes. Started by hand (Actions, ci, Run workflow), it adds Windows and macOS (3.13): for a release commit, and for changes to code that runs on one system only. While the repository is private their minutes cost two and ten times Linux's; run the suite on Windows locally before a push. The full matrix (full.yml) runs on demand |
+| G1 | CI on every push to main, and every pull request, runs Linux (Python 3.9, 3.11, 3.13) with Node 24, the lint job, and the VS Code extension when it changes. Started by hand (Actions, ci, Run workflow), it adds Windows and macOS (3.13), each in parts that run at once (`--part 1/3`): for a release commit, and for changes to code that runs on one system only. The full matrix (full.yml) runs on demand |
 | G2 | The suite five times in random order, with warnings as errors |
 | G3 | `ruff check src tests benchmarks` and `mypy src/llmproof` |
 | G4 | `pytest --cov --cov-config=pyproject.toml --cov-report= --cov-fail-under=0` (named, so the processes the tests start get the settings too), then `python tests/coverage_copies.py` and `coverage report`: at least 92% overall (`fail_under`; CI measured 92.6% on 17 December), and every line of `redact.py`, `report.py`, `render.py`, `gitdiff.py` and `sandbox.py`: `coverage report --include="*/llmproof/sandbox.py" --fail-under=100`, as CI's Linux job checks them. The measurement follows the processes the tests start (coverage's own `patch = ["_exit", "subprocess"]`, since pytest-cov 7 no longer does), where each check runs the harness and the plugin as copies in its workspace; `coverage_copies.py` counts those as `_harness.py`, `_files.py`, `_programs.py` and `_plugin.py`. Code that runs on one kind of system only is marked `# only on windows` (or posix, linux, macos): set `COVERAGE_ELSEWHERE` to the systems a measurement is not on (CI's Linux job: `windows|macos`; on Windows: `posix|linux|macos`), and their lines are left out |

@@ -14,6 +14,27 @@ import pytest
 collect_ignore = ["false_alarms"]
 
 
+def pytest_addoption(parser):
+    parser.addoption("--part", metavar="K/N", help="run one part of the tests in N, as CI does where they take longest, each on a machine "
+                                                   "of its own")
+
+
+def part_of(tests: list, part: str) -> list:
+    """Part K of the tests in N: every Nth, so that each part has some of every file, and takes about as long as the others."""
+    at, _, count = part.partition("/")
+    if not (at.isdigit() and count.isdigit() and 1 <= int(at) <= int(count)):
+        raise pytest.UsageError(f"--part takes one part of so many, such as 1/3, and not {part!r}")
+    return tests[int(at) - 1::int(count)]
+
+
+def pytest_collection_modifyitems(config, items):
+    part = config.getoption("--part")
+    if part is not None:
+        mine = part_of(items, part)
+        config.hook.pytest_deselected(items=[item for item in items if item not in mine])
+        items[:] = mine
+
+
 @pytest.fixture(autouse=True, scope="session")
 def _no_ci_event():
     """In GitHub Actions the pull request being tested would be read as intent; tests set their own.
