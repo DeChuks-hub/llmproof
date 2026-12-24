@@ -214,7 +214,8 @@ class Result:
     callers: list = field(default_factory=list)  # code the change never touched that uses what it took away (callers.py)
     files: list = field(default_factory=list)  # changed files none of your functions is in that yours use (beside.py)
     findings: list = field(default_factory=list)
-    intended: list = field(default_factory=list)  # behaviour changes the intent asked for: listed, not counted
+    # behaviour changes the intent asked for, and crashes the change ends ("fixed"): listed, not counted
+    intended: list = field(default_factory=list)
     stats: Stats = field(default_factory=Stats)
     notes: list = field(default_factory=list)
     stopped: str | None = None
@@ -1962,6 +1963,8 @@ class _Run:
         self.uncovered: dict[str, list] = {}  # function -> survivors whose effect is the change itself
         self.candidates: list[_Candidate] = []
         self.intended: list[tuple] = []  # (candidate, the words in the intent that name it)
+        self.fixed: list[_Candidate] = []  # a crash that the change ends in each: the simplest input it was on
+        self.caught: dict[tuple[str, str], bool] = {}  # (function, error) -> whether code of yours catches it around a call
         self.base_dir: Path | None = None
         self.base_failed = False
         self.reader_files: dict[str, bool] = {}  # test file -> whether it reads your files (_reads_sources)
@@ -2942,6 +2945,7 @@ class _Run:
         # A law can break where no input's own result changed: f(x) as before, f(f(x)) not.
         self._compare_laws(t, old, cur, usable, meta, added=[p["name"] for p in old["params"]] != [p["name"] for p in
                                                                                              cur["params"]])
+        diffs = self._without_crashes(t, meta, rows, pairs, diffs, sum(1 for v in verdicts if v is not None))
         if not diffs:
             return
         # Where it now raises by accident on an input the old version returned on, and whose values llmproof didn't
@@ -2959,6 +2963,29 @@ class _Run:
             "changed", t, meta, rows[pick], before, now, _arg_changes(before, now), line=t.lineno,
             extra={"differs": len(diffs), "compared": sum(1 for v in verdicts if v is not None), "diffs": diffs,
                    "crash": len(crashes) if pick in crashes else 0}))
+
+    def _without_crashes(self, t: Target, meta: dict, rows: list, pairs: list, diffs: list[int], compared: int) -> list[int]:
+        """``diffs`` without the inputs on which the old version crashed by accident (outcomes.ends_a_crash). What the change made
+        of them is said in the report, and is no proof."""
+        broke = [i for i in diffs if self._ends_a_crash(t, pairs[i][0], pairs[i][1], rows[i])]
+        fixed = [i for i in broke if pairs[i][1]["k"] == "ok" or pairs[i][1].get("deliberate")]
+        pick = self._pick(rows, fixed, lambda i, imp: render.body(meta, rows[i], pairs[i][0], imp))
+        if pick is not None:
+            self.fixed.append(_Candidate("changed", t, meta, rows[pick], pairs[pick][0], pairs[pick][1],
+                                         extra={"fixed": len(fixed), "compared": compared}))
+        return [i for i in diffs if i not in broke]
+
+    def _ends_a_crash(self, t: Target, before: dict, now: dict, row: list | None = None) -> bool:
+        """Whether the change only ends a crash here. An unknown key of a table in your code is no crash (PRICES[code] says that
+        the code is one of its own), and nor is an error that code of yours catches where it calls the function."""
+        if self.o.strict or not oc.ends_a_crash(before, now, self.root):
+            return False
+        error, name = before["x"][1], t.qualname.rpartition(".")[2]
+        if error == "KeyError" and (row is None or not _invented_key(before, row)):
+            return False
+        if (name, error) not in self.caught:
+            self.caught[name, error] = callers_mod.catches(self.root, name, {error})
+        return not self.caught[name, error]
 
     def _compare_caller(self, t: Target, cur: dict) -> None:
         """A function the change never touched that uses what it took away (callers.py): broken where it returned on the
@@ -3132,7 +3159,7 @@ class _Run:
                 if verdict is None:
                     break
                 if verdict is False:
-                    if k > 0 and any(m in starts for m, _ in sequence["steps"][:k]):
+                    if k > 0 and any(m in starts for m, _ in sequence["steps"][:k]) and not self._ends_a_crash(changed[0], x, y):
                         differ.append((i, k))
                     break
         if not differ:
@@ -5699,6 +5726,10 @@ class _Run:
             self.result.intended.append({"function": c.target.name, "call": self._call_text(c), "before": before,
                                          "now": now, "matched": phrase, "via": c.extra.get("via", ""),
                                          "setting": c.extra.get("setting", "")})
+        for c in self.fixed:
+            before, now = _describe_pair(c.expect, c.other)
+            self.result.intended.append({"function": c.target.name, "call": self._call_text(c), "before": before, "now": now,
+                                         "fixed": c.extra["fixed"], "compared": c.extra["compared"]})
         _clear(self.findings_dir)
         self.result.findings += self.broken  # your own tests, already proven: they come first (KIND_ORDER)
         ordered = sorted(self.candidates, key=lambda c: (KIND_ORDER.index(c.kind), c.target.rel, c.line))

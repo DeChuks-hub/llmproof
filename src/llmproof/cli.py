@@ -24,7 +24,8 @@ def _check_options(p: argparse.ArgumentParser) -> None:
                                   "changes, otherwise the point where your branch left main)")
     p.add_argument("--intent", help="what the change was meant to do; a behaviour change in a function it names "
                                     "is listed but not counted (commit messages and PR text are read too)")
-    p.add_argument("--strict", action="store_true", help="count every behaviour change, even ones the intent names")
+    p.add_argument("--strict", action="store_true", help="count every behaviour change, even ones the intent names or "
+                   "that only end a crash")
     out = p.add_mutually_exclusive_group()
     out.add_argument("--json", action="store_true", help="print the result as JSON (a fix packet per finding)")
     out.add_argument("--markdown", action="store_true", help="print the result as Markdown, for a pull request")

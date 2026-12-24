@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **A change that only fixes a crash is no longer a finding.** `average([])` divided by zero, the change returns 0.0
+  for an empty list, and llmproof called that a change of behaviour, with a test that pinned the crash. Where the old
+  version crashed by accident it had no behaviour to keep, so the report now says what the change fixed, under a
+  heading of its own, and counts it as no proof. An error that your code catches where it calls the function is an
+  answer, and so is an unknown key of a table in your code (`PRICES[code]`): a change there still counts. In
+  JavaScript with no types, an input on which the old version met such an error is left out, as in Python. `--strict`
+  counts them all.
 - **A JavaScript or TypeScript change outside the exported functions is checked, and so is one that only deletes
   lines.** Only lines added or edited inside an exported function counted. A change that deleted a check at the top of
   one, or altered a constant, an import, a class's field or a function the module keeps to itself, was "nothing to

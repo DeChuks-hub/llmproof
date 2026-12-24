@@ -12,6 +12,7 @@ had proven none.
 from __future__ import annotations
 
 import ast
+import builtins
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
@@ -342,6 +343,38 @@ def _mentioning(root: Path, gone: dict[str, Lost], files: list[str]) -> list[str
                for own, home, names, package in looks):
             found.append(rel)
     return found
+
+
+def catches(root: Path, name: str, errors: set[str]) -> bool:
+    """Whether code of yours, tests aside, calls a function by this name where it catches one of these errors (Python's own, by
+    name): there, the error is an answer that something rests on."""
+    kinds = {base.__name__ for error in errors for base in getattr(builtins, error, Exception).__mro__} - {"object"}
+
+    def taken(node) -> bool:  # a bare except takes them all
+        return node is None or any(isinstance(n, (ast.Name, ast.Attribute)) and getattr(n, "id", getattr(n, "attr", "")) in kinds
+                                   for n in ast.walk(node))
+
+    def called(node) -> str:
+        return getattr(node.func, "id", getattr(node.func, "attr", "")) if isinstance(node, ast.Call) else ""
+
+    for rel in seeds.source_files(root):
+        if is_test_file(rel):
+            continue
+        try:
+            text = (root / rel).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        if name not in text or not ("except" in text or "suppress" in text):
+            continue
+        for node in ast.walk(_tree(root / rel) or ast.Module([], [])):
+            taking = [handler.type for handler in getattr(node, "handlers", ())]  # of a try, or a try with except*
+            if isinstance(node, (ast.With, ast.AsyncWith)):
+                taking = [arg for item in node.items if called(item.context_expr) == "suppress"
+                          for arg in getattr(item.context_expr, "args", ())]
+            if any(taken(kind) for kind in taking) \
+                    and any(called(n) == name for statement in getattr(node, "body", ()) for n in ast.walk(statement)):
+                return True
+    return False
 
 
 # ---------------------------------------------------------------- what importing a file runs

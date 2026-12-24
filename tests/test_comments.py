@@ -20,7 +20,9 @@ def _result() -> Result:
     result = Result(base="main (abc1234)", changed=["shop.pricing.bulk_price"], findings=[finding])
     result.intended = [{"function": "shop.pricing.apply_discount", "call": "apply_discount(2.5, 2.5)",
                         "before": "raised ValueError", "now": "returned 2.44", "matched": "apply_discount",
-                        "via": "shop.cart.checkout"}]
+                        "via": "shop.cart.checkout"},
+                       {"function": "shop.pricing.average", "call": "average([])", "before": "raised ZeroDivisionError: division by zero",
+                        "now": "returned 0.0", "fixed": 1, "compared": 200}]
     result.task_checks = {
         "agent": "claude", "state": "ran", "why": "", "written": 4, "confirmed": ["test_total_adds_tax"],
         "failing": [{"test": "test_empty_cart_totals_zero", "failure": "assert None == 0", "old": "passed",
@@ -39,6 +41,8 @@ def test_a_saved_result_renders_exactly_like_the_live_one():
     again = report.from_json(json.loads(json.dumps(report.to_json(original))))
     assert report.markdown(again) == report.markdown(original)
     assert report.comment(again).startswith(report.COMMENT_MARKER + "\n### llmproof: PROVEN")
+    fixed = "- `shop.pricing.average`: `average([])` `raised ZeroDivisionError: division by zero` before, now `returns 0.0` (on 1 of 200 inputs tried)"
+    assert fixed in report.markdown(again).partition("Crashes this change fixes")[2]
 
 
 def test_a_saved_result_keeps_its_stats_and_the_other_test_files_it_ran_as_texts():
@@ -207,11 +211,13 @@ def test_no_field_of_a_hostile_report_reaches_the_comment_outside_a_code_span():
     for stopped, changed in ((None, ["shop.f"]), (None, []), (PAYLOAD, ["shop.f"])):
         # entries of the wrong shape are left out, and the rest still rendered: changes the intent asked for too
         variant = dict(data, stopped=stopped, changed=changed, findings=[42, *data["findings"]],
-                       intended=["not an object", *data["intended"]])
+                       intended=["not an object", *data["intended"], {**data["intended"][1], "fixed": PAYLOAD},
+                                 {**data["intended"][1], "compared": PAYLOAD}])
         back = report.from_json(variant)
-        assert (len(back.findings), len(back.intended)) == (1, 1)
+        assert (len(back.findings), len(back.intended)) == (1, 4)
         comment = report.comment(back)
         assert ("Asked for, so not counted" in comment) is (stopped is None)  # a stopped check shows only why
+        assert ("Crashes this change fixes" in comment) is (stopped is None)
         assert ("blocked: " in comment and "fails on your change: " in comment) is (stopped is None)
         markdown = _rendered_as_markdown(comment)
         assert "evil.example" not in markdown and "@everyone" not in markdown, markdown

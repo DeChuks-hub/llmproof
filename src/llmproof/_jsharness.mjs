@@ -24,7 +24,7 @@ const now = performance.now.bind(performance);
 const TIMEOUT = Symbol('timeout');
 const ENDED = Symbol('ended');
 const LIMIT = 200; // items kept from a long array, map, set or object
-const ENGINE_ERROR = /is not a function|is not iterable|Cannot read propert|Cannot set propert|is not defined|is not a constructor|Maximum call stack|Invalid array length|Cannot convert|Cannot destructure|of undefined|of null/;
+const ENGINE_ERROR = /is not a function|is not iterable|Cannot read propert|Cannot set propert|is not defined|is not a constructor|Maximum call stack|Invalid array length|Cannot convert|Cannot destructure|of undefined|of null|empty array with no initial value|argument must be (?:one )?of type/;
 
 // A place in a stack: an ES module's is a URL, a CommonJS file's a path
 const PLACE = /^at (?:.*? \()?(?:async )?((?:file:\/\/\/|[A-Za-z]:[\\/]|\/).*?):(\d+):\d+\)?$/;
@@ -109,10 +109,11 @@ function failure(error) {
   const name = error?.name ?? typeof error;
   const message = String(error?.message ?? error).slice(0, 500);
   const outcome = { k: 'raise', x: [String(name)], msg: message, engine: ENGINE_ERROR.test(message) };
-  for (const line of String(error?.stack ?? '').split('\n').slice(1, 12)) {
+  for (const [i, line] of String(error?.stack ?? '').split('\n').filter((said) => said.trim().startsWith('at ')).slice(0, 12).entries()) {
     const [, place, number] = line.trim().match(PLACE) ?? [];
     if (!place || OWN.test(place)) continue;
     outcome.at = [place.startsWith('file:') ? fileURLToPath(place) : place, Number(number)];
+    if (i === 0 && !outcome.engine && !/[\\/]node_modules[\\/]/.test(outcome.at[0])) outcome.deliberate = true; // made there, by a throw of your own
     break;
   }
   return outcome;

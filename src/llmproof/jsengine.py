@@ -691,11 +691,14 @@ def _same_value(a, b) -> bool:
     return a == b and isinstance(a, bool) == isinstance(b, bool)  # JavaScript's true is not 1, nor false 0
 
 
-def same_outcome(a: dict | None, b: dict | None) -> bool | None:
+def same_outcome(a: dict | None, b: dict | None, declared: bool = True) -> bool | None:
     """Whether two calls did the same; None where they can't be compared: one wasn't run, one used what only the program that
     runs the code provides, or one went without something this machine lacks, or llmproof keeps from your code, that the other
-    never asked for (outcomes.missing)."""
+    never asked for (outcomes.missing). Where no type says what the function takes, an error of the first, the old version, that
+    it didn't throw itself says that the input was probably none it takes."""
     if a is None or b is None or "host" in (a["k"], b["k"]) or outcomes.missing(a, b):
+        return None
+    if not declared and a["k"] in ("raise", "uncaught") and not a.get("deliberate"):
         return None
     if a["k"] != b["k"]:
         return False
@@ -1094,8 +1097,13 @@ class _JsRun:
             return None
         width = len(old_names)
         usable = [i for i, row in enumerate(inputs) if all(a == {"u": 1} for a in row["args"][width:])]
-        verdicts = {i: same_outcome(old[i], cur[i]) for i in usable}
+        verdicts = {i: same_outcome(old[i], cur[i], t.declared) for i in usable}
         diffs = [i for i, v in verdicts.items() if v is False]
+        broke = [] if self.o.strict else [i for i in diffs if self._accident(old[i]) and cur[i]["k"] in ("ok", "raise")]
+        if broke and not self._catches(t.member):  # the old version had no behaviour there to keep (outcomes.ends_a_crash)
+            self._says_fixed(t, inputs, old, cur, [i for i in broke if not self._accident(cur[i])],
+                             sum(v is not None for v in verdicts.values()))
+            diffs = [i for i in diffs if i not in broke]
         if not diffs:
             return None
         for i in sorted(diffs, key=lambda i: len(json.dumps(inputs[i]))):
@@ -1108,12 +1116,52 @@ class _JsRun:
                                "diffs": diffs})
         return None
 
+    def _accident(self, outcome: dict | None) -> bool:
+        """An error that your code met, and didn't throw: undefined's property read, say, in a file of your project's."""
+        if not outcome or outcome["k"] not in ("raise", "uncaught") or not outcome.get("engine") or not outcome.get("at") \
+                or outcome.get("lacks") or "node_modules" in outcome["at"][0]:
+            return False
+        at = Path(outcome["at"][0]).resolve()
+        return any(at.is_relative_to(tree.resolve()) for tree in (self.root, self.ws.base))
+
+    def _catches(self, name: str) -> bool:
+        """Whether code of yours, tests aside, calls a function by this name where it catches what it throws."""
+        call = re.compile(rf"(?<![\w$]){re.escape(name)}\s*\(")
+        try:
+            listed = gitdiff.git(self.root, "ls-files", "--cached", "--others", "--exclude-standard").splitlines()
+        except gitdiff.GitError:
+            return False
+        for rel in listed:
+            if not re.search(r"\.(?:[cm]?[jt]sx?|vue|svelte)$", rel) or _GENERATED.search(rel) or _TESTS.search(rel):
+                continue
+            try:
+                text = (self.root / rel).read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                continue
+            if "catch" not in text or not call.search(text):
+                continue
+            for tried in re.finditer(r"\btry\s*\{", text):
+                rest = text[tried.end() - 1:]
+                if call.search(rest[:jsuses.closing(rest)]):
+                    return True
+            if re.search(call.pattern + r"[^;]{0,400}?\.catch\s*\(", text):
+                return True
+        return False
+
+    def _says_fixed(self, t: Target, inputs: list, old: list, cur: list, fixed: list[int], compared: int) -> None:
+        for i in sorted(fixed, key=lambda i: len(json.dumps(inputs[i]))):
+            try:
+                call = self._call(t, inputs[i])
+            except NotRenderable:
+                continue
+            self.result.intended.append({"function": t.label, "call": call, "before": describe(old[i]), "now": describe(cur[i]),
+                                         "fixed": len(fixed), "compared": compared})
+            return
+
     def crash(self, t: Target, inputs: list, cur: list) -> _Candidate | None:
         if not t.declared:
             return None  # without declared types, llmproof can't tell a bad input from a bug
-        root = str(self.root.resolve())
-        broke = [i for i, o in enumerate(cur) if o and o["k"] in ("raise", "uncaught") and o.get("engine") and o.get("at")
-                 and not o.get("lacks") and str(Path(o["at"][0]).resolve()).startswith(root) and "node_modules" not in o["at"][0]]
+        broke = [i for i, o in enumerate(cur) if self._accident(o)]
         for i in sorted(broke, key=lambda i: len(json.dumps(inputs[i]))):
             try:
                 self._call(t, inputs[i])

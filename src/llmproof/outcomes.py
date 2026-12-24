@@ -338,6 +338,12 @@ def crashes_where_it_returned(before: dict | None, now: dict | None, root: Path)
     return in_project(now["at"][0], root)
 
 
+def ends_a_crash(before: dict | None, now: dict | None, root: Path) -> bool:
+    """The old version crashed by accident on this input, so it had no behaviour there to keep: average([]) divided by zero, say.
+    A test that pins such a crash is one nobody would write."""
+    return is_crash(before, root) and (now or {}).get("k") in ("ok", "raise")
+
+
 def in_project(filename: str, root: Path) -> bool:
     if "<frozen " in filename:  # Python's own: a relative path, which any folder would hold
         return False

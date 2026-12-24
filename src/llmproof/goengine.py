@@ -450,6 +450,14 @@ class _GoRun:
             return None
         verdicts = {i: same_outcome(old[i], cur[i]) for i in range(len(inputs))}
         diffs = [i for i, v in verdicts.items() if v is False]
+        broke = [] if self.o.strict else [i for i in diffs if old[i]["k"] == "raise" and old[i].get("runtime")]
+        fixed = [i for i in broke if not cur[i].get("runtime")]  # no behaviour of the old version's to keep (outcomes.ends_a_crash)
+        if fixed:
+            i = min(fixed, key=lambda i: (len(", ".join(inputs[i])), i))
+            self.result.intended.append({"function": t.label, "call": self._call(t, inputs[i]), "before": describe(old[i]),
+                                         "now": describe(cur[i]), "fixed": len(fixed),
+                                         "compared": sum(v is not None for v in verdicts.values())})
+        diffs = [i for i in diffs if i not in broke]
         for i in sorted(diffs, key=lambda i: (len(", ".join(inputs[i])), i)):
             try:
                 self._assertion(t, inputs[i], old[i])

@@ -113,6 +113,15 @@ def test_a_go_change_that_only_deletes_lines_is_checked(make_repo):
 
 
 @pytest.mark.skipif(shutil.which("go") is None, reason="needs Go on PATH")
+def test_a_go_change_that_only_ends_a_crash_is_held_and_says_what_it_fixed(make_repo):
+    old = "package stats\n\nfunc Mean(xs []int) int {\n\ttotal := 0\n\tfor _, x := range xs {\n\t\ttotal += x\n\t}\n\treturn total / len(xs)\n}\n"
+    new = old.replace("\ttotal := 0\n", "\tif len(xs) == 0 {\n\t\treturn 0\n\t}\n\ttotal := 0\n")
+    repo = make_repo({"go.mod": "module example.com/s\n\ngo 1.21\n", "stats/stats.go": old}, {"stats/stats.go": new})
+    result = check(Options(path=str(repo), python=sys.executable, examples=40, jobs=1))
+    assert not result.findings and [(i["call"], i["now"]) for i in result.intended if i["fixed"]] == [("Mean([]int{})", "returned 0")], result.notes
+
+
+@pytest.mark.skipif(shutil.which("go") is None, reason="needs Go on PATH")
 def test_a_big_go_file_is_read_whole(make_repo):
     # 300 functions: the reader's JSON (about 55,000 characters) is more than the end of a run's output that is kept
     pad = "".join(f"\nfunc Pad{n}(alpha int, beta string) (int, error) {{ return alpha + len(beta), nil }}\n"

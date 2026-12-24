@@ -103,10 +103,10 @@ def text(result: Result) -> str:
         width = max(len(label) for label, _ in rows)
         lines += ["", f"{n}. {plain(f.title)}: {plain(f.function)}  ({plain(f.file)}:{f.line})"]
         lines += [f"   {label.ljust(width)}  {value}" for label, value in rows]
-    if result.intended:
-        lines += ["", "Asked for, so not counted (the intent names these functions):"]
-        lines += [plain(f"   {i['function']}: {i['call']} {i['before']} before; now it {present(i['now'])}{_via(i)}")
-                  for i in result.intended]
+    for heading, items in (("Asked for, so not counted (the intent names these functions):", _asked_for(result)),
+                           ("Crashes this change fixes, so not counted:", _fixed(result))):
+        lines += ["", heading] if items else []
+        lines += [plain(f"   {i['function']}: {i['call']} {i['before']} before; now it {present(i['now'])}{_via(i)}") for i in items]
     lines += [plain(line) for line in _task_check_lines(result.task_checks)]
     lines += [plain(line) for line in _task_example_lines(result.task_examples)]
     lines += ["", summary(result)]
@@ -219,9 +219,19 @@ def _cut(value, limit: int = 80) -> str:
     return text if len(text) <= limit else text[:limit] + " ..."
 
 
+def _asked_for(result: Result) -> list[dict]:
+    return [i for i in result.intended if not i.get("fixed")]
+
+
+def _fixed(result: Result) -> list[dict]:
+    return [i for i in result.intended if i.get("fixed")]
+
+
 def _via(item: dict, quote=str) -> str:
     """Why a change in a function the intent doesn't name was asked for: a function it names calls it, or a function
-    of yours hands it a setting the intent names."""
+    of yours hands it a setting the intent names. For a crash that the change ends, how often it was met."""
+    if item.get("fixed"):
+        return f" (on {item['fixed']:,} of {item['compared']:,} inputs tried)"
     if item.get("setting"):
         return f" ({quote(item['via'])} hands it {quote(item['setting'])}, which the intent names)"
     return f" (through {quote(item['via'])}, which the intent names)" if item.get("via") else ""
@@ -289,10 +299,11 @@ def markdown(result: Result, with_tests: bool = True) -> str:
                     _fence(f.test_source, "javascript" if f.test_file.endswith(".mjs") else "python"), "",
                     "</details>", ""]
         out.append(f"Run it: {_code(f.command)}")
-    if result.intended:
-        out += ["", "Asked for, so not counted: the intent names these functions.", ""]
+    for heading, items in (("Asked for, so not counted: the intent names these functions.", _asked_for(result)),
+                           ("Crashes this change fixes, so not counted:", _fixed(result))):
+        out += ["", heading, ""] if items else []
         out += [f"- {_code(i['function'])}: {_code(i['call'])} {_code(i['before'])} before, now "
-                f"{_code(present(i['now']))}{_via(i, _code)}" for i in result.intended]
+                f"{_code(present(i['now']))}{_via(i, _code)}" for i in items]
     out += _task_check_lines(result.task_checks, quote=_code, bullet="- ")
     out += _task_example_lines(result.task_examples, quote=_code, bullet="- ")
     notes = result.notes + ([f"time: {spent(result)}"] if result.stats.phases else [])
@@ -372,8 +383,9 @@ def from_json(data) -> Result:
                     intent_sources=[_text(s, 40) for s in list(data.get("intent_sources") or [])[:5]])
     for item in list(data.get("intended") or [])[:20]:
         if isinstance(item, dict):
-            result.intended.append({k: _text(item.get(k), 500)
-                                    for k in ("function", "call", "before", "now", "matched", "via", "setting")})
+            result.intended.append({**{k: _text(item.get(k), 500)
+                                       for k in ("function", "call", "before", "now", "matched", "via", "setting")},
+                                    **{k: int(_number(item.get(k))) for k in ("fixed", "compared")}})
     if isinstance(data.get("task_checks"), dict):
         result.task_checks = _task_checks(data["task_checks"])
     if isinstance(data.get("task_examples"), dict):
