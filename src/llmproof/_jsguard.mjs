@@ -1533,6 +1533,35 @@ function standInForRequests() {
   }
 }
 
+export const SITE = 'http://localhost:3000/'; // where your code's page would have come from
+
+function ofYourSite(input) {
+  // An address without a machine, '/api/items', in full: a browser asks the site of the page for it, and to Node it is none.
+  return typeof input === 'string' && !URL.canParse(input) && URL.canParse(input, SITE) ? new URL(input, SITE).href : undefined;
+}
+
+function standInForYourSite() {
+  // Nothing answers there either, and a check says so: a call that ends at its first request shows nothing of what comes after it.
+  const { fetch } = globalThis;
+  if (typeof fetch !== 'function') return;
+  globalThis.fetch = likeIt((input, init) => {
+    if (ofYourSite(input) === undefined) return fetch(input, init);
+    return Promise.reject(Object.assign(new TypeError('fetch failed'), { cause: refused(refusal('127.0.0.1', 3000), 'service', input.slice(0, 200) || '/') }));
+  }, fetch);
+  const node = Object.getOwnPropertyDescriptor(globalThis, 'Request'); // Node loads what this takes once your code asks for it
+  const holds = (value) => Object.defineProperty(globalThis, 'Request', { value, writable: true, configurable: true, enumerable: false });
+  Object.defineProperty(globalThis, 'Request', {
+    configurable: true,
+    get() {
+      holds(new Proxy(node.get ? node.get.call(globalThis) : node.value, {
+        construct: (class_, [input, ...rest], made) => Reflect.construct(class_, [ofYourSite(input) ?? input, ...rest], made),
+      }));
+      return globalThis.Request;
+    },
+    set: holds,
+  });
+}
+
 function standInForSignals() {
   const { kill } = process;
   process.kill = likeIt((pid, signal) => {
@@ -1656,6 +1685,7 @@ export function guard({ root, copies, folder = '.', shared = [], old = null, net
   standInForConnections(network);
   standInForMessages(network);
   if (network) standInForRequests();
+  standInForYourSite();
   standInForSignals();
   const exit = standInForExit();
   module.syncBuiltinESMExports(); // so that `import { writeFileSync } from 'node:fs'` gets these too

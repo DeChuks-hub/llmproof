@@ -216,6 +216,10 @@
   better-sqlite3, sqlite3, libsql or LevelDB opens, and a picture sharp writes, are copies too, and what other
   packages' native code would reach is refused (Prisma's query engine, a Kafka client, a terminal, the password store,
   the keyboard).
+- **A function that asks its own site no longer counts as checked for nothing.** `fetch('/api/items')` is an address
+  in a browser, which asks the site the page came from, and none in Node: each call ended there with "Failed to parse
+  URL", and a front-end's functions counted as checked. Such a request now goes unanswered like any other to this
+  machine, and a note says that the function needs it.
 - **`process.exit()` ends the call, not the check.** A JavaScript function that ended the process ended llmproof's harness with
   it: the functions after it were never run, and nothing said so. The call now ends there, its exit code is compared like any
   result (`assert.equal(await exitCode(() => run([])), 1)`), and the check goes on. An error that nothing catches, thrown in a

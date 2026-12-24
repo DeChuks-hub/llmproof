@@ -301,6 +301,11 @@ def test_what_code_meets_at_the_limits_llmproof_sets_it(tmp_path, workspace):
                        ("nameLookup", "db.example.com"), ("request", "api.example.com"), ("fetched", "api.example.com")):
         value, _, lacks, _ = ended(name)
         assert "ECONNREFUSED" in value and lacks == [["machine", host]], (name, value, lacks)
+    # A browser asks the site its page came from, where Node calls it no address
+    assert ended("fetchedHere") == (["fetch failed", "ECONNREFUSED"], [], [["service", "/api/items?page=2"]], None)
+    assert ended("fetchedHereAsRequest")[0] == ["http://localhost:3000/api/items", "POST", True, "x", "fetch failed", "ECONNREFUSED"]
+    assert ended("fetchedHereAsRequest")[2] == [["service", "localhost:3000"]]
+    assert ended("fetchedNowhere")[0] == ["TypeError", "Failed to parse URL from http://"] and ended("fetchedNowhere")[2] == []
 
 
 # ---------------------------------------------------------------- a whole check, from your change to its proof
@@ -393,6 +398,18 @@ def test_a_check_reaches_nothing_that_runs_on_your_machine_already(make_repo, li
     assert not result.findings, _proven(result)
     for name in ("reset", "push"):
         assert any(f"src/api.ts:{name}" in note and f"localhost:{port}" in note for note in result.notes), result.notes
+
+
+def test_code_that_asks_its_own_site_by_a_path_alone_is_told_so_and_not_counted_as_checked(make_repo):
+    # 24 December: fetch('/api/items') is no address to Node, so each call ended there, and the functions counted as checked.
+    source = "export interface Item { id: number }\n\nexport function label(name: string): string {\n  return name.trim();\n}\n"
+    asks = ("\nexport async function items(): Promise<Item[]> {\n  const answer = await fetch('/api/items');\n  return answer.json();\n}\n\n"
+            "export async function save(name: string): Promise<boolean> {\n"
+            "  const answer = await fetch('/api/items', { method: 'POST', body: JSON.stringify({ name }) });\n  return answer.ok;\n}\n")
+    result = _check(make_repo({"src/items.ts": source}, {"src/items.ts": source + asks}))
+    assert not result.stopped and not result.findings and result.stats.functions == 0, result.notes
+    for name in ("items", "save"):
+        assert any(f"skipped src/items.ts:{name}" in note and "the service at /api/items" in note for note in result.notes), result.notes
 
 
 def test_code_that_tells_where_it_is_or_quotes_a_file_error_is_no_false_alarm(make_repo):

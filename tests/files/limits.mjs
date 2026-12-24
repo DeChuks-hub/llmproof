@@ -91,4 +91,11 @@ export const OPERATIONS = {
   nameLookup: () => fails(() => dns.promises.lookup('db.example.com')),
   request: () => fails(() => https.get('https://api.example.com/users')),
   fetched: async () => { try { return await fetch('https://api.example.com/users'); } catch (error) { return [error.message, error.cause.code]; } },
+  fetchedHere: async () => { try { return await fetch('/api/items?page=2', { method: 'POST' }); } catch (error) { return [error.message, error.cause.code]; } },
+  fetchedHereAsRequest: async () => {
+    const asks = new Request('/api/items', { method: 'POST', body: 'x' });
+    const sent = await asks.clone().text();
+    try { return await fetch(asks); } catch (error) { return [asks.url, asks.method, asks instanceof Request, sent, error.message, error.cause.code]; }
+  },
+  fetchedNowhere: async () => { try { return await fetch('http://'); } catch (error) { return [error.name, error.message]; } },
 };
