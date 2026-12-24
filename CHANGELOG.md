@@ -9,6 +9,11 @@
   answer, and so is an unknown key of a table in your code (`PRICES[code]`): a change there still counts. In
   JavaScript with no types, an input on which the old version met such an error is left out, as in Python. `--strict`
   counts them all.
+- **JavaScript's own errors are told from yours.** A new function that assigns to a `const`, reads a variable above
+  its `let` or writes to a frozen object fails whenever it gets there, and llmproof said nothing: it knew such errors
+  by a short list of words. An error your code throws on purpose was one of them if the words fit, so `throw new
+  Error('API_KEY is not defined')` was called a crash, and so was a text that is no number, given to `BigInt`. They
+  are told now by their class, and by where they were made.
 - **A JavaScript or TypeScript change outside the exported functions is checked, and so is one that only deletes
   lines.** Only lines added or edited inside an exported function counted. A change that deleted a check at the top of
   one, or altered a constant, an import, a class's field or a function the module keeps to itself, was "nothing to

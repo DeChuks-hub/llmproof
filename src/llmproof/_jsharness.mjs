@@ -24,7 +24,9 @@ const now = performance.now.bind(performance);
 const TIMEOUT = Symbol('timeout');
 const ENDED = Symbol('ended');
 const LIMIT = 200; // items kept from a long array, map, set or object
-const ENGINE_ERROR = /is not a function|is not iterable|Cannot read propert|Cannot set propert|is not defined|is not a constructor|Maximum call stack|Invalid array length|Cannot convert|Cannot destructure|of undefined|of null|empty array with no initial value|argument must be (?:one )?of type/;
+// What JavaScript itself says of a line of yours that misuses a value, from its start: Cannot read properties of null, say
+const MISUSE = /^(?:Cannot (?:read|set) propert(?:y|ies) |Cannot (?:add|assign to read only|define|delete|redefine) property |Cannot (?:read|write) private member |Cannot (?:destructure |mix BigInt |use 'in' operator |create proxy )|Cannot convert (?:undefined or null|object|a BigInt value|a Symbol value) to |Assignment to constant variable|Class constructor .{0,200} cannot be invoked without 'new'|Right-hand side of 'instanceof' |Spread syntax requires |BigInts have no |Found non-callable @@iterator)|^.{1,400} is not (?:a function|a constructor|iterable|async iterable)(?:$| or its return value is not iterable$| \()/;
+const [TYPE, REFERENCE, RANGE] = [TypeError.prototype, ReferenceError.prototype, RangeError.prototype];
 
 // A place in a stack: an ES module's is a URL, a CommonJS file's a path
 const PLACE = /^at (?:.*? \()?(?:async )?((?:file:\/\/\/|[A-Za-z]:[\\/]|\/).*?):(\d+):\d+\)?$/;
@@ -102,15 +104,32 @@ function recipe(value, depth = 0, seen = new Set()) {
   }
 }
 
+function byLanguage(error, message, first) {
+  // Whether JavaScript itself threw this, and no `throw` of yours: by its class, and by what it says or where it was made,
+  // which for what JavaScript comes with ([].reduce, new Map) is "<anonymous>". Your own `new Error('KEY is not defined')` never is.
+  if (error?.code !== undefined) return error.code === 'ERR_INVALID_ARG_TYPE'; // Node's own: other codes are about a value (ERR_INVALID_URL)
+  switch (error !== null && typeof error === 'object' ? Object.getPrototypeOf(error) : null) {
+    case TYPE:
+      return MISUSE.test(message) || /<anonymous>\)?$/.test(first);
+    case REFERENCE:
+      return true;
+    case RANGE:
+      return /^(?:Maximum call stack size exceeded|Invalid array length|Division by zero)/.test(message);
+    default:
+      return false;
+  }
+}
+
 function failure(error) {
   if (error?.code === 'ERR_ACCESS_DENIED') lack('permission', String(error.permission ?? '')); // Node's own, which llmproof turns on
   const lost = lackOf(error);
   if (lost) lack(...lost);
   const name = error?.name ?? typeof error;
   const message = String(error?.message ?? error).slice(0, 500);
-  const outcome = { k: 'raise', x: [String(name)], msg: message, engine: ENGINE_ERROR.test(message) };
-  for (const [i, line] of String(error?.stack ?? '').split('\n').filter((said) => said.trim().startsWith('at ')).slice(0, 12).entries()) {
-    const [, place, number] = line.trim().match(PLACE) ?? [];
+  const stack = String(error?.stack ?? '').split('\n').map((line) => line.trim()).filter((line) => line.startsWith('at ')).slice(0, 12);
+  const outcome = { k: 'raise', x: [String(name)], msg: message, engine: byLanguage(error, message, stack[0] ?? '') };
+  for (const [i, line] of stack.entries()) {
+    const [, place, number] = line.match(PLACE) ?? [];
     if (!place || OWN.test(place)) continue;
     outcome.at = [place.startsWith('file:') ? fileURLToPath(place) : place, Number(number)];
     if (i === 0 && !outcome.engine && !/[\\/]node_modules[\\/]/.test(outcome.at[0])) outcome.deliberate = true; // made there, by a throw of your own

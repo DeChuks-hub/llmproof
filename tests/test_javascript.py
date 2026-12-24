@@ -437,6 +437,36 @@ def test_a_new_typed_function_that_crashes_is_proven_but_an_untyped_one_is_not_b
     assert result.findings[0].suspect["file"] == "src/names.ts" and "TypeError" in result.findings[0].actual
 
 
+@pytest.mark.parametrize("body, error", [
+    ("  const sum = 0;\n  for (const x of xs) sum += x;\n  return sum;", "TypeError: Assignment to constant variable."),
+    ("  if (xs.length) sum = 1;\n  let sum = 0;\n  return sum;",
+     "ReferenceError: Cannot access 'sum' before initialization"),
+    ("  const best = Object.freeze({ at: 0 });\n  if (xs.length) best.at = 1;\n  return best.at;",
+     "TypeError: Cannot assign to read only property 'at' of object '#<Object>'"),
+    ("  return new Map(xs as any).size;", "TypeError: Iterator value 1 is not an entry object"),  # thrown inside new Map
+])
+def test_an_error_that_only_javascript_itself_throws_is_a_crash(make_repo, body, error):
+    repo = make_repo({"package.json": '{"type": "module"}\n'},
+                     {"total.ts": f"export function total(xs: number[]): number {{\n{body}\n}}\n"})
+    result = _check(repo)
+    assert [f.kind for f in result.findings] == ["crash"], (result.verdict, result.notes)
+    assert error in str(result.findings[0].facts), result.findings[0].facts
+
+
+@pytest.mark.parametrize("body", [
+    "throw new Error(`${name} is not defined`);",
+    "throw new Error(`no value of ${undefined}`);",
+    "throw new TypeError(`Cannot convert the setting ${name}`);",
+    "class NotFound extends TypeError {}\n  throw new NotFound(`${name} is not a function`);",
+    "return String(BigInt(name));",  # a text that is no number: BigInt says so, as int('x') does in Python
+])
+def test_an_error_your_code_throws_is_no_crash_whatever_it_says(make_repo, body):
+    repo = make_repo({"package.json": '{"type": "module"}\n'},
+                     {"setting.ts": f"export function setting(name: string): string {{\n  if (!name) return '';\n  {body}\n}}\n"})
+    result = _check(repo)
+    assert not result.findings, result.findings[0].facts
+
+
 def _by_hand(repo, finding):
     """The finding's test run as its command says."""
     node, *args = finding.command.split()
