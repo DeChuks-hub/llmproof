@@ -53,9 +53,12 @@ def _literal(node):
         return None
 
 
-def _matches(call: ast.Call, target: Target) -> bool:
-    cls, _, name = target.qualname.rpartition(".")
-    func = call.func
+def is_call(node: ast.AST, qualname: str) -> bool:
+    """Whether test code calls a function here, as far as its name says: "bulk_price", or "Cart.total" on some object."""
+    if not isinstance(node, ast.Call):
+        return False
+    cls, _, name = qualname.rpartition(".")
+    func = node.func
     if name in ("__init__", "__new__"):  # both run when the class is called: Point(1, 2)
         name, cls = cls, ""
     if isinstance(func, ast.Name):
@@ -121,7 +124,7 @@ def from_tests(root: Path, targets: list[Target]) -> dict[str, list]:
             if not isinstance(node, ast.Call):
                 continue
             for name, target in wanted.items():
-                if _matches(node, target):
+                if is_call(node, target.qualname):
                     seed = _seed(node)
                     if seed is not None and seed not in found.setdefault(name, []) and \
                             len(found[name]) < _PER_FUNCTION:
@@ -188,7 +191,7 @@ def makers(root: Path, targets: list[Target]) -> dict[str, list]:
         return found
     roots = {t.import_root for t in targets}
     for rel in test_files(root, "conftest.py"):
-        tree = _parse(root / rel, wanted)
+        tree = parse(root / rel, wanted)
         for node in ast.walk(tree) if tree is not None else ():
             if isinstance(node, ast.Call):
                 name = node.func.id if isinstance(node.func, ast.Name) else \
@@ -203,7 +206,7 @@ def makers(root: Path, targets: list[Target]) -> dict[str, list]:
     for rel in listed[:_MAX_FILES * 5]:
         if rel.startswith(".llmproof/") or rel.rsplit("/", 1)[-1].startswith("test_"):
             continue
-        tree = _parse(root / rel, wanted)
+        tree = parse(root / rel, wanted)
         if tree is None:
             continue
         module, import_root = module_name(root, rel)
@@ -221,7 +224,7 @@ def makers(root: Path, targets: list[Target]) -> dict[str, list]:
     return found
 
 
-def _parse(path: Path, words: set[str]):
+def parse(path: Path, words: set[str]):
     """The syntax tree of a file that mentions one of ``words``, or None."""
     try:
         text = path.read_text(encoding="utf-8")

@@ -14,7 +14,7 @@ from __future__ import annotations
 import ast
 import builtins
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -348,11 +348,19 @@ def _mentioning(root: Path, gone: dict[str, Lost], files: list[str]) -> list[str
 def catches(root: Path, name: str, errors: set[str]) -> bool:
     """Whether code of yours, tests aside, calls a function by this name where it catches one of these errors (Python's own, by
     name): there, the error is an answer that something rests on."""
+    return any(catching(root, name, errors))
+
+
+def catching(root: Path, name: str, errors: set[str], named: bool = False) -> Iterator[str]:
+    """Each place where code of yours, tests aside, calls a function by this name and catches one of these errors: "cart.py:12".
+    ``named``: only where it names the error, or a kind of it: ``except Exception`` says nothing about what may go wrong."""
     kinds = {base.__name__ for error in errors for base in getattr(builtins, error, Exception).__mro__} - {"object"}
+    if named:
+        kinds -= {"Exception", "BaseException"}
 
     def taken(node) -> bool:  # a bare except takes them all
-        return node is None or any(isinstance(n, (ast.Name, ast.Attribute)) and getattr(n, "id", getattr(n, "attr", "")) in kinds
-                                   for n in ast.walk(node))
+        return not named if node is None else any(
+            isinstance(n, (ast.Name, ast.Attribute)) and getattr(n, "id", getattr(n, "attr", "")) in kinds for n in ast.walk(node))
 
     def called(node) -> str:
         return getattr(node.func, "id", getattr(node.func, "attr", "")) if isinstance(node, ast.Call) else ""
@@ -367,14 +375,13 @@ def catches(root: Path, name: str, errors: set[str]) -> bool:
         if name not in text or not ("except" in text or "suppress" in text):
             continue
         for node in ast.walk(_tree(root / rel) or ast.Module([], [])):
-            taking = [handler.type for handler in getattr(node, "handlers", ())]  # of a try, or a try with except*
+            taking = [(handler.type, handler.lineno) for handler in getattr(node, "handlers", ())]  # of a try, or a try with except*
             if isinstance(node, (ast.With, ast.AsyncWith)):
-                taking = [arg for item in node.items if called(item.context_expr) == "suppress"
+                taking = [(arg, node.lineno) for item in node.items if called(item.context_expr) == "suppress"
                           for arg in getattr(item.context_expr, "args", ())]
-            if any(taken(kind) for kind in taking) \
-                    and any(called(n) == name for statement in getattr(node, "body", ()) for n in ast.walk(statement)):
-                return True
-    return False
+            lines = [line for kind, line in taking if taken(kind)]
+            if lines and any(called(n) == name for statement in getattr(node, "body", ()) for n in ast.walk(statement)):
+                yield f"{rel}:{lines[0]}"
 
 
 # ---------------------------------------------------------------- what importing a file runs

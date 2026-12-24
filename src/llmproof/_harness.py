@@ -38,6 +38,7 @@ import io
 import ipaddress
 import itertools
 import json
+import linecache
 import locale
 import mmap
 import numbers
@@ -2105,32 +2106,76 @@ def _dedupe_keys(pairs):
 
 
 def _fits(recipe, param) -> bool:
-    """Whether a seed value matches the parameter's type hint (seeds must never fake a crash)."""
-    if param.kind in _VARIADIC:
-        return _fits_spread(recipe, param)
-    if param.hint is inspect.Parameter.empty:
+    """Whether a seed value is one the parameter takes (seeds must never fake a crash)."""
+    try:
+        return _accepts(build(recipe), recipe, param)
+    except Exception:
+        return False
+
+
+def _accepts(value, recipe, param) -> bool:
+    """Whether a parameter's type hint allows a value. For *args, a tuple of such values; for **kwargs, a dict of them, keyed
+    by text. Its own default it takes whatever the hint says (``name: str = None``)."""
+    if param.default is not None and _sort_key(recipe) == _sort_key(param.default):
         return True
-    try:
-        return check_type(build(recipe), param.hint) is None
-    except Exception:
-        return False
-
-
-def _fits_spread(recipe, param) -> bool:
-    """For *args, a tuple; for **kwargs, a dict keyed by text. A hint is each value's: *args: int."""
-    try:
-        value = build(recipe)
-    except Exception:
-        return False
+    if param.kind not in _VARIADIC:
+        return _allows(param.hint, value)
     many = param.kind == "VAR_POSITIONAL"
     if not isinstance(value, tuple if many else dict) or not all(isinstance(k, str) for k in (() if many else value)):
         return False
-    if param.hint is inspect.Parameter.empty:
+    return all(_allows(param.hint, v) for v in (value if many else value.values()))
+
+
+def _allows(tp, value, budget: list | None = None) -> bool:
+    """Whether a type hint allows a value and what it holds: its items, each place of a tuple, a dataclass's fields. True
+    where llmproof can't tell, as for a protocol, and past 2,000 values."""
+    budget = [2000] if budget is None else budget
+    budget[0] -= 1
+    if budget[0] < 0:
         return True
     try:
-        return all(check_type(v, param.hint) is None for v in (value if many else value.values()))
-    except Exception:
-        return False
+        return _mismatch(value, tp) is None and _allows_inside(tp, value, budget)
+    except Exception:  # code of the project's own, in a property or an __eq__
+        return True
+
+
+def _allows_inside(tp, value, budget: list) -> bool:
+    if getattr(tp, "__supertype__", None) is not None:  # typing.NewType
+        return _allows(tp.__supertype__, value, budget)
+    if _ALIAS is not None and isinstance(tp, _ALIAS):  # type Grid = list[list[int]]
+        return _allows(tp.__value__, value, budget)
+    if isinstance(tp, typing.TypeVar):
+        ways = tp.__constraints__ or ((tp.__bound__,) if tp.__bound__ is not None else ())
+        return not ways or any(_allows(way, value, budget) for way in ways)
+    origin, args = typing.get_origin(tp), typing.get_args(tp)
+    if origin is getattr(typing, "Annotated", object()):
+        return _allows(args[0], value, budget)
+    if origin in _UNION_TYPES:
+        return any(_allows(way, value, budget) for way in args)
+    if origin is typing.Literal:
+        return any(type(way) is type(value) and way == value for way in args)
+    if hasattr(tp, "__required_keys__") and hasattr(tp, "__total__"):  # a TypedDict
+        hints = _hints(tp)
+        return isinstance(value, dict) and tp.__required_keys__ <= set(value) and \
+            all(_allows(hints[key], held, budget) for key, held in value.items() if key in hints)
+    if origin is tuple and isinstance(value, tuple):
+        if len(args) == 2 and args[1] is Ellipsis:
+            return all(_allows(args[0], held, budget) for held in value)
+        places = () if args == ((),) else args
+        return len(places) == len(value) and all(_allows(way, held, budget) for way, held in zip(places, value))
+    if args and isinstance(value, dict) and isinstance(origin, type) and issubclass(origin, cabc.Mapping):
+        return all(_allows(args[0], key, budget) for key in value) and \
+            (len(args) < 2 or all(_allows(args[1], held, budget) for held in value.values()))
+    if len(args) == 1 and isinstance(value, (list, tuple, set, frozenset, collections.deque, str, bytes)) \
+            and isinstance(origin, type) and issubclass(origin, cabc.Iterable):
+        return all(_allows(args[0], held, budget) for held in value)
+    if origin is type and len(args) == 1 and isinstance(args[0], type):
+        return issubclass(value, args[0])
+    fields: list[str] = list(getattr(type(value), "_fields", [])) if isinstance(value, tuple) else []  # a NamedTuple's
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        fields = [f.name for f in dataclasses.fields(value) if f.init]
+    hints = _hints(type(value)) if fields else {}
+    return all(_allows(hints[name], getattr(value, name), budget) for name in fields if name in hints and hasattr(value, name))
 
 
 def _seed_rows(params, seeds, typical):
@@ -2724,9 +2769,88 @@ def _raised(exc: BaseException) -> dict:
         frames.pop()  # os.path.join(None) is a mistake of the line that calls it, like len(None), which has no frame
     last, said = frames[-1] if frames else None, _safe_str(exc)
     refused = len(frames) < inner and isinstance(exc, TypeError) and "NoneType" in said  # and so is json.loads(None)
+    meant = line == "raise" or line.startswith("raise ")
+    if not meant and last is not None and len(frames) == inner and (isinstance(exc, AssertionError) or _RAISES.search(line)):
+        meant = _on_purpose(last.filename, last.lineno or 0, tuple(cls.__name__ for cls in type(exc).__mro__))
     return {"k": "raise", "x": [type(exc).__module__, type(exc).__qualname__], "msg": said,
-            "deliberate": (line == "raise" or line.startswith("raise ")) and not refused,
-            "at": [last.filename, last.lineno] if last else None}
+            "deliberate": meant and not refused, "at": [last.filename, last.lineno] if last else None}
+
+
+_RAISES = re.compile(r"[:;]\s*raise\b")  # a raise beside its condition
+# Reading one of these off a value asks about it; computing with it (total // parts) is the function's own work
+_ASKS = frozenset({"len", "int", "float", "str", "bool", "bytes", "type", "list", "tuple", "set", "frozenset", "dict", "sorted", "min",
+                   "max", "sum", "abs", "round", "isinstance", "issubclass", "hasattr", "getattr", "callable", "any", "all", "zip",
+                   "enumerate", "range", "reversed", "iter", "next", "map", "filter", "repr", "Path", "Decimal"})
+
+
+@functools.lru_cache(maxsize=256)
+def _on_purpose(filename: str, line: int, names: tuple) -> bool:
+    """Whether the statement at this line raises the error by design: ``if not items: raise KeyError(name)`` on one line, or an
+    assertion about what the function was given (``assert side >= 0``). One about what the function made of it (``assert low +
+    high == total``) says what can't happen, so its failure is a bug. ``names``: the error's class and those it derives from."""
+    try:
+        tree = ast.parse("".join(linecache.getlines(filename)))
+    except (SyntaxError, ValueError, RecursionError):
+        return False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Raise) and node.lineno <= line <= (node.end_lineno or node.lineno):
+            made = node.exc.func if isinstance(node.exc, ast.Call) else node.exc
+            name = getattr(made, "id", getattr(made, "attr", ""))
+            if not name[:1].isupper() or name in names:  # raise, raise err, raise KeyError(n)
+                return True
+    if names[0] != "AssertionError":
+        return False
+    around = [fn for fn in ast.walk(tree) if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef))
+              and fn.lineno <= line <= (fn.end_lineno or fn.lineno)]
+    checks = [node for fn in around[-1:] for node in ast.walk(fn)  # ast.walk gives an inner function after the one it is in
+              if isinstance(node, ast.Assert) and node.lineno <= line <= (node.end_lineno or node.lineno)]
+    return bool(checks) and _about_the_input(around[-1], checks[0].test)
+
+
+def _about_the_input(fn, test) -> bool:
+    """Whether a condition in a function is about nothing but what the function was given, and names of its module: its
+    parameters, and what is only read off them (``count = len(items)``, ``for item in items``)."""
+    made: dict[str, list] = {}  # each name the function binds, with what to: None where that is its own work
+
+    def bind(target, value) -> None:
+        for node in ast.walk(target):
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+                made.setdefault(node.id, []).append(value)
+
+    for node in ast.walk(fn):
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                bind(target, node.value)
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            bind(node.target, node.value)
+        elif isinstance(node, (ast.For, ast.AsyncFor)):
+            bind(node.target, node.iter)
+        elif isinstance(node, (ast.AugAssign, ast.NamedExpr)):
+            bind(node.target, None)
+        elif isinstance(node, (ast.With, ast.AsyncWith)):
+            for item in node.items:
+                if item.optional_vars is not None:
+                    bind(item.optional_vars, None)
+
+    def given(node, seen: frozenset = frozenset()) -> bool:
+        own = {n.id for n in ast.walk(node) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}  # a comprehension's
+        for part in ast.walk(node):
+            # A calculation, or a call of a function of yours, in the condition only words what it asks: assert valid(name)
+            if seen and (isinstance(part, ast.BinOp) or (isinstance(part, ast.Call) and _works(part.func))):
+                return False
+            if isinstance(part, ast.Name) and part.id not in own and part.id in made and (part.id in seen or not all(
+                    value is not None and given(value, seen | {part.id}) for value in made[part.id])):
+                return False
+        return True
+
+    return any(isinstance(n, ast.Name) for n in ast.walk(test)) and given(test)
+
+
+def _works(called) -> bool:
+    """Whether what is called may do more than read something off a value: a function of yours, or a method of its own."""
+    if isinstance(called, ast.Attribute):
+        return isinstance(called.value, ast.Name) and called.value.id in ("self", "cls")
+    return getattr(called, "id", "") not in _ASKS
 
 
 async def _await(awaitable):
@@ -2930,16 +3054,21 @@ def fault_patch(fault: dict):
 
 
 def call_once(target: Target, row, watchdog: Watchdog, timeout: float, trace: str | None = None, only=None,
-              fault: dict | None = None, keep: dict | None = None) -> dict:
+              fault: dict | None = None, keep: dict | None = None, yours: bool = False) -> dict:
     """One call on an input row. With ``keep``, the values it was given and what it returned are kept there, for
-    the laws checked after it (check_laws), and whether it left its arguments as it found them is recorded."""
+    the laws checked after it (check_laws), and whether it left its arguments as it found them is recorded. With ``yours``,
+    a call your tests make, or one the search made of it: "unfit" is recorded where its type hints don't allow what it passes, as
+    in ``with pytest.raises(TypeError): total("x")``."""
     before = Away.times, Lacks.tick
     _start_again(fault)
     try:
         values = [build(r) for r in row]
     except BaseException as exc:  # a constructor in the project rejected the input
         return _stayed({"k": "skip", "why": f"could not build the input: {type(exc).__name__}: {_safe_str(exc)}"}, before)
+    unfit = yours and not all(_accepts(*given) for given in zip(values, row, target.params))
     outcome = _said(_stayed(call_with(target, values, watchdog, timeout, trace, only, fault, keep=keep), before), row, target.params)
+    if unfit:
+        outcome["unfit"] = True
     return _wrote(_ran(outcome, row, target.params))
 
 
@@ -3632,7 +3761,8 @@ def main(job_path: str) -> None:
             position.set(number, i)
             watchdog.ready(timeout)
             kept: dict | None = {} if laws and i < LAW_INPUTS and time.monotonic() < laws_until else None
-            outcome = call_once(target, calls[i], watchdog, timeout, trace, only, spec.get("fault"), keep=kept)
+            outcome = call_once(target, calls[i], watchdog, timeout, trace, only, spec.get("fault"), keep=kept,
+                                yours=bool(spec.get("search_given")))
             if i < repeat and not entry.get("nondeterministic"):
                 again = call_once(target, calls[i], watchdog, timeout)
                 if not same(outcome, again):
@@ -3671,7 +3801,7 @@ def main(job_path: str) -> None:
                 position.set(number, len(inputs) if at is None else at)
                 watchdog.ready(timeout)
                 try:
-                    return call_once(target, row, watchdog, timeout, trace, lines)
+                    return call_once(target, row, watchdog, timeout, trace, lines, yours=bool(spec.get("search_given")))
                 finally:
                     state["target"] = None
 

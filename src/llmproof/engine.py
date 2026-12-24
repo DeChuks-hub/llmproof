@@ -43,7 +43,7 @@ from . import intent as intent_mod
 from . import outcomes as oc
 from . import seeds as seeds_mod
 from . import session as session_mod
-from . import absent, beside, lacks
+from . import absent, beside, lacks, meant
 from . import callers as callers_mod
 from . import uses as uses_mod
 from .targets import (ADDED, BESIDE, DELETED, UNPARSED, Target, changed_tests, changes_loose_code, code_targets, find_targets,
@@ -2021,6 +2021,8 @@ class _Run:
             t.consts = _merge_consts(t.consts, self.intent_consts)
         self.seeds = seeds_mod.from_tests(root, self.targets)  # literal calls to the changed functions in your tests
         self.makers = seeds_mod.makers(root, self.targets)  # how your code makes the objects they take
+        self.meant = meant.Meant(root)  # the errors your docs, tests and callers say a function raises
+        self.expected_errors: dict[tuple, str] = {}  # {(function, error): who says so}: those not counted as crashes
 
     def note(self, text: str) -> None:
         self.result.notes.append(text)
@@ -2882,6 +2884,29 @@ class _Run:
                 self._compare_versions(t, cur)
             elif cur.get("declared"):
                 self._check_new_function(t, cur)
+        said = [f"{name} raises {error}, {who}" for (name, error), who in self.expected_errors.items()]
+        if said:
+            more = [f"and {len(said) - 6} more"] if len(said) > 6 else []
+            self.note("not counted as crashes, as your project says they are meant: " + "; ".join([*said[:6], *more]))
+
+    @staticmethod
+    def _declared(cur: dict, index: int) -> bool:
+        """Whether an input's values are of the types the function's parameters declare. A call your tests make may be
+        wrong on purpose (``with pytest.raises(TypeError): total("x")``): "unfit" lists those (_captured_round)."""
+        return cur.get("declared", False) and index not in cur.get("unfit", ())
+
+    def _meant(self, t: Target, cur: dict, index: int) -> str:
+        """Who wrote that the function raises what it did on this input (meant.py), or "" where nobody did: of the function
+        itself, or of the one of yours that raised it, whose docs excuse it as a deliberate raise there would."""
+        outcome = cur["outcomes"][index]
+        error, at = outcome["x"][1], outcome.get("at")
+        calls = [(o["x"][1], o.get("at"), self._declared(cur, i)) for i, o in enumerate(cur["outcomes"])
+                 if i in cur.get("yours", ()) and o and o["k"] == "raise"]
+        said = self.meant.why(t.rel, t.qualname, error, at, calls, read=cur.get("kind") == "property")
+        raiser = None if said else self.meant.at(at)
+        if raiser and raiser != (t.rel, t.qualname):
+            said = self.meant.why(*raiser, error, of=raiser[1])
+        return said
 
     @staticmethod
     def _comparable(old: dict, cur: dict) -> list | None:
@@ -2925,7 +2950,7 @@ class _Run:
         if usable is None:
             self.note(f"{t.name}: its parameters changed, so old and new behaviour were not compared")
             return
-        meta, rows, declared = self._meta(t, cur), cur["inputs"], cur.get("declared", False)
+        meta, rows = self._meta(t, cur), cur["inputs"]
         then = {p["name"] for p in old["params"]}
         new = [i for i, p in enumerate(cur["params"]) if p["name"] not in then]
         if new:
@@ -2939,7 +2964,7 @@ class _Run:
 
         allowed = set(usable)
         pairs = [(trimmed(a), trimmed(b)) for a, b in zip(old["outcomes"], cur["outcomes"])]
-        verdicts = [oc.same_outcome(a, b, declared) if i in allowed else None for i, (a, b) in enumerate(pairs)]
+        verdicts = [oc.same_outcome(a, b, self._declared(cur, i)) if i in allowed else None for i, (a, b) in enumerate(pairs)]
         diffs = [i for i, v in enumerate(verdicts) if v is False]
         self.changed_inputs[t.key] = set(diffs)
         # A law can break where no input's own result changed: f(x) as before, f(f(x)) not.
@@ -2950,7 +2975,8 @@ class _Run:
             return
         # Where it now raises by accident on an input the old version returned on, and whose values llmproof didn't
         # guess (see _trusted): shown first, and kept even when the task asks to change the function (_apply_intent)
-        crashes = [i for i in diffs if oc.crashes_where_it_returned(*pairs[i], self.root) and self._trusted(t, cur, i)]
+        crashes = [i for i in diffs if oc.crashes_where_it_returned(*pairs[i], self.root) and self._trusted(t, cur, i)
+                   and not self._meant(t, cur, i)]
         pick = self._pick(rows, crashes or diffs, lambda i, imp: render.body(meta, rows[i], pairs[i][0], imp,
                                                                              _arg_changes(*pairs[i])))
         if pick is None and crashes:
@@ -2962,7 +2988,7 @@ class _Run:
         self.candidates.append(_Candidate(
             "changed", t, meta, rows[pick], before, now, _arg_changes(before, now), line=t.lineno,
             extra={"differs": len(diffs), "compared": sum(1 for v in verdicts if v is not None), "diffs": diffs,
-                   "crash": len(crashes) if pick in crashes else 0}))
+                   "crash": len(crashes) if pick in crashes else 0, "unfit": pick in cur.get("unfit", ())}))
 
     def _without_crashes(self, t: Target, meta: dict, rows: list, pairs: list, diffs: list[int], compared: int) -> list[int]:
         """``diffs`` without the inputs on which the old version crashed by accident (outcomes.ends_a_crash). What the change made
@@ -2977,7 +3003,8 @@ class _Run:
 
     def _ends_a_crash(self, t: Target, before: dict, now: dict, row: list | None = None) -> bool:
         """Whether the change only ends a crash here. An unknown key of a table in your code is no crash (PRICES[code] says that
-        the code is one of its own), and nor is an error that code of yours catches where it calls the function."""
+        the code is one of its own), and nor is an error that code of yours catches where it calls the function, or that its
+        docstring still says it raises (meant.py)."""
         if self.o.strict or not oc.ends_a_crash(before, now, self.root):
             return False
         error, name = before["x"][1], t.qualname.rpartition(".")[2]
@@ -2985,7 +3012,7 @@ class _Run:
             return False
         if (name, error) not in self.caught:
             self.caught[name, error] = callers_mod.catches(self.root, name, {error})
-        return not self.caught[name, error]
+        return not self.caught[name, error] and not self.meant.why(t.rel, t.qualname, error, before.get("at"))
 
     def _compare_caller(self, t: Target, cur: dict) -> None:
         """A function the change never touched that uses what it took away (callers.py): broken where it returned on the
@@ -3356,9 +3383,15 @@ class _Run:
         # A function that passes on *args or **kwargs needs callers to supply them: llmproof leaves them
         # empty, so the callee complaining about its arguments proves nothing.
         forwards = cur.get("forwards", False)
-        crashes = [i for i, o in enumerate(outcomes) if oc.is_crash(o, self.root) and not _invented(o, rows[i])
+        valid = [i for i in range(len(outcomes)) if self._declared(cur, i)]
+        crashes = [i for i, o in enumerate(outcomes) if i in valid and oc.is_crash(o, self.root) and not _invented(o, rows[i])
                    and not _set_up_later(t, o, self.root)
                    and not (forwards and o["x"][1] == "TypeError" and _ARGUMENT_ERROR.search(o.get("msg") or ""))]
+        for i in list(crashes):  # an error somebody wrote that it raises is no crash
+            who = self._meant(t, cur, i)
+            if who:
+                crashes.remove(i)
+                self.expected_errors.setdefault((t.name, outcomes[i]["x"][1]), who)
         # and one that imports, as it runs, something your own code doesn't have: no machine can run it
         gone = {i: self._needs(t, o) for i, o in enumerate(outcomes) if _failed_import(o, self.root)}
         crashes += [i for i, said in gone.items() if said]
@@ -3366,9 +3399,9 @@ class _Run:
         if pick is not None:
             line = (outcomes[pick].get("at") or [None, t.lineno])[1]
             self.candidates.append(_Candidate("crash", t, meta, rows[pick], outcomes[pick], line=int(line or t.lineno),
-                                              extra={"count": len(crashes), "total": len(rows), "absent": gone.get(pick, "")}))
+                                              extra={"count": len(crashes), "total": len(valid), "absent": gone.get(pick, "")}))
         declared = cur.get("returns") or ""
-        wrong = [i for i, o in enumerate(outcomes) if o and o["k"] == "ok" and o.get("c")]
+        wrong = [i for i, o in enumerate(outcomes) if i in valid and o and o["k"] == "ok" and o.get("c")]
         pick = self._pick(rows, wrong, lambda i, imp: render.contract_lines(meta, rows[i], outcomes[i]["c"],
                                                                             declared, imp))
         if pick is not None:
@@ -3591,8 +3624,9 @@ class _Run:
                 continue  # parameters the harness doesn't lay out as the function's code names them
             # The code lists keyword-only parameters before *args, the signature after: each value goes by its name.
             at = [names.index(name) for name in params]
-            rows = [laid for laid in ([row[i] for i in at] for row in got.get("rows") or [])
-                    if laid not in cur["inputs"]][: self.o.test_calls]
+            made = [[row[i] for i in at] for row in got.get("rows") or []]
+            cur["yours"] = [i for i, row in enumerate(cur["inputs"]) if row in made]  # the calls your tests make
+            rows = [laid for laid in made if laid not in cur["inputs"]][: self.o.test_calls]
             if rows:
                 groups.setdefault((t.module, t.import_root), []).append((t, rows))
         added = 0
@@ -3611,6 +3645,10 @@ class _Run:
                 for i, (row, outcome) in enumerate(zip(entry["inputs"], entry["outcomes"])):
                     if outcome is None or row in cur["inputs"]:
                         continue
+                    if outcome.pop("unfit", False):
+                        cur.setdefault("unfit", []).append(len(cur["inputs"]))
+                    if i < len(rows):
+                        cur["yours"].append(len(cur["inputs"]))
                     cur["inputs"].append(row)
                     cur["outcomes"].append(outcome)
                     if outcome["k"] != "skip":
@@ -5156,7 +5194,7 @@ class _Run:
             if numbers is None:
                 numbers = range(min(len(cur["outcomes"]), len(mut["outcomes"])))
             pairs = {i: (cur["outcomes"][i], b) for i, b in zip(numbers, mut["outcomes"])}
-            differ = [i for i, (a, b) in pairs.items() if oc.same_outcome(a, b, cur.get("declared", False)) is False]
+            differ = [i for i, (a, b) in pairs.items() if oc.same_outcome(a, b, self._declared(cur, i)) is False]
             if differ:
                 found[t.key] = (t, {i: pairs[i] for i in differ})
         return found or None
@@ -5309,7 +5347,7 @@ class _Run:
         """(expect, other, check_args) if ``row`` still shows the candidate's problem and can be written down."""
         if cur is None:
             return None
-        declared = self.current[c.target.key].get("declared", False)
+        declared = self.current[c.target.key].get("declared", False) and not c.extra.get("unfit")
         imp = render.Imports()
         try:
             if c.kind in ("caller", "changed") and ref is not None and oc.same_outcome(ref, cur, declared) is False \
@@ -5329,7 +5367,7 @@ class _Run:
                     and oc.same_outcome(cur, ref, declared) is False:
                 render.body(c.meta, row, cur, imp, _arg_changes(cur, ref))
                 return cur, ref, _arg_changes(cur, ref)
-            if c.kind == "crash" and oc.is_crash(cur, self.root) and cur["x"] == c.expect["x"]:
+            if c.kind == "crash" and oc.is_crash(cur, self.root) and (cur["x"], cur.get("at")) == (c.expect["x"], c.expect.get("at")):
                 render.crash_lines(c.meta, row, cur, imp)
                 return cur, None, None
             if c.kind == "contract" and cur["k"] == "ok" and cur.get("c"):

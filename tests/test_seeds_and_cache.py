@@ -2,7 +2,14 @@
 
 from __future__ import annotations
 
+import collections
+import dataclasses
+import enum
+import pathlib
 import sys
+import typing
+
+import pytest
 
 from llmproof import _harness as h
 from llmproof import gitdiff, seeds
@@ -138,6 +145,74 @@ def test_a_type_on_args_says_what_each_value_is():
     # and a call with something that can't be spread where *args goes is no call of the function's own
     out = h.call_once(h.Target("function", scale, params, None), [{"v": 5}, {"d": []}], h.Watchdog(lambda: None), 2.0)
     assert out["k"] == "skip" and "doesn't fit" in out["why"]
+
+
+@dataclasses.dataclass
+class Square:
+    side: int
+    label: str = ""
+
+
+class Point(typing.NamedTuple):
+    x: int
+    y: int
+
+
+class Item(typing.TypedDict):
+    price: int
+
+
+class Color(enum.Enum):
+    RED = "red"
+
+
+Id = typing.NewType("Id", int)
+Number = typing.TypeVar("Number", int, float)
+Sized = typing.TypeVar("Sized", bound=str)
+L, O = typing.List, typing.Optional  # noqa: E741
+
+
+@pytest.mark.parametrize("hint, allowed, refused", [
+    (int, [1, True], ["x", None, 1.5]), (float, [1, 1.5], ["x"]), (O[int], [None, 1], ["x"]),
+    (typing.Literal["a", 1], ["a", 1], ["c", True, 2]), (O[typing.Literal["a"]], ["a", None], ["b"]),
+    (L[int], [[], [1]], [["x"], [1, None], (1,)]), (L[L[int]], [[[1], []]], [[["x"]], [1]]),
+    (typing.Sequence[str], [["a"], "ab", ("a",)], [[1], 5]), (typing.Sequence[int], [[1], b"ab"], ["ab"]),
+    (typing.Tuple[int, str], [(1, "a")], [(1,), (1, 2), (1, "a", "b"), [1, "a"]]),
+    (typing.Tuple[int, ...], [(), (1, 2)], [(1, "x")]), (typing.Tuple[()], [()], [(1,)]),
+    (typing.Dict[str, L[int]], [{}, {"a": [1]}], [{1: [1]}, {"a": ["x"]}, {"a": 1}]),
+    (typing.Mapping[str, int], [collections.OrderedDict(a=1)], [{"a": "x"}]), (typing.Set[int], [{1}], [{"x"}, [1]]),
+    (Square, [Square(1), Square(1, "a")], [Square("x"), 1]), (L[Square], [[Square(1)]], [[Square(None)]]),
+    (Point, [Point(1, 2)], [Point(1, "x"), (1, 2)]), (Item, [{"price": 1}], [{}, {"price": "x"}, 1]),
+    (Color, [Color.RED], ["red"]), (Id, [1], ["x"]), (Number, [1, 1.5], ["x"]), (Sized, ["a"], [1]),
+    (typing.Type[Exception], [KeyError], [int]), (pathlib.Path, [pathlib.Path("a")], ["a"]),
+    # and where llmproof can't tell, it lets it be
+    (typing.Any, [None, 1], []), (object, [1], []), (typing.Iterator[int], [iter(["x"])], []), ("Later", [1], []),
+])
+def test_whether_a_type_allows_a_value_is_told_all_the_way_down(hint, allowed, refused):
+    # Found on 24 December 2026: only a value's outermost items were looked at, so flat([["x"]]), which a test calls to see
+    # it fail, was a valid input for list[list[int]], and "crashed"
+    assert [v for v in allowed if not h._allows(hint, v)] == [] and [v for v in refused if h._allows(hint, v)] == []
+
+
+def test_a_default_is_allowed_whatever_the_hint_says_and_a_huge_or_unruly_value_ends():
+    def label(name: str = None, *rest: int) -> str:  # type: ignore[assignment]
+        return name or ""
+
+    params, _ = h._params_of(label, skip_first=False)
+    assert h._fits({"v": None}, params[0]) and h._fits({"v": "a"}, params[0]) and not h._fits({"v": 1}, params[0])
+    assert h._fits({"t": [{"v": 1}]}, params[1]) and not h._fits({"t": [{"v": "a"}]}, params[1])
+    assert h._allows(L[int], [1] * 100_000) and h._allows(L[int], [1] * 100_000 + ["x"])  # it stops looking
+    loop: list = []
+    loop.append(loop)
+    assert h._allows(list, loop)
+
+    class Odd:
+        def __eq__(self, other):
+            raise RuntimeError("no")
+
+        __hash__ = None  # type: ignore[assignment]
+
+    assert h._allows(typing.Literal["a"], Odd()) is False and h._allows(O[Odd], Odd())
 
 
 def test_after_a_parameter_left_at_its_default_the_rest_are_passed_by_name():

@@ -1,0 +1,8 @@
+{
+  "found": "24 Dec 2026: 33 correct new functions whose tests, docstring or callers say what they raise; 31 were reported as proven broken",
+  "alarm": "a crash \"on a valid input\" where the docstring says that it raises KeyError, where a test expects the IndexError, where an assertion says what the caller must give, and on label(None), which a test calls to see it fail",
+  "only": [],
+  "options": {
+    "mutants": false
+  }
+}
