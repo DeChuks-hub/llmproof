@@ -160,10 +160,10 @@ export const OPERATIONS = {
   listPromised: () => promises.readdir('sub', { withFileTypes: true }),
   listOpened: () => {
     const folder = fs.opendirSync('sub');
-    const found = [folder.path];
+    const found = [];
     for (let entry = folder.readSync(); entry; entry = folder.readSync()) found.push(entry);
     folder.closeSync();
-    return found;
+    return [folder.path, ...found.sort((a, b) => (a.name < b.name ? -1 : 1))]; // their order is the system's, and opendir's isn't sorted
   },
   listOpenedPromised: async () => {
     const found = [];
@@ -179,6 +179,14 @@ export const OPERATIONS = {
   listOnce: () => fs.opendirSync('nope'),
   realpath: () => [fs.realpathSync('sub/../data.json'), fs.realpathSync.native('sub')],
   realpathMissing: () => fs.realpathSync('nope'),
+  realpathMissingIn: () => fs.realpathSync('nope/x'),
+  realpathMissingNative: () => fs.realpathSync.native('nope'),
+  realpathMissingCalledBack: () => then(fs.realpath)('nope'),
+  realpathMissingCalledBackNative: () => then(fs.realpath.native)('nope'),
+  realpathMissingPromised: () => promises.realpath('nope'),
+  realpathGone: () => { rmSync('sub', { recursive: true }); return fs.realpathSync('sub/deep/b.txt'); },
+  realpathGoneNative: () => { unlinkSync('data.json'); return fs.realpathSync.native('data.json'); },
+  realpathMade: () => { mkdirSync('made'); writeFileSync('made/x', ''); return [fs.realpathSync('made/x'), fs.realpathSync('made/../made/x', 'buffer'), fs.realpathSync.native('made')]; },
   realpathCalledBack: () => then(fs.realpath)('sub'),
   realpathPromised: () => promises.realpath('data.json'),
   readlink: () => fs.readlinkSync('data.json'),
@@ -313,6 +321,7 @@ export const OPERATIONS = {
   mkdirInNoFolder: though(() => mkdirSync('a/b')),
   mkdirAll: after(() => [mkdirSync('a/b/c', { recursive: true }), mkdirSync('sub/deep', { recursive: true })]),
   mkdirAllInFull: after(() => mkdirSync(path.join(HERE, 'a/b/c'), { recursive: true })),
+  mkdirAllAsGiven: after(() => ['./a/b', 'x/y/', 'x/y/z/', 'sub/../q/r', `${HERE}/new/one`].map((name) => mkdirSync(name, { recursive: true }))),
   mkdirAllOnAFile: though(() => mkdirSync('data.json/x', { recursive: true })),
   mkdirAllAsAFile: though(() => mkdirSync('data.json', { recursive: true })),
   mkdirPromised: after(() => promises.mkdir('a/b', { recursive: true })),
@@ -325,7 +334,33 @@ export const OPERATIONS = {
   mkdtempInTemp: async () => { const made = await promises.mkdtemp(path.join(os.tmpdir(), 'tmp-')); writeFileSync(path.join(made, 'x'), 'x'); return tree(made).length; },
   mkdtempCalledBack: () => then(fs.mkdtemp)('tmp-'),
   listMade: after(() => { mkdirSync('sub/new'); writeFileSync('sub/new/n.txt', 'n'); unlinkSync('sub/a.txt'); return [readdirSync('sub').sort(), fs.globSync('sub/**/*.txt').map(slashes)]; }),
+  listInOrder: () => { for (const name of ['b.txt', 'B.md', 'a_b', 'A1', 'ab', '10', '9', 'é']) writeFileSync(path.join('empty', name), ''); return readdirSync('empty'); },
+  listInOrderChanged: () => { for (const name of ['b.txt', 'E', '10', '9', 'x']) writeFileSync(name, ''); unlinkSync('data.json'); return readdirSync('.'); },
   listMadeAll: () => { mkdirSync('a/b', { recursive: true }); writeFileSync('a/b/c.txt', 'c'); return readdirSync('.', { recursive: true }).map(slashes).sort(); },
+
+  // ---------------------------------------------------------------- a path through a file, as if that were a folder
+  throughWrite: though(() => writeFileSync('data.json/x', 'x')),
+  throughAppend: though(() => then(fs.appendFile)('data.json/x', 'x')),
+  throughOpen: though(() => promises.open('data.json/x', 'w')),
+  throughUnlink: though(() => unlinkSync('data.json/x')),
+  throughRemove: though(() => rmSync('data.json/x')),
+  throughRemoveByForce: though(() => rmSync('data.json/x', { force: true })),
+  throughRmdir: though(() => fs.rmdirSync('data.json/x')),
+  throughMkdir: though(() => mkdirSync('data.json/x')),
+  throughMkdirDeep: though(() => mkdirSync('data.json/x/y')),
+  throughRename: though(() => fs.renameSync('sub/a.txt', 'data.json/x')),
+  throughRenameFrom: though(() => fs.renameSync('data.json/x', 'x')),
+  throughCopy: though(() => fs.copyFileSync('sub/a.txt', 'data.json/x')),
+  throughCopyFrom: though(() => fs.copyFileSync('data.json/x', 'x')),
+  throughLink: though(() => fs.linkSync('data.json/x', 'x')),
+  throughMkdtemp: though(() => fs.mkdtempSync('data.json/tmp-')),
+  throughList: () => readdirSync('data.json/x'),
+  throughLstat: () => fs.lstatSync('data.json/x'),
+  throughChmod: () => fs.chmodSync('data.json/x', 0o644),
+  throughChdir: () => process.chdir('data.json/x'),
+  throughRealpath: () => fs.realpathSync('data.json/x'),
+  throughGone: though(() => { unlinkSync('data.json'); writeFileSync('data.json/x', 'x'); }),
+  throughMade: though(() => { writeFileSync('new.txt', 'n'); writeFileSync('new.txt/x', 'x'); }),
 
   // ---------------------------------------------------------------- what is told of a file
   utimes: () => { fs.utimesSync('data.json', 1000, 2000); return statSync('data.json').mtimeMs; },
@@ -379,6 +414,14 @@ export const OPERATIONS = {
     await handle.close();
     return text('data.json');
   },
+  syncedHandle: after(async () => {
+    const handle = await promises.open('h.txt', 'w');
+    const given = [(await handle.write('one')).bytesWritten, await handle.sync(), await handle.datasync()];
+    await handle.close();
+    return given;
+  }),
+  syncedHandleClosed: async () => { const handle = await promises.open('data.json'); await handle.close(); await handle.sync(); },
+  flushedHandleStream: after(async () => { const handle = await promises.open('1.txt', 'w'); await pipeline(fs.createReadStream('sub/a.txt'), handle.createWriteStream({ flush: true })); }),
   handleStreams: after(async () => {
     const handle = await promises.open('new.txt', 'w');
     await pipeline(fs.createReadStream('sub/a.txt'), handle.createWriteStream());
@@ -420,10 +463,10 @@ export const OPERATIONS = {
     unlinkSync('sub/a.txt');
     writeFileSync('sub/z.txt', 'z');
     const folder = await promises.opendir('sub');
-    const first = await folder.read();
-    const found = [folder.path, first.name, first.parentPath, first.isFile()];
-    for await (const entry of folder) found.push(entry.name);
-    return found;
+    const first = await folder.read(); // which comes first is the system's to say
+    const found = [[first.name, first.isFile()]];
+    for await (const entry of folder) found.push([entry.name, entry.isFile()]);
+    return [folder.path, first.parentPath, found.sort()];
   },
   openedChangedAtOnce: () => {
     writeFileSync('sub/z.txt', 'z');
@@ -431,14 +474,14 @@ export const OPERATIONS = {
     const found = [];
     for (let entry = folder.readSync(); entry; entry = folder.readSync()) found.push([entry.name, entry.isDirectory()]);
     folder.closeSync();
-    return found;
+    return found.sort();
   },
   openedChangedCalledBack: () => {
     writeFileSync('sub/z.txt', 'z');
     return new Promise((resolve, reject) => {
       fs.opendir('sub', (error, folder) => {
         if (error) return reject(error);
-        return folder.read((wrong, entry) => folder.close(() => (wrong ? reject(wrong) : resolve(entry.name))));
+        return folder.read((wrong, entry) => folder.close(() => (wrong ? reject(wrong) : resolve(['a.txt', 'deep', 'z.txt'].includes(entry.name)))));
       });
     });
   },

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 import socket
 import subprocess
 import sys
@@ -63,7 +64,8 @@ def _no_line_listener_at_exit():
 def _own_temporary_folder(tmp_path_factory):
     """The tests' temporary files (llmproof's workspaces, nested runs') go to a folder of the session's, never
     the machine's, and no test may leave a workspace there: one test once left one behind on every run."""
-    folder = tmp_path_factory.mktemp("temp")
+    # A socket's path has 103 characters at most on macOS, whose own temporary folder has 49 and pytest's in it 89
+    folder = Path(tempfile.mkdtemp(prefix="tests-", dir="/tmp")) if sys.platform == "darwin" else tmp_path_factory.mktemp("temp")
     patch = pytest.MonkeyPatch()
     for name in ("TEMP", "TMP", "TMPDIR"):
         patch.setenv(name, str(folder))
@@ -71,6 +73,8 @@ def _own_temporary_folder(tmp_path_factory):
     yield folder
     patch.undo()
     left = sorted(p.name for p in folder.iterdir() if p.name.startswith("llmproof-"))
+    if sys.platform == "darwin":
+        shutil.rmtree(folder, ignore_errors=True)
     assert not left, f"tests left llmproof's folders behind: {left}"
 
 

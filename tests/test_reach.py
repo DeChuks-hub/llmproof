@@ -837,7 +837,7 @@ def test_a_socket_your_code_makes_at_a_path_is_there_for_it_and_nowhere_else(tmp
     for name in names[:3]:
         for one in ran[name]:
             assert one["k"] == "ok" and "lacks" not in one, (name, ran)
-            assert one["r"] == {"list": [{"v": v} for v in (True, True, True, "hihi", True, "EADDRINUSE", True)]}, (name, ran)
+            assert one["r"] == {"l": [{"v": v} for v in (True, True, True, "hihi", True, "EADDRINUSE", True)]}, (name, ran)
     assert [(one["k"], one["x"][1]) for one in ran["nowhere"]] == [("raise", "FileNotFoundError")] * 2, ran
     assert [path.name for path in project.iterdir() if path.name != "__pycache__"] == ["app.py"] and not list(Path("/tmp").glob("llmproof-test-*"))
 

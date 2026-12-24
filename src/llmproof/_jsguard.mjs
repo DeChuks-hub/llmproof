@@ -89,6 +89,7 @@ const FILES = {
   prefix: '', // what this Node puts before the folder mkdir gives back
   folders: new Map(), // a folder -> the same with each link on its way followed
   unlinked: new Set(), // the links of yours that this call took away, or put something else in the place of
+  sockets: new Set(), // where the sockets are that your code made at a path
 };
 
 const key = (full) => (SAME_CASE ? full.toLowerCase() : full);
@@ -119,7 +120,18 @@ function follow(full, itself = false) {
   if (folder === full || isDevice(full)) return full;
   for (const link of FILES.unlinked) if (inside(full, link)) return full;
   const found = path.join(followed(folder), path.basename(full));
-  return !itself && real.lstatSync(found, { throwIfNoEntry: false })?.isSymbolicLink() ? followed(found) : found;
+  return !itself && seen(found, true)?.isSymbolicLink() ? followed(found) : found;
+}
+
+function seen(place, itself = false) {
+  // What the system says of what is at a place, or undefined for nothing: below a file too, which some systems call an error of its own.
+  // itself: of a link, not of what it leads to.
+  try {
+    return (itself ? real.lstatSync : real.statSync)(place, { throwIfNoEntry: false });
+  } catch (error) {
+    if (error.code !== 'ENOTDIR') throw error;
+    return undefined;
+  }
 }
 
 function followed(folder) {
@@ -164,6 +176,13 @@ function nowhere(full) {
   return path.join(FILES.copies, String(CALLS.number), `none-${FILES.number}`, path.basename(full) || 'none');
 }
 
+function missing(full) {
+  // A place with nothing at it for a path that has nothing: below a file where that is, which has errors of its own.
+  let above = path.dirname(full);
+  while (kindOf(at(above)) === '' && path.dirname(above) !== above) above = path.dirname(above);
+  return ['', 'folder'].includes(kindOf(at(above))) ? nowhere(full) : path.join(emptyFile(above), path.relative(above, full));
+}
+
 function at(full) {
   // Where what is at this path is now: a copy, the old version's file, or your own.
   if (passes(full)) return full;
@@ -189,11 +208,11 @@ function nearest(held, full) {
 
 function kindOf(place) {
   // What is at a place: 'file', 'folder', 'other', or '' for nothing.
-  const found = real.statSync(place, { throwIfNoEntry: false });
+  const found = seen(place);
   return !found ? '' : found.isFile() ? 'file' : found.isDirectory() ? 'folder' : 'other';
 }
 
-const there = (full) => real.lstatSync(at(full), { throwIfNoEntry: false }) !== undefined;
+const there = (full) => seen(at(full), true) !== undefined;
 
 function changes(folder) {
   // What the call, or the old version, has otherwise directly in a folder: its name -> [the name, where it is, or null for nothing].
@@ -217,8 +236,9 @@ function listing(full) {
     if (entry) names.set(name, Object.assign(entry, { name: names.get(name)?.name ?? called }));
     else names.delete(name);
   }
-  const sorted = (entry) => entry.name.toUpperCase();
-  return WINDOWS ? [...names.values()].sort((a, b) => (sorted(a) < sorted(b) ? -1 : 1)) : [...names.values()];
+  const order = WINDOWS ? (a, b) => (a.name.toUpperCase() < b.name.toUpperCase() ? -1 : 1) // as Windows keeps them
+    : (a, b) => Buffer.compare(Buffer.from(a.name), Buffer.from(b.name)); // as Node sorts them elsewhere
+  return [...names.values()].sort(order);
 }
 
 function isAsItWas(full) {
@@ -289,8 +309,8 @@ function own(full, anew = false) {
   if (isDevice(full)) return fresh('device'); // written to for nothing
   const place = at(full);
   const kind = kindOf(place);
-  if ((kind && isOwn(place)) || passes(full)) return place;
-  if (!kind && kindOf(at(path.dirname(full))) !== 'folder') return nowhere(full);
+  if ((kind && (isOwn(place) || FILES.sockets.has(place))) || passes(full)) return place;
+  if (!kind && kindOf(at(path.dirname(full))) !== 'folder') return missing(full);
   const made = newPlace(full);
   if (kind === 'folder') {
     gather(full, made);
@@ -446,12 +466,13 @@ const BY_NUMBER = { fchmod: 'chmod', fchown: 'chown', futimes: 'utimes' };
 
 function byHandle(prototype) {
   // FileHandle's own, once one is seen.
-  for (const name of ['chmod', 'chown', 'utimes']) {
+  for (const name of ['chmod', 'chown', 'utimes', 'sync', 'datasync']) {
     const original = prototype[name];
     if (typeof original !== 'function' || original.byLlmproof) continue;
     prototype[name] = likeIt(async function (...args) {
       const full = FILES.opened.get(this.fd);
-      return full === undefined ? original.apply(this, args) : fs.promises[name](full, ...args);
+      if (this.fd < 0 || full === undefined) return original.apply(this, args); // it is closed, and Node says so
+      return fs.promises[name] ? fs.promises[name](full, ...args) : undefined; // a copy needn't be on the disk for good
     }, original);
     prototype[name].byLlmproof = true;
   }
@@ -481,15 +502,22 @@ function standInForOpened() {
 
 const AT_ONCE = {
   realpath(given, options) {
+    // Node follows the path itself, a part at a time, and names the first that isn't there.
     const spot = spotOf(given);
     if (spot.text !== '') spot.to(at(spot.full));
-    const found = instead(real.realpathSync, [spot.argument, options], [spot]);
-    return spot.place === spot.full ? found : typeof found === 'string' ? spot.full : Buffer.from(spot.full);
+    try {
+      return realOf(spot, real.realpathSync(spot.argument, options));
+    } catch (error) {
+      if (spot.place === spot.full || typeof error?.path !== 'string') throw error;
+      let gone = spot.full;
+      while (kindOf(at(path.dirname(gone))) === '' && path.dirname(gone) !== gone) gone = path.dirname(gone);
+      throw named(error, [{ place: error.path, said: gone, full: gone }]);
+    }
   },
   unlink(given) {
     const spot = spotOf(given, true);
     const kind = kindNow(spot);
-    spot.to(kind === 'folder' ? emptyFolder(spot.full) : kind === 'link' ? emptyFile(spot.full) : kind ? own(spot.full) : nowhere(spot.full));
+    spot.to(kind === 'folder' ? emptyFolder(spot.full) : kind === 'link' ? emptyFile(spot.full) : kind ? own(spot.full) : missing(spot.full));
     instead(real.unlinkSync, [spot.place], [spot]);
     if (kind === 'link') FILES.unlinked.add(spot.full);
     has(spot.full, null);
@@ -497,7 +525,7 @@ const AT_ONCE = {
   rmdir(given, options) {
     const spot = spotOf(given, true);
     const kind = kindNow(spot);
-    spot.to(kind === 'folder' ? emptyFolder(spot.full) : kind ? own(spot.full) : nowhere(spot.full));
+    spot.to(kind === 'folder' ? emptyFolder(spot.full) : kind ? own(spot.full) : missing(spot.full));
     if (kind === 'folder' && listing(spot.full).length) real.writeFileSync(path.join(spot.place, 'one'), '');
     instead(real.rmdirSync, [spot.place, options], [spot]);
     has(spot.full, null);
@@ -505,7 +533,7 @@ const AT_ONCE = {
   rm(given, options) {
     const spot = spotOf(given, true);
     const kind = kindNow(spot);
-    spot.to(kind === 'folder' ? emptyFolder(spot.full) : kind === 'link' ? emptyFile(spot.full) : kind ? own(spot.full, true) : nowhere(spot.full));
+    spot.to(kind === 'folder' ? emptyFolder(spot.full) : kind === 'link' ? emptyFile(spot.full) : kind ? own(spot.full, true) : missing(spot.full));
     instead(real.rmSync, [spot.place, options], [spot]);
     if (kind === 'link') FILES.unlinked.add(spot.full);
     if (kind) has(spot.full, null);
@@ -515,12 +543,12 @@ const AT_ONCE = {
     const deep = Boolean(options && typeof options === 'object' && options.recursive);
     const kind = kindNow(spot);
     if (kind === 'folder' && deep) return undefined;
-    const missing = [];
+    const added = [];
     let above = path.dirname(spot.full);
-    for (; deep && !kind && kindOf(at(above)) === '' && path.dirname(above) !== above; above = path.dirname(above)) missing.unshift(above);
+    for (; deep && !kind && kindOf(at(above)) === '' && path.dirname(above) !== above; above = path.dirname(above)) added.unshift(above);
     const over = kindOf(at(above));
     if (over === 'folder') {
-      for (const folder of missing) {
+      for (const folder of added) {
         const place = newPlace(folder);
         real.mkdirSync(place);
         has(folder, place);
@@ -528,16 +556,16 @@ const AT_ONCE = {
     }
     if (kind) spot.to(kind === 'folder' ? emptyFolder(spot.full) : emptyFile(spot.full));
     else if (over === 'folder') spot.to(newPlace(spot.full));
-    else spot.to(over ? path.join(emptyFile(above), path.relative(above, spot.full)) : nowhere(spot.full));
+    else spot.to(over ? path.join(emptyFile(above), path.relative(above, spot.full)) : missing(spot.full));
     instead(real.mkdirSync, options === undefined || options === null ? [spot.place] : [spot.place, options], [spot]);
     has(spot.full, spot.place);
-    return deep ? FILES.prefix + (missing[0] ?? spot.full) : undefined;
+    return deep ? firstMade(spot, added[0] ?? spot.full) : undefined;
   },
   mkdtemp(prefix, options) {
     const spot = spotOf(prefix);
     const whole = fullPath(spot.text || '.');
     const [folder, stem] = spot.text === '' || /[\\/]$/.test(spot.text) ? [followed(whole), ''] : [followed(path.dirname(whole)), path.basename(whole)];
-    spot.to((kindOf(at(folder)) === 'folder' ? newPlace(path.join(folder, 'x')) : nowhere('x')).slice(0, -1) + stem);
+    spot.to((kindOf(at(folder)) === 'folder' ? newPlace(path.join(folder, 'x')) : missing(path.join(folder, 'x'))).slice(0, -1) + stem);
     const made = instead(real.mkdtempSync, [spot.place, 'utf8'], [spot]);
     has(path.join(folder, stem + made.slice(-6)), made);
     const given = spot.text + made.slice(-6);
@@ -552,7 +580,7 @@ const AT_ONCE = {
       has(old.full, null);
       return has(next.full, leads);
     }
-    old.to(was ? own(old.full) : nowhere(old.full));
+    old.to(was ? own(old.full) : missing(old.full));
     if (key(next.full) !== key(old.full) && inside(next.full, old.full)) next.to(path.join(old.place, path.relative(old.full, next.full)));
     else next.to(before === 'file' ? own(next.full, true) : own(next.full));
     instead(real.renameSync, [old.place, next.place], [old, next]);
@@ -567,7 +595,7 @@ const AT_ONCE = {
   },
   link(from, to) {
     const [old, next] = [spotOf(from), spotOf(to)];
-    old.to(kindNow(old) ? own(old.full) : nowhere(old.full));
+    old.to(kindNow(old) ? own(old.full) : missing(old.full));
     next.to(own(next.full));
     return instead(real.linkSync, [old.place, next.place], [old, next]);
   },
@@ -580,11 +608,30 @@ const AT_ONCE = {
   },
 };
 
+function firstMade(spot, full) {
+  // The first folder that mkdir made, as Node gives it back: in full on Windows, and else as much of the path your code gave as leads there.
+  if (WINDOWS) return FILES.prefix + full;
+  for (let part = spot.text; ; part = path.dirname(part)) {
+    if (key(follow(fullPath(part))) === key(full)) return part;
+    if (path.dirname(part) === part) return full;
+  }
+}
+
 function kindNow(spot) {
   // What is at a path now, 'link' for one that the path itself is.
   if (spot.text === '') return '';
-  const found = real.lstatSync(at(spot.full), { throwIfNoEntry: false });
+  const found = seen(at(spot.full), true);
   return !found ? '' : found.isSymbolicLink() ? 'link' : kindOf(at(spot.full));
+}
+
+const realOf = (spot, found) => (spot.place === spot.full ? found : typeof found === 'string' ? spot.full : Buffer.from(spot.full));
+
+function realpathNative(given, options) {
+  // As the system follows it, at once.
+  if (asText(given) === undefined || passes(fullPath(asText(given)))) return real.realpathSync.native(given, options);
+  const spot = spotOf(given);
+  if (spot.text !== '') spot.to(at(spot.full));
+  return realOf(spot, instead(real.realpathSync.native, [spot.argument, options], [spot]));
 }
 
 function emptyFolder(full) {
@@ -603,7 +650,7 @@ function copyAll(does, from, to, options) {
   // fs.cp, by the function that does it at once or later: with the folders it needs, and your paths for your filter.
   const [old, next] = [spotOf(from), spotOf(to)];
   const kind = kindNow(old);
-  old.to(kind ? at(old.full) : nowhere(old.full));
+  old.to(kind ? at(old.full) : missing(old.full));
   if (kind === 'folder' && !passes(old.full)) gather(old.full, old.to(fresh(old.full)).place);
   if (inside(next.full, old.full)) {
     next.to(path.join(old.place, path.relative(old.full, next.full))); // onto itself, or into itself: Node refuses
@@ -633,20 +680,23 @@ function likeIt(made, original) {
 function standIn(name, once) {
   // A function that does at once what each of Node's three of this name does (nameSync, name, promises.name).
   if (real[`${name}Sync`]) fs[`${name}Sync`] = likeIt(once, real[`${name}Sync`]);
-  fs[name] = likeIt((...args) => {
-    const done = args.pop();
-    if (typeof done !== 'function') return real[name](...args, done); // Node says what is wrong with it
-    let found;
-    try {
-      found = once(...args);
-    } catch (error) {
-      if (/^ERR_(?:INVALID_ARG|OUT_OF_RANGE)/.test(error?.code)) throw error;
-      return later(done)(error);
-    }
-    return found === undefined ? later(done)(null) : later(done)(null, found);
-  }, real[name]);
+  fs[name] = likeIt(calledBack(once, real[name]), real[name]);
   if (real.promises[name]) fs.promises[name] = likeIt(async (...args) => once(...args), real.promises[name]);
 }
+
+const calledBack = (once, original) => (...args) => {
+  // What such a function gives at once, told to the last argument later.
+  const done = args.pop();
+  if (typeof done !== 'function') return original(...args, done); // Node says what is wrong with it
+  let found;
+  try {
+    found = once(...args);
+  } catch (error) {
+    if (/^ERR_(?:INVALID_ARG|OUT_OF_RANGE)/.test(error?.code)) throw error;
+    return later(done)(error);
+  }
+  return found === undefined ? later(done)(null) : later(done)(null, found);
+};
 
 const anew = (spot, options) => kindOf(at(spot.full)) === 'folder' && !passes(spot.full) && (options?.recursive || !isAsItWas(spot.full));
 
@@ -698,8 +748,9 @@ function standInForFiles() {
       return does(...args);
     });
   }
-  fs.realpathSync.native = fs.realpathSync;
-  fs.realpath.native = fs.realpath;
+  fs.realpathSync.native = likeIt(realpathNative, real.realpathSync.native);
+  fs.realpath.native = likeIt(calledBack(realpathNative, real.realpath.native), real.realpath.native);
+  fs.promises.realpath = likeIt(async (...args) => realpathNative(...args), real.promises.realpath);
   const cp = (original) => (from, to, ...rest) => (asText(from) === undefined || asText(to) === undefined ? original(from, to, ...rest)
     : copyAll(original, from, to, ...rest));
   fs.cpSync = likeIt(cp(real.cpSync), real.cpSync);
@@ -1256,14 +1307,36 @@ export function isLocal(host) {
 
 function yours(port, file) {
   // The port, or the file, where a server your code started itself listens, by the one it asked for; undefined for none.
+  const full = file === undefined ? undefined : socketSpot(file)?.full;
   for (const held of REACH.servers) {
     const server = held.server.deref();
     const address = server?.listening ? server.address() : null;
     if (!server) REACH.servers.delete(held);
-    else if (file !== undefined && address === file) return file;
-    else if (file === undefined && address && typeof address === 'object' && (address.port === port || held.port === port)) return address.port;
+    else if (address === null) continue;
+    else if (file !== undefined && (full === undefined ? address === file : held.full !== undefined && key(held.full) === key(full))) return held.place ?? file;
+    else if (file === undefined && typeof address === 'object' && (address.port === port || held.port === port)) return address.port;
   }
   return undefined;
+}
+
+function socketSpot(file) {
+  // The path of a socket, where that is a file: Windows has pipes of a name instead, and Linux names of its own that begin with \0.
+  const spot = WINDOWS ? undefined : spotOf(file);
+  return spot?.text && !passes(spot.full) ? spot : undefined;
+}
+
+function socketFor(spot) {
+  // A place for a socket your code makes at a path, with a short name: the system makes it itself, and takes about a hundred characters.
+  const wrong = kindNow(spot) ? ['EADDRINUSE', 'address already in use', process.platform === 'darwin' ? -48 : -98]
+    : kindOf(at(path.dirname(spot.full))) !== 'folder' ? ['EACCES', 'permission denied', -13] : undefined; // as Node says it
+  if (wrong) {
+    const [code, says, errno] = wrong;
+    throw Object.assign(new Error(`listen ${code}: ${says} ${spot.text}`), { code, errno, syscall: 'listen', address: spot.text, port: -1 });
+  }
+  const place = path.join(FILES.copies, `s${FILES.sockets.size}`);
+  FILES.sockets.add(place);
+  has(spot.full, place);
+  return place;
 }
 
 function refusal(host, port) {
@@ -1310,9 +1383,8 @@ function standInForConnections(network) {
       const error = file === undefined ? refusal(isLocal(host) && !net.isIP(host ?? '') ? '127.0.0.1' : host, port) : refusal(file);
       return refuse(this, refused(error, 'service', file === undefined ? `localhost:${port}` : inPlace(String(file))), args);
     }
-    if (file !== undefined || asked === port) return connect.apply(this, given);
-    if (first && typeof first === 'object') first.port = asked;
-    else args[0] = asked;
+    if (asked === (file ?? port)) return connect.apply(this, given);
+    args[0] = first && typeof first === 'object' ? { ...first, [file === undefined ? 'port' : 'path']: asked } : asked;
     return connect.apply(this, given);
   }, connect);
 
@@ -1322,6 +1394,22 @@ function standInForConnections(network) {
     const [first] = args;
     const isPort = first === undefined || first === null || typeof first === 'function' || /^\d+$/.test(String(first));
     const isObject = first !== null && typeof first === 'object' && first.path === undefined && first.fd === undefined && !first._handle && !first.handle;
+    const file = isPort || isObject ? undefined : typeof first === 'string' ? first : first.path;
+    const spot = file === undefined ? undefined : socketSpot(file);
+    if (spot) {
+      let place;
+      try {
+        place = socketFor(spot);
+      } catch (error) {
+        process.nextTick(() => this.emit('error', error));
+        return this;
+      }
+      args[0] = typeof first === 'string' ? place : { ...first, path: place };
+      REACH.servers.add({ server: new WeakRef(this), full: spot.full, place });
+      listen.apply(this, args);
+      if (this._pipeName === place) this._pipeName = file; // what address() gives
+      return this;
+    }
     let port;
     if (isPort) {
       port = typeof first === 'function' ? 0 : Number(first ?? 0);

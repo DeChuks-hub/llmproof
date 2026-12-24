@@ -208,13 +208,14 @@
   entries into the app's real `todos.json`, and what a changed function started, signalled or connected to was real
   too. Versions 0.1.0 and 0.2.0 do that. Now the JavaScript llmproof calls changes copies of your files, by any
   function of `fs`, a stream or a package that uses them; starts no program; signals no process but its own; and finds
-  nothing listening on this machine but a server it started itself. Node's own permission model stands behind that: it
-  refuses any other write outside llmproof's folder, and any program. Your `.env` and key files aren't there for the
-  code. Both versions run in your project's folder, so a function that returns a path beside its own code is no false
-  alarm. A finding's test is as careful when you run it by hand: its first import is `llmproof-guard.mjs`, beside it.
-  Native code opens files itself, past Node: a database that `node:sqlite`, better-sqlite3, sqlite3, libsql or LevelDB
-  opens, and a picture sharp writes, are copies too, and what other packages' native code would reach is refused
-  (Prisma's query engine, a Kafka client, a terminal, the password store, the keyboard).
+  nothing listening on this machine but a server it started itself, at a port or at a path. Node's own permission
+  model stands behind that: it refuses any other write outside llmproof's folder, and any program. Your `.env` and key
+  files aren't there for the code. Both versions run in your project's folder, so a function that returns a path
+  beside its own code is no false alarm. A finding's test is as careful when you run it by hand: its first import is
+  `llmproof-guard.mjs`, beside it. Native code opens files itself, past Node: a database that `node:sqlite`,
+  better-sqlite3, sqlite3, libsql or LevelDB opens, and a picture sharp writes, are copies too, and what other
+  packages' native code would reach is refused (Prisma's query engine, a Kafka client, a terminal, the password store,
+  the keyboard).
 - **`process.exit()` ends the call, not the check.** A JavaScript function that ended the process ended llmproof's harness with
   it: the functions after it were never run, and nothing said so. The call now ends there, its exit code is compared like any
   result (`assert.equal(await exitCode(() => run([])), 1)`), and the check goes on. An error that nothing catches, thrown in a

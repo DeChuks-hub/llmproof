@@ -233,14 +233,16 @@ def test_what_runs_on_this_machine_hears_nothing_and_a_server_of_the_codes_own_a
             nobody = {"REACH_PORT": str(free.getsockname()[1]), "REACH_MESSAGES": str(quiet.getsockname()[1])}
         alive = {"REACH_PORT": str(port), "REACH_MESSAGES": str(messages.getsockname()[1])}
         project = _put(tmp_path / "project", {"reach.mjs": (HERE / "reach.mjs").read_bytes()})
+        before = _held(project)
         differ, found = _both(workspace, tmp_path, project, "reach.mjs", ports=nobody, alive=alive)
         assert differ == {} and heard == []  # for real nothing listened there, and here something did
+        assert _held(project) == before
         messages.setblocking(False)
         with pytest.raises(BlockingIOError):
             messages.recv(100)
     assert found["fetch"]["lacks"] == found["connect"]["lacks"] == [["service", f"localhost:{port}"]]
     assert found["message"]["lacks"] == [["message", f"localhost:{alive['REACH_MESSAGES']}"]]
-    assert found["ownServer"]["lacks"] == found["ownPipe"]["lacks"] == found["ownMessages"]["lacks"] == []
+    assert {name for name in found if name.startswith("own") and found[name]["lacks"]} == {"ownServerOnHost"}  # which asks another's too
 
 
 def test_what_code_meets_at_the_limits_llmproof_sets_it(tmp_path, workspace):
@@ -369,11 +371,11 @@ def test_a_check_keeps_your_real_secrets_from_your_code_and_from_its_report(make
     source = ("import {{ readFileSync }} from 'node:fs';\n\nexport function setting(name: string): string {{\n"
               "  const text = readFileSync('.env', 'utf8');\n  return `${{name}}{mark} ${{text}}`;\n}}\n")
     repo = make_repo({"src/env.ts": source.format(mark=":"), ".gitignore": ".env\n"}, {"src/env.ts": source.format(mark=" =")})
-    (repo / ".env").write_text("API_KEY=sk-live-abcdef0123456789\n", encoding="utf-8")
+    (repo / ".env").write_text("API_KEY=nobody may see this one\n", encoding="utf-8")  # in no known key's shape, which reports leave out anyway
     result = _check(repo)
-    assert "sk-live" not in json.dumps(report.to_json(result)) and not result.findings
+    assert "nobody may see" not in json.dumps(report.to_json(result)) and not result.findings
     written = [path for path in (repo / ".llmproof").rglob("*") if path.is_file()]
-    assert not any(b"sk-live" in path.read_bytes() for path in written)
+    assert not any(b"nobody may see" in path.read_bytes() for path in written)
     assert any("src/env.ts:setting" in note and "the file .env" in note for note in result.notes), result.notes
 
 

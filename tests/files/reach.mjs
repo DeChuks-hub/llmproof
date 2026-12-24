@@ -2,16 +2,17 @@
 // for real, where nothing listens at the port, and as llmproof runs code (_jsguard.mjs), where a server of the test's own does, which
 // must hear nothing of it.
 import dgram from 'node:dgram';
+import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
-import os from 'node:os';
 import path from 'node:path';
 import tls from 'node:tls';
 
 const PORT = Number(process.env.REACH_PORT);
 const MESSAGES = Number(process.env.REACH_MESSAGES); // the port one that takes messages has
-const pipe = (name) => (process.platform === 'win32' ? `\\\\.\\pipe\\${name}` : path.join(os.tmpdir(), `${name}.sock`));
+const WINDOWS = process.platform === 'win32';
+const pipe = (name) => (WINDOWS ? `\\\\.\\pipe\\${name}` : `/tmp/${name}.sock`); // a socket's path has about a hundred characters at most
 
 const heard = (socket) => new Promise((resolve) => {
   // What a socket tells until it closes.
@@ -36,6 +37,18 @@ const fetched = async (...args) => {
 };
 const listening = (server, ...args) => new Promise((resolve) => { server.listen(...args, () => resolve(server)); });
 const closed = (server) => new Promise((resolve) => { server.close(resolve); });
+const hears = (...args) => new Promise((resolve, reject) => { let text = ''; net.connect(...args).on('error', reject).on('data', (part) => { text += part; }).on('end', () => resolve(text)); });
+const starts = (where) => new Promise((resolve) => { const server = net.createServer(); server.on('error', (error) => resolve(wrong(error))).listen(where, () => server.close(() => resolve('it listens'))); });
+const atPath = async (name, where = name) => {
+  // A server at a path of a system where that is a file, and what the file is told to be, before and after.
+  if (WINDOWS) return 'a pipe, which is no file';
+  const server = await listening(net.createServer((socket) => socket.end('hello')), where);
+  fs.chmodSync(name, 0o600);
+  const found = [server.address(), fs.existsSync(name), fs.statSync(name).isSocket(), fs.readdirSync(path.dirname(name)).includes(path.basename(name))];
+  found.push(await hears(name), await hears({ path: `./${name}` }), await starts(name));
+  await closed(server);
+  return [...found, fs.existsSync(name), await starts(name)];
+};
 
 export const OPERATIONS = {
   connect: () => heard(net.connect(PORT, '127.0.0.1')),
@@ -108,10 +121,34 @@ export const OPERATIONS = {
   },
   ownPipe: async () => {
     const server = await listening(net.createServer((socket) => socket.end('hello')), pipe(`llmproof-${process.pid}`));
-    const said = await new Promise((resolve) => { let text = ''; net.connect(pipe(`llmproof-${process.pid}`)).on('data', (part) => { text += part; }).on('end', () => resolve(text)); });
+    const said = await hears(pipe(`llmproof-${process.pid}`));
     await closed(server);
     return said;
   },
+  ownPipeHttp: async () => {
+    const socketPath = pipe(`llmproof-web-${process.pid}`);
+    const server = await listening(http.createServer((request, response) => response.end(request.url)), { path: socketPath });
+    const said = await new Promise((resolve, reject) => {
+      http.get({ socketPath, path: '/x' }, (response) => { let text = ''; response.on('data', (part) => { text += part; }).on('end', () => resolve(text)); }).on('error', reject);
+    });
+    server.closeAllConnections();
+    await closed(server);
+    return said;
+  },
+  ownSocket: () => atPath('app.sock'),
+  ownSocketMadeFolder: () => { fs.mkdirSync('made/run', { recursive: true }); return atPath('made/run/app.sock'); },
+  ownSocketOptions: () => atPath('app.sock', { path: 'app.sock', readableAll: true }),
+  ownSocketOtherName: async () => {
+    if (WINDOWS) return 'a pipe, which is no file';
+    const name = `llmproof-other-${process.pid}.sock`;
+    const server = await listening(net.createServer((socket) => socket.end('hello')), `/tmp/${name}`);
+    process.chdir('/tmp');
+    const found = [await hears(name), await hears(`./${name}`), await hears(`/tmp/../tmp/${name}`), fs.existsSync(name), server.address() === `/tmp/${name}`];
+    await closed(server);
+    return [...found, fs.existsSync(name)];
+  },
+  ownSocketTaken: () => (WINDOWS ? 'no file' : starts('reach.mjs')),
+  ownSocketNowhere: () => (WINDOWS ? 'no file' : starts('nowhere/app.sock')),
   ownMessages: () => new Promise((resolve) => {
     const [one, other] = [dgram.createSocket('udp4'), dgram.createSocket('udp4')];
     one.on('message', (message) => { one.close(); other.close(); resolve(String(message)); });
