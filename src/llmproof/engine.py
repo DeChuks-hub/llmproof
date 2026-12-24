@@ -2715,7 +2715,7 @@ class _Run:
         """The base version of the project, exported once into the workspace."""
         if self.base_dir is None and not self.base_failed:
             try:
-                self.left_out = gitdiff.export_tree(self.root, self.base.sha, self.ws.base)
+                self.left_out = self.ws.left_out = gitdiff.export_tree(self.root, self.base.sha, self.ws.base)
             except (gitdiff.GitError, OSError) as exc:
                 self.note(f"could not read the base version, so behaviour was not compared: {exc}")
                 self.base_failed = True

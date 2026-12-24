@@ -7,160 +7,29 @@
 // "discover" imports one module and says where each function it exports sits in the file. "run"
 // calls the changed functions on the inputs llmproof planned, and records what each call did.
 // Values travel as JSON recipes, so no text is ever turned into code. Only Node's own modules are
-// used, connections to other machines are refused, and every call is written down before it runs,
-// so a call that never returns can be told apart from the ones that did. llmproof-resolve.mjs
-// (_jsresolve.mjs) resolves imports the way TypeScript writes them, and stands in for a package only
-// the program that runs the code provides; a call that used a stand-in is recorded as just that.
+// used, and every call is written down before it runs, so a call that never returns can be told
+// apart from the ones that did. llmproof-guard.mjs (_jsguard.mjs) keeps what your code does off your
+// machine: each call finds your files as they are and changes copies, no program starts, and nothing
+// outside the process is reached. llmproof-resolve.mjs (_jsresolve.mjs) resolves imports the way
+// TypeScript writes them, and stands in for a package only the program that runs the code provides;
+// a call that used a stand-in is recorded as just that.
 
-import dgram from 'node:dgram';
-import dns from 'node:dns';
-import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
-import http from 'node:http';
-import https from 'node:https';
 import module from 'node:module';
-import net from 'node:net';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { CALL, begin, guard, lack, loaded, real } from './llmproof-guard.mjs';
 
+// Node's own, whatever your code puts in their place
+const { setImmediate, setTimeout, clearTimeout } = globalThis;
+const now = performance.now.bind(performance);
 const TIMEOUT = Symbol('timeout');
+const ENDED = Symbol('ended');
 const LIMIT = 200; // items kept from a long array, map, set or object
 const ENGINE_ERROR = /is not a function|is not iterable|Cannot read propert|Cannot set propert|is not defined|is not a constructor|Maximum call stack|Invalid array length|Cannot convert|Cannot destructure|of undefined|of null/;
-
-// ------------------------------------------------------------------ the network
-
-function isLocal(host) {
-  if (host === undefined || host === null) return true; // Node's default host is this machine
-  const name = String(host).replace(/^\[|\]$/g, '').toLowerCase();
-  if (name === '' || name === 'localhost') return true;
-  if (net.isIPv4(name)) return name.startsWith('127.');
-  if (net.isIPv6(name)) return name === '::1' || /^::ffff:127\./.test(name);
-  return false; // a name only DNS can answer, even 127.example.com
-}
-
-// Each time the code reached for another machine: refused here, or sent to the run's proxy. A call that did tells
-// nothing about the code, since the other machine would have answered it (see callOnce).
-const NETWORK = { uses: 0, last: '' };
-
-function reached(host) {
-  NETWORK.uses += 1;
-  if (host !== undefined && host !== null && host !== '') NETWORK.last = String(host); // a name found stays found
-}
-
-function blocked(what, host) {
-  reached(host);
-  return Object.assign(new Error(`llmproof blocked a network ${what} ${host}`), { code: 'ECONNREFUSED' });
-}
-
-function proxies() {
-  // Where the run's proxy listens (HTTP_PROXY and the like), as host:port: whatever goes there is for another machine.
-  const found = new Set();
-  for (const name of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy']) {
-    try {
-      const url = new URL(process.env[name]);
-      const port = url.port || (url.protocol === 'https:' ? '443' : '80');
-      const host = url.hostname.replace(/^\[|\]$/g, '');
-      for (const alias of host === '127.0.0.1' || host === 'localhost' ? ['127.0.0.1', 'localhost'] : [host]) {
-        found.add(`${alias}:${port}`);
-      }
-    } catch {
-      // not set, or no URL
-    }
-  }
-  return found;
-}
-
-function hostOf(target) {
-  // The machine a URL, its text or a Request names, or undefined.
-  try {
-    if (typeof target === 'string' || target instanceof URL) return new URL(target).hostname;
-    if (target && typeof target.url === 'string') return new URL(target.url).hostname;
-  } catch {
-    // no URL: Node says why when the request is made
-  }
-  return undefined;
-}
-
-function requestHost(args) {
-  // The machine http.request(url?, options?, callback?) is for: the options' host first, as Node reads them.
-  const [first, second] = args;
-  const options = [second, first].find((item) => item && typeof item === 'object' && !(item instanceof URL));
-  if (options && (options.hostname || options.host)) return options.hostname || options.host;
-  if (typeof first === 'string' || first instanceof URL) return hostOf(first);
-  return 'localhost'; // Node's default
-}
-
-function blockNetwork() {
-  const proxy = proxies();
-  const connect = net.Socket.prototype.connect;
-  net.Socket.prototype.connect = function (...args) {
-    const first = Array.isArray(args[0]) ? args[0][0] : args[0]; // Node passes its own calls as [options, callback]
-    let host;
-    let path;
-    let port;
-    if (first && typeof first === 'object') ({ host, path, port } = first);
-    else if (typeof first === 'string' && !/^\d+$/.test(first)) path = first; // a local socket file or pipe
-    else [port, host] = [first, typeof args[1] === 'string' ? args[1] : undefined];
-    if (path === undefined && !isLocal(host)) throw blocked('connection to', host);
-    if (path === undefined && proxy.has(`${host ?? 'localhost'}:${port}`)) reached(''); // for a machine it doesn't name
-    return connect.apply(this, args); // through the run's proxy too: llmproof's own listener refuses it at once
-  };
-  const fetchFirst = globalThis.fetch;
-  if (typeof fetchFirst === 'function') {
-    globalThis.fetch = function fetch(input, init) {
-      const host = hostOf(input);
-      if (host !== undefined && !isLocal(host)) {
-        return Promise.reject(Object.assign(new TypeError('fetch failed'), { cause: blocked('request to', host) }));
-      }
-      return fetchFirst.call(this, input, init);
-    };
-  }
-  for (const library of [http, https]) {
-    for (const method of ['request', 'get']) {
-      const first = library[method];
-      library[method] = function (...args) {
-        const host = requestHost(args);
-        if (!isLocal(host)) throw blocked('request to', host);
-        return first.apply(this, args);
-      };
-    }
-  }
-  const lookup = dns.lookup;
-  dns.lookup = function (host, ...rest) {
-    if (isLocal(host)) return lookup.call(this, host, ...rest);
-    const callback = rest.find((item) => typeof item === 'function');
-    if (!callback) throw blocked('lookup of', host);
-    process.nextTick(callback, blocked('lookup of', host));
-    return {};
-  };
-  const lookupPromise = dns.promises.lookup;
-  dns.promises.lookup = async function (host, ...rest) {
-    if (!isLocal(host)) throw blocked('lookup of', host);
-    return lookupPromise.call(this, host, ...rest);
-  };
-  const send = dgram.Socket.prototype.send;
-  dgram.Socket.prototype.send = function (...args) {
-    const address = args.slice(1).filter((item) => typeof item === 'string').pop();
-    if (address !== undefined && !isLocal(address)) throw blocked('send to', address);
-    return send.apply(this, args);
-  };
-  module.syncBuiltinESMExports(); // so that `import { get } from 'node:https'` gets these too, not only https.get
-}
 
 // ------------------------------------------------------------------ modules
 
 // What llmproof-resolve.mjs shares: how often a stand-in was used, by which name, and the stand-ins themselves.
 const HOST = globalThis[Symbol.for('llmproof.host')] ?? { touches: 0, last: null, stubs: new WeakSet(), thrown: new WeakMap() };
-
-function registerSwaps(swaps) {
-  // A swap serves another file's text for one module: the old version, or a planted bug.
-  if (typeof module.registerHooks !== 'function') return;
-  module.registerHooks({
-    load(url, context, nextLoad) {
-      const loaded = nextLoad(url, context);
-      const swap = swaps[url];
-      return swap === undefined ? loaded : { ...loaded, source: readFileSync(swap) };
-    },
-  });
-}
 
 // ------------------------------------------------------------------ values
 
@@ -229,6 +98,7 @@ function recipe(value, depth = 0, seen = new Set()) {
 }
 
 function failure(error) {
+  if (error?.code === 'ERR_ACCESS_DENIED') lack('permission', String(error.permission ?? '')); // Node's own, which llmproof turns on
   const name = error?.name ?? typeof error;
   const message = String(error?.message ?? error).slice(0, 500);
   const outcome = { k: 'raise', x: [String(name)], msg: message, engine: ENGINE_ERROR.test(message) };
@@ -431,37 +301,70 @@ function withTimeout(promise, ms) {
     .finally(() => clearTimeout(timer));
 }
 
+function raised(error) {
+  try {
+    return failure(error);
+  } catch {
+    return { k: 'raise', x: ['Error'], msg: '', engine: false }; // what was thrown can't even be read (a stand-in)
+  }
+}
+
+let escaped; // the error that nothing caught, of the call that runs: it ends the process where your code runs for real
+
+process.on('uncaughtException', (error) => { // a rejected promise that nothing handles too
+  if (CALL.exit !== undefined) return;
+  escaped = error;
+  CALL.exit = 'uncaught';
+  CALL.ended();
+});
+
 async function attempt(call, row, ms) {
+  const ended = new Promise((resolve) => { CALL.ended = () => resolve(ENDED); }); // process.exit(), or an error that nothing caught
   try {
     let value = call(row);
     if (value && typeof value.then === 'function') {
-      value = await withTimeout(value, ms);
+      value = await withTimeout(Promise.race([value, ended]), ms);
       if (value === TIMEOUT) return { k: 'timeout' };
     }
     return { k: 'ok', r: recipe(value) };
   } catch (error) {
-    try {
-      return failure(error);
-    } catch {
-      return { k: 'raise', x: ['Error'], msg: '', engine: false }; // what was thrown can't even be read (a stand-in)
-    }
+    return raised(error);
+  }
+}
+
+async function settled() {
+  // What a call left going comes to its end here, as far as it works with files: an error in it is this call's.
+  const stop = now() + 50;
+  for (let turns = 0; turns < 3 || (now() < stop && process.getActiveResourcesInfo().some((name) => name.startsWith('FSReq'))); turns++) {
+    await new Promise((resolve) => { setImmediate(resolve); });
   }
 }
 
 async function callOnce(call, row, ms) {
+  const touched = HOST.touches;
+  begin();
+  let outcome = await attempt(call, row, ms);
+  await settled();
+  if (CALL.exit === 'uncaught') outcome = { ...raised(escaped), k: 'uncaught' };
+  else if (CALL.exit !== undefined) outcome = { k: 'exit', code: CALL.exit };
   // A call that used a stand-in, or reached for another machine, tells nothing about the code: the host program's
   // own module, or the other machine, would have answered.
-  const touched = HOST.touches;
-  const uses = NETWORK.uses;
-  NETWORK.last = '';
-  const outcome = await attempt(call, row, ms);
-  if (NETWORK.uses !== uses) return { k: 'host', network: NETWORK.last };
-  if (HOST.touches === touched) return outcome;
-  const { module: name, types, member } = HOST.last;
-  return { k: 'host', module: name, types, member };
+  const lacks = [...CALL.lacks.values()];
+  const machines = lacks.filter(([kind]) => kind === 'machine').map(([, name]) => name);
+  if (machines.length) return { k: 'host', network: machines.findLast(Boolean) ?? '' };
+  if (HOST.touches !== touched) {
+    const { module: name, types, member } = HOST.last;
+    return { k: 'host', module: name, types, member };
+  }
+  if (CALL.told.length) outcome.ran = { told: CALL.told };
+  if (lacks.length) Object.assign(outcome, { lacks, asked: lacks }); // what it went without (lacks.py)
+  return outcome;
 }
 
 function importError(error) {
+  if (CALL.exit !== undefined && CALL.exit !== 'uncaught') {
+    return { kind: 'import', code: 'LLMPROOF_EXIT', detail: `it ends the process as it loads (${error?.message})` };
+  }
   const used = HOST.thrown.get(error);
   if (used) {
     const what = used.member === 'default' ? used.module : `${used.module}.${used.member}`;
@@ -482,26 +385,35 @@ function importError(error) {
 
 // ------------------------------------------------------------------ main
 
+function write(file, text, flag = 'w') {
+  // With the simplest functions Node has: its others find their way through what stands in for them.
+  const number = real.openSync(file, flag);
+  const bytes = Buffer.from(text);
+  for (let at = 0; at < bytes.length;) at += real.writeSync(number, bytes, at);
+  real.closeSync(number);
+}
+
 async function main(jobPath) {
-  const job = JSON.parse(readFileSync(jobPath, 'utf8'));
-  const result = { error: null };
-  const save = () => writeFileSync(job.out, JSON.stringify(result));
-  if (job.no_network !== false) blockNetwork();
-  registerSwaps(Object.fromEntries(Object.entries(job.swaps ?? {}).map(([file, swap]) => [pathToFileURL(file).href, swap])));
-  process.chdir(job.sandbox);
+  const job = JSON.parse(real.readFileSync(jobPath, 'utf8'));
+  const result = { error: null, done: false };
+  const save = () => write(job.out, JSON.stringify(result));
+  const leave = guard(job.guard);
+  process.argv.length = 2; // your code is given no arguments, and none of llmproof's
   let mod;
   try {
     mod = await import(pathToFileURL(job.file).href);
+    await settled();
+    loaded();
   } catch (error) {
     result.error = importError(error);
     save();
-    return;
+    return leave;
   }
   if (job.mode === 'discover') {
-    const source = readFileSync(job.file, 'utf8');
+    const source = real.readFileSync(job.source ?? job.file, 'utf8');
     result.callables = discover(mod, source, layout(job.file, source));
     save();
-    return;
+    return leave;
   }
   result.targets = {};
   for (const spec of job.targets) {
@@ -523,19 +435,21 @@ async function main(jobPath) {
       }
       // Each call is written down before it runs and again with what it did: a call that never
       // returns is the last one without an outcome, and every earlier outcome survives it.
-      appendFileSync(job.progress, `${JSON.stringify({ key: spec.key, i })}\n`);
+      write(job.progress, `${JSON.stringify({ key: spec.key, i })}\n`, 'a');
       const outcome = await callOnce(call, spec.inputs[i], (spec.call_timeout ?? 2) * 1000);
       if (i < (spec.repeat ?? 0) && !entry.nondeterministic) {
         const again = await callOnce(call, spec.inputs[i], (spec.call_timeout ?? 2) * 1000);
         if (JSON.stringify(again) !== JSON.stringify(outcome)) entry.nondeterministic = true;
       }
       entry.outcomes[i] = outcome;
-      appendFileSync(job.progress, `${JSON.stringify({ key: spec.key, i, outcome, nondeterministic: entry.nondeterministic })}\n`);
+      write(job.progress, `${JSON.stringify({ key: spec.key, i, outcome, nondeterministic: entry.nondeterministic })}\n`, 'a');
     }
     save();
   }
+  result.done = true;
   save();
+  return leave;
 }
 
-await main(process.argv[2]);
-process.exit(0); // don't wait for timers or sockets the code under test left behind
+const leave = await main(process.argv[2]);
+leave(0); // don't wait for timers or sockets the code under test left behind

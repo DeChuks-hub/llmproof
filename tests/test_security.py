@@ -126,14 +126,29 @@ def test_the_javascript_harness_uses_only_nodes_own_modules_and_never_runs_text_
     # JSON recipes, so nothing in it turns a string into code.
     text = (PACKAGE / "_jsharness.mjs").read_text(encoding="utf-8")
     imports = re.findall(r"^import .+ from '([^']+)';$", text, re.M)
-    assert imports and all(name.startswith("node:") for name in imports), imports
+    assert imports and all(name.startswith("node:") or name == "./llmproof-guard.mjs" for name in imports), imports
     assert not re.search(r"\beval\s*\(|new Function\b|\bvm\.|child_process|\bexecSync\b|\bspawn\b", text)
+
+
+def test_the_javascript_guard_uses_only_nodes_own_modules_and_starts_no_program():
+    # It stands in for what starts programs, reaches other machines and writes files, in the harness and in the findings' tests.
+    # Of Node's functions that start one, it calls none but to have Node say what is wrong with what it was given.
+    text = (PACKAGE / "_jsguard.mjs").read_text(encoding="utf-8")
+    imports = re.findall(r"^import .+ from '([^']+)';$", text, re.M)
+    assert imports and all(name.startswith("node:") for name in imports), imports
+    assert not re.search(r"\beval\s*\(|new Function\b|\bvm\.|\bimport\s*\(", text)
+    starts = re.findall(r"childProcess(?:\.|\[)\w+[^\n]*|before[.\[]\w+[^\n]*", text)
+    assert [line for line in starts if not line.startswith("childProcess.ChildProcess")] == [
+        "before[name](program, ...args) };", "before.exec, childProcess, args);", "before.execSync(command, options)),",
+        "before.fork(program, ...args);", "childProcess[name] = likeIt(function_, before[name]);",
+        "before[name][promisify.custom]) continue;"], starts
 
 
 def test_the_javascript_resolver_uses_only_nodes_own_modules_and_imports_nothing_itself():
     # It loads before your code, in the harness and in the findings' tests, and makes a stand-in's source from the names
     # a declaration file exports: it may depend on nothing else, and nothing in it turns text into code or imports any.
-    assert sorted(p.name for p in PACKAGE.glob("*.mjs")) == ["_jsharness.mjs", "_jsresolve.mjs"]  # each checked here
+    shipped = ["_jsguard.mjs", "_jsharness.mjs", "_jsresolve.mjs"]
+    assert sorted(p.name for p in PACKAGE.glob("*.mjs")) == shipped  # each checked here
     text = (PACKAGE / "_jsresolve.mjs").read_text(encoding="utf-8")
     imports = re.findall(r"^import .+ from '([^']+)';$", text, re.M)
     assert imports and all(name.startswith("node:") for name in imports), imports

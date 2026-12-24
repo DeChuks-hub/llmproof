@@ -825,7 +825,9 @@ class Workspace:
         shutil.copyfile(_HERE / "_pytest_main.py", self.bin / "llmproof_pytest.py")
         shutil.copyfile(_HERE / "_jsharness.mjs", self.bin / "llmproof_harness.mjs")
         shutil.copyfile(_HERE / "_jsresolve.mjs", self.bin / "llmproof-resolve.mjs")
+        shutil.copyfile(_HERE / "_jsguard.mjs", self.bin / "llmproof-guard.mjs")
         self.links: list[Path] = []  # links into your project, removed before the folder is
+        self.left_out: set[str] = set()  # what the old commit has and its copy (base) doesn't (gitdiff.export_tree)
         (self.dir / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
         self._ids = itertools.count(1)
         self.proxy = Refuser()

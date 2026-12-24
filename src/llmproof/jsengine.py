@@ -6,13 +6,19 @@ types, or transformed when it has enums, namespaces or parameter properties, whi
 can't run). Its harness imports each changed module, says where every exported function, class and
 method sits in the file, and calls the changed ones on planned inputs. Those come from your
 TypeScript types or JSDoc tags, from literal calls in your tests, from numbers the code compares
-against, and from values the intent names. The base commit's copy runs the same inputs:
+against, and from values the intent names. The old version runs the same inputs, in the same folder,
+where it finds each file the change touched as the old commit has it:
 
 - a difference is a behaviour change;
 - a new, fully typed function that trips over its own inputs (an error Node itself raised, such
   as "Cannot read properties of undefined") has crashed on a valid input.
 
 Every finding is a node:test file, run twice on your code, and on the old code where that matters.
+
+What llmproof calls changes nothing of yours: each call works on copies of your files, starts no
+program, and reaches nothing outside its own process (_jsguard.mjs), in the harness and in every
+proof. Node's own permission model stands behind that: it refuses any write outside llmproof's
+temporary folder, and any program.
 """
 
 from __future__ import annotations
@@ -20,13 +26,15 @@ from __future__ import annotations
 import json
 import math
 import os
+import posixpath
 import random
 import re
 import shutil
+import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import gitdiff, sandbox
+from . import gitdiff, lacks, outcomes, sandbox
 
 JS_SUFFIXES = (".js", ".mjs", ".cjs", ".ts", ".mts", ".cts")
 _TESTS = re.compile(r"(^|/)(__tests__|tests?|spec|e2e)/|\.(test|spec)\.[cm]?[jt]s$")
@@ -41,6 +49,30 @@ TRANSFORM_FLAG = "--experimental-transform-types"
 # that runs the code provides (vscode, say) gets a stand-in; each input that used one is left out ("k": "host").
 HOOK_FILE = "llmproof-resolve.mjs"
 RESOLVER = Path(__file__).with_name("_jsresolve.mjs")
+# What keeps a call off your machine (_jsguard.mjs): each finding's test imports a copy of it first, GUARD_FILE beside it,
+# which puts all in place as it loads.
+GUARD_FILE = "llmproof-guard.mjs"
+GUARD = Path(__file__).with_name("_jsguard.mjs")
+IN_PLACE = """
+// ------------------------------------------------------------------ for the tests beside this file, as each loads it
+
+const COPIES = real.mkdtempSync(path.join(os.tmpdir(), 'llmproof-proof-'));
+process.on('exit', () => {
+  try {
+    process.chdir(os.tmpdir());
+    real.rmSync(COPIES, { recursive: true, force: true });
+  } catch {
+    // a file that is still open: the system's temporary folder keeps it
+  }
+});
+guard({
+  root: fileURLToPath(new URL(%(root)s, import.meta.url)),
+  folder: new URL(import.meta.url).searchParams.get('folder') ?? '.',
+  copies: COPIES,
+  shared: %(shared)s,
+  old: process.env.LLMPROOF_OLD ? JSON.parse(real.readFileSync(process.env.LLMPROOF_OLD, 'utf8')) : null, // llmproof's own run on the old commit
+});
+"""
 # Globals the program that runs JavaScript provides and Node doesn't: a browser's (its window, document, storage and DOM
 # classes), a worker's, a browser extension's, a few host programs', and two a page's script tags often load. In a
 # TypeScript file, or a package's, any missing name counts: TypeScript accepts only names declared somewhere (in the
@@ -541,7 +573,7 @@ def js_text(recipe: dict, limit: int = 80) -> str:
 
 def present(described: str) -> str:
     """'returned 81' -> 'returns 81', for sentences about the code as it is now."""
-    for past, now in (("returned ", "returns "), ("threw ", "throws ")):
+    for past, now in (("returned ", "returns "), ("threw ", "throws "), ("ended ", "ends ")):
         if described.startswith(past):
             return now + described[len(past):]
     return described
@@ -552,11 +584,17 @@ def describe(outcome: dict | None) -> str:
         return "was not run"
     if outcome["k"] == "ok":
         return f"returned {js_text(outcome['r'])}"
-    if outcome["k"] == "raise":
+    if outcome["k"] in ("raise", "uncaught"):
         message = " ".join(str(outcome.get("msg") or "").split())
-        return f"threw {outcome['x'][0]}" + (f": {message[:90]}" if message else "")
+        said = f"{outcome['x'][0]}" + (f": {message[:90]}" if message else "")
+        return f"threw {said}" if outcome["k"] == "raise" else f"ended the process by an error nothing caught, {said}"
     if outcome["k"] == "host":
         return host_use(outcome)
+    if outcome["k"] == "exit":
+        code = outcome["code"]
+        return f"ended the process with exit code {code}" if isinstance(code, int) else "ended the process (process.abort())"
+    if outcome["k"] == "died":
+        return "ended the process, as Node itself does where its memory runs out"
     return "did not finish within the time limit"
 
 
@@ -564,7 +602,7 @@ def runtime_use(outcome: dict | None) -> dict | None:
     """A call's outcome as a use of the program that runs the code ("k": "host") when it threw ReferenceError for a name
     that program provides and Node doesn't: any name, in a TypeScript file or a package's; in your JavaScript, one of
     RUNTIME_GLOBALS, since a name nothing provides there is a bug. Any other outcome as it is."""
-    if not outcome or outcome.get("k") != "raise" or (outcome.get("x") or [None])[0] != "ReferenceError":
+    if not outcome or outcome.get("k") not in ("raise", "uncaught") or (outcome.get("x") or [None])[0] != "ReferenceError":
         return outcome
     match = _NOT_DEFINED.fullmatch(" ".join(str(outcome.get("msg") or "").split()))
     if not match:
@@ -625,15 +663,18 @@ def _same_value(a, b) -> bool:
 
 
 def same_outcome(a: dict | None, b: dict | None) -> bool | None:
-    if a is None or b is None or "host" in (a["k"], b["k"]):
-        return None  # not run, or it used a stand-in: the host program's own module would have answered
+    """Whether two calls did the same; None where they can't be compared: one wasn't run, one used what only the program that
+    runs the code provides, or one went without something this machine lacks, or llmproof keeps from your code, that the other
+    never asked for (outcomes.missing)."""
+    if a is None or b is None or "host" in (a["k"], b["k"]) or outcomes.missing(a, b):
+        return None
     if a["k"] != b["k"]:
         return False
     if a["k"] == "ok":
         return _same_value(_canon(a["r"]), _canon(b["r"]))
-    if a["k"] == "raise":
+    if a["k"] in ("raise", "uncaught"):
         return a["x"] == b["x"]
-    return True
+    return a.get("code") == b.get("code")  # the code each ended the process with
 
 
 def _scalars(recipe):
@@ -729,6 +770,9 @@ def _code_constants(lines: list[str], start: int, end: int) -> dict:
     return {"numbers": list(dict.fromkeys(numbers))[:12], "strings": list(dict.fromkeys(strings))[:8]}
 
 
+_VERSIONS: dict[str, tuple[int, int]] = {}  # each Node find_node found, and its version
+
+
 def find_node(explicit: str | None) -> tuple[str | None, str]:
     node = explicit or shutil.which("node")
     if not node:
@@ -737,7 +781,16 @@ def find_node(explicit: str | None) -> tuple[str | None, str]:
     version = re.match(r"v(\d+)\.(\d+)", run.output.strip())
     if not version or (int(version.group(1)), int(version.group(2))) < MIN_NODE:
         return None, f"Node {run.output.strip() or '(unknown)'} is older than 22.18, which runs TypeScript"
+    _VERSIONS[node] = int(version.group(1)), int(version.group(2))
     return node, ""
+
+
+def permission(node: str, folder: Path) -> list[str]:
+    """Node's own permission model, on: whatever asks for it, it refuses any write outside this folder, llmproof's own, and any
+    program. What your code reads, and the packages it loads, stay as they are."""
+    places = dict.fromkeys((str(folder), os.path.realpath(folder)))
+    return ["--permission", "--allow-fs-read=*", *(f"--allow-fs-write={place}{os.sep}*" for place in places), "--allow-worker",
+            "--allow-addons", *(["--allow-net"] if _VERSIONS.get(node, MIN_NODE) >= (25, 0) else [])]  # the guard sees to that
 
 
 def _last_line(text: str) -> str:
@@ -754,6 +807,8 @@ class _JsRun:
         self.memory = options.memory_mb or sandbox.default_memory_mb()
         self.findings_dir = root / options.out / "findings"
         self.base_dir: Path | None = None
+        self.shared: list[str] = gitdiff.kept_secrets(root)
+        self.touched: set[str] = gitdiff.touched_files(root, base.sha, exclude=[options.out])
         self.transform = False  # Node transforms the TypeScript, which removing types can't run (TRANSFORM_ONLY)
         self.rng = random.Random(options.seed)
         consts = intent.constants() if intent else {}
@@ -767,16 +822,29 @@ class _JsRun:
 
     def _node(self, *args: str) -> list[str]:
         return [self.node, f"--max-old-space-size={self.memory}", "--disable-warning=ExperimentalWarning",
-                *([TRANSFORM_FLAG] if self.transform else []), *args]
+                *([TRANSFORM_FLAG] if self.transform else []), *permission(self.node, self.ws.dir), *args]
 
     def _env(self) -> dict:
         env = self.ws.env({"NODE_NO_WARNINGS": "1"})
         env.pop("NODE_OPTIONS", None)  # nothing loads into the run that llmproof didn't ask for
         return env
 
-    def _harness(self, job: dict, timeout: float):
+    def _folder(self, rel: str, old: bool = False) -> str:
+        """The folder your code runs in, from your project's: that of the package a file is in, as npm runs a package's scripts."""
+        tree, folder = self.ws.base if old else self.root, posixpath.dirname(rel)
+        while folder and not (tree / folder / "package.json").is_file():
+            folder = posixpath.dirname(folder)
+        return folder if (self.root / folder).is_dir() else ""
+
+    def _then(self) -> dict:
+        """What the old version finds as the old commit has it (_jsguard.asItWas)."""
+        return {"base": str(self.ws.base), "touched": sorted(self.touched), "withheld": sorted(self.ws.left_out & self.touched)}
+
+    def _harness(self, job: dict, rel: str, timeout: float, old: bool = False):
         out, log = self.ws.file("js-out"), self.ws.file("js-log")
-        spec = dict(job, out=str(out), progress=str(log), sandbox=str(self.ws.scratch()))
+        spec = dict(job, file=str(self.root / rel), out=str(out), progress=str(log), guard={
+            "root": str(self.root), "folder": self._folder(rel, old), "copies": str(self.ws.scratch()), "shared": self.shared,
+            "proxies": [self.ws.proxy.address[1]], "old": self._then() if old else None})
         run = sandbox.run(self._node("--import", self.ws.js_resolve.as_uri(), str(self.ws.js_harness),
                                      str(self.ws.file("js-job", spec))), self.ws.dir, self._env(), timeout)
         data = json.loads(out.read_text(encoding="utf-8")) if out.exists() else None
@@ -785,11 +853,12 @@ class _JsRun:
             self.transform = True  # from here on, every run of this check: the old code and the findings' tests too
             self.note(f"{_last_line(error['detail']).removeprefix('SyntaxError: ')}, so llmproof ran the TypeScript "
                       f"transformed ({TRANSFORM_FLAG}), and the findings' tests run that way too")
-            return self._harness(job, timeout)
+            return self._harness(job, rel, timeout, old)
         return data, run, log
 
-    def discover(self, tree: Path, rel: str) -> tuple[list | None, str]:
-        data, run, _ = self._harness({"mode": "discover", "file": str(tree / rel)}, 60)
+    def discover(self, rel: str, old: bool = False) -> tuple[list | None, str]:
+        source = str((self.ws.base if old else self.root) / rel)
+        data, run, _ = self._harness({"mode": "discover", "source": source}, rel, 60, old)
         if data is None:
             return None, "timed out" if run.timed_out else _last_line(run.output)
         if data.get("error"):
@@ -806,7 +875,7 @@ class _JsRun:
             except (OSError, UnicodeDecodeError) as exc:
                 self.note(f"could not read {change.path}: {exc}")
                 continue
-            callables, error = self.discover(self.root, change.path)
+            callables, error = self.discover(change.path)
             if callables is None:
                 self.note(f"could not import {change.path}: {error}")
                 self.import_errors.append((change.path, error))
@@ -828,7 +897,7 @@ class _JsRun:
         old_paths = {c.path: c.old_path for c in self.changes}
         if found and self._export_base() and self.base_dir is not None:
             for rel in sorted({t.rel for t in found if old_paths.get(t.rel)}):
-                callables, _ = self.discover(self.base_dir, old_paths[rel])
+                callables, _ = self.discover(old_paths[rel], old=True)
                 old = {c["name"]: c for c in callables or []}
                 for t in found:
                     if t.rel == rel and t.name in old:
@@ -839,7 +908,7 @@ class _JsRun:
         if self.base_dir is None:
             if not self.ws.base.exists():
                 try:
-                    gitdiff.export_tree(self.root, self.base.sha, self.ws.base)
+                    self.ws.left_out = gitdiff.export_tree(self.root, self.base.sha, self.ws.base)
                 except (gitdiff.GitError, OSError) as exc:
                     self.note(f"could not read the base version, so behaviour was not compared: {exc}")
                     return False
@@ -881,8 +950,8 @@ class _JsRun:
 
     # -------------------------------------------------------------- running both versions
 
-    def run(self, tree: Path, items: list[tuple[Target, list]], repeat: int, rel_of=lambda t: t.rel) -> dict:
-        """{target key: {"status", "outcomes", ...}} for each target, run in ``tree``."""
+    def run(self, items: list[tuple[Target, list]], repeat: int, rel_of=lambda t: t.rel, old: bool = False) -> dict:
+        """{target key: {"status", "outcomes", ...}} for each target, its new version or its old one."""
         results: dict[str, dict] = {}
         by_file: dict[str, list] = {}
         for t, inputs in items:
@@ -896,7 +965,7 @@ class _JsRun:
                                          "nondeterministic": False}
             for _ in range(4):
                 limit = 30 + sum(p["budget"] * (2 if p["repeat"] else 1) for p in pending)
-                data, run, log = self._harness({"mode": "run", "file": str(tree / rel), "targets": pending}, limit)
+                data, run, log = self._harness({"mode": "run", "targets": pending}, rel, limit, old)
                 if data is not None and data.get("error"):
                     for p in pending:
                         results[p["key"]] = {"status": "error", "reason": _last_line(data["error"]["detail"])}
@@ -927,9 +996,9 @@ class _JsRun:
                     if "outcomes" not in entry:
                         continue
                     if hung and hung[0] == p["key"]:
-                        entry["outcomes"][hung[1]] = {"k": "timeout"}
+                        entry["outcomes"][hung[1]] = {"k": "timeout" if run.timed_out else "died"}
                     unrun = [i for i, o in enumerate(entry["outcomes"]) if o is None]
-                    if run.timed_out and unrun and not (data and p["key"] in data.get("targets", {})):
+                    if unrun and not (data and (data["done"] or p["key"] in data.get("targets", {}))):  # that call took the rest with it
                         again.append(dict(p, start=unrun[0], repeat=0))
                 pending = again
                 if not pending:
@@ -964,8 +1033,8 @@ class _JsRun:
         if not t.declared:
             return None  # without declared types, llmproof can't tell a bad input from a bug
         root = str(self.root.resolve())
-        broke = [i for i, o in enumerate(cur) if o and o["k"] == "raise" and o.get("engine") and o.get("at")
-                 and str(Path(o["at"][0]).resolve()).startswith(root) and "node_modules" not in o["at"][0]]
+        broke = [i for i, o in enumerate(cur) if o and o["k"] in ("raise", "uncaught") and o.get("engine") and o.get("at")
+                 and not o.get("lacks") and str(Path(o["at"][0]).resolve()).startswith(root) and "node_modules" not in o["at"][0]]
         for i in sorted(broke, key=lambda i: len(json.dumps(inputs[i]))):
             try:
                 self._call(t, inputs[i])
@@ -1001,40 +1070,59 @@ class _JsRun:
             if t.is_async:
                 return [f"await assert.rejects(async () => {call}{shape});"]
             return [f"assert.throws(() => {call}{shape});"]
-        raise NotRenderable("timeout")
+        if expect["k"] == "exit" and isinstance(expect["code"], int):
+            return [f"assert.equal(await exitCode(() => {call}), {expect['code']});"]
+        raise NotRenderable(expect["k"])
 
     def _source(self, c: _Candidate, stem: str, command: str) -> str:
         t, short = c.target, self.base.sha[:7]
         call = self._call(t, c.row)
         if c.kind == "changed":
             body = self._assertion(t, c.row, c.expect)
+            ends = "code" in c.expect
             title = f"{call} still {present(describe(c.expect))}"
             doc = [f"llmproof: behaviour changed in {t.label}", "",
                    f"Before this change ({short}), {call} {describe(c.expect)}.", f"Now it {present(describe(c.other))}.",
                    "", f"This test pins the old behaviour, so it fails on your code and passes on {short}.",
                    "If you meant to change this, delete the test. If not, it shows the regression."]
         else:
-            body = [f"{'await ' if t.is_async else ''}{call}; // {present(describe(c.expect))}"]
+            body, ends = [f"{'await ' if t.is_async else ''}{call}; // {present(describe(c.expect))}"], False
             title = f"{call} does not crash"
             doc = [f"llmproof: {t.label} crashes on a valid input", "", f"{call} {describe(c.expect)}.",
                    "Every argument matches the function's declared types, so the input is one callers may send."]
         importer = os.path.relpath(self.root / t.rel, self.findings_dir).replace(os.sep, "/")
         importer = importer if importer.startswith(".") else f"./{importer}"
+        escapes = "uncaught" in (c.expect["k"], (c.other or {}).get("k"))
+        if escapes:
+            body = [*body, "await new Promise((resolve) => setTimeout(resolve, 50)); // an error that nothing catches comes here"]
+        later = t.is_async or ends or escapes
         lines = [f"// {line}".rstrip() for line in doc + ["", f"Run it:  {command}"]]
         lines += ['import { test } from "node:test";', 'import assert from "node:assert/strict";',
+                  "// Your files stay as they are, and no program starts: the call works on copies. This import comes before your code's.",
+                  f"import {'{ exitCode } from ' if ends else ''}{json.dumps(f'./{self._guard_url(t.rel)}')};",
                   f"import * as subject from {json.dumps(importer)};", "",
                   "// A CommonJS module's exports arrive as its default export.",
                   'const exported = { ...(subject.default && typeof subject.default === "object" ? subject.default : {}),'
                   " ...subject };",
                   f"const {self._binding(t)} = exported[{json.dumps(t.owner)}];", "",
-                  f"test({json.dumps(' '.join(title.split())[:200])}, {'async ' if t.is_async else ''}() => {{",
+                  f"test({json.dumps(' '.join(title.split())[:200])}, {'async ' if later else ''}() => {{",
                   *[f"  {line}" for line in body], "});", ""]
         return "\n".join(lines)
 
-    def _run_test(self, tree: Path, rel: str) -> tuple[str, str]:
-        hook = tree / self.o.out / "findings" / HOOK_FILE
-        run = sandbox.run(self._node("--import", hook.as_uri(), "--test", str(tree / rel)), self.ws.scratch(),
-                          self._env(), 90)
+    def _guard_url(self, rel: str) -> str:
+        """The guard, as a test of this file imports it: with the folder your code runs in, where it isn't your project's own."""
+        folder = self._folder(rel)
+        return GUARD_FILE + (f"?folder={urllib.parse.quote(folder, safe='')}" if folder else "")
+
+    def _run_test(self, rel: str, t: Target, old: bool = False) -> tuple[str, str]:
+        """How a finding's test ends, in a process of its own: on your code, or on the old commit's, which the guard then finds
+        before any of it loads."""
+        here, env = self.findings_dir.as_uri(), self._env()
+        hooks = ["--import", f"{here}/{HOOK_FILE}"]
+        if old:
+            hooks += ["--import", f"{here}/{self._guard_url(t.rel)}"]
+            env["LLMPROOF_OLD"] = str(self.ws.file("js-old", self._then()))
+        run = sandbox.run(self._node(*hooks, str(self.root / rel)), self.ws.scratch(), env, 90)
         if run.timed_out:
             return "timeout", ""
         return ("passed" if run.code == 0 else "failed"), run.output
@@ -1049,6 +1137,9 @@ class _JsRun:
         node = f"node {TRANSFORM_FLAG}" if self.transform else "node"
         resolver = RESOLVER.read_text(encoding="utf-8")
         sandbox.write_own(self.findings_dir / HOOK_FILE, resolver.replace("//   node --import", f"//   {node} --import"))
+        root = os.path.relpath(self.root, self.findings_dir).replace(os.sep, "/")
+        sandbox.write_own(self.findings_dir / GUARD_FILE, GUARD.read_text(encoding="utf-8")
+                          + IN_PLACE % {"root": json.dumps(root), "shared": json.dumps(self.shared)})
         out = self.o.out.strip("/\\")
         written = []
         for c in candidates[: self.o.max_findings]:
@@ -1060,14 +1151,10 @@ class _JsRun:
         if written:
             self.say(f"Checking each of the {self.plural(len(written), 'JavaScript finding')} by running its test twice")
         for c, rel, stem, command in written:
-            runs = [self._run_test(self.root, rel), self._run_test(self.root, rel)]
+            runs = [self._run_test(rel, c.target), self._run_test(rel, c.target)]
             checked = None
             if c.kind == "changed" and runs[0][0] == runs[1][0] == "failed" and self.base_dir is not None:
-                copy = self.base_dir / rel
-                copy.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(self.root / rel, copy)
-                shutil.copyfile(self.findings_dir / HOOK_FILE, copy.parent / HOOK_FILE)
-                if self._run_test(self.base_dir, rel)[0] == "passed":
+                if self._run_test(rel, c.target, old=True)[0] == "passed":
                     checked = f"fails on your code (2 fresh runs), passes on {self.base.sha[:7]}"
             elif c.kind == "crash" and runs[0][0] == runs[1][0] == "failed" and c.expect["x"][0] in runs[0][1]:
                 checked = f"fails on your code with {c.expect['x'][0]} (2 fresh runs)"
@@ -1112,7 +1199,7 @@ class _JsRun:
             return
         seeds = self.seeds(targets)
         plans = {t.key: self.plan(t, seeds[t.key]) for t in targets}
-        current = self.run(self.root, [(t, plans[t.key]) for t in targets], repeat=10)
+        current = self.run([(t, plans[t.key]) for t in targets], repeat=10)
         ran = []
         for t in targets:
             entry = current.get(t.key, {})
@@ -1122,57 +1209,68 @@ class _JsRun:
                 self.note(f"skipped {t.label}: it gives different results for the same input "
                           "(randomness, the clock, or shared state)")
             else:
-                tried = [o for o in entry["outcomes"] if o is not None]
-                hosted = [o for o in tried if o["k"] == "host"]  # each left out of every proof (same_outcome)
-                if hosted and len(hosted) == len(tried):
-                    self.note(f"skipped {t.label}: each input llmproof tried {host_use(hosted[0])}")
-                    continue
-                if hosted:
-                    self.note(f"{t.label}: {len(hosted)} of {len(tried)} inputs llmproof tried {host_use(hosted[0])}, "
-                              "so they were left out")
                 ran.append(t)
-                self.result.stats.inputs += len(tried) - len(hosted)
-        self.result.stats.functions += len(ran)
         old_paths = {c.path: c.old_path for c in self.changes}
         olds = [t for t in ran if t.in_base]
-        old = self.run(self.base_dir, [(t, plans[t.key]) for t in olds], repeat=0,
-                       rel_of=lambda t: old_paths[t.rel]) if olds and self.base_dir else {}
+        old = self.run([(t, plans[t.key]) for t in olds], repeat=0, rel_of=lambda t: old_paths[t.rel], old=True) \
+            if olds and self.base_dir else {}
         candidates, intended = [], []
         for t in ran:
-            cur = current[t.key]["outcomes"]
-            if t.in_base and old.get(t.key, {}).get("status") == "ran":
-                self._note_old_host(t, cur, old[t.key]["outcomes"])
-                found = self.compare(t, plans[t.key], cur, old[t.key]["outcomes"])
-                if found is None:
-                    continue
-                phrase = None
-                if not self.o.strict and self.intent:
-                    phrase = (self.intent.mentions(t.member) or (self.intent.mentions(t.owner) if t.kind == "class"
-                                                                 else None) or self._names_inputs(found, plans[t.key]))
-                if phrase:
-                    intended.append((found, phrase))
-                else:
-                    candidates.append(found)
+            cur, then = current[t.key]["outcomes"], old.get(t.key, {})
+            found = None
+            if t.in_base and then.get("status") == "ran":
+                found = self.compare(t, plans[t.key], cur, then["outcomes"])
             elif not t.in_base:
                 found = self.crash(t, plans[t.key], cur)
-                if found:
-                    candidates.append(found)
+            self._count(t, cur, then.get("outcomes") or [], found is not None)
+            if found is None:
+                continue
+            phrase = None
+            if found.kind == "changed" and not self.o.strict and self.intent:
+                phrase = (self.intent.mentions(t.member) or (self.intent.mentions(t.owner) if t.kind == "class"
+                                                             else None) or self._names_inputs(found, plans[t.key]))
+            if phrase:
+                intended.append((found, phrase))
+            else:
+                candidates.append(found)
         for c, phrase in intended:
             self.result.intended.append({"function": c.target.label, "call": self._call(c.target, c.row),
                                          "before": describe(c.expect), "now": describe(c.other), "matched": phrase})
         self.finish(candidates)
 
-    def _note_old_host(self, t: Target, cur: list, before: list) -> None:
-        """The inputs on which the old version used what only the program that runs it provides, or reached for
-        another machine: each is left out of the comparison (same_outcome), as for the new version, and said so."""
-        usable = [i for i, o in enumerate(cur) if o is not None and o["k"] != "host"]
-        away = [before[i] for i in usable if i < len(before) and (before[i] or {}).get("k") == "host"]
-        if away and len(away) == len(usable):
-            self.note(f"{t.label}: on each input llmproof tried, the old version {host_use(away[0])}, so none was "
+    def _why(self, left: list[dict], needs: str) -> str:
+        """Why these inputs were left out, for a note: for what only the program that runs the code provides, another machine,
+        or something this one lacks."""
+        used, without = [o for o in left if o["k"] == "host"], [o["lacks"] for o in left if o.get("lacks")]
+        return " or ".join(([host_use(used[0])] if used else []) + ([f"{needs} {lacks.named(without, self.ws.hidden)}"] if without else []))
+
+    def _count(self, t: Target, cur: list, before: list, proven: bool) -> None:
+        """Count a function that was checked, and say which inputs were left out of that: those on which one version used what
+        only the program that runs the code provides, reached for another machine, or went without something this one lacks
+        that the other never asked for."""
+        tried = [(i, o) for i, o in enumerate(cur) if o is not None]
+        then = {i: before[i] for i, _ in tried if i < len(before) and before[i]}
+
+        def lost(one: dict, other: dict | None) -> bool:
+            return one["k"] == "host" or bool(outcomes.missing(one, dict(other, lacks=[])) if other else one.get("lacks"))
+
+        if tried and not proven and all(o["k"] == "host" or o.get("lacks") for _, o in tried):
+            self.note(f"skipped {t.label}: each input llmproof tried {self._why([o for _, o in tried], 'needs')}")
+            return
+        out = [i for i, o in tried if lost(o, then.get(i))]
+        self.result.stats.functions += 1
+        self.result.stats.inputs += len(tried) - len(out)
+        if out:
+            self.note(f"{t.label}: {len(out)} of {len(tried)} inputs llmproof tried {self._why([cur[i] for i in out], 'need')}, "
+                      "so they were left out")
+        usable = [i for i, _ in tried if i not in out]
+        gone = [then[i] for i in usable if i in then and lost(then[i], cur[i])]
+        if gone and len(gone) == len(usable):
+            self.note(f"{t.label}: on each input llmproof tried, the old version {self._why(gone, 'needed')}, so none was "
                       "compared")
-        elif away:
-            self.note(f"{t.label}: on {len(away)} of {len(usable)} inputs llmproof tried, the old version "
-                      f"{host_use(away[0])}, so they were left out")
+        elif gone:
+            self.note(f"{t.label}: on {len(gone)} of {len(usable)} inputs llmproof tried, the old version "
+                      f"{self._why(gone, 'needed')}, so they were left out")
 
     def _names_inputs(self, c: _Candidate, inputs: list) -> str | None:
         """The intent's words for a value in each input whose behaviour changed, if it names one in each."""

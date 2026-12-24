@@ -82,6 +82,10 @@ _NEEDS = {
     "locale": "a locale this machine doesn't have",
     "display": "a display, which a check doesn't have",
     "context": "a web framework's {} context, which a call alone isn't given",
+    "message": "what takes messages at {}, which llmproof doesn't let your code reach",
+    "link": "the link {} to a file or a folder, which llmproof doesn't make",
+    "permission": "what Node's permission model keeps from it ({})",
+    "large file": "the file {}, which is too big for llmproof to copy",
     "kept file": "the file {}, which llmproof keeps from your code, as it may hold secrets or is too big to copy",
     "shared file": "the file {}, which another process your code started may have changed",
 }
