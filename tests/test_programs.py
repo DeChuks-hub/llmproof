@@ -241,7 +241,7 @@ def test_one_that_only_looks_starts_in_your_projects_folder(make_repo, monkeypat
     index = (repo / ".git" / "index").stat().st_mtime_ns
     _guard(repo, monkeypatch)
     began = []
-    monkeypatch.setattr(Programs, "began", staticmethod(lambda process, program: began.append((process.wait(), program))))
+    monkeypatch.setattr(Programs, "began", staticmethod(lambda *given: began.append(given)))  # its end is asyncio's to see
     os.utime(repo / "app.py")  # which has git status write its index anew
     assert subprocess.check_output("git rev-parse HEAD", shell=True, text=True) == head
     assert subprocess.run(["git", "rev-parse", "--show-prefix"], cwd="web", capture_output=True, text=True).stdout == "web/\n"
@@ -252,7 +252,8 @@ def test_one_that_only_looks_starts_in_your_projects_folder(make_repo, monkeypat
         return await (await _soon(["git", "rev-parse", "HEAD"], stdout=PIPE)).communicate()
 
     assert asyncio.run(main())[0].decode() == head
-    assert not Programs.told and not Programs.unknown and began[-2:] == [(128, "git"), (0, "git")]
+    assert not Programs.told and not Programs.unknown
+    assert [(process.wait(), program) for process, program in began[-2:]] == [(128, "git"), (0, "git")]
     assert Programs.looked[:3] == ["git rev-parse HEAD", "cd web && git rev-parse --show-prefix", "git status --porcelain"]
     assert (repo / ".git" / "index").stat().st_mtime_ns == index
     subprocess.run(["git", "commit", "-am", "x"])
