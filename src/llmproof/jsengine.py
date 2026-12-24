@@ -31,6 +31,7 @@ import random
 import re
 import shutil
 import urllib.parse
+import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -832,6 +833,20 @@ def permission(node: str, folder: Path) -> list[str]:
             "--allow-addons", *(["--allow-net"] if _VERSIONS.get(node, MIN_NODE) >= (25, 0) else [])]  # the guard sees to that
 
 
+def _records(path: Path) -> list:
+    """What the harness wrote to a file (_jsharness.write): each record compressed, after its length. One that a stop cut short, or
+    that your code wrote over, ends them."""
+    data, at, found = path.read_bytes() if path.exists() else b"", 0, []
+    while at + 4 <= len(data):
+        size = int.from_bytes(data[at:at + 4], "little")
+        try:
+            found.append(json.loads(zlib.decompress(data[at + 4:at + 4 + size], -zlib.MAX_WBITS)))
+        except (ValueError, zlib.error):
+            break
+        at += 4 + size
+    return found
+
+
 def _last_line(text: str) -> str:
     lines = [line.strip() for line in (text or "").strip().splitlines() if line.strip()]
     return lines[0][:200] if lines else "no details"
@@ -889,7 +904,7 @@ class _JsRun:
             "proxies": [self.ws.proxy.address[1]], "old": self._then() if old else None})
         run = sandbox.run(self._node("--import", self.ws.js_resolve.as_uri(), str(self.ws.js_harness),
                                      str(self.ws.file("js-job", spec))), self.ws.dir, self._env(), timeout)
-        data = json.loads(out.read_text(encoding="utf-8")) if out.exists() else None
+        data = next(iter(_records(out)), None)
         error = (data or {}).get("error") or {}
         if error and not self.compiles and self.compiler(rel):
             self.compiles = True
@@ -1057,18 +1072,16 @@ class _JsRun:
                         results[p["key"]] = {"status": "error", "reason": _last_line(run.output)}
                     break
                 hung = None
-                if log.exists():
-                    for line in log.read_text(encoding="utf-8").splitlines():
-                        record = json.loads(line)
-                        logged = results.get(record["key"])
-                        if logged is None or "outcomes" not in logged:
-                            continue
-                        if "outcome" in record:
-                            logged["outcomes"][record["i"]] = runtime_use(record["outcome"])
-                            logged["nondeterministic"] = logged["nondeterministic"] or record.get("nondeterministic", False)
-                            hung = None
-                        else:
-                            hung = (record["key"], record["i"])
+                for record in _records(log):
+                    logged = results.get(record["key"])
+                    if logged is None or "outcomes" not in logged:
+                        continue
+                    if "outcome" in record:
+                        logged["outcomes"][record["i"]] = runtime_use(record["outcome"])
+                        logged["nondeterministic"] = logged["nondeterministic"] or record.get("nondeterministic", False)
+                        hung = None
+                    else:
+                        hung = (record["key"], record["i"])
                 for key, entry in (data or {}).get("targets", {}).items():
                     if entry.get("status") == "skipped":
                         results[key] = entry

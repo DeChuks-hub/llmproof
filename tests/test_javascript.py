@@ -6,6 +6,7 @@ import json
 import re
 import subprocess
 import sys
+import zlib
 
 import pytest
 
@@ -629,6 +630,38 @@ def test_typescript_types_become_inputs():
     assert jsengine.candidates("Customer", {}) is None  # an interface defined elsewhere: llmproof can't build one
     assert jsengine.candidates("{ id: number; name?: string }", {})[0] == {"o": [["id", {"v": 1}], ["name", {"v": "hello"}]]}
     assert jsengine.js_value({"o": [["a", {"a": [{"n": "NaN"}, {"bi": "7"}, {"u": 1}]}]]}) == '{"a": [NaN, 7n, undefined]}'
+
+
+def test_a_record_of_the_harness_that_was_cut_short_or_written_over_ends_what_is_read(tmp_path):
+    def packed(record) -> bytes:
+        deflate = zlib.compressobj(wbits=-zlib.MAX_WBITS)
+        body = deflate.compress(json.dumps(record).encode()) + deflate.flush()
+        return len(body).to_bytes(4, "little") + body
+
+    file, records = tmp_path / "log", [{"i": 0}, {"i": 1, "outcome": {"k": "ok", "r": {"v": "é"}}}]
+    whole = b"".join(map(packed, records))
+    for written, read in ((whole, records), (whole[:-3], records[:1]), (whole + b"\x05\x00", records), (b"{}", []), (b"", []),
+                          (packed(records[0]) + b"your code wrote this", records[:1])):
+        file.write_bytes(written)
+        assert jsengine._records(file) == read
+    assert jsengine._records(tmp_path / "none") == []
+
+
+@needs_node
+def test_what_the_harness_finds_is_no_long_line_of_text_for_an_antivirus_to_read(make_repo, monkeypatch):
+    # Found on 24 December 2026: a check of a function that returns a list of texts took 80 seconds on Windows, 77 of them to open
+    # the harness's results, 10 KB of JSON in one line, which its antivirus reads first. Compressed, the same check takes 3.
+    seen, real = [], jsengine._records
+
+    def spy(path):
+        seen.append(path.read_bytes() if path.exists() else b"")
+        return real(path)
+
+    monkeypatch.setattr(jsengine, "_records", spy)
+    source = "export function page(items: string[]): string[] {\n  return items.map((item) => item + ' of the page');\n}\n"
+    result = _check(make_repo({"src/page.ts": source}, {"src/page.ts": source.replace("of the", "on the")}))
+    assert result.verdict == "proven" and len(seen) > 4, report.summary(result)
+    assert any(seen) and not any(b"the page" in written for written in seen)
 
 
 @pytest.mark.parametrize("literal, value", [

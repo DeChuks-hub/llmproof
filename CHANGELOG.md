@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **A JavaScript check on Windows no longer waits for the antivirus.** Its scan of the results the harness writes, JSON
+  in one line, took up to 16 seconds for 10 KB each time the file opened: a check of one function that returns a list
+  of texts took 80 seconds. The results are compressed now, and the same check takes 3.
 - **A change that only fixes a crash is no longer a finding.** `average([])` divided by zero, the change returns 0.0
   for an empty list, and llmproof called that a change of behaviour, with a test that pinned the crash. Where the old
   version crashed by accident it had no behaviour to keep, so the report now says what the change fixed, under a

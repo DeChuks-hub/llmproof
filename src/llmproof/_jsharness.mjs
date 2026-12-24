@@ -16,11 +16,13 @@
 
 import module from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import zlib from 'node:zlib';
 import { CALL, begin, guard, lack, lackOf, loaded, real } from './llmproof-guard.mjs';
 
 // Node's own, whatever your code puts in their place
 const { setImmediate, setTimeout, clearTimeout } = globalThis;
 const now = performance.now.bind(performance);
+const deflate = zlib.deflateRawSync;
 const TIMEOUT = Symbol('timeout');
 const ENDED = Symbol('ended');
 const LIMIT = 200; // items kept from a long array, map, set or object
@@ -465,10 +467,15 @@ function importError(error) {
 
 // ------------------------------------------------------------------ main
 
-function write(file, text, flag = 'w') {
-  // With the simplest functions Node has: its others find their way through what stands in for them.
+function write(file, record, flag = 'w') {
+  // One record: how long it is, then its JSON, compressed (jsengine._records). Windows' own antivirus takes up to 16 seconds over
+  // 10 KB of the same as text, each time the file opens. The simplest functions Node has write it: its others find their way
+  // through what stands in for them.
   const number = real.openSync(file, flag);
-  const bytes = Buffer.from(text);
+  const body = deflate(JSON.stringify(record));
+  const size = Buffer.alloc(4);
+  size.writeUInt32LE(body.length);
+  const bytes = Buffer.concat([size, body]);
   for (let at = 0; at < bytes.length;) at += real.writeSync(number, bytes, at);
   real.closeSync(number);
 }
@@ -476,7 +483,7 @@ function write(file, text, flag = 'w') {
 async function main(jobPath) {
   const job = JSON.parse(real.readFileSync(jobPath, 'utf8'));
   const result = { error: null, done: false };
-  const save = () => write(job.out, JSON.stringify(result));
+  const save = () => write(job.out, result);
   const leave = guard(job.guard);
   process.argv.length = 2; // your code is given no arguments, and none of llmproof's
   let mod;
@@ -497,7 +504,7 @@ async function main(jobPath) {
   }
   result.targets = {};
   for (const spec of job.targets) {
-    const entry = { status: 'ran', outcomes: [], nondeterministic: false };
+    const entry = { status: 'ran' };
     result.targets[spec.key] = entry;
     let call;
     try {
@@ -506,7 +513,7 @@ async function main(jobPath) {
       Object.assign(entry, { status: 'skipped', reason: String(error?.message ?? error) });
       continue;
     }
-    entry.outcomes = Array(spec.inputs.length).fill(null);
+    let nondeterministic = false;
     const stopAt = Date.now() + (spec.budget ?? 15) * 1000;
     for (let i = spec.start ?? 0; i < spec.inputs.length; i++) {
       if (Date.now() > stopAt) {
@@ -515,14 +522,13 @@ async function main(jobPath) {
       }
       // Each call is written down before it runs and again with what it did: a call that never
       // returns is the last one without an outcome, and every earlier outcome survives it.
-      write(job.progress, `${JSON.stringify({ key: spec.key, i })}\n`, 'a');
+      write(job.progress, { key: spec.key, i }, 'a');
       const outcome = await callOnce(call, spec.inputs[i], (spec.call_timeout ?? 2) * 1000);
-      if (i < (spec.repeat ?? 0) && !entry.nondeterministic) {
+      if (i < (spec.repeat ?? 0) && !nondeterministic) {
         const again = await callOnce(call, spec.inputs[i], (spec.call_timeout ?? 2) * 1000);
-        if (JSON.stringify(again) !== JSON.stringify(outcome)) entry.nondeterministic = true;
+        if (JSON.stringify(again) !== JSON.stringify(outcome)) nondeterministic = true;
       }
-      entry.outcomes[i] = outcome;
-      write(job.progress, `${JSON.stringify({ key: spec.key, i, outcome, nondeterministic: entry.nondeterministic })}\n`, 'a');
+      write(job.progress, { key: spec.key, i, outcome, nondeterministic }, 'a');
     }
     save();
   }
