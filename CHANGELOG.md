@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- **A finding is shown on the plainest input that shows it.** llmproof made one argument simpler at a time, so a value that
+  a table and an argument share stayed as it was found, and so did most of what a list or a dict held:
+  `widest([{'87O4/': 4, 'abc': 0}, {'H': 0}], 'hello')`. A value is changed now in every place that has it, the items,
+  keys and fields at any depth have their turn, and changes that each make no difference are made together:
+  `widest([{'a': 0, 'b': 0}, {'a': 0}], 'hello')`. A short call your own tests make stays as they make it.
+- **A crash inside a change you asked for is shown on a call that crashes.** A simpler input counted if the two versions
+  differed on it at all, so a proof of the crash could end up on the very difference that was asked for.
+- **A simpler input still matches the type hints.** On the way to a shorter one, llmproof could show a crash on
+  `label([''], 7)` where the function takes a `list[Literal["basic", "premium"]]`, and say that "every argument matches
+  the function's type hints". Version 0.2.0 does that. Each simpler input is held against the hints now, as the ones
+  llmproof plans are.
 - **An error you wrote that a new function raises is no crash.** `Raises: KeyError: if it isn't sold` over `return
   prices[name]`, a test with `pytest.raises(IndexError)` around `first([])`, `assert side >= 0`: llmproof reported each
   as "crashes on a valid input". Of 33 correct new functions like these, it called 31 broken, and so does version 0.2.0.

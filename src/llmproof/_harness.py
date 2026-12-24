@@ -3762,7 +3762,7 @@ def main(job_path: str) -> None:
             watchdog.ready(timeout)
             kept: dict | None = {} if laws and i < LAW_INPUTS and time.monotonic() < laws_until else None
             outcome = call_once(target, calls[i], watchdog, timeout, trace, only, spec.get("fault"), keep=kept,
-                                yours=bool(spec.get("search_given")))
+                                yours=bool(spec.get("search_given") or spec.get("fit")))
             if i < repeat and not entry.get("nondeterministic"):
                 again = call_once(target, calls[i], watchdog, timeout)
                 if not same(outcome, again):

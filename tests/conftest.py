@@ -62,6 +62,17 @@ def _no_line_listener_at_exit():
 
 
 @pytest.fixture(autouse=True, scope="session")
+def _time_to_make_inputs_simpler():
+    """The call a test expects a finding to be shown on is the one a machine with time to spare ends at, however busy this one is."""
+    from llmproof import engine
+
+    patch = pytest.MonkeyPatch()
+    patch.setattr(engine, "SHRINK_FOR", 300.0)
+    yield
+    patch.undo()
+
+
+@pytest.fixture(autouse=True, scope="session")
 def _own_temporary_folder(tmp_path_factory):
     """The tests' temporary files (llmproof's workspaces, nested runs') go to a folder of the session's, never
     the machine's, and no test may leave a workspace there: one test once left one behind on every run."""

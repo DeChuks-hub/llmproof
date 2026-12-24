@@ -10,7 +10,7 @@ import types
 from pathlib import Path
 
 from conftest import git
-from llmproof import engine, gitdiff, report, sandbox
+from llmproof import engine, gitdiff, report, sandbox, simpler
 from llmproof.engine import Finding, Result
 from llmproof.intent import Intent, gather, last_prompt
 
@@ -491,11 +491,11 @@ def test_secret_looking_variables_never_reach_the_code_under_test():
 
 def test_shrinking_moves_inputs_towards_a_typical_call_and_smaller_values():
     typical = [{"f": "2.5"}, {"v": 3}]
-    rows = engine._simpler_rows([{"f": "123.45"}, {"v": 9000}], typical)
+    rows = simpler.rows([{"f": "123.45"}, {"v": 9000}], typical)
     assert [{"f": "2.5"}, {"v": 9000}] in rows and [{"f": "123.45"}, {"v": 3}] in rows
     assert [{"f": "123.45"}, {"v": 0}] in rows
-    assert engine._simpler({"l": [{"v": 5}, {"v": 6}]})[0] == {"l": [{"v": 6}]}
-    assert engine._simpler({"v": True}) == []
+    assert simpler.rows([{"l": [{"v": 5}, {"v": 6}]}], typical)[:3] == [[{"f": "2.5"}], [{"l": []}], [{"l": [{"v": 5}]}]]
+    assert simpler.rows([{"v": True}], [{"v": True}]) == [] and simpler.rows([{"v": True}], typical) == [[{"f": "2.5"}]]
 
 
 def test_new_names_get_stand_ins_that_fail_when_called():

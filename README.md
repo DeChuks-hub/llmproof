@@ -156,7 +156,7 @@ The limits: one benchmark, of 27 cases, most of them sympy. The other 6 wrong pa
    - It picks tests greedily, so one test catches as many planted bugs as it can.
    - A bug that changes nothing is probably harmless, and is not reported.
 6. **Shrink, locate, write, and run every test twice.**
-   - Each breaking input is shrunk towards a typical call.
+   - Each breaking input is made as short and as plain as llmproof can while it still breaks, and still matches the type hints: `score({'a': {'b': 0}}, 'a', 'b')`, not `score({'d': {'\n': 266, 'odrwn': 5}}, 'd', '\n')`.
    - llmproof traces which changed line the input runs: that is the suspect line.
    - Each test is written, then run twice in fresh processes, and against the old code or the bug where that matters. A finding is reported only if its test does exactly what the report says, every time.
 

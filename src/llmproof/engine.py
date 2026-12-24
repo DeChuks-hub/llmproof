@@ -43,7 +43,7 @@ from . import intent as intent_mod
 from . import outcomes as oc
 from . import seeds as seeds_mod
 from . import session as session_mod
-from . import absent, beside, lacks, meant
+from . import absent, beside, lacks, meant, simpler
 from . import callers as callers_mod
 from . import uses as uses_mod
 from .targets import (ADDED, BESIDE, DELETED, UNPARSED, Target, changed_tests, changes_loose_code, code_targets, find_targets,
@@ -605,13 +605,12 @@ def _law_formula(c: _Candidate) -> str:
     return "each argument it is handed, as it was before the call"
 
 
-def _simplicity(row: list, typical: list) -> tuple:
-    """Sort key for inputs: closest to a typical call first, then shortest."""
-    text = json.dumps(row)
-    return sum(1 for a, b in zip(row, typical) if a != b), len(text), text
-
-
 _present = oc.present
+
+
+def _alike(one: dict | None, other: dict | None) -> bool:
+    """Whether two calls ended the same way: both returned, or both raised the same error."""
+    return one is not None and other is not None and (one["k"], one.get("x")) == (other["k"], other.get("x"))
 
 
 def _ended(text: str) -> str:
@@ -641,53 +640,6 @@ def _uses_any(recipe, consts: dict) -> bool:
         except ValueError:
             return False
     return isinstance(val, list) and any(_uses_any(v, consts) for v in val)
-
-
-def _simpler(recipe: dict) -> list:
-    """Smaller versions of one input value, for shrinking."""
-    (key, val), = recipe.items()
-    out: list[dict] = []
-    if key == "v" and isinstance(val, int) and not isinstance(val, bool):
-        out = [{"v": n} for n in (0, 1, -1, val // 2, val - (1 if val > 0 else -1)) if abs(n) < abs(val)]
-    elif key == "v" and isinstance(val, str) and val:
-        out = [{"v": s} for s in ("", val[: len(val) // 2], val[:-1], val[1:], "a") if len(s) < len(val)]
-    elif key == "f":
-        try:
-            x = float(val)
-        except ValueError:
-            return []
-        if x == x and abs(x) != float("inf"):  # finite
-            out = [{"f": repr(float(v))} for v in (0.0, 1.0, float(round(x)), round(x, 1), x / 2) if repr(float(v)) != val]
-    elif key == "b" and val:
-        out = [{"b": ""}, {"b": val[: len(val) // 2 // 2 * 2]}]
-    elif key in ("l", "s", "fs", "it") and val:
-        out = [{key: val[:i] + val[i + 1:]} for i in range(min(len(val), 6))] + [{key: val[: len(val) // 2]}]
-        out += [{key: [s] + val[1:]} for s in _simpler(val[0])[:3]] if isinstance(val[0], dict) else []
-    elif key == "t" and val:
-        out = [{key: [s] + val[1:]} for s in _simpler(val[0])[:3]] if isinstance(val[0], dict) else []
-    elif key == "d" and val:
-        out = [{key: val[:i] + val[i + 1:]} for i in range(min(len(val), 6))]
-    elif key == "new":
-        for name, inner in list(val[2].items())[:6]:
-            for s in _simpler(inner)[:2]:
-                out.append({"new": [val[0], val[1], dict(val[2], **{name: s})]})
-    elif key == "dec":
-        out = [{"dec": s} for s in ("0", "1") if s != val]
-    return out
-
-
-def _simpler_rows(row: list, typical: list, limit: int = 30) -> list:
-    rows, seen = [], {json.dumps(row)}
-    for i, recipe in enumerate(row):
-        options = ([typical[i]] if i < len(typical) and typical[i] != recipe else []) + _simpler(recipe)
-        for option in options:
-            candidate = list(row)
-            candidate[i] = option
-            text = json.dumps(candidate)
-            if text not in seen:
-                seen.add(text)
-                rows.append(candidate)
-    return rows[:limit]
 
 
 def _stubs(names: dict) -> str:
@@ -1839,6 +1791,7 @@ FAULTS: dict[str, dict[str, tuple[str, str, list]]] = {
            for verb in ("get", "post", "put", "patch", "delete", "request")}},
 }
 HARNESS_RESTARTS = 4  # times the harness restarts after calls that hang, for one module, before it stops
+SHRINK_FOR = 10.0  # seconds after which no more rounds of simpler inputs start, past the first two
 HANG_FACTOR, HANG_FLOOR = 10, 5.0  # with a planted bug in place, a test that runs this much longer has hung
 # A shared session tries a planted bug for this share of its tests' time (and at least this long) before leaving
 # it to a run of its own. It only catches early: a bug it misses runs all its tests again on its own anyway.
@@ -2149,7 +2102,11 @@ class _Run:
 
     def _harness(self, job: dict, replacement: Path | None = None, file: Path | None = None) -> dict:
         """What the harness finds, with what each call went without that this machine lacks (lacks.py)."""
-        out = self._run_harness(job, replacement, file)
+        return self._understood(job, self._run_harness(job, replacement, file), replacement)
+
+    def _understood(self, job: dict, out: dict, replacement: Path | None) -> dict:
+        """What a run of the harness found, as _harness gives it. Never for two runs at once: what one of them went without says
+        something of the next (_settle)."""
         if out["error"]:
             self._why_not_loaded(job, out)
             return out
@@ -2863,7 +2820,7 @@ class _Run:
     def _pick(rows: list, indices, render_one, prefer: Callable | None = None) -> int | None:
         """The simplest input among ``indices`` whose test can be written as plain Python."""
         def order(i):
-            return (0 if prefer is None or prefer(rows[i]) else 1, *_simplicity(rows[i], rows[0]))
+            return (0 if prefer is None or prefer(rows[i]) else 1, *simpler.weight(rows[i], rows[0]))
 
         for i in sorted(indices, key=order):
             try:
@@ -3260,7 +3217,7 @@ class _Run:
             except (OSError, SyntaxError, UnicodeDecodeError, ValueError):
                 continue
             simplest = sorted(set(usable) - self.changed_inputs.get(t.key, set()),
-                              key=lambda i: _simplicity(cur["inputs"][i], cur["inputs"][0]))
+                              key=lambda i: simpler.weight(cur["inputs"][i], cur["inputs"][0]))
             both = [(i, cur["outcomes"][i] or {}, old["outcomes"][i] or {}) for i in simplest]
             same = [i for i, now, then in both if now.get("k") == "ok" and "away" not in then
                     and not now.get("lacks") and not then.get("lacks")]
@@ -5275,7 +5232,7 @@ class _Run:
                     for i in s.kills:
                         counts[i] = counts.get(i, 0) + 1
                 chosen = None
-                for i in sorted(counts, key=lambda i: (-counts[i], *_simplicity(rows[i], rows[0]))):
+                for i in sorted(counts, key=lambda i: (-counts[i], *simpler.weight(rows[i], rows[0]))):
                     killed = [s for s in remaining if i in s.kills]
                     try:
                         render.body(meta, rows[i], killed[0].kills[i][0], render.Imports(), self._args_for(killed, i))
@@ -5322,14 +5279,20 @@ class _Run:
 
     # ---------------------------------------------------------------- shrinking and locating
 
-    def _replay(self, groups: dict) -> dict:
-        """Run planned inputs: {(module, paths, replacement, file): [spec, ...]} -> {key: harness entry}."""
-        found: dict = {}
-        for (module, paths, replacement, file), specs in groups.items():
-            job, bug = self._job(module, list(paths), specs, old=replacement == OLD), replacement if replacement != OLD else None
-            out = self._harness(job, replacement=Path(bug) if bug else None, file=Path(file) if file else None)
-            if not out.get("error"):
-                found.update(out["targets"])
+    def _replay(self, *wanted: dict) -> list[dict]:
+        """Run planned inputs: {(module, paths, replacement, file): [spec, ...]} -> {key: harness entry}, for each of these. The
+        runs go side by side (--jobs), and what they found is read in turn, so it is the same whichever ends first."""
+        found: list[dict] = [{} for _ in wanted]
+        runs = []
+        for into, groups in zip(found, wanted):
+            for (module, paths, replacement, file), specs in groups.items():
+                bug = Path(replacement) if replacement and replacement != OLD else None
+                runs.append((into, self._job(module, list(paths), specs, old=replacement == OLD), bug, Path(file) if file else None))
+        with ThreadPoolExecutor(max_workers=max(1, min(len(runs), self._workers()))) as pool:
+            for (into, job, bug, _), out in zip(runs, pool.map(lambda run: self._run_harness(*run[1:]), runs)):
+                out = self._understood(job, out, bug)
+                if not out.get("error"):
+                    into.update(out["targets"])
         return found
 
     def _references(self, c: _Candidate) -> tuple | None:
@@ -5345,9 +5308,12 @@ class _Run:
 
     def _still_breaks(self, c: _Candidate, row: list, cur: dict | None, ref: dict | None):
         """(expect, other, check_args) if ``row`` still shows the candidate's problem and can be written down."""
-        if cur is None:
+        if cur is None or cur.pop("unfit", False) and not c.extra.get("unfit"):  # '' for a Literal["basic", "premium"]
             return None
         declared = self.current[c.target.key].get("declared", False) and not c.extra.get("unfit")
+        shown = {"changed": (ref, cur), "cant-fail": (cur, ref), "weak-tests": (cur, ref), "untested": (cur, ref)}.get(c.kind)
+        if shown and not (_alike(shown[0], c.expect) and _alike(shown[1], c.other)):  # a crash in a change that was asked for
+            return None  # is never shown on what was asked for
         imp = render.Imports()
         try:
             if c.kind in ("caller", "changed") and ref is not None and oc.same_outcome(ref, cur, declared) is False \
@@ -5377,44 +5343,61 @@ class _Run:
             return None
         return None
 
-    def _shrink(self, rounds: int = 2) -> None:
-        """Make each breaking input as small and as close to a normal call as it can be."""
-        def typical(c):
+    def _shrink(self, rounds: int = 6) -> None:
+        """Show each finding on the shortest and most ordinary input llmproof finds that still shows it (simpler.py)."""
+        def typical(c: _Candidate) -> list:
             return self.current[c.target.key]["inputs"][0]
 
+        def heavy(c: _Candidate, row: list) -> tuple:
+            return simpler.weight(row, typical(c))
+
+        def yours(c: _Candidate) -> bool:
+            """Whether it is a call your tests make, and one read at a glance: no other says more to you."""
+            cur = self.current[c.target.key]
+            return any(cur["inputs"][i] == c.row for i in cur.get("yours", ())) and len(self._call_text(c)) <= 60
+
         todo = [c for c in self.candidates if not c.also and not c.extra.get("import") and not c.extra.get("sequence")
-                and not c.extra.get("fault") and
-                (_simplicity(c.row, typical(c))[0] > 1 or len(json.dumps(c.row)) > 60)]
-        for _ in range(rounds):
-            if not todo:
+                and not c.extra.get("fault") and (heavy(c, c.row)[0] > 1 or heavy(c, c.row)[1] > 40) and not yours(c)]
+        held: dict[int, tuple] = {}  # of the round before: the input, and each change to it that still showed the finding
+        until = min(time.monotonic() + SHRINK_FOR, self.deadline - min(10.0, 0.2 * self.o.budget) if self.deadline else float("inf"))
+        for n in range(rounds):
+            plans: dict[int, list] = {}
+            for c in todo:
+                before, changes = held.pop(id(c), (c.row, []))
+                both = [simpler.made(before, change) for change in simpler.together(changes)]
+                plans[id(c)] = [({}, row) for row in both if heavy(c, row) < heavy(c, c.row)] + simpler.plan(c.row, typical(c))
+                if c.kind == "cant-fail" and _uses_any(c.row, self.intent_consts):  # "like 20 for 20%": picked for its 20
+                    plans[id(c)] = [(change, row) for change, row in plans[id(c)] if _uses_any(row, self.intent_consts)]
+            todo = [c for c in todo if plans[id(c)]]
+            if not todo or n > 1 and time.monotonic() > until:
                 return
-            plans = {id(c): _simpler_rows(c.row, typical(c)) for c in todo}
             here: dict = {}
             there: dict = {}
-            for n, c in enumerate(todo):
+            for i, c in enumerate(todo):
                 t = c.target
-                spec = self._spec(t, inputs=plans[id(c)], key=f"s{n}")
+                spec = self._spec(t, inputs=[row for _, row in plans[id(c)]], key=f"s{i}", fit=True, budget=4.0,
+                                  call_timeout=min(self.o.call_timeout, 1.0))
                 if c.kind == "law":  # the law checked again on each simpler input
                     spec["laws"] = [c.extra["law"]]
                 here.setdefault((t.module, tuple(self._paths(self.root, t.import_root)), None, None), []).append(spec)
                 where = self._references(c)
                 if where is not None:
                     there.setdefault(where, []).append(spec)
-            mine, theirs = self._replay(here), self._replay(there)
+            mine, theirs = self._replay(here, there)
             improved = []
-            for n, c in enumerate(todo):
-                cur_entry, ref_entry = mine.get(f"s{n}"), theirs.get(f"s{n}")
+            for i, c in enumerate(todo):
+                cur_entry, ref_entry = mine.get(f"s{i}"), theirs.get(f"s{i}")
                 if cur_entry is None or cur_entry.get("status") != "ran":
                     continue
-                best = None
-                for j, row in enumerate(plans[id(c)]):
+                good = []
+                for j, (change, row) in enumerate(plans[id(c)]):
                     ref = ref_entry["outcomes"][j] if ref_entry and ref_entry.get("status") == "ran" else None
                     update = self._still_breaks(c, row, cur_entry["outcomes"][j], ref)
-                    if update is not None and (best is None or _simplicity(row, typical(c)) < _simplicity(best[0], typical(c))):
-                        best = (row, update)
-                if best is not None and _simplicity(best[0], typical(c)) < _simplicity(c.row, typical(c)):
-                    c.row = best[0]
-                    c.expect, c.other, c.check_args = best[1]
+                    if update is not None:
+                        good.append((change, row, update))
+                if good:
+                    held[id(c)] = (c.row, [change for change, _, _ in good if change])
+                    _, c.row, (c.expect, c.other, c.check_args) = min(good, key=lambda one: heavy(c, one[1]))
                     improved.append(c)
             todo = improved
 
@@ -5442,7 +5425,7 @@ class _Run:
                     self._spec(t, inputs=[c.row], key=f"l{n}", trace=True))
         if not traced:
             return
-        found = self._replay(traced)
+        found, = self._replay(traced)
         for n, c in enumerate(self.candidates):
             entry = found.get(f"l{n}")
             if entry and entry.get("status") == "ran" and entry["outcomes"][0]:
