@@ -16,7 +16,7 @@
 
 import module from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { CALL, begin, guard, lack, loaded, real } from './llmproof-guard.mjs';
+import { CALL, begin, guard, lack, lackOf, loaded, real } from './llmproof-guard.mjs';
 
 // Node's own, whatever your code puts in their place
 const { setImmediate, setTimeout, clearTimeout } = globalThis;
@@ -99,6 +99,8 @@ function recipe(value, depth = 0, seen = new Set()) {
 
 function failure(error) {
   if (error?.code === 'ERR_ACCESS_DENIED') lack('permission', String(error.permission ?? '')); // Node's own, which llmproof turns on
+  const lost = lackOf(error);
+  if (lost) lack(...lost);
   const name = error?.name ?? typeof error;
   const message = String(error?.message ?? error).slice(0, 500);
   const outcome = { k: 'raise', x: [String(name)], msg: message, engine: ENGINE_ERROR.test(message) };

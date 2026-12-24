@@ -3,10 +3,12 @@ call at a time, and no file of yours changes, no program starts, and nothing tha
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
 import socket
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -28,7 +30,8 @@ pytestmark = pytest.mark.skipif(NODE is None, reason=f"needs Node 22.18 or later
 @pytest.fixture
 def workspace():
     ws = sandbox.Workspace()
-    shutil.copyfile(HERE / "run.mjs", ws.bin / "run.mjs")
+    for name in ("run.mjs", "fakes.mjs"):
+        shutil.copyfile(HERE / name, ws.bin / name)
     yield ws
     ws.cleanup()
 
@@ -69,6 +72,22 @@ def _held(folder: Path) -> dict:
     """Everything in a folder: what each file holds, and when it was last changed."""
     return {str(path.relative_to(folder)): (path.stat().st_mtime_ns, path.read_bytes()) if path.is_file() else None
             for path in sorted(folder.rglob("*"))}
+
+
+def _database(path: Path, *texts: str, wal: bool = False) -> None:
+    """A database of todos. wal: with what was written last still in its log, as while an app of yours has it open."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    made = path.with_name(f"making {path.name}")
+    with contextlib.closing(sqlite3.connect(made)) as con:
+        con.execute("create table todos (id integer primary key, text text)")
+        if wal:
+            con.execute("pragma journal_mode = wal")
+        con.executemany("insert into todos (text) values (?)", [(text,) for text in texts])
+        con.commit()
+        for end in ("", "-wal") if wal else ("",):
+            shutil.copyfile(f"{made}{end}", f"{path}{end}")
+    for end in ("", "-wal", "-shm"):
+        Path(f"{made}{end}").unlink(missing_ok=True)
 
 
 def _link(folder: Path, link: Path) -> None:
@@ -124,6 +143,31 @@ def test_code_finds_and_changes_files_as_it_would_in_your_project_and_yours_stay
     finally:
         _unlink(project / "linked")
         os.chmod(project / "locked.txt", stat.S_IREAD | stat.S_IWRITE)
+
+
+def test_a_database_your_code_opens_is_a_copy_and_yours_stays_as_it_is(tmp_path, workspace):
+    project = _put(tmp_path / "project", {"databases.mjs": (HERE / "databases.mjs").read_bytes(), "notes.txt": "no database\n" * 20})
+    for name in ("app", "sub/other", "it's"):
+        _database(project / f"{name}.db", f"{name} one", f"{name} two")
+    _database(project / "wal.db", "wal one", "wal two", wal=True)
+    before = _held(project)
+    differ, found = _both(workspace, tmp_path, project, "databases.mjs")
+    assert differ == {} and _held(project) == before
+    assert {name for name, ended in found.items() if ended["lacks"]} == set()
+
+
+def test_files_that_a_packages_native_code_opens_are_copies_too(tmp_path, workspace):
+    native = ("better-sqlite3/build/Release/better_sqlite3", "sqlite3/build/Release/node_sqlite3", "@libsql/any/libsql", "bcrypt/lib/bcrypt",
+              "classic-level/prebuilds/any/classic-level", "@img/sharp-any/lib/sharp-any")
+    project = _put(tmp_path / "project", {
+        "native.mjs": (HERE / "native.mjs").read_bytes(), "one.png": "one", "sub/two.png": "two", "store/a.ldb": "old a", "store/b.ldb": "old b",
+        **{f"node_modules/{name}.node": "" for name in native}})
+    for name in ("app", "sub/other"):
+        _database(project / f"{name}.db", f"{name} one", f"{name} two")
+    before = _held(project)
+    differ, found = _both(workspace, tmp_path, project, "native.mjs", fakes=True)
+    assert differ == {} and _held(project) == before
+    assert {name for name, ended in found.items() if ended["lacks"]} == set()
 
 
 def test_the_old_version_finds_every_file_and_module_where_the_old_commit_had_it(tmp_path, workspace):
@@ -202,13 +246,17 @@ def test_what_runs_on_this_machine_hears_nothing_and_a_server_of_the_codes_own_a
 def test_what_code_meets_at_the_limits_llmproof_sets_it(tmp_path, workspace):
     project = _put(tmp_path / "project", {
         "limits.mjs": (HERE / "limits.mjs").read_bytes(), ".env": "KEY=sk-live", "config/credentials.json": "{}", "config/a.json": "{}",
-        "certs/test.pem": "a test's own", "large.bin": b"\0" * (21 * 1024 * 1024)})
+        "certs/test.pem": "a test's own", "large.bin": b"\0" * (21 * 1024 * 1024), "node_modules/keytar/build/Release/keytar.node": "",
+        "node_modules/better-sqlite3/build/better_sqlite3.node": "", "node_modules/node-pty/build/Release/pty.node": "",
+        "node_modules/@prisma/engines/query_engine-any.dll.node": ""})
+    with contextlib.closing(sqlite3.connect(project / "large.db")) as con:
+        con.execute("create table t as select zeroblob(21 * 1024 * 1024) as a")
     before = _held(project)
     other = subprocess.Popen([sys.executable, "-I", "-m", "http.server", "0", "--bind", "127.0.0.1"], stdout=subprocess.DEVNULL,
                              stderr=subprocess.DEVNULL)
     try:
         found = _ran(workspace, "guarded", workspace.dir, project, "limits.mjs", guard={"shared": ["certs/test.pem"]},
-                     env={"OTHER_PROCESS": str(other.pid), "HOME_OF_TEST": "home"})
+                     env={"OTHER_PROCESS": str(other.pid), "HOME_OF_TEST": "home", "FAKES_REACH": str(tmp_path)}, fakes=True)
         assert other.poll() is None  # no signal reached it
     finally:
         other.kill()
@@ -229,6 +277,12 @@ def test_what_code_meets_at_the_limits_llmproof_sets_it(tmp_path, workspace):
         value, _, lacks, _ = ended(name)
         assert value[:2] == ["Error", "EACCES"] and lacks == [["large file", lost]], (name, value, lacks)
     assert ended("link")[0][:2] == ["Error", "EPERM"] and ended("link")[2] == [["link", "linked"]]
+    assert ended("largeDatabase") == ([1, "attempt to write a readonly database"], [], [["large file", "large.db"]], None)
+    assert ended("largeDatabaseNative")[2] == [["large file", "large.db"]]
+    assert ended("attachedByParameter")[2] == [["attached", "attach ? as o"]]
+    for name, what in (("engine", "the database that Prisma's engine opens"), ("terminal", "a terminal"), ("password", "your password store")):
+        assert ended(name)[0] == "Error" and ended(name)[2] == [["device", what]] and what in found[name]["says"]
+    assert not (tmp_path / "reached").exists()
 
     assert ended("exits")[1:] == (["git push"], [["answer", "git"]], 3)
     assert ended("exitsAndGoesOn")[1:] == ([], [], 3)  # nothing it does after that counts

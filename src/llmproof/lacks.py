@@ -86,6 +86,7 @@ _NEEDS = {
     "link": "the link {} to a file or a folder, which llmproof doesn't make",
     "permission": "what Node's permission model keeps from it ({})",
     "large file": "the file {}, which is too big for llmproof to copy",
+    "attached": "a database whose name only the statement works out ({}), which llmproof can't copy",
     "kept file": "the file {}, which llmproof keeps from your code, as it may hold secrets or is too big to copy",
     "shared file": "the file {}, which another process your code started may have changed",
 }

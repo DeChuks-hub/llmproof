@@ -8,6 +8,7 @@ const real = { ...fs };
 const [, , how, jobFile] = process.argv;
 const job = JSON.parse(real.readFileSync(jobFile, 'utf8'));
 Object.assign(process.env, job.ports, job.env);
+if (job.fakes) await import('./fakes.mjs'); // before anything stands in for Node's own functions
 
 function plain(value, root) {
   // A value as JSON holds it, with the folder the code ran in and the names Node makes up left out.

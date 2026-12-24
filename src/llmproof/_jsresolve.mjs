@@ -2,7 +2,7 @@
 // writes for findings, which find it in their folder as llmproof-resolve.mjs. Run them with:
 //   node --import ./.llmproof/findings/llmproof-resolve.mjs --test .llmproof/findings/<file>
 //
-// It does four things Node doesn't:
+// It does five things Node doesn't:
 // - './price' and './price.js' reach price.ts, and './services' reaches services/index.ts, the way TypeScript
 //   projects write their imports;
 // - a package only the program that runs the code provides gets a stand-in. That is a package the project has
@@ -13,7 +13,9 @@
 //   drops an import of such a name, and Node keeps it, then finds no such export; with the value, it links. Nothing
 //   in the module moves, and what is added holds only those names and bindings of llmproof's own;
 // - a .ts file written as an ES module runs as one in a package whose package.json says "type": "commonjs", where
-//   tsc builds it to CommonJS and Node, reading it as CommonJS, stops at its first import.
+//   tsc builds it to CommonJS and Node, reading it as CommonJS, stops at its first import;
+// - an import of node:sqlite finds what stands in for it (_jsguard.mjs), so that a finding's test changes a copy of a
+//   database: Node settles what such an import has before the guard is there, and never looks again.
 //
 // It uses only Node's own modules.
 
@@ -25,6 +27,7 @@ import { fileURLToPath } from 'node:url';
 const ENDINGS = ['.ts', '.mts', '.js', '.mjs', '.cjs', '.cts', '/index.ts', '/index.js', '/index.mjs'];
 const TWINS = [[/\.js$/, '.ts'], [/\.mjs$/, '.mts'], [/\.cjs$/, '.cts']];
 const STAND_IN = 'llmproof-host:';
+const SQLITE = 'llmproof-sqlite:now';
 const PACKAGE = /^(@[\w.-]+\/)?[\w.-]+$/;
 const NAME = /^[A-Za-z_$][\w$]*$/;
 const RESERVED = new Set(('await break case catch class const continue debugger default delete do else enum export '
@@ -156,8 +159,15 @@ function typesFor(specifier, parentURL) {
   }
 }
 
+function sqliteNow() {
+  // What node:sqlite has when your code comes to use it.
+  const names = Object.keys(process.getBuiltinModule('node:sqlite')).filter((name) => NAME.test(name) && !RESERVED.has(name));
+  return `const sqlite = process.getBuiltinModule('node:sqlite');\nexport default sqlite;\nexport const { ${names.join(', ')} } = sqlite;\n`;
+}
+
 module.registerHooks?.({
   resolve(specifier, context, nextResolve) {
+    if (specifier === 'node:sqlite' && context.conditions?.includes?.('import')) return { url: SQLITE, format: 'module', shortCircuit: true };
     try {
       return nextResolve(specifier, context);
     } catch (error) {
@@ -183,6 +193,7 @@ module.registerHooks?.({
     }
   },
   load(url, context, nextLoad) {
+    if (url === SQLITE) return { format: 'module', source: sqliteNow(), shortCircuit: true };
     if (!url.startsWith(STAND_IN)) {
       const loaded = nextLoad(url, context);
       const typescript = loaded.format === 'module-typescript' || loaded.format === 'commonjs-typescript';

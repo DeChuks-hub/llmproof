@@ -4,6 +4,10 @@ import { execSync, spawnSync } from 'node:child_process';
 import dns from 'node:dns';
 import fs from 'node:fs';
 import https from 'node:https';
+import { createRequire } from 'node:module';
+import { DatabaseSync } from 'node:sqlite';
+
+const require = createRequire(import.meta.url);
 
 const fails = async (does) => {
   try {
@@ -23,6 +27,26 @@ export const OPERATIONS = {
   largeAppended: () => fails(() => fs.appendFileSync('large.bin', 'x')),
   largeAnew: () => { fs.writeFileSync('large.bin', 'x'); return fs.readFileSync('large.bin', 'utf8'); },
   largeFolder: () => fails(() => fs.renameSync('.', '../moved')),
+  largeDatabase: () => {
+    const db = new DatabaseSync('large.db');
+    const found = [db.prepare('select count(*) as n from t').get().n];
+    try {
+      db.exec('delete from t');
+    } catch (error) {
+      found.push(error.message);
+    }
+    db.close();
+    return found;
+  },
+  largeDatabaseNative: () => { new (require('better-sqlite3/build/better_sqlite3.node').Database)('large.db', 'large.db'); },
+  attachedByParameter: () => {
+    const db = new DatabaseSync(':memory:');
+    try {
+      return db.prepare('attach ? as o').run('large.db');
+    } finally {
+      db.close();
+    }
+  },
   link: () => fails(() => fs.symlinkSync('config', 'linked')),
 
   exits: () => { execSync('git push'); process.exit(3); },
@@ -56,6 +80,10 @@ export const OPERATIONS = {
   signalAsks: () => process.kill(Number(process.env.OTHER_PROCESS), 0),
   asksInAFolder: () => spawnSync('npm', ['run', 'build it'], { cwd: 'config', input: 'yes' }).status,
   asksAProgramByItsPath: () => spawnSync(process.execPath, ['config/a.mjs', process.cwd()], { encoding: 'utf8' }).stdout,
+
+  engine: () => new (require('@prisma/engines/query_engine-any.dll.node').QueryEngine)(),
+  terminal: () => require('node-pty/build/Release/pty.node').fork('sh', []),
+  password: () => require('keytar/build/Release/keytar.node').getPassword('service', 'me'),
 
   name: () => fails(() => dns.promises.resolve4('api.example.com')),
   nameCalled: () => new Promise((resolve) => { dns.resolveMx('example.com', (error) => resolve(error.code)); }),

@@ -29,7 +29,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { PassThrough, Readable } from 'node:stream';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { promisify } from 'node:util';
+import { promisify, types } from 'node:util';
 import { isMainThread } from 'node:worker_threads';
 
 export const real = { ...fs, promises: { ...fs.promises } }; // Node's own, whatever stands in for them later
@@ -56,6 +56,23 @@ export function lack(kind, name) {
   if (CALL.exit === undefined) CALL.lacks.set(`${kind} ${name}`, [kind, name]);
 }
 
+const MADE = new Map(); // what each error of llmproof's making says -> what your code went without there: [kind, name]
+
+function refused(error, kind, name) {
+  // An error for what llmproof keeps from your code, which may meet it again later, or hand it on in one of its own.
+  lack(kind, name);
+  MADE.set(error.message, [kind, name]);
+  return error;
+}
+
+export function lackOf(error) {
+  // What an error came of the want of, if llmproof made it, or one it came from; undefined for any other.
+  for (let [one, depth] = [error, 0]; one && depth < 5; [one, depth] = [one.cause, depth + 1]) {
+    for (const [said, lacks] of MADE) if (String(one.message).includes(said)) return lacks;
+  }
+  return undefined;
+}
+
 // ------------------------------------------------------------------ your files
 
 const FILES = {
@@ -80,7 +97,7 @@ const inside = (full, folder) => key(full) === key(folder) || key(full).startsWi
 function asText(given) {
   // The path your code gives, as text, or undefined for what is none (a file that is open already, or a mistake Node names).
   if (typeof given === 'string') return given.includes('\0') ? undefined : given;
-  if (Buffer.isBuffer(given)) return given.toString();
+  if (types.isUint8Array(given)) return Buffer.from(given.buffer, given.byteOffset, given.byteLength).toString();
   if (given instanceof URL && given.protocol === 'file:') {
     try {
       return fileURLToPath(given);
@@ -254,9 +271,8 @@ function gather(full, place, budget = { left: LARGEST }) {
 }
 
 function tooLarge(full) {
-  lack('large file', shown(full));
-  return Object.assign(new Error(`EACCES: llmproof copies no more than 20 MB for a call to change, open '${full}'`),
-    { errno: -4092, code: 'EACCES', syscall: 'open', path: full });
+  return refused(Object.assign(new Error(`EACCES: llmproof copies no more than 20 MB for a call to change, open '${full}'`),
+    { errno: -4092, code: 'EACCES', syscall: 'open', path: full }), 'large file', shown(full));
 }
 
 function shown(full) {
@@ -338,11 +354,12 @@ function named(error, spots) {
   // An error with each path as your code gave it, not where llmproof keeps it.
   if (!error || typeof error !== 'object') return error;
   for (const spot of spots) {
-    if (!spot || spot.place === spot.said) continue;
+    const place = spot?.file ?? spot?.place;
+    if (!spot || place === spot.said) continue;
     const said = /^ERR_FS_/.test(error.code) || error.syscall === 'mkdtemp' ? spot.text : spot.said;
     for (const part of ['message', 'stack', 'path', 'dest']) {
-      if (typeof error[part] !== 'string' || !error[part].includes(spot.place)) continue;
-      error[part] = error[part].split(`\\\\?\\${spot.place}`).join(`\\\\?\\${spot.full}`).split(spot.place).join(said);
+      if (typeof error[part] !== 'string' || !error[part].includes(place)) continue;
+      error[part] = error[part].split(`\\\\?\\${place}`).join(`\\\\?\\${spot.full}`).split(place).join(said);
     }
   }
   return error;
@@ -742,6 +759,191 @@ function standInForFolder() {
   }, chdir);
 }
 
+// ---- databases, whose files SQLite opens itself: it is given this call's own copies of them
+
+const BESIDE = ['-journal', '-wal', '-shm']; // what SQLite keeps beside a database, under its name
+// The parts of a statement: a comment, its end, one that opens another file by its name, and anything else, a quoted text as a whole
+const SQL = /--[^\n]*|\/\*[^]*?\*\/|;|\b(attach(?:\s+database)?|vacuum(?:\s+(?:\w+|"[^"]*"))?\s+into)\b(\s*)('(?:[^']|'')*'|"(?:[^"]|"")*")?(\s*\|\|)?|'(?:[^']|'')*'|"(?:[^"]|"")*"|`[^`]*`|\[[^\]]*\]|\w+|[^]/gi;
+
+function databaseSpot(given, uris = true) {
+  // Where SQLite is to open a database of yours, with the name to give it for that (file); undefined for one it keeps in memory.
+  // uris: whether it reads 'file:app.db?mode=ro' as one.
+  const said = given instanceof URL ? given.href : asText(given);
+  if (said === undefined) return undefined;
+  const [, uri, query = ''] = (uris && said.match(/^file:(?:\/\/[^/?#]*)?([^?#]*)(?:\?([^#]*))?/)) || [];
+  let name = uri ?? said;
+  try {
+    name = uri === undefined ? said : decodeURIComponent(WINDOWS ? uri.replace(/^\/(?=[a-z]:)/i, '') : uri);
+  } catch {
+    // SQLite takes it as it is written
+  }
+  if (name === '' || name === ':memory:' || /(?:^|&)(?:mode=memory|vfs=memdb)(?:&|$)/.test(query)) return undefined;
+  const spot = new Spot(given, name);
+  if (passes(spot.full)) return undefined;
+  const place = at(spot.full);
+  const kind = kindOf(place);
+  const large = kind === 'file' && !isOwn(place) && real.statSync(place).size > LARGEST;
+  if (large && !uris) throw tooLarge(spot.full);
+  if (large) lack('large file', shown(spot.full)); // read where it is, and SQLite changes nothing there
+  spot.to(large ? place : kind === 'folder' ? emptyFolder(spot.full) : ownDatabase(spot.full));
+  const how = [query, large ? 'immutable=1' : ''].filter(Boolean).join('&');
+  spot.said = said; // SQLite's errors name it as your code does
+  spot.file = uri === undefined && !large ? spot.place : `${pathToFileURL(spot.place).href}${how && `?${how}`}`;
+  return spot;
+}
+
+function ownDatabase(full) {
+  // This call's own copy of a database, with what SQLite keeps beside it: what was written last may be there still.
+  const place = own(full);
+  for (const end of BESIDE) {
+    const beside = at(full + end);
+    if (beside === place + end) continue;
+    if (end !== '-shm' && kindOf(beside) === 'file') copyOne(beside, place + end);
+    has(full + end, place + end);
+  }
+  return place;
+}
+
+function openingOwn(sql, spots) {
+  // A statement with each file it opens (ATTACH 'other.db', VACUUM INTO 'copy.db') led to this call's own copy.
+  if (typeof sql !== 'string' || !/\b(?:attach|vacuum)\b/i.test(sql)) return sql;
+  let starts = true;
+  return sql.replace(SQL, (part, does, space, quoted, joined, start) => {
+    if (/^(?:\s|--|\/\*)/.test(part)) return part;
+    const first = starts;
+    starts = part === ';';
+    if (!does || !first) return part;
+    if (!quoted || joined) {
+      const [statement] = sql.slice(start, start + 60).split(/[\n;]/);
+      throw refused(Object.assign(new Error(`unable to open database: llmproof can't tell which, before it is opened: ${statement}`),
+        { code: 'ERR_SQLITE_ERROR', errcode: 14 }), 'attached', statement);
+    }
+    const spot = databaseSpot(quoted.slice(1, -1).replaceAll(quoted[0].repeat(2), quoted[0]));
+    if (!spot) return part;
+    spots.push(spot);
+    return `${does}${space}'${spot.file.replaceAll("'", "''")}'`;
+  });
+}
+
+function yourPath(place) {
+  // Your path for what this call has at a place.
+  for (const [full, where] of FILES.moved.values()) if (place && where && inside(place, where)) return path.join(full, path.relative(where, place));
+  return place;
+}
+
+// What an argument of such code is: a database's name, a statement, a folder it keeps, or the options of a picture
+const database = (uris) => (given, spots) => {
+  const spot = databaseSpot(given, uris);
+  if (spot) spots.push(spot);
+  return spot ? spot.file : given;
+};
+const [uri, file] = [database(true), database(false)];
+const sql = (given, spots) => openingOwn(given, spots);
+const folder = (given, spots) => {
+  const spot = nativeSpot(given);
+  if (!spot || passes(spot.full)) return given;
+  spots.push(spot.to(own(spot.full)));
+  return spot.place;
+};
+const nativeSpot = (given) => {
+  const spot = spotOf(given);
+  return spot && Object.assign(spot, { said: spot.text }); // its errors name a path as your code does
+};
+const picture = (options, spots, depth = 4) => {
+  // Each file they name, at any depth: those it reads, and the one it writes (fileOut). Yours stay as you gave them.
+  if (!options || typeof options !== 'object' || ArrayBuffer.isView(options) || !depth) return options;
+  if (Array.isArray(options)) return options.map((one) => picture(one, spots, depth - 1));
+  const given = Object.create(options);
+  for (const [name, value] of Object.entries(options)) {
+    const spot = (name === 'file' || name === 'fileOut') && value ? nativeSpot(value) : undefined;
+    if (spot) spots.push(spot.to(name === 'file' ? at(spot.full) : own(spot.full, true)));
+    const found = spot ? spot.argument : picture(value, spots, depth - 1);
+    if (found !== value) given[name] = found;
+  }
+  return given;
+};
+
+function leading(original, kinds) {
+  // A function or a class whose arguments of these kinds name files: each is led to this call's own copy, and errors name yours.
+  const leads = (args, does) => {
+    const spots = [];
+    const given = args.map((value, i) => kinds[i]?.(value, spots) ?? value);
+    const last = given.length - 1;
+    const done = given[last];
+    if (typeof done === 'function' && !kinds[last]) given[last] = function (error, ...found) { return done.call(this, named(error, spots), ...found); };
+    const found = instead(does, given, spots);
+    return types.isPromise(found) ? found.catch((error) => { throw named(error, spots); }) : found;
+  };
+  const stands = new Proxy(original, {
+    apply: (target, self, args) => leads(args, (...given) => Reflect.apply(target, self, given)),
+    construct: (target, args, made) => leads(args, (...given) => Reflect.construct(target, given, made === stands ? target : made)),
+  });
+  const { prototype } = original;
+  if (prototype && Object.hasOwn(prototype, 'constructor')) {
+    Object.defineProperty(prototype, 'constructor', { ...Object.getOwnPropertyDescriptor(prototype, 'constructor'), value: stands });
+  }
+  return stands;
+}
+
+function leadAll(library, functions) {
+  // Each function of a library, and each method of its classes ('Database.exec'), that opens files itself.
+  for (const [name, kinds] of Object.entries(functions)) {
+    const [class_, method] = name.split('.');
+    const holder = method ? library[class_]?.prototype : library;
+    if (typeof holder?.[method ?? class_] === 'function') holder[method ?? class_] = leading(holder[method ?? class_], kinds);
+  }
+}
+
+function standInForDatabases() {
+  const { emitWarning } = process;
+  process.emitWarning = () => {}; // older Nodes warn of this module as it loads, and your code may never ask for it
+  const sqlite = process.getBuiltinModule('node:sqlite');
+  process.emitWarning = emitWarning;
+  if (!sqlite) return;
+  leadAll(sqlite, { 'DatabaseSync.exec': [sql], 'DatabaseSync.prepare': [sql], DatabaseSync: [uri], backup: [undefined, uri] });
+  const { location } = sqlite.DatabaseSync.prototype;
+  if (location) sqlite.DatabaseSync.prototype.location = likeIt(function (...args) { return yourPath(location.apply(this, args)); }, location);
+}
+
+// ---- packages with native code, which opens files itself, or reaches past Node what runs on your machine
+
+const NONE = undefined;
+// By the file it is in, from its package's name: its functions that open files, or what it reaches, which none of them may
+const NATIVE = [
+  [/better[-_]sqlite3/, { 'Database.exec': [sql], 'Database.prepare': [sql], 'Database.backup': [NONE, NONE, file], Database: [file] }],
+  [/(?:^|\/)node_sqlite3\.node$/, { 'Database.exec': [sql], Database: [uri], Statement: [NONE, sql], Backup: [NONE, file] }],
+  [/^@?libsql\//, { databaseOpen: [file], databaseExecSync: [NONE, sql], databaseExecAsync: [NONE, sql], databasePrepareSync: [NONE, sql],
+    databasePrepareAsync: [NONE, sql] }],
+  [/^(?:classic-level|leveldown|rocksdb|@nxtedition\/rocksdb)\//, { db_open: [NONE, folder], destroy_db: [folder], repair_db: [folder] }],
+  [/(?:^|\/)sharp[^/]*\.node$/, { pipeline: [picture], metadata: [picture], stats: [picture] }],
+  [/query_engine[^/]*\.node$/, "the database that Prisma's engine opens"],
+  [/^(?:zeromq|node-rdkafka|@confluentinc\/kafka-javascript|odbc|msnodesqlv8|ibm_db|oracledb|libpq)\//, 'the service that a package connects to by itself'],
+  [/(?:^|\/)(?:pty|conpty|conpty_console_list)\.node$/, 'a terminal'],
+  [/^(?:keytar|@github\/keytar|@napi-rs\/keyring)/, 'your password store'],
+  [/^(?:@serialport\/|usb\/|node-hid\/|i2c-bus\/|spi-device\/)/, 'a device'],
+  [/^(?:robotjs|@hurdlegames\/robotjs|@nut-tree|uiohook-napi|node-screenshots|@napi-rs\/clipboard)/, 'the screen, the keyboard or the clipboard'],
+  [/^(?:koffi|@koromix\/koffi|ffi-napi|ffi-rs|@yuuang\/ffi-rs)/, 'a library of your system'],
+];
+
+function refuseAll(library, what) {
+  const refuse = () => { throw refused(new Error(`llmproof doesn't let a check reach ${what}`), 'device', what); };
+  for (const name of Object.keys(library)) {
+    if (typeof library[name] === 'function') library[name] = new Proxy(library[name], { apply: refuse, construct: refuse });
+  }
+}
+
+function standInForNativeCode() {
+  const { dlopen } = process;
+  process.dlopen = likeIt((module_, given, ...rest) => {
+    const found = dlopen.call(process, module_, given, ...rest);
+    const name = String(given).replaceAll('\\', '/').split('/node_modules/').at(-1);
+    const [, does] = NATIVE.find(([pattern]) => pattern.test(name)) ?? [];
+    if (typeof does === 'string') refuseAll(module_.exports, does);
+    else if (does) leadAll(module_.exports, does);
+    return found;
+  }, dlopen);
+}
+
 // ---- the old version's files
 
 function asItWas(base, touched) {
@@ -1073,8 +1275,7 @@ function refusal(host, port) {
 }
 
 function blocked(what, host) {
-  lack('machine', String(host ?? ''));
-  return Object.assign(new Error(`llmproof blocked a network ${what} ${host}`), { code: 'ECONNREFUSED' });
+  return refused(Object.assign(new Error(`llmproof blocked a network ${what} ${host}`), { code: 'ECONNREFUSED' }), 'machine', String(host ?? ''));
 }
 
 function standInForConnections(network) {
@@ -1106,8 +1307,8 @@ function standInForConnections(network) {
     }
     const asked = yours(port, file);
     if (asked === undefined) {
-      lack('service', file === undefined ? `localhost:${port}` : inPlace(String(file)));
-      return refuse(this, file === undefined ? refusal(isLocal(host) && !net.isIP(host ?? '') ? '127.0.0.1' : host, port) : refusal(file), args);
+      const error = file === undefined ? refusal(isLocal(host) && !net.isIP(host ?? '') ? '127.0.0.1' : host, port) : refusal(file);
+      return refuse(this, refused(error, 'service', file === undefined ? `localhost:${port}` : inPlace(String(file))), args);
     }
     if (file !== undefined || asked === port) return connect.apply(this, given);
     if (first && typeof first === 'object') first.port = asked;
@@ -1360,6 +1561,8 @@ export function guard({ root, copies, folder = '.', shared = [], old = null, net
   START.env = { ...process.env };
   standInForFolder();
   standInForFiles();
+  standInForDatabases();
+  standInForNativeCode();
   standInForPrograms();
   REACH.proxies = new Set(proxies.map(Number));
   standInForConnections(network);
