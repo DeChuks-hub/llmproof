@@ -626,10 +626,12 @@ _PROGRAMS = '''
 @pytest.fixture
 def programs(request, monkeypatch):
     """The commands the call gives other programs, none of which starts (llmproof_programs.py). Each ends as if it had done what
-    it was asked, or as the test's PROGRAMS says: 1, it fails; None, it isn't installed."""
+    it was asked, or as the test's PROGRAMS says: 1, it fails; None, it isn't installed. The call reaches none that runs either."""
     monkeypatch.syspath_prepend(str(Path(__file__).parent))
     import llmproof_programs
 
+    for name, value in llmproof_programs.UNSEEN.items():
+        monkeypatch.setenv(name, value)
     llmproof_programs.install(ROOT, functools.partial(monkeypatch.setattr, raising=False))
     return llmproof_programs.Programs.again(getattr(request.module, "PROGRAMS", 0))
 '''
@@ -690,6 +692,7 @@ def conftest(relative_root: str, import_roots: list[str], preload: tuple[str, ..
         "import pytest",
         "",
         f"ROOT = Path(__file__).resolve().parent / {relative_root.replace(chr(92), '/')!r}",
+        'os.environ.setdefault("MPLBACKEND", "Agg")  # a plot your code draws opens no window',
         "",
         f"for folder in reversed({roots!r}):",
         "    path = str((ROOT / folder).resolve())",

@@ -196,6 +196,13 @@
   `os.system`, `os.popen`, `asyncio`, `webbrowser`, `os.startfile`. A signal reaches only the code's own processes. A program
   that only looks does start, if it is installed (`git log`, `node --version`). A proof starts none either when you run it by
   hand, with `llmproof_programs.py` beside it.
+- **Nor does a call reach what runs on your machine already.** A check of a change to `delete_user(id)` ran against the database your
+  settings name on `localhost`, once for each id llmproof made up. Versions 0.1.0 and 0.2.0 do that. Now a connection to this
+  machine is refused as if nothing listened there: through a socket, `asyncio`, Docker's socket, or a database driver written
+  in C (psycopg2, mysqlclient, pyodbc, oracledb and others). A server that the call itself starts answers. Other applications
+  (COM), the screen, the camera, the clipboard, serial ports and your password store aren't there for it either, and what
+  would click, type or play a sound is noted and compared, as a command is. A note names what a function needs that llmproof
+  keeps from it. Your own tests reach your machine as before.
 - **A changed command is proven.** llmproof now compares what each version asks other programs for: `git push --force` where it
   was `git push`, `docker kill` for `docker stop`, a step left out, other text on a program's input. The test says which:
   `assert programs == ['git push origin main']`. The same thing asked for another way is no change: flags in another order,

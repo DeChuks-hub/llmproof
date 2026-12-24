@@ -210,6 +210,11 @@ def told(outcome: dict) -> list[str]:
     return (outcome.get("ran") or {}).get("told") or []
 
 
+def is_a_call(command: str) -> bool:
+    """Whether it is what a package was to do to your machine, as the call of it (pyautogui.click(10, 20)), and no program's command."""
+    return re.match(r"[\w.]+\(", command) is not None and command.endswith(")")
+
+
 def looked(outcome: dict) -> list[str]:
     """And those of programs that only look, which did start, where they are here."""
     return (outcome.get("ran") or {}).get("looked") or []

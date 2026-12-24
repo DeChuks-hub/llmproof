@@ -58,8 +58,7 @@ def network_block(monkeypatch):
     """The harness's block_network, for a test to switch on: everything it replaces is put back after the test."""
     from llmproof import _harness
 
-    replaced = [(socket.socket, name) for name in ("connect", "connect_ex", "send", "sendall", "sendto", "sendmsg",
-                                                    "getsockopt")]
+    replaced = [(socket.socket, name) for name in ("connect", "connect_ex", "send", "sendall", "sendto", "sendmsg")]
     replaced += [(socket, name) for name in ("getaddrinfo", "gethostbyname", "gethostbyname_ex", "gethostbyaddr")]
     if sys.platform == "win32":
         from asyncio.windows_events import IocpProactor

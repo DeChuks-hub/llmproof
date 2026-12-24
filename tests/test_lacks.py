@@ -384,7 +384,7 @@ def test_the_notes_name_what_was_missing_and_nothing_left_out_counts_as_checked(
                  "app.limit: each input llmproof tried needs the file limits.json, which isn't in your project",
                  "app.token: each input llmproof tried needs the file ~/.llmproof-not-here/token, which isn't on this machine",
                  "app.count: each input llmproof tried needs the database app.db, which has no tables here",
-                 "app.cached: each input llmproof tried needs a service at localhost:1, which doesn't answer here",
+                 "app.cached: each input llmproof tried needs the service at localhost:1, which llmproof doesn't let your code reach",
                  "app.main: each input llmproof tried needs a command-line argument, which a call isn't given"):
         assert said in notes, (said, result.notes)
     assert result.stats.functions == 0, result.notes

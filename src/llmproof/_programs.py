@@ -1,4 +1,4 @@
-"""The programs your code starts while llmproof calls it: none of them does start.
+"""What your code asks of your machine while llmproof calls it: no program starts, and none that runs is reached.
 
 llmproof calls your functions on inputs it makes up, and a `git push`, a `shutdown` or a `kill 100` would really be carried out. So
 each program ends at once, as if it had done what it was asked. To see what your code does then, it can also fail, or not be
@@ -8,6 +8,11 @@ have said, or written, nobody knows: once your code looks at that (Programs.unkn
 A program that only looks does start, where it is installed: `git log`, `node --version`. So does one that Python's own library
 asks about the system, or a package as it loads.
 
+A database that runs on your machine would lose real rows to a call on a made-up id, and a mail program would send a real mail. So
+your code finds nothing there: it can't connect to what listens on this machine, but for a server of its own, through a socket or
+a driver written in C (_running, _PACKAGES), nor reach another application, your screen, a serial port or the clipboard. What
+clicks, types or speaks is noted as a command is.
+
 The harness puts these stand-ins in place (_harness.watch_the_machine), and so does the conftest.py beside llmproof's proofs, which
 has a copy of this file beside it. So it uses only the standard library.
 """
@@ -16,15 +21,20 @@ from __future__ import annotations
 
 import asyncio
 import binascii
+import builtins
+import contextlib
+import enum
 import errno
 import functools
 import importlib.machinery
 import io
+import ipaddress
 import os
 import re
 import shlex
 import shutil
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -33,6 +43,7 @@ import tempfile
 import threading
 import types
 import typing
+import warnings
 import weakref
 import webbrowser
 
@@ -66,17 +77,25 @@ class Programs:
     pid, source = PID, __file__  # what each that never started is numbered, and this file, as a traceback names it
     process = thread = 0  # where your code runs: what it forks off is another process
     own: set = set()  # the processes it started itself, which it may end
-    # The harness's: to note each program asked for, and whether it isn't here; to note each that did start; and the folder your
-    # code runs in
+    held: dict = {}  # what the call put where your machine keeps things, the clipboard say: (where, under what) -> it
+    # The harness's: to note each program asked for, and whether it isn't here; to note each that did start; the folder your
+    # code runs in; to note what else it asked for, and whether it can't do without; whether a machine is this one, to note that
+    # it reached for another, which the harness refuses itself, and the ports that stand for others
     note: typing.Any = staticmethod(lambda program, missed=False: None)
     began: typing.Any = staticmethod(lambda process, program: None)
     folder: typing.Any = staticmethod(os.getcwd)
+    lacks: typing.Any = staticmethod(lambda kind, name, needed: None)
+    local: typing.Any = staticmethod(lambda host: True)
+    away: typing.Any = staticmethod(lambda host: None)
+    proxies: frozenset = frozenset()
 
     @classmethod
     def again(cls, ends: int | None = 0) -> list:
         """A call starts, and every program it asks for ends so. Gives the list its commands go to."""
         cls.ends, cls.told, cls.looked, cls.how, cls.paths = ends, [], [], set(), set()
         cls.asked, cls.last, cls.unknown, cls.read, cls.writer, cls.thread = False, "", "", (), "", threading.get_ident()
+        cls.held, _bound[:] = {}, [ref for ref in _bound if ref() is not None]
+        _see_to_late()
         return cls.told
 
     @classmethod
@@ -645,6 +664,8 @@ def _checked(real):
 class _StandIn:
     """What is called in the place of a function written in C. Like one, it is no method of a class that holds it."""
 
+    _llmproofs = True
+
     def __init__(self, original: typing.Callable, function: typing.Callable):
         functools.update_wrapper(self, original)
         self._function = function
@@ -885,50 +906,624 @@ def _starts_soon(real, shell: bool):
     return create
 
 
-# ---------------------------------------------------------------- psutil
+# ---------------------------------------------------------------- what runs on your machine already
 
-def spare(process: type) -> None:
-    """psutil's Process ends another by no function of Python's own on Windows. None but your code's own ends, or stops, so, for
-    as long as the stand-ins are in place."""
-    def spared(name: str, real):
-        @functools.wraps(real)
-        def end(self, *args):
-            if not Programs.on or _is_own(self.pid):
-                return real(self, *args)
-            if self.pid != PID:
-                _tell([["kill", *([] if name == "kill" else [f"({name})"]), str(self.pid)]])
+_bound: list = []  # weak references to the sockets your code gave an address of their own: who listens there is itself
+_unheard: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()  # a socket whose messages reach nobody -> whom they were for
+
+
+def sees(event: str, sock, address) -> None:  # pragma: no cover - only the audit hook calls it (_files.View.guard)
+    """A socket is to reach an address: one that none of the stand-ins here knows of, as gevent and eventlet make their own."""
+    frame: types.FrameType | None = sys._getframe(1)
+    while frame is not None and os.path.normcase(os.path.dirname(frame.f_code.co_filename)) == _HERE:
+        if frame.f_globals.get("__name__") == __name__:  # one of them lets it, for who asks (_running)
+            return
+        frame = frame.f_back
+    name = _running(address)
+    host = address[0] if isinstance(address, tuple) and address and isinstance(address[0], (str, bytes)) else None
+    if name and (sock.type != socket.SOCK_DGRAM or event != "socket.connect"):
+        Programs.lacks("service", name, True)
+        raise _refused(address)
+    if host is not None and not Programs.local(host):
+        Programs.away(host)
+        raise OSError(f"llmproof blocked a network connection to {os.fsdecode(host)}")
+
+
+def _keep(sock) -> None:
+    if all(ref() is not sock for ref in _bound):
+        _bound.append(weakref.ref(sock))
+
+
+def _whole(path: str) -> str:
+    """A socket's path in full. One that starts with a null is no file's."""
+    return path if path[:1] == "\0" else os.path.normpath(os.path.join(Programs.folder(), path))
+
+
+def _is_yours(place: int | str) -> bool:
+    """Whether your code itself has a socket at this port, or at this path."""
+    for sock in [ref() for ref in _bound]:
+        try:
+            at: typing.Any = None if sock is None else sock.getsockname()
+        except OSError:  # it closed it
+            continue
+        if at and place == (at[1] if isinstance(at, tuple) else _whole(os.fsdecode(at))):
+            return True
+    return False
+
+
+def _running(address) -> str:
+    """The program of your machine's own that an address is of, by its port or its path. "" where your code may reach it: a server
+    of its own, what multiprocessing started for it, llmproof's proxy. Another machine is for the harness to refuse."""
+    if isinstance(address, (str, bytes)) and address:
+        path, asks = os.fsdecode(address), _caller()
+        if _is_yours(_whole(path)) or asks is not None and str(asks.f_globals.get("__name__")).startswith("multiprocessing."):
+            return ""
+        return _named(path).replace("\0", "@")
+    if not (isinstance(address, tuple) and len(address) > 1 and isinstance(address[0], (str, bytes)) and isinstance(address[1], int)):
+        return ""  # what Python itself refuses, or no network's
+    host, port = address[:2]
+    return "" if not Programs.local(host) or port in Programs.proxies or _is_yours(port) else f"localhost:{port}"
+
+
+def _refused(address=()) -> OSError:
+    """What connecting raises where nothing listens."""
+    if isinstance(address, (str, bytes)):
+        return FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT))
+    if os.name == "nt":
+        return OSError(0, "No connection could be made because the target machine actively refused it", None, 10061)
+    return ConnectionRefusedError(errno.ECONNREFUSED, os.strerror(errno.ECONNREFUSED))
+
+
+def _is_any(host) -> bool:
+    """Whether an address stands for each of this machine's own: a server there is one for other machines too."""
+    try:
+        return host == "" or isinstance(host, str) and ipaddress.ip_address(host).is_unspecified
+    except ValueError:  # a name
+        return False
+
+
+def _binds(real):
+    @functools.wraps(real)
+    def bind(self, address):
+        __tracebackhide__ = True
+        if self.family in (socket.AF_INET, socket.AF_INET6) and isinstance(address, tuple) and address and _is_any(address[0]):
+            address = ("::1" if self.family == socket.AF_INET6 else "127.0.0.1", *address[1:])  # no other machine reaches it
+        real(self, address)
+        _keep(self)
+    return bind
+
+
+def _connects(real, gives: bool = False):
+    """gives: connect_ex, which gives the error's number instead of raising it."""
+    @functools.wraps(real)
+    def connect(self, address):
+        __tracebackhide__ = True
+        name = _running(address)
+        if name and self.type != socket.SOCK_DGRAM:
+            Programs.lacks("service", name, True)
+            error = _refused(address)
+            if gives:
+                return error.errno
+            raise error
+        found = real(self, address)  # for messages: none is sent yet
+        if name:
+            _unheard[self] = name
+        elif self.type == socket.SOCK_DGRAM:
+            _unheard.pop(self, None)
+            _keep(self)
+        return found
+    return connect
+
+
+def _whose(sock) -> str:
+    """The program of your machine's own that what this socket sends goes to, or "" for none."""
+    try:
+        return _unheard.get(sock, "") and sock.getpeername() and _unheard[sock]
+    except OSError:  # it sends to one address after another
+        return ""
+
+
+def _lost(sock, name: str, parts) -> int:
+    """A message to such a program, a counter for the agent that collects them, say: it goes nowhere. Gives how long it is."""
+    size = 0
+    for part in parts:
+        try:
+            size += memoryview(part).nbytes
+        except TypeError:
+            raise TypeError(f"a bytes-like object is required, not {type(part).__name__!r}") from None
+    _unheard[sock] = name
+    Programs.lacks("service", name, False)
+    return size
+
+
+def _sends(real, gives: bool = True):
+    """gives: send, which gives how much of it was sent. sendall doesn't."""
+    @functools.wraps(real)
+    def send(self, data, *flags):
+        __tracebackhide__ = True
+        name = _whose(self)
+        if not name:
+            return real(self, data, *flags)
+        size = _lost(self, name, [data])
+        return size if gives else None
+    return send
+
+
+def _sends_to(real):
+    @functools.wraps(real)
+    def sendto(self, data, *where):
+        __tracebackhide__ = True
+        name = _running(where[-1]) if where else ""
+        if name:
+            return _lost(self, name, [data])
+        size = real(self, data, *where)
+        _keep(self)  # and what answers it may
+        return size
+    return sendto
+
+
+def _sends_parts(real):
+    @functools.wraps(real)
+    def sendmsg(self, buffers, ancdata=(), flags=0, address=None):
+        __tracebackhide__ = True
+        name = _whose(self) if address is None else _running(address)
+        return _lost(self, name, buffers) if name else real(self, buffers, ancdata, flags, address)
+    return sendmsg
+
+
+def _hears(real):
+    @functools.wraps(real)
+    def receive(self, *args, **options):
+        __tracebackhide__ = True
+        name = _unheard.get(self)
+        if not name:
+            return real(self, *args, **options)
+        Programs.lacks("service", name, True)
+        wait = self.gettimeout()
+        if wait is None:  # it would wait for ever
+            raise _refused()
+        raise socket.timeout("timed out") if wait else BlockingIOError(errno.EWOULDBLOCK, os.strerror(errno.EWOULDBLOCK))
+    return receive
+
+
+_SOCKETS: dict = {
+    "bind": _binds, "connect": _connects, "connect_ex": functools.partial(_connects, gives=True), "send": _sends,
+    "sendall": functools.partial(_sends, gives=False), "sendto": _sends_to, "sendmsg": _sends_parts, "recv": _hears,
+    "recv_into": _hears, "recvfrom": _hears, "recvfrom_into": _hears, "recvmsg": _hears, "recvmsg_into": _hears}
+
+
+def _by_windows(swap: typing.Callable) -> None:
+    """On Windows, asyncio connects and sends through the system's own calls, never the socket's methods."""
+    if sys.platform != "win32":
+        return
+    from asyncio import windows_events
+
+    proactors = windows_events.IocpProactor
+    real_connect, real_send, real_send_to = proactors.connect, proactors.send, proactors.sendto
+
+    def sent(proactor, size: int):
+        future = proactor._loop.create_future()
+        future.set_result(size)
+        return future
+
+    def connect(self, conn, address):
+        name = _running(address)
+        if name and conn.type != socket.SOCK_DGRAM:
+            Programs.lacks("service", name, True)
+            raise _refused(address)
+        if name:
+            _unheard[conn] = name
+        return real_connect(self, conn, address)
+
+    def send(self, conn, buf, flags=0):
+        name = _whose(conn)
+        return sent(self, _lost(conn, name, [buf])) if name else real_send(self, conn, buf, flags)
+
+    def send_to(self, conn, buf, flags=0, addr=None):
+        name = _running(addr)
+        return sent(self, _lost(conn, name, [buf])) if name else real_send_to(self, conn, buf, flags, addr)
+
+    async def connect_pipe(self, address):
+        Programs.lacks("service", os.fsdecode(address), True)
+        raise _refused(address)
+
+    for name, function in (("connect", connect), ("send", send), ("sendto", send_to), ("connect_pipe", connect_pipe)):
+        swap(proactors, name, function)
+
+
+# ---------------------------------------------------------------- packages that reach something by themselves
+
+def _its_own(module, name: str, *said) -> Exception:
+    """The error a package raises, of a class of its own, or of Python's where it has none of this name."""
+    kind: typing.Any = getattr(module, name, None) or getattr(builtins, name, OSError)
+    try:
+        return kind(*said)
+    except TypeError:  # which this version of the package makes from something else
+        return OSError(*said[-1:])
+
+
+# Where the words for a database's driver say which machine it is on, and the port: "db.example.com", "db,1433", "[::1]:5432"
+_A_HOST = re.compile(r"(?:tcp:)?([\w.-]+|\[[^\]]*\])(?:\\[^,:]*)?(?:[,:]\s*(\d+))?", re.IGNORECASE)
+_A_URL = re.compile(r"[a-z][\w+.-]*://(?:[^/?#]*@)?([^/?#@]*)", re.IGNORECASE)
+_HOST_IS = re.compile(r"(?:^|[\s;(])(?:host|hostaddr|hostname|server|data source|address|addr)\s*=\s*'?([^\s;'()]+)", re.IGNORECASE)
+_PORT_IS = re.compile(r"(?:^|[\s;(])port\s*=\s*'?(\d+)", re.IGNORECASE)
+
+
+def _server(args: tuple, options: dict, port: int, place: int) -> tuple[str, int]:
+    """The machine a database is asked for at, and the port: your own, and the driver's, where its words name none. Nothing else
+    is taken from them, as a password may be among them. place: which of the arguments says where."""
+    given = {str(name).lower(): value for name, value in options.items() if value}
+    said = (given.get("dsn"), given.get("conninfo"), *args[place:place + 1], *(one for one in args[:1] if "@" in str(one)))
+    text = next((os.fsdecode(one) for one in said if one and isinstance(one, (str, bytes))), "")
+    named = _A_URL.match(text) or (_HOST_IS.search(text) if "=" in text else None)
+    where = named[1] if named else "" if "=" in text else text.rpartition("@")[2].lstrip("/").partition("/")[0]
+    where = next((str(given[name]) for name in ("host", "hostaddr", "server") if name in given), where)
+    host = _A_HOST.match(where)
+    ports = (given.get("port"), host and host[2], (_PORT_IS.search(text) or ("", ""))[1], port)
+    return (host[1].strip("[].") if host else "") or "localhost", int(next(str(one) for one in ports if str(one).isdigit()))
+
+
+def _database(module, path: str, real, port: int, place: int = 0, first: tuple = ()):
+    """A driver written in C, or that hands its work to a library that is. first: what its errors hold before their text."""
+    def connect(*args, **options):
+        __tracebackhide__ = True
+        host, at = _server(args, options, port, place)
+        if Programs.local(host):
+            Programs.lacks("service", f"localhost:{at}", True)
+            why = f'connection to server at "{host}", port {at} failed: Connection refused'
+        else:
+            Programs.away(host)
+            why = f"llmproof blocked a network connection to {host}"
+        raise _its_own(module, "OperationalError", *first, why)
+    return connect
+
+
+def _mongo(module, path: str, real):
+    """pymongo connects through sockets, in threads of its own, and waits 30 seconds for one of its servers to answer."""
+    def selects(self, *args, **options):
+        __tracebackhide__ = True
+        for host, port in sorted(self._settings.seeds, key=str):
+            if Programs.local(host):
+                Programs.lacks("service", f"localhost:{port}", True)
+            else:
+                Programs.away(host)
+        raise _its_own(module, "ServerSelectionTimeoutError", f"{host}:{port}: [Errno {errno.ECONNREFUSED}] Connection refused")
+    return selects
+
+
+def _application(module, path: str, real):
+    """Another application, which Windows starts for your code, or finds running (COM): Outlook, Excel, a shell."""
+    def asks(*args, **options):
+        __tracebackhide__ = True
+        name = next((one for one in (*args, *options.values()) if isinstance(one, str)), "with no name")
+        Programs.lacks("application", _named(name)[:100], True)
+        if hasattr(module, "pythoncom"):
+            raise module.pythoncom.com_error(-2147221005, "Invalid class string", None, None)
+        raise OSError(0, "Invalid class string", None, -2147221005)
+    return asks
+
+
+def _shown(value) -> str:
+    """An argument as text, alike in every run."""
+    if isinstance(value, enum.Enum):
+        return f"{type(value).__name__}.{value.name}"
+    if isinstance(value, (str, os.PathLike)):
+        return repr(_named(os.fsdecode(value)))
+    if isinstance(value, (list, tuple)):
+        return f"({', '.join(map(_shown, value))})"
+    return repr(value) if value is None or isinstance(value, (bytes, bool, int, float)) else f"<{type(value).__name__}>"
+
+
+def _do(name: str, args, options: dict) -> None:
+    """Note what is to be done to your machine, as the call of it: pyautogui.click(10, 20). Nobody does it."""
+    if not Programs.unknown and len(Programs.told) < _MOST:
+        given = [*map(_shown, args), *(f"{key}={_shown(value)}" for key, value in options.items())]
+        Programs.told.append(_cut(f"{name}({', '.join(given)})"))
+    if threading.get_ident() != Programs.thread:
+        Programs.how.add("thread")
+
+
+def _is_method(path: str, real) -> bool:
+    return "." in path and isinstance(real, types.FunctionType)
+
+
+def _acts(module, path: str, real, gives=None):
+    """What clicks, types, speaks, or tells the system something: noted as a command is, and as little done."""
+    def act(*args, **options):
+        _do(f"{module.__name__}.{path}", args[1:] if _is_method(path, real) else args, options)
+        return gives
+    return act
+
+
+def _asks_you(module, path: str, real, gives=None):
+    """What waits for you to press a key, or to answer: nobody does."""
+    def asks(*args, **options):
+        Programs.lacks("device", "the keyboard", True)
+        return gives
+    return asks
+
+
+def _device(module, path: str, real, what: str, error: tuple):
+    """Something your machine has: it isn't there for your code, which gets the error it gets where there is none."""
+    def asks(*args, **options):
+        __tracebackhide__ = True
+        Programs.lacks("device", what, True)
+        raise _its_own(module, *error)
+    return asks
+
+
+def _puts(module, path: str, real, what: str, key: int = 0):
+    """What puts something where your machine keeps it, by the first arguments (key): it is there for the rest of the call alone."""
+    act = _acts(module, path, real)
+
+    def puts(*args, **options):
+        act(*args, **options)
+        Programs.held[what, tuple(map(str, args[:key]))] = args[key] if len(args) > key else None
+    return puts
+
+
+def _takes(module, path: str, real, what: str, key: int = 0, empty=None):
+    """What takes it from there: what the call itself put there, and nothing of yours."""
+    def takes(*args, **options):
+        place = what, tuple(map(str, args[:key]))
+        if place not in Programs.held:
+            Programs.lacks("device", what, True)
+        return Programs.held.get(place, empty)
+    return takes
+
+
+def _window(module, path: str, real):
+    def create(*args):
+        __tracebackhide__ = True
+        if not args[5:6] or not args[5]:  # Tcl alone, which opens none
+            return real(*args)
+        Programs.lacks("display", "", True)
+        raise _its_own(module, "TclError", "no display name and no $DISPLAY environment variable")
+    return create
+
+
+def _camera(module, path: str, real):
+    def capture(*args, **options):
+        if not isinstance(args[0] if args else options.get("index"), int):  # a film, or none yet
+            return real(*args, **options)
+        Programs.lacks("device", "the camera", True)
+        return real()
+    return capture
+
+
+def _port(module, path: str, real):
+    def opens(self):
+        __tracebackhide__ = True
+        Programs.lacks("device", f"the serial port {self.port}", True)
+        raise _its_own(module, "SerialException", f"could not open port {self.port!r}: {os.strerror(errno.ENOENT)}")
+    return opens
+
+
+def _pipe(module, path: str, real):
+    def create(name, *args, **options):
+        __tracebackhide__ = True
+        if not re.match(r"\\\\[.?]\\pipe\\", str(name), re.IGNORECASE):
+            return real(name, *args, **options)
+        Programs.lacks("service", str(name), True)
+        raise _its_own(module, "error", 2, "CreateFile", "The system cannot find the file specified.")
+    return create
+
+
+def _native(module, path: str, real):
+    """What Windows' own libraries, and C's, have that acts outside your code (_NATIVE), as ctypes finds it."""
+    def finds(self, name):
+        found = real(self, name)
+        if name not in _NATIVE:
+            return found
+
+        def act(*args):
+            if not Programs.on:
+                return found(*args)
+            library = re.split(r"[\\/]", str(self._name or "C"))[-1]
+            _do(f"{library}.{name}", [getattr(arg, "value", arg) for arg in args], {})
+            return 0 if name == "system" else 42  # done, as each of them says so: ShellExecute by a number over 32
+        return _Native(found, act)
+    return finds
+
+
+class _Native(_StandIn):
+    """One of them, as ctypes gives it. Its types go to the real one, for when the stand-ins are gone."""
+
+    def __setattr__(self, name, value):
+        if name in ("argtypes", "restype", "errcheck"):
+            setattr(vars(self)["__wrapped__"], name, value)
+        super().__setattr__(name, value)
+
+
+def _by_asyncio(module, path: str, real):
+    """uvloop connects by itself. asyncio's own loops do what its do, through Python's sockets."""
+    def makes(*args, **options):
+        if path == "install":  # they are what your code has already
             return None
-        return end
+        if path == "run":
+            options.pop("loop_factory", None)
+            return asyncio.run(*args, **options)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            return asyncio.new_event_loop() if path == "new_event_loop" else asyncio.DefaultEventLoopPolicy()
+    return makes
 
-    for name in ("suspend", "resume", "terminate", "kill", "send_signal"):
-        setattr(process, name, spared(name, getattr(process, name)))
+
+def _spares(module, path: str, real):
+    """psutil ends another process by no function of Python's own on Windows. None but your code's own ends, or stops."""
+    def end(self, *args):
+        if _is_own(self.pid):
+            return real(self, *args)
+        if self.pid != PID:
+            name = path.rpartition(".")[2]
+            _tell([["kill", *([] if name == "kill" else [f"({name})"]), str(self.pid)]])
+        return None
+    return end
 
 
-_SPARED = f"\n\nimport sys\nsys.modules[{__name__!r}].spare(Process)\n".encode()
+_postgres, _mysql, _oracle, _of_microsoft = (functools.partial(_database, port=port) for port in (5432, 3306, 1521, 1433))
+_clicks = ("click leftClick rightClick middleClick doubleClick tripleClick moveTo move moveRel dragTo drag dragRel mouseDown mouseUp "
+           "scroll hscroll vscroll write typewrite press keyDown keyUp hotkey")
+_NO_SOUND = "the loudspeaker or the microphone"
+# What each reaches by itself, by no socket, program or file of Python's own: the names of what does -> what stands in for it
+_PACKAGES: dict = {
+    "psutil": {_spares: "Process.suspend Process.resume Process.terminate Process.kill Process.send_signal"},
+    # the drivers of databases
+    "psycopg2": {_postgres: "connect"},
+    "psycopg": {_postgres: "connect Connection.connect AsyncConnection.connect"},
+    "MySQLdb": {functools.partial(_mysql, first=(2003,)): "connect Connect Connection"},
+    "mysql.connector": {_mysql: "connect"},
+    "pymssql": {_of_microsoft: "connect"},
+    "pyodbc": {functools.partial(_of_microsoft, first=("08001",)): "connect"},
+    "oracledb": {_oracle: "connect connect_async create_pool create_pool_async"},
+    "cx_Oracle": {functools.partial(_oracle, place=2): "connect Connection SessionPool"},
+    "ibm_db_dbi": {functools.partial(_database, port=50000): "connect pconnect"},
+    **dict.fromkeys(("pymongo.topology", "pymongo.synchronous.topology", "pymongo.asynchronous.topology"),
+                    {_mongo: "Topology.select_servers"}),
+    # asyncio's loops, written in C
+    "uvloop": {_by_asyncio: "install run new_event_loop EventLoopPolicy"},
+    "winloop": {_by_asyncio: "install run new_event_loop EventLoopPolicy"},
+    # other applications, and other programs' pipes, on Windows
+    "win32com.client": {_application: "Dispatch DispatchEx DispatchWithEvents GetActiveObject GetObject"},
+    "comtypes.client": {_application: "CreateObject GetActiveObject CoGetObject"},
+    "win32file": {_pipe: "CreateFile"},
+    "ctypes": {_native: "CDLL.__getitem__"},
+    "win32service": {_acts: "StartService ControlService CreateService DeleteService ChangeServiceConfig"},
+    # the screen, the mouse and the keyboard
+    "_tkinter": {_window: "create"},
+    "cv2": {_acts: "imshow namedWindow moveWindow resizeWindow setWindowTitle setMouseCallback createTrackbar destroyWindow "
+                   "destroyAllWindows", functools.partial(_asks_you, gives=-1): "waitKey waitKeyEx pollKey", _camera: "VideoCapture"},
+    "PIL.ImageGrab": {functools.partial(_device, what="the screen", error=("OSError", "screen grab failed")): "grab",
+                      functools.partial(_takes, what="the clipboard"): "grabclipboard"},
+    "pyautogui": {_acts: _clicks, functools.partial(_acts, gives=contextlib.nullcontext()): "hold",
+                  _asks_you: "alert confirm prompt password"},
+    "pydirectinput": {_acts: _clicks},
+    "keyboard": {_acts: "send press release press_and_release write hook on_press on_release add_hotkey block_key remap_key",
+                 _asks_you: "read_event wait", functools.partial(_asks_you, gives=""): "read_key read_hotkey",
+                 functools.partial(_asks_you, gives=False): "is_pressed"},
+    "mouse": {_acts: "click double_click right_click press release move drag wheel hook on_click"},
+    "pynput.keyboard": {_acts: "Controller.press Controller.release Controller.type Controller.touch"},
+    "pynput.mouse": {_acts: "Controller.press Controller.release Controller.click Controller.move Controller.scroll "
+                            "Controller._position_set"},
+    "win32api": {functools.partial(_acts, gives=1): "MessageBox MessageBoxEx ShellExecute", _acts: (
+        "keybd_event mouse_event SetCursorPos TerminateProcess ExitWindowsEx InitiateSystemShutdown")},
+    "win32gui": {functools.partial(_acts, gives=1): "MessageBox PostMessage SendMessage SetForegroundWindow ShowWindow MoveWindow "
+                                                    "SetWindowPos Shell_NotifyIcon"},
+    # what else a machine has one of
+    "winsound": {_acts: "Beep PlaySound MessageBeep"},
+    "playsound": {_acts: "playsound"},
+    "pyttsx3": {functools.partial(_device, what="the loudspeaker", error=("RuntimeError", "no audio device")): "init"},
+    "sounddevice": {functools.partial(_device, what=_NO_SOUND, error=("PortAudioError", "Error querying device -1")): (
+        "play rec playrec Stream InputStream OutputStream RawStream RawInputStream RawOutputStream")},
+    "pyaudio": {functools.partial(_device, what=_NO_SOUND, error=(
+        "OSError", -9996, "Invalid input device (no default output device)")): "PyAudio.open"},
+    "serial": {_port: "Serial.open"},
+    "pyperclip": {functools.partial(_puts, what="the clipboard"): "copy",
+                  functools.partial(_takes, what="the clipboard", empty=""): "paste"},
+    "win32clipboard": {functools.partial(_device, what="the clipboard", error=("error", 5, "OpenClipboard", "Access is denied.")):
+                       "OpenClipboard"},
+    "win32print": {functools.partial(_device, what="the printer", error=("error", 1801, "OpenPrinter", "The printer name is invalid.")):
+                   "OpenPrinter"},
+    "keyring": {functools.partial(_puts, what="the password store", key=2): "set_password delete_password",
+                functools.partial(_takes, what="the password store", key=2): "get_password get_credential"},
+    "syslog": {_acts: "syslog"},
+}
+_NATIVE = set(
+    "MessageBoxA MessageBoxW MessageBoxExA MessageBoxExW MessageBeep Beep SystemParametersInfoA SystemParametersInfoW LockWorkStation "
+    "ExitWindowsEx InitiateSystemShutdownW SetSuspendState mouse_event keybd_event SendInput SetCursorPos SetWindowsHookExA "
+    "SetWindowsHookExW BlockInput ShellExecuteA ShellExecuteW ShellExecuteExW Shell_NotifyIconA Shell_NotifyIconW TerminateProcess "
+    "WinExec SHEmptyRecycleBinA SHEmptyRecycleBinW OpenClipboard EmptyClipboard SetClipboardData mciSendStringA mciSendStringW "
+    "system reboot".split())
+# What keeps a package written in C from your screen, your loudspeaker, and what runs on your machine, told by the environment
+UNSEEN = {"MPLBACKEND": "Agg", "QT_QPA_PLATFORM": "offscreen", "SDL_VIDEODRIVER": "dummy", "SDL_AUDIODRIVER": "dummy",
+          "DBUS_SESSION_BUS_ADDRESS": "unix:path=/llmproof/none", "DBUS_SYSTEM_BUS_ADDRESS": "unix:path=/llmproof/none",
+          "grpc_proxy": "http://127.0.0.1:9", "no_grpc_proxy": "none.invalid"}
+
+
+def _in_its_place(path: str, real, function: typing.Callable):
+    """What a package has in the place of something of its own, for as long as the stand-ins are there: a class where that is one,
+    for your code to make its own of, and a method where that is one."""
+    if isinstance(real, type) and real.__flags__ & 1 << 10:  # one that others can be made of (Py_TPFLAGS_BASETYPE)
+        def makes(cls, *args, **options):
+            __tracebackhide__ = True
+            return (function if Programs.on else real)(*args, **options)
+        return type(real.__name__, (real,), {"__new__": makes, "__module__": real.__module__, "__doc__": real.__doc__, "_llmproofs": True})
+    if not _is_method(path, real):
+        def stands(*args, **options):
+            __tracebackhide__ = True
+            return (function if Programs.on else real)(*args, **options)
+        return _StandIn(real, stands)
+
+    @functools.wraps(real)
+    def method(self, *args, **options):
+        __tracebackhide__ = True
+        return (function if Programs.on else real)(self, *args, **options)
+    setattr(method, "_llmproofs", True)
+    return method
+
+
+_late: set = set()  # those of _PACKAGES written in C, whose names may not be there yet as they load
+
+
+def _see_to_late() -> None:
+    for name in list(_late):
+        if name in sys.modules:
+            loaded(name)
+            _late.discard(name)
+
+
+def loaded(name: str, module=None, swap: typing.Callable = setattr) -> None:
+    """One of _PACKAGES has loaded: put in place what stands in for what it has."""
+    module = module or sys.modules[name]
+    for maker, paths in _PACKAGES[name].items():
+        for path in paths.split():
+            *holders, last = path.split(".")
+            try:
+                holder = functools.reduce(getattr, holders, module)
+                real = getattr(holder, last)
+            except AttributeError:  # another version of it, or its names aren't there yet
+                continue
+            if not getattr(real, "_llmproofs", False):
+                swap(holder, last, _in_its_place(path, real, maker(module, path, real)))
 
 
 class _Loads(importlib.machinery.SourceFileLoader):
-    """Loads psutil from its file, with spare() at the end of it."""
+    """Loads one of _PACKAGES from its file, with a call of loaded() at the end of it."""
 
     def path_stats(self, path):
         raise OSError("llmproof: this text isn't the file's own, so no bytecode kept for the file is either")
 
     def get_data(self, path):
-        return super().get_data(path) + (_SPARED if path == self.path else b"")
+        ends = f"\n\nimport sys\nsys.modules[{__name__!r}].loaded({self.name!r})\n".encode()
+        return super().get_data(path) + (ends if path == self.path else b"")
+
+
+class _LoadsNative(importlib.machinery.ExtensionFileLoader):
+    """Loads one written in C, most of which have their names from the start."""
+
+    def create_module(self, spec):
+        module = super().create_module(spec)
+        loaded(self.name, module)
+        return module
 
 
 class _Finder:
-    """The first of the finders, for psutil alone."""
+    """The first of the finders, for _PACKAGES alone."""
 
     def find_spec(self, fullname, path=None, target=None):
-        if fullname != "psutil":
+        if _late:
+            _see_to_late()
+        if fullname not in _PACKAGES:
             return None
         for finder in sys.meta_path:
             find = getattr(finder, "find_spec", None) if finder is not self else None
             spec = find(fullname, path, target) if find is not None else None
             if spec is not None:
-                if type(spec.loader) is importlib.machinery.SourceFileLoader:
-                    spec.loader = _Loads(spec.loader.name, spec.loader.path)
+                for loader in (_Loads, _LoadsNative):
+                    if type(spec.loader) is loader.__base__:
+                        spec.loader = loader(spec.loader.name, spec.loader.path)
+                if type(spec.loader) is not _Loads:  # the others get theirs a step later: seen to as anything else is imported,
+                    _late.add(fullname)  # or as the next call starts
                 return spec
         return None
 
@@ -944,8 +1539,19 @@ def install(root, swap: typing.Callable = setattr) -> None:
     does, which takes them away when a test ends."""
     if Programs.on:
         return
-    before = {id(getattr(module, name)): (module, name) for module, names in (
-        (os, _WAYS), (webbrowser, ("open",)), (shutil, ("which",)), (asyncio, _SOON)) for name in names if hasattr(module, name)}
+    with contextlib.suppress(ImportError):  # now, so that what stands in for it is there from the first call on
+        if sys.platform == "win32":
+            import winsound  # noqa: F401
+        else:
+            import syslog  # noqa: F401
+    places: dict = {}  # id of what was somewhere -> that, and what stands in for it now
+
+    def put(holder, name: str, made) -> None:
+        was = getattr(holder, name, None)
+        swap(holder, name, made)
+        if was is not None:
+            places[id(was)] = was, made
+
     swap(Programs, "on", True)
     Programs.roots, Programs.process = _by_each_name(root), os.getpid()
     Programs.others = tuple((path, stands) for folder, stands in ((tempfile.gettempdir(), "<temp>/"), (os.path.expanduser("~"), "~/"))
@@ -959,17 +1565,22 @@ def install(root, swap: typing.Callable = setattr) -> None:
     swap(subprocess.CalledProcessError, "__init__", _checked(subprocess.CalledProcessError.__init__))
     for name, stands_in in _WAYS.items():
         if hasattr(os, name):
-            swap(os, name, _StandIn(getattr(os, name), stands_in(getattr(os, name))))
-    swap(webbrowser, "open", _browses(webbrowser.open))
-    swap(shutil, "which", _finds(shutil.which))
+            put(os, name, _StandIn(getattr(os, name), stands_in(getattr(os, name))))
+    put(webbrowser, "open", _browses(webbrowser.open))
+    put(shutil, "which", _finds(shutil.which))
     for name in _SOON:
         made = _starts_soon(getattr(asyncio, name), name.endswith("shell"))
         for module in (asyncio, asyncio.subprocess):
-            swap(module, name, made)
-    if "psutil" in sys.modules:
-        spare(sys.modules["psutil"].Process)
+            put(module, name, made)
+    for name, stands_in in _SOCKETS.items():
+        if hasattr(socket.socket, name):
+            swap(socket.socket, name, stands_in(getattr(socket.socket, name)))
+    _by_windows(swap)
+    for name in _PACKAGES:
+        if name in sys.modules:
+            loaded(name, swap=put)
     swap(sys, "meta_path", [_Finder(), *sys.meta_path])
     for module in list(sys.modules.values()):  # from os import system: a name of its own for the function
         for name, value in list(getattr(module, "__dict__", {}).items()) if isinstance(module, types.ModuleType) else ():
-            if id(value) in before and module.__name__ != __name__:
-                swap(module, name, getattr(*before[id(value)]))
+            if id(value) in places and module.__name__ != __name__:
+                swap(module, name, places[id(value)][1])

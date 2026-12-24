@@ -27,6 +27,7 @@ folder. If a test leaves one of llmproof's workspaces behind there, the session 
 | `test_security.py` | Rules over everything the source archive ships: no `exec` or `eval` (not even as text), no shell, argument lists only, pinned actions, workflows that never put pull-request text into a script |
 | `test_hardening.py` | Each control in SECURITY.md's threat model, with an attack: secrets in the environment and in reports, the network, links and junctions in `.llmproof/`, committed caches, sessions and histories |
 | `test_files.py`, `test_programs.py` | What the code llmproof calls does to your machine: some 220 operations on files, each ending as it does for real and none reaching your files, and every way to start a program or end a process, none of which does |
+| `test_reach.py` | What your machine has running already, none of which a call reaches: a server that must see no connection, database drivers written in C, other applications, the screen, the keyboard, the clipboard |
 | `test_commands.py`, `test_lacks.py`, `test_failures.py` | What is compared where nothing real happened: the programs a call asked for, what this machine lacks, a file that is missing, a program that fails |
 | `test_limits.py` | What a process llmproof starts can do to the machine: an output flood, a memory hog, too many processes, a child that leaves its process group, Ctrl+C. Nothing a run starts may outlive it |
 | `test_temp_leak.py` | Known bug K1: workspaces killed in every phase, 20 quick runs (500 with `LLMPROOF_LEAK_RUNS=500`), the sweep, `llmproof clean` |

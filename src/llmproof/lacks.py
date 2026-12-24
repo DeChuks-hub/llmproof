@@ -1,5 +1,5 @@
 """What this machine lacks and your code has where it runs for real: a program, a package, a file, an environment variable, an
-answer at the keyboard, or from a program (llmproof starts none: _programs.py).
+answer at the keyboard, or from a program (llmproof starts none, and lets your code reach none that runs: _programs.py).
 
 The harness records what each call asked for and went without (_harness.Lacks). A result that came of that says nothing about
 the change, unless the other version asked for the same (outcomes.same_outcome). Here is how the engine tells which environment
@@ -72,7 +72,9 @@ _NEEDS = {
     "library": "the library {}, which isn't on this machine",
     "graphics card": "a graphics card, which this machine lacks or which isn't set up here",
     "machine": "an answer from {}, which llmproof doesn't let your code reach",
-    "service": "a service at {}, which doesn't answer here",
+    "service": "the service at {}, which llmproof doesn't let your code reach",
+    "application": "the application {}, which llmproof doesn't let your code reach",
+    "device": "{}, which llmproof doesn't let your code reach",
     "database": "the database {}, which has no tables here",
     "keyboard": "an answer at the keyboard, which a check can't give",
     "arguments": "a command-line argument, which a call isn't given",
@@ -83,6 +85,9 @@ _NEEDS = {
     "kept file": "the file {}, which llmproof keeps from your code, as it may hold secrets or is too big to copy",
     "shared file": "the file {}, which another process your code started may have changed",
 }
+
+
+BEYOND = ("service", "application", "device", "display")  # what your machine may have, and a call on made-up values never gets
 
 
 def named(calls: Iterable[Iterable], hidden: Collection[str] = ()) -> str:

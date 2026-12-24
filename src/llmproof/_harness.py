@@ -25,7 +25,6 @@ import dataclasses
 import datetime
 import decimal
 import enum
-import errno
 import faulthandler
 import fractions
 import functools
@@ -64,8 +63,8 @@ _LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1", ""}
 
 
 def _is_local(host: object) -> bool:
-    """This machine's own addresses only: 127.x.x.x and ::1, as numbers. A name that only starts
-    like one (127.attacker.example) is a name for DNS to look up, so it is not local."""
+    """This machine's own addresses only: 127.x.x.x and ::1, as numbers, and 0.0.0.0, which stands for each of its own. A name
+    that only starts like one (127.attacker.example) is a name for DNS to look up, so it is not local."""
     if isinstance(host, bytes):
         host = host.decode("ascii", "replace")
     host = str(host).strip("[]").split("%")[0].lower()
@@ -76,7 +75,7 @@ def _is_local(host: object) -> bool:
     except ValueError:
         return False
     mapped = getattr(address, "ipv4_mapped", None)  # ::ffff:127.0.0.1
-    return address.is_loopback or bool(mapped and mapped.is_loopback)
+    return address.is_loopback or address.is_unspecified or bool(mapped and mapped.is_loopback)
 
 
 class Away:
@@ -141,8 +140,6 @@ class Lacks:
 
 
 PROXY_NAMES = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
-# A connection begun and not made yet, which is no failure
-_NOT_YET = {errno.EINPROGRESS, errno.EWOULDBLOCK, errno.EALREADY, getattr(errno, "WSAEWOULDBLOCK", errno.EWOULDBLOCK)}
 # How a request sent to a proxy starts: "CONNECT api.example.com:443 HTTP/1.1", "GET http://api.example.com/ HTTP/1.1"
 _ASKED_OF_A_PROXY = re.compile(rb"[A-Z]+ (?:[a-z][a-z0-9+.-]*://)?(?:[^\s/@]*@)?(\[[^\]\s]*\]|[^\s/:?#]+)")
 
@@ -165,6 +162,7 @@ def _proxy_ports() -> set:
 def block_network() -> None:
     """Refuse connections to anything but this machine. A request sent through the run's proxy (HTTP_PROXY)
     goes to llmproof's own listener on this machine, which refuses it at once (sandbox.Refuser). Each is counted (Away).
+    What runs on this machine, your own tests may need. A call on inputs llmproof made up reaches none of it (_programs.py).
 
     This stops accidental network calls from the code under test. It is not a
     security boundary: code that is trying to get around it can.
@@ -173,7 +171,6 @@ def block_network() -> None:
 
     proxies = _proxy_ports()
     asking: weakref.WeakSet = weakref.WeakSet()  # connections to the proxy yet to say which machine they are for
-    waiting: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()  # connections begun and not ended yet -> to where
 
     def check(address, sock=None):
         if not isinstance(address, tuple) or not address:
@@ -196,35 +193,11 @@ def block_network() -> None:
         name = host.decode("ascii", "replace") if isinstance(host, bytes) else str(host)
         return name.lower() == socket.gethostname().lower()
 
-    def service(address, code=1) -> None:  # one on this machine, by its port, and whether it answered
-        if not (isinstance(address, tuple) and address[1:2] and address[1] in proxies):
-            Lacks.ask("service", f"localhost:{address[1]}" if isinstance(address, tuple) else os.fsdecode(address), bool(code))
-
     def connects(real):
         def connect(self, address):
             check(address, self)
-            try:
-                code = real(self, address)
-            except BlockingIOError:  # asyncio's: it asks later how that ended (SO_ERROR)
-                waiting[self] = address
-                raise
-            except OSError:
-                service(address)
-                raise
-            if code in _NOT_YET:  # connect_ex, which gives back the error
-                waiting[self] = address
-            else:
-                service(address, code or 0)
-            return code
+            return real(self, address)
         return connect
-
-    def asks_how(real):
-        def getsockopt(self, level, option, *size):
-            found = real(self, level, option, *size)
-            if option == socket.SO_ERROR and level == socket.SOL_SOCKET and self in waiting:
-                service(waiting.pop(self), found)
-            return found
-        return getsockopt
 
     def sends(real):
         def send(self, data, *args):
@@ -243,7 +216,6 @@ def block_network() -> None:
     # This process's own socket methods, replaced on purpose: the network block (mypy can't see a method set)
     socket.socket.connect = connects(socket.socket.connect)  # type: ignore[method-assign]
     socket.socket.connect_ex = connects(socket.socket.connect_ex)  # type: ignore[method-assign]
-    socket.socket.getsockopt = asks_how(socket.socket.getsockopt)  # type: ignore[method-assign]
     socket.socket.send = sends(socket.socket.send)  # type: ignore[method-assign]
     socket.socket.sendall = sends(socket.socket.sendall)  # type: ignore[method-assign]
     socket.getaddrinfo = looks_up(socket.getaddrinfo)
@@ -272,9 +244,7 @@ def block_network() -> None:
 
         def connect_ex(self, conn, address):
             check(address, conn)
-            begun = real_connect(self, conn, address)
-            begun.add_done_callback(lambda done: done.cancelled() or service(address, int(done.exception() is not None)))
-            return begun
+            return real_connect(self, conn, address)
 
         def send(self, conn, buf, flags=0):
             asks(conn, buf)
@@ -292,7 +262,7 @@ def block_network() -> None:
 # ------------------------------------------------------------------ what this machine lacks
 
 FILES: typing.Any = None  # your project's files, as the code that runs here finds them (_files.View); None without a home
-PROGRAMS: typing.Any = None  # and the programs it asks for, none of which starts (_programs.Programs)
+PROGRAMS: typing.Any = None  # and what it asks of your machine: no program starts, and none is reached (_programs.Programs)
 
 
 def find_files(home: dict) -> None:
@@ -304,14 +274,17 @@ def find_files(home: dict) -> None:
 
 
 def stop_programs(home: dict) -> None:
-    """Let the code that runs here find its project's files (find_files) and start no program, but for one that only looks
-    (_programs.py)."""
+    """Let the code that runs here find its project's files (find_files), start no program, but for one that only looks, and reach
+    none that runs (_programs.py)."""
     global PROGRAMS
     import llmproof_programs  # first: it looks for a program with Python's own functions, not with what stands in for them
 
     find_files(home)
     PROGRAMS = FILES.programs = llmproof_programs.Programs
+    FILES.sees = llmproof_programs.sees
     PROGRAMS.note, PROGRAMS.began, PROGRAMS.folder = _asks_a_program, _started, lambda: FILES.cwd
+    PROGRAMS.lacks, PROGRAMS.local, PROGRAMS.away, PROGRAMS.proxies = Lacks.ask, _is_local, Away.reached, frozenset(_proxy_ports())
+    os.environ.update(llmproof_programs.UNSEEN)
     llmproof_programs.install(home["root"])
     PROGRAMS.again()
 
@@ -469,6 +442,8 @@ def _want(error: BaseException, since: int) -> list:
     if PROGRAMS is not None and PROGRAMS.asked and str(PROGRAMS.pid) in _safe_str(error):  # a process that never started
         return [("answer", PROGRAMS.last)]
     kind, asked = (type(error).__module__, type(error).__name__), [key for key, tick in Lacks.asked.items() if tick > since]
+    if kind[0].partition(".")[0] == "grpc" and "UNAVAILABLE" in _safe_str(error):  # it connects by itself (_programs.UNSEEN)
+        return [("machine", "a gRPC server")]
     if isinstance(error, ModuleNotFoundError) and error.name:
         return [] if _known(error.name) else [("package", error.name)]
     if isinstance(error, FileNotFoundError) and isinstance(error.filename, (str, bytes, os.PathLike)):

@@ -63,8 +63,12 @@ def _key(path: str) -> str:
 _INSTALLED = (os.sep + "site-packages" + os.sep, os.sep + "dist-packages" + os.sep)
 _STDLIB = tuple({_key(sysconfig.get_paths()[name]) + os.sep for name in ("stdlib", "platstdlib")})
 _HERE = _key(os.path.dirname(os.path.abspath(__file__)))
-_DEVICE = re.compile(r"\\\\\.\\|(?:.*[\\/])?(?:nul|con|aux|prn|conin\$|conout\$|(?:com|lpt)\d):?$" if os.name == "nt"
+_DEVICE = re.compile(r"\\\\(?:\.|\?\\pipe)\\|(?:.*[\\/])?(?:nul|con|aux|prn|conin\$|conout\$|(?:com|lpt)\d):?$" if os.name == "nt"
                      else r"/dev/(?!shm/)|/proc/|/sys/", re.IGNORECASE)
+# Those your code opens: what is never full and always empty, the terminal, and to read, what the system says of itself. No serial
+# port, disk or camera, nor another program's pipe
+_OPENED = re.compile(r"(?:\\\\\.\\|.*[\\/])?(?:nul|con|conin\$|conout\$):?$" if os.name == "nt" else
+                     r"/dev/(?:null|zero|full|u?random|tty|ptmx|std(?:in|out|err)|(?:fd|pts)/\d+)$", re.IGNORECASE)
 # What changes a file, as Python's audit events name it, and where each says which: what no function here stands in for (a
 # function another module took before, io.FileIO) is refused outside llmproof's own folder
 _CHANGES = {"open": (0,), "os.remove": (0,), "os.rmdir": (0,), "os.mkdir": (0,), "os.rename": (0, 1), "os.link": (0, 1),
@@ -276,6 +280,7 @@ class View:
         self.taken: list[str] = []  # what this call goes without, to see what the code does then (take)
         self.sought = False  # whether it looked for any of that
         self.programs: typing.Any = None  # the programs the code asked for, none of which started (_programs.Programs)
+        self.sees: typing.Any = None  # what refuses a socket an address of your machine's or another's (_programs.sees)
         self.copies = os.path.join(real.getcwd(), f"files-{os.getpid()}")  # llmproof's folder for them, with
         self.numbers, self.first = itertools.count(1), 1  # a number before each name, and the first of this call's
         self.new: list[str] = []  # what this call made there
@@ -411,6 +416,13 @@ class View:
         full = self.full(text if dir_fd is None else os.path.join(self.descriptors[dir_fd], text))
         return _Asked(given, text, self.follow(full, itself) if self.links else full)
 
+    def keeps_from(self, path, writes: bool) -> None:
+        """Refuse to open a device of your machine's, as where there is none."""
+        text = os.fsdecode(path) if isinstance(path, (str, bytes, os.PathLike)) else ""
+        if _DEVICE.match(text) and not _OPENED.match(text) and (writes or not text.startswith(("/proc/", "/sys/"))):
+            self.ask("device", f"the device {text}", True)
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), path)
+
     def follow(self, full: str, itself: bool) -> str:
         """A path with each link the code made on the way replaced by what it leads to."""
         for _ in range(40):  # as many as the system itself follows
@@ -539,7 +551,7 @@ class View:
         the code's own doing."""
         text = os.fsdecode(path)
         full = self.full(text) if full is None else full
-        if self.direct(full):
+        if self.direct(full) or _DEVICE.match(text):
             return None
         if not os.path.isabs(text) and self.cwd == self.root:
             return "file", os.path.normpath(text).replace(os.sep, "/")
@@ -709,7 +721,10 @@ class View:
     def guard(self, event: str, args: tuple) -> None:  # pragma: no cover - the audit hook
         """Refuse a change to a file outside llmproof's own folder that none of the functions here stands in for."""
         if event in _REGISTRY:
+            self.ask("device", "the Windows registry", True)
             raise PermissionError(errno.EACCES, "llmproof keeps the code it runs from changing the Windows registry")
+        if event in ("socket.connect", "socket.sendto", "socket.sendmsg") and self.sees is not None:
+            self.sees(event, *args)
         if event not in _CHANGES or getattr(_trusted, "now", False) or \
                 event == "open" and not (isinstance(args[2], int) and args[2] & _WRITES):
             return
@@ -883,6 +898,8 @@ def _functions(view: View) -> dict[str, typing.Callable]:
     def opens(path, flags, mode=0o777, *, dir_fd=None):
         __tracebackhide__ = True
         asked = view.reach(path, dir_fd)
+        if asked is None:
+            view.keeps_from(path, bool(flags & _WRITES))
         if asked is None or flags & _WRITES and view.lets(asked.full):
             return real.open(path, flags, mode, **({} if dir_fd is None else {"dir_fd": dir_fd}))
         if flags & _WRITES:
@@ -981,6 +998,8 @@ def _opens(view: View) -> typing.Callable:
     def opens(file, mode="r", buffering=-1, encoding=None, errors=None, newline=None, closefd=True, opener=None):
         __tracebackhide__ = True
         asked = None if opener is not None or not isinstance(mode, str) else view.reach(file)
+        if asked is None and isinstance(mode, str):
+            view.keeps_from(file, any(c in mode for c in "wxa+"))
         writes = asked is not None and any(c in mode for c in "wxa+")
         if asked is None or writes and view.lets(asked.full):
             before, _trusted.now = getattr(_trusted, "now", False), opener is not None or writes

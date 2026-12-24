@@ -1118,8 +1118,15 @@ def _first_program(outcome: dict) -> str:
 
 
 def _runs_programs(c: _Candidate) -> bool:
-    """Whether the call a finding shows asks for a program, in either version: its test is to start none."""
-    return any(oc.told(o) for o in (c.expect, c.other) if o) or "programs" in (c.extra.get("fault") or {})
+    """Whether the call a finding shows asks for a program, or for one that runs, in either version: its test is to start none, and
+    to reach none."""
+    return any(oc.told(o) for o in (c.expect, c.other) if o) or "programs" in (c.extra.get("fault") or {}) or bool(_beyond(c))
+
+
+def _beyond(c: _Candidate) -> list:
+    """What of your machine the call a finding shows asks for, in either version, as [kind, name] pairs: nothing lets it get there."""
+    asked = [key for o in (c.expect, c.other) if o for key in (*(o.get("asked") or ()), *(o.get("lacks") or ()))]
+    return [list(key) for key in dict.fromkeys((kind, name) for kind, name, *_ in asked) if key[0] in lacks.BEYOND]
 
 
 def _keeps(expect: dict, other: dict) -> bool:
@@ -5405,12 +5412,17 @@ class _Run:
         missing = _working_folder(c.expect, c.other)
         if missing and "programs" not in (c.extra.get("fault") or {}):
             facts.append(("depends on", f"the folder it runs in: {missing!r} isn't there, nor in your project's folder"))
-        if _runs_programs(c):
+        beyond = _beyond(c)
+        if beyond:
+            facts.append(("your machine", f"the call needs {lacks.named([beyond])}, nor does the test"))
+        if _runs_programs(c) and (not beyond or oc.told(c.expect) or oc.told(c.other or {})):
             ends, asked = (c.extra.get("fault") or {}).get("programs", 0), oc.told(c.expect) or oc.told(c.other or {})
             these = "these programs" if ends != 0 or "ran" in (c.check_args or {}) else \
                 f"the programs it asks for (`{oc.around(asked[0])}`{f' and {len(asked) - 1} more' if len(asked) > 1 else ''})"
             facts.append(("programs", f"llmproof starts none of {these}, nor does the test: each " + (
-                "ends at once, as if it had done what it was asked" if ends == 0 else "fails at once" if ends else "is missing")))
+                "ends at once, as if it had done what it was asked" if ends == 0 else "fails at once" if ends else "is missing"))
+                if not asked or not all(map(oc.is_a_call, asked)) else
+                ("your machine", "llmproof does none of this to it, nor does the test: what the call asks for is noted, and nothing happens"))
         return facts
 
     def _call_text(self, c: _Candidate) -> str:

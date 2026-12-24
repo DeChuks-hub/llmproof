@@ -765,6 +765,7 @@ def test_the_findings_conftest_is_written_word_for_word():
         "import pytest",
         "",
         "ROOT = Path(__file__).resolve().parent / '../..'",
+        'os.environ.setdefault("MPLBACKEND", "Agg")  # a plot your code draws opens no window',
         "",
         "for folder in reversed(['.', 'src']):",
         "    path = str((ROOT / folder).resolve())",
