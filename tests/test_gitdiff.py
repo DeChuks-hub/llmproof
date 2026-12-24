@@ -51,6 +51,16 @@ def test_a_failing_git_command_is_named_with_the_last_line_git_wrote(tmp_path):
     assert str(quiet.value) == "git rev-parse failed: no output"
 
 
+def test_what_git_keeps_is_not_guessed_where_git_cant_say(tmp_path):
+    repo = _repo(tmp_path, {"app/m.py": "x = 1\n", "data/a.csv": "1\n", ".env.example": "KEY=\n", ".env": "KEY=1\n"})
+    assert gitdiff.kept_secrets(repo) == [".env", ".env.example"] and gitdiff.tracked(repo, "data")
+    assert gitdiff.holds_python(repo, "app") and not gitdiff.holds_python(repo, "data")
+    away = tmp_path / "no-repository"
+    away.mkdir()
+    assert gitdiff.kept_secrets(away) == [] and not gitdiff.tracked(away, "data")
+    assert gitdiff.holds_python(away, "data")  # so nothing is taken from under your code that may be part of it
+
+
 def test_a_base_that_looks_like_an_option_is_refused(tmp_path):
     repo = _repo(tmp_path, {"m.py": "x = 1\n"})
     with pytest.raises(gitdiff.GitError, match="^'--output=/tmp/x' is not a commit, branch or tag$"):
