@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **A call that never ends costs a JavaScript check seconds, and no other function its turn.** Nothing in Node can stop
+  a loop from inside its process, so llmproof waited out the time of the whole run for each input that made one, up to
+  four times in each version. The functions that came after the fourth in a file were never called, and the report
+  counted them as checked. A run that gets no further is ended now, the inputs likeliest to end are tried first, and
+  each function of the file has its turn. A check that took 292 seconds takes 20. A function that never ended, or that
+  no input reached, is named in a note and not counted as checked, and so is an old version that didn't load.
 - **A JavaScript check on Windows no longer waits for the antivirus.** Its scan of the results the harness writes, JSON
   in one line, took up to 16 seconds for 10 KB each time the file opened: a check of one function that returns a list
   of texts took 80 seconds. The results are compressed now, and the same check takes 3.

@@ -30,8 +30,11 @@ import posixpath
 import random
 import re
 import shutil
+import time
 import urllib.parse
 import zlib
+from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -693,11 +696,11 @@ def _same_value(a, b) -> bool:
 
 
 def same_outcome(a: dict | None, b: dict | None, declared: bool = True) -> bool | None:
-    """Whether two calls did the same; None where they can't be compared: one wasn't run, one used what only the program that
-    runs the code provides, or one went without something this machine lacks, or llmproof keeps from your code, that the other
+    """Whether two calls did the same; None where they can't be compared: one wasn't run, or didn't end in its time, one used what
+    only the program that runs the code provides, or one went without something this machine lacks, or llmproof keeps from your code, that the other
     never asked for (outcomes.missing). Where no type says what the function takes, an error of the first, the old version, that
     it didn't throw itself says that the input was probably none it takes."""
-    if a is None or b is None or "host" in (a["k"], b["k"]) or outcomes.missing(a, b):
+    if a is None or b is None or a["k"] in ("host", "timeout") or b["k"] in ("host", "timeout") or outcomes.missing(a, b):
         return None
     if not declared and a["k"] in ("raise", "uncaught") and not a.get("deliberate"):
         return None
@@ -708,6 +711,20 @@ def same_outcome(a: dict | None, b: dict | None, declared: bool = True) -> bool 
     if a["k"] in ("raise", "uncaught"):
         return a["x"] == b["x"]
     return a.get("code") == b.get("code")  # the code each ended the process with
+
+
+def _safest_first(inputs: list[dict], outcomes: list, left: list[int]) -> list[int]:
+    """The inputs left to try, those last that hold what the ones that never ended held: 0, say, as the step of a loop."""
+    def held(i: int) -> list[tuple]:
+        return [(whose, n, json.dumps(value)) for whose, values in inputs[i].items() for n, value in enumerate(values)]
+
+    met: Counter[tuple] = Counter()  # each value: how many inputs with it were tried,
+    hung: Counter[tuple] = Counter()  # and how many of those never ended
+    for i, outcome in enumerate(outcomes):
+        if outcome:
+            met.update(held(i))
+            hung.update(held(i) if outcome["k"] in ("timeout", "died") else [])
+    return sorted(left, key=lambda i: sum(hung[value] / met[value] for value in held(i) if met[value]))
 
 
 def _waits(outcomes: list) -> bool | None:
@@ -897,18 +914,19 @@ class _JsRun:
         """What the old version finds as the old commit has it (_jsguard.asItWas)."""
         return {"base": str(self.ws.base), "touched": sorted(self.touched), "withheld": sorted(self.ws.left_out & self.touched)}
 
-    def _harness(self, job: dict, rel: str, timeout: float, old: bool = False):
+    def _harness(self, job: dict, rel: str, timeout: float, old: bool = False, patience: float = 6):
         out, log = self.ws.file("js-out"), self.ws.file("js-log")
         spec = dict(job, file=str(self.root / rel), out=str(out), progress=str(log), guard={
             "root": str(self.root), "folder": self._folder(rel, old), "copies": str(self.ws.scratch()), "shared": self.shared,
             "proxies": [self.ws.proxy.address[1]], "old": self._then() if old else None})
         run = sandbox.run(self._node("--import", self.ws.js_resolve.as_uri(), str(self.ws.js_harness),
-                                     str(self.ws.file("js-job", spec))), self.ws.dir, self._env(), timeout)
+                                     str(self.ws.file("js-job", spec))), self.ws.dir, self._env(), timeout,
+                          self._stall(log, patience))
         data = next(iter(_records(out)), None)
         error = (data or {}).get("error") or {}
         if error and not self.compiles and self.compiler(rel):
             self.compiles = True
-            again = self._harness(job, rel, timeout, old)
+            again = self._harness(job, rel, timeout, old, patience)
             if again[0] is not None and not again[0].get("error") or _NOT_AS_WRITTEN.search(str(error.get("detail"))):
                 self._says_compiled(rel)
                 return again  # and every run of this check from here on: the old code and the findings' tests too
@@ -917,8 +935,22 @@ class _JsRun:
             self.transform = True  # from here on, every run of this check: the old code and the findings' tests too
             self.note(f"{_last_line(error['detail']).removeprefix('SyntaxError: ')}, so llmproof ran the TypeScript "
                       f"transformed ({TRANSFORM_FLAG}), and the findings' tests run that way too")
-            return self._harness(job, rel, timeout, old)
+            return self._harness(job, rel, timeout, old, patience)
         return data, run, log
+
+    @staticmethod
+    def _stall(log: Path, patience: float) -> Callable[[], bool]:
+        """Whether the call a run is at has gone on for this long: one that loops without end holds up all of its process, which
+        can't stop it. A run writes to its log before each call and after it."""
+        size, since = 0, 0.0
+
+        def stalled() -> bool:
+            nonlocal size, since
+            now, written = time.monotonic(), log.stat().st_size if log.exists() else 0
+            if written != size:
+                size, since = written, now
+            return size > 0 and now - since > patience
+        return stalled
 
     def compiler(self, rel: str) -> str | None:
         return compiler(self.root, rel)
@@ -985,7 +1017,9 @@ class _JsRun:
         old_paths = {c.path: c.old_path for c in self.changes}
         if found and self._export_base() and self.base_dir is not None:
             for rel in sorted({t.rel for t in found if old_paths.get(t.rel)}):
-                callables, _ = self.discover(old_paths[rel], old=True)
+                callables, error = self.discover(old_paths[rel], old=True)
+                if callables is None:
+                    self.note(f"{rel}: its old version didn't load ({error}), so llmproof couldn't compare what its functions did before")
                 old = {c["name"]: c for c in callables or []}
                 for t in found:
                     if t.rel == rel and t.name in old:
@@ -1047,57 +1081,64 @@ class _JsRun:
 
     # -------------------------------------------------------------- running both versions
 
-    def run(self, items: list[tuple[Target, list]], repeat: int, rel_of=lambda t: t.rel, old: bool = False) -> dict:
-        """{target key: {"status", "outcomes", ...}} for each target, its new version or its old one."""
+    def run(self, items: list[tuple[Target, list]], repeat: int, rel_of=lambda t: t.rel, old: bool = False, hangs: int = 5,
+            skip: dict[str, list[int]] | None = None) -> dict:
+        """{target key: {"status", "outcomes", ...}} for each target, its new version or its old one. hangs: how many inputs of a
+        function may hold up, or end, the process that calls them all before the rest of its inputs are left. skip: the inputs
+        left out."""
         results: dict[str, dict] = {}
         by_file: dict[str, list] = {}
         for t, inputs in items:
             by_file.setdefault(rel_of(t), []).append((t, inputs))
         for rel, group in by_file.items():
             pending = [{"key": t.key, "name": t.name, "kind": t.kind, "inputs": inputs, "repeat": repeat,
-                        "call_timeout": self.o.call_timeout, "budget": self.o.function_budget, "start": 0}
+                        "call_timeout": self.o.call_timeout, "budget": self.o.function_budget,
+                        "todo": [i for i in range(len(inputs)) if i not in (skip or {}).get(t.key, [])]}
                        for t, inputs in group]
             for entry in pending:
                 results[entry["key"]] = {"status": "ran", "outcomes": [None] * len(entry["inputs"]),
                                          "nondeterministic": False}
-            for _ in range(4):
+            stuck: dict[str, int] = {}  # function -> how many of its inputs did
+            while pending:
+                patience = self.o.call_timeout + 1 if stuck else 2 * self.o.call_timeout + 2  # it did so once: it may again
                 limit = 30 + sum(p["budget"] * (2 if p["repeat"] else 1) for p in pending)
-                data, run, log = self._harness({"mode": "run", "targets": pending}, rel, limit, old)
+                data, run, log = self._harness({"mode": "run", "targets": pending}, rel, limit, old, patience)
                 if data is not None and data.get("error"):
                     for p in pending:
                         results[p["key"]] = {"status": "error", "reason": _last_line(data["error"]["detail"])}
                     break
-                if data is None and not run.timed_out and not log.exists():
-                    for p in pending:  # Node stopped before it ran anything
-                        results[p["key"]] = {"status": "error", "reason": _last_line(run.output)}
+                if data is None and not log.exists():  # it came to no call
+                    for p in pending:
+                        results[p["key"]] = {"status": "error", "reason": f"it was still loading after {limit:g} s" if run.timed_out
+                                             else _last_line(run.output)}
                     break
-                hung = None
+                at, ended = None, True  # the call it came to last, and whether that ended
                 for record in _records(log):
                     logged = results.get(record["key"])
                     if logged is None or "outcomes" not in logged:
                         continue
-                    if "outcome" in record:
+                    at, ended = (record["key"], record["i"]), "outcome" in record
+                    if ended:
                         logged["outcomes"][record["i"]] = runtime_use(record["outcome"])
                         logged["nondeterministic"] = logged["nondeterministic"] or record.get("nondeterministic", False)
-                        hung = None
-                    else:
-                        hung = (record["key"], record["i"])
-                for key, entry in (data or {}).get("targets", {}).items():
-                    if entry.get("status") == "skipped":
-                        results[key] = entry
+                through = (data or {}).get("targets", {})  # what it got through
+                results.update({key: entry for key, entry in through.items() if entry.get("status") == "skipped"})
+                if at is None or (data and data["done"]):
+                    break
+                stuck[at[0]] = stuck.get(at[0], 0) + 1  # that call took the rest with it
+                many = sum(stuck.values()) >= hangs + len(group)  # of each function now, no more than one
                 again = []
                 for p in pending:
-                    entry = results[p["key"]]
-                    if "outcomes" not in entry:
+                    if p["key"] in through:
                         continue
-                    if hung and hung[0] == p["key"]:
-                        entry["outcomes"][hung[1]] = {"k": "timeout" if run.timed_out else "died"}
-                    unrun = [i for i, o in enumerate(entry["outcomes"]) if o is None]
-                    if unrun and not (data and (data["done"] or p["key"] in data.get("targets", {}))):  # that call took the rest with it
-                        again.append(dict(p, start=unrun[0], repeat=0))
+                    seen = results[p["key"]]["outcomes"]
+                    if at[0] == p["key"] and not ended:
+                        seen[at[1]] = {"k": "timeout" if run.timed_out else "died"}
+                    left = [i for i in p["todo"] if seen[i] is None]
+                    may = 1 if many else hangs if any(o and o["k"] != "timeout" for o in seen) else min(hangs, 3)  # does it ever end?
+                    if left and stuck.get(p["key"], 0) < may:
+                        again.append(dict(p, todo=_safest_first(p["inputs"], seen, left)))
                 pending = again
-                if not pending:
-                    break
         return results
 
     # -------------------------------------------------------------- findings
@@ -1359,8 +1400,9 @@ class _JsRun:
                 ran.append(t)
         old_paths = {c.path: c.old_path for c in self.changes}
         olds = [t for t in ran if t.in_base]
-        old = self.run([(t, plans[t.key]) for t in olds], repeat=0, rel_of=lambda t: old_paths[t.rel], old=True) \
-            if olds and self.base_dir else {}
+        unrun = {t.key: [i for i, o in enumerate(current[t.key]["outcomes"]) if not o or o["k"] == "timeout"] for t in olds}
+        some = [(t, plans[t.key]) for t in olds if len(unrun[t.key]) < len(plans[t.key])]
+        old = self.run(some, repeat=0, rel_of=lambda t: old_paths[t.rel], old=True, skip=unrun) if some and self.base_dir else {}
         candidates, intended = [], []
         for t in ran:
             cur, then = current[t.key]["outcomes"], old.get(t.key, {})
@@ -1371,6 +1413,9 @@ class _JsRun:
                     self.note(f"{t.label} now returns a promise, where it returned a value: code that calls it and doesn't await it breaks")
             elif not t.in_base:
                 found = self.crash(t, plans[t.key], cur)
+            elif then:
+                self.note(f"skipped {t.label}: its old version couldn't be called ({then['reason']}), so there was nothing to compare it with")
+                continue
             self._count(t, cur, then.get("outcomes") or [], found is not None)
             if found is None:
                 continue
@@ -1396,8 +1441,17 @@ class _JsRun:
     def _count(self, t: Target, cur: list, before: list, proven: bool) -> None:
         """Count a function that was checked, and say which inputs were left out of that: those on which one version used what
         only the program that runs the code provides, reached for another machine, or went without something this one lacks
-        that the other never asked for."""
-        tried = [(i, o) for i, o in enumerate(cur) if o is not None]
+        that the other never asked for; and those on which it didn't end."""
+        tried = [(i, o) for i, o in enumerate(cur) if o is not None and o["k"] != "timeout"]
+        endless, late = sum(o is not None and o["k"] == "timeout" for o in cur), f"it hadn't ended after {self.o.call_timeout:g} s"
+        if not tried:
+            self.note(f"skipped {t.label}: " + (f"{late} on any input llmproof tried" if endless
+                                                else "the run of its file ended before it was called"))
+            return
+        if endless:
+            rest = len(cur) - len(tried) - endless
+            self.note(f"{t.label}: on {endless} of {len(tried) + endless} inputs llmproof tried, {late}, so they were left out"
+                      + (f", and {rest} more weren't tried" if rest else ""))
         then = {i: before[i] for i, _ in tried if i < len(before) and before[i]}
 
         def lost(one: dict, other: dict | None) -> bool:

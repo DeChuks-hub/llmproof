@@ -6,6 +6,7 @@ import json
 import re
 import subprocess
 import sys
+import time
 import zlib
 
 import pytest
@@ -630,6 +631,70 @@ def test_typescript_types_become_inputs():
     assert jsengine.candidates("Customer", {}) is None  # an interface defined elsewhere: llmproof can't build one
     assert jsengine.candidates("{ id: number; name?: string }", {})[0] == {"o": [["id", {"v": 1}], ["name", {"v": "hello"}]]}
     assert jsengine.js_value({"o": [["a", {"a": [{"n": "NaN"}, {"bi": "7"}, {"u": 1}]}]]}) == '{"a": [NaN, 7n, undefined]}'
+
+
+@needs_node
+def test_calls_that_never_end_cost_seconds_and_no_other_function_its_check(make_repo):
+    # Found on 24 December 2026: nothing in Node can stop a loop from inside its process, so llmproof waited out the time of the
+    # whole run for each input that made one, up to four times in each version: 292 seconds for one small function. The functions
+    # that came after the fourth in the file were never run, and counted as checked.
+    source = ("export function steps(n: number, by: number): number {\n  let count = 0;\n  while (n > 0) {\n    n -= by;\n    count += 1;\n  }\n"
+              "  return count;\n}\n\nexport function spin(n: number): number {\n  for (;;) n += 1;\n}\n\n"
+              "export function twice(n: number): number {\n  return n * 2;\n}\n\nexport function when(n: number): number {\n"
+              "  return n + performance.now();\n}\n")
+    changed = source
+    for old, new in (("return count;", "return count * 2;"), ("n += 1", "n += 2"), ("n * 2", "n * 3"), ("return n +", "return 1 + n +")):
+        changed = changed.replace(old, new)
+    started = time.monotonic()
+    result = _check(make_repo({"src/steps.ts": source}, {"src/steps.ts": changed}), call_timeout=0.5)
+    took = time.monotonic() - started
+    assert {f.function for f in result.findings if f.checked} == {"src/steps.ts:steps", "src/steps.ts:twice"}, report.summary(result)
+    assert took < 90, f"{took:.0f} s"
+    said = [note for note in result.notes if "src/steps.ts:" in note]
+    assert any(re.search(r"steps: on \d of \d+ inputs llmproof tried, it hadn't ended after 0.5 s, so they were left out", note)
+               for note in said), said
+    assert "skipped src/steps.ts:spin: it hadn't ended after 0.5 s on any input llmproof tried" in said
+    assert any(note.startswith("skipped src/steps.ts:when: it gives different results for the same input") for note in said), said
+    assert result.stats.functions == 2
+
+
+@needs_node
+def test_an_old_version_that_does_not_load_is_named(make_repo):
+    # Nothing was compared, and llmproof said "held" with no word of it.
+    source = "import { rate } from './rate.ts';\n\nexport function price(n: number): number {\n  return n * rate;\n}\n"
+    result = _check(make_repo({"src/price.ts": source}, {"src/price.ts": source.replace("n * rate", "rate * n * 3"),
+                                                         "src/rate.ts": "export const rate = 2;\n"}))
+    assert not result.findings and any(re.search(r"^src/price.ts: its old version didn't load \(.*rate.ts.*\), so llmproof couldn't "
+                                                 "compare what its functions did before$", note) for note in result.notes), result.notes
+
+
+@needs_node
+def test_what_no_input_reached_and_what_the_old_version_could_not_do_is_said_and_not_counted(make_repo, monkeypatch):
+    first = jsengine._JsRun.run
+
+    def run(self, items, *more, old=False, **named):
+        if old:
+            return {t.key: {"status": "skipped", "reason": "twice is no function"} for t, _ in items}
+        found = first(self, items, *more, **named)
+        return {key: dict(entry, outcomes=[None] * len(entry["outcomes"])) if key.endswith("never") else entry for key, entry in found.items()}
+
+    monkeypatch.setattr(jsengine._JsRun, "run", run)
+    source = "export const twice = (n: number): number => n * 2;\nexport const never = (n: number): number => n;\n"
+    result = _check(make_repo({"a.ts": source}, {"a.ts": source.replace("n * 2", "n * 3").replace("=> n;", "=> -n;")}))
+    assert result.stats.functions == 0 and not result.findings
+    assert {"skipped a.ts:never: the run of its file ended before it was called",
+            "skipped a.ts:twice: its old version couldn't be called (twice is no function), so there was nothing to compare it with"} \
+        <= set(result.notes), result.notes
+
+
+def test_the_inputs_likeliest_to_end_are_tried_first():
+    # With 0 or -1 as its step a loop from 1 never ends, and with any other step it does: neither 1 nor 0 alone says so.
+    inputs = [{"args": [{"v": a}, {"v": b}]} for a, b in ((1, 1), (1, 0), (2, 0), (1, 2), (3, 1), (3, 0), (4, 5))]
+    fine, hung = {"k": "ok", "r": {"v": 1}}, {"k": "timeout"}
+    assert jsengine._safest_first(inputs, [fine, hung, None, None, None, None, None], [2, 3, 4, 5, 6]) == [4, 6, 3, 2, 5]
+    assert jsengine._safest_first(inputs, [fine] + [None] * 6, [1, 2, 3]) == [1, 2, 3]
+    assert jsengine._safest_first([{"self": [{"v": 0}], "args": []}, {"self": [{"v": 0}], "args": [{"v": 0}]}, {"args": [{"v": 0}]}],
+                                  [{"k": "died"}, None, None], [1, 2]) == [2, 1]  # whose value it is counts too
 
 
 def test_a_record_of_the_harness_that_was_cut_short_or_written_over_ends_what_is_read(tmp_path):

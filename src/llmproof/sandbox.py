@@ -23,7 +23,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -88,9 +88,10 @@ class _Tail(threading.Thread):
         return b"".join(self.chunks)[-OUTPUT_LIMIT:].decode("utf-8", "replace")
 
 
-def run(cmd: list[str], cwd: Path, env: dict, timeout: float) -> Run:
-    """Run ``cmd`` and capture the end of its output. Stop it after ``timeout`` seconds, and whatever way it
-    ends, stop everything it started that is still running: nothing a run starts outlives it."""
+def run(cmd: list[str], cwd: Path, env: dict, timeout: float, stalled: Callable[[], bool] | None = None) -> Run:
+    """Run ``cmd`` and capture the end of its output. Stop it after ``timeout`` seconds, or once ``stalled``, asked twice a second,
+    says that it gets no further; and whatever way it ends, stop everything it started that is still running: nothing a run
+    starts outlives it."""
     if _stopping.is_set():
         return Run(None, "llmproof was stopped", 0.0)
     box = _box(env)
@@ -126,9 +127,11 @@ def run(cmd: list[str], cwd: Path, env: dict, timeout: float) -> Run:
     tail = _Tail(proc.stdout)
     code: int | None = None
     try:
-        code = proc.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        pass
+        while code is None and (left := started + timeout - time.monotonic()) > 0 and not (stalled and stalled()):
+            try:
+                code = proc.wait(timeout=min(left, 0.5) if stalled else left)
+            except subprocess.TimeoutExpired:
+                pass
     finally:
         with _live_lock:
             mine = _live.pop(token, None) is not None

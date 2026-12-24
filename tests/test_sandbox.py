@@ -986,3 +986,19 @@ def test_the_sweep_leaves_what_a_run_touched_within_a_day(tmp_path):
     recent = _abandoned(tmp_path, 24 - 1 / 60)  # 23 hours 59 minutes ago
     old = _abandoned(tmp_path, 24 + 10 / 3600)  # a day and 10 seconds ago
     assert sandbox.sweep(tmp_path) == [old] and recent.is_dir()
+
+
+def test_a_run_that_gets_no_further_is_stopped_long_before_its_time_is_up(tmp_path):
+    script = tmp_path / "wait.py"
+    script.write_text("import time\nprint('here', flush=True)\ntime.sleep(60)\n", encoding="utf-8")
+    asked = []
+
+    def stalled() -> bool:
+        asked.append(1)
+        return len(asked) > 3
+
+    started = time.monotonic()
+    run = sandbox.run([sys.executable, str(script)], tmp_path, dict(os.environ), 60, stalled)
+    assert run.timed_out and "here" in run.output and time.monotonic() - started < 30
+    script.write_text("raise SystemExit(3)\n", encoding="utf-8")
+    assert sandbox.run([sys.executable, str(script)], tmp_path, dict(os.environ), 60, lambda: False).code == 3

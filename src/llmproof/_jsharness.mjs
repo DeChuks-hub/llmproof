@@ -515,11 +515,8 @@ async function main(jobPath) {
     }
     let nondeterministic = false;
     const stopAt = Date.now() + (spec.budget ?? 15) * 1000;
-    for (let i = spec.start ?? 0; i < spec.inputs.length; i++) {
-      if (Date.now() > stopAt) {
-        Object.assign(entry, { stopped_at: i, budget_hit: true }); // the rest stay unrun, not failed
-        break;
-      }
+    for (const i of spec.todo) {
+      if (Date.now() > stopAt) break; // the rest stay unrun, not failed
       // Each call is written down before it runs and again with what it did: a call that never
       // returns is the last one without an outcome, and every earlier outcome survives it.
       write(job.progress, { key: spec.key, i }, 'a');
