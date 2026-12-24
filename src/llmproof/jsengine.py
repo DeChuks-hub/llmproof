@@ -677,6 +677,12 @@ def same_outcome(a: dict | None, b: dict | None) -> bool | None:
     return a.get("code") == b.get("code")  # the code each ended the process with
 
 
+def _waits(outcomes: list) -> bool | None:
+    """Whether the calls that returned gave a promise; None where none returned."""
+    returned = [bool(o.get("later")) for o in outcomes if o and o["k"] == "ok"]
+    return all(returned) if returned else None
+
+
 def _scalars(recipe):
     if isinstance(recipe, list):
         for item in recipe:
@@ -1059,15 +1065,17 @@ class _JsRun:
     def _binding(t: Target) -> str:
         return t.owner if re.fullmatch(r"[A-Za-z_$][\w$]*", t.owner) and t.owner != "default" else "subjectDefault"
 
-    def _assertion(self, t: Target, row: dict, expect: dict) -> list[str]:
+    def _assertion(self, t: Target, row: dict, expect: dict, later: bool = False) -> list[str]:
+        """later: one of the two versions gives a promise, and what a call did is what that came to."""
         call = self._call(t, row)
-        awaited = f"await {call}" if t.is_async else call
+        later = later or t.is_async or bool(expect.get("later"))
+        awaited = f"await {call}" if later else call
         if expect["k"] == "ok":
             return [f"assert.deepStrictEqual({awaited}, {js_value(expect['r'])});"]
         if expect["k"] == "raise":
             name = expect["x"][0]
             shape = f", {{ name: {json.dumps(name)} }}" if re.fullmatch(r"\w*Error|\w*Exception", name) else ""
-            if t.is_async:
+            if later:
                 return [f"await assert.rejects(async () => {call}{shape});"]
             return [f"assert.throws(() => {call}{shape});"]
         if expect["k"] == "exit" and isinstance(expect["code"], int):
@@ -1077,8 +1085,9 @@ class _JsRun:
     def _source(self, c: _Candidate, stem: str, command: str) -> str:
         t, short = c.target, self.base.sha[:7]
         call = self._call(t, c.row)
+        waits = t.is_async or any((o or {}).get("later") for o in (c.expect, c.other))
         if c.kind == "changed":
-            body = self._assertion(t, c.row, c.expect)
+            body = self._assertion(t, c.row, c.expect, waits)
             ends = "code" in c.expect
             title = f"{call} still {present(describe(c.expect))}"
             doc = [f"llmproof: behaviour changed in {t.label}", "",
@@ -1086,7 +1095,7 @@ class _JsRun:
                    "", f"This test pins the old behaviour, so it fails on your code and passes on {short}.",
                    "If you meant to change this, delete the test. If not, it shows the regression."]
         else:
-            body, ends = [f"{'await ' if t.is_async else ''}{call}; // {present(describe(c.expect))}"], False
+            body, ends = [f"{'await ' if waits else ''}{call}; // {present(describe(c.expect))}"], False
             title = f"{call} does not crash"
             doc = [f"llmproof: {t.label} crashes on a valid input", "", f"{call} {describe(c.expect)}.",
                    "Every argument matches the function's declared types, so the input is one callers may send."]
@@ -1095,7 +1104,7 @@ class _JsRun:
         escapes = "uncaught" in (c.expect["k"], (c.other or {}).get("k"))
         if escapes:
             body = [*body, "await new Promise((resolve) => setTimeout(resolve, 50)); // an error that nothing catches comes here"]
-        later = t.is_async or ends or escapes
+        later = waits or ends or escapes
         lines = [f"// {line}".rstrip() for line in doc + ["", f"Run it:  {command}"]]
         lines += ['import { test } from "node:test";', 'import assert from "node:assert/strict";',
                   "// Your files stay as they are, and no program starts: the call works on copies. This import comes before your code's.",
@@ -1220,6 +1229,8 @@ class _JsRun:
             found = None
             if t.in_base and then.get("status") == "ran":
                 found = self.compare(t, plans[t.key], cur, then["outcomes"])
+                if _waits(cur) and _waits(then["outcomes"]) is False:
+                    self.note(f"{t.label} now returns a promise, where it returned a value: code that calls it and doesn't await it breaks")
             elif not t.in_base:
                 found = self.crash(t, plans[t.key], cur)
             self._count(t, cur, then.get("outcomes") or [], found is not None)

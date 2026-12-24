@@ -437,6 +437,75 @@ def test_a_new_typed_function_that_crashes_is_proven_but_an_untyped_one_is_not_b
     assert result.findings[0].suspect["file"] == "src/names.ts" and "TypeError" in result.findings[0].actual
 
 
+def _by_hand(repo, finding):
+    """The finding's test run as its command says."""
+    node, *args = finding.command.split()
+    return subprocess.run([NODE, *args], cwd=str(repo), capture_output=True, text=True, timeout=120)
+
+
+@needs_node
+@pytest.mark.parametrize("folder", ["src", "src (new)"])
+def test_a_new_commonjs_function_that_crashes_is_proven_where_it_is(make_repo, folder):
+    # Its frames in a stack name a path, where an ES module's name a URL: a crash in one was never reported
+    source = """/** @param {string[]} names */
+function first(names) {
+  return names[0].toUpperCase();
+}
+/** @param {string[]} names */
+exports.all = (names) => names.map((name) => name.trim()).join(', ');
+exports.first = first;
+"""
+    result = _check(make_repo({"package.json": "{}"}, {f"{folder}/names.js": source}))
+    assert [(f.kind, f.function, f.line) for f in result.findings] == [("crash", f"{folder}/names.js:first", 3)], result.notes
+    assert result.findings[0].suspect == {"file": f"{folder}/names.js", "line": 3, "code": "return names[0].toUpperCase();"}
+
+
+PROMISES = """const known = new Map([[1, 'ann'], [2, 'ben']]);
+
+export function nameOf(id: number): Promise<string> {
+  return known.has(id) ? Promise.resolve(known.get(id)!) : Promise.reject(new RangeError(`no user ${id}`));
+}
+"""
+
+
+@needs_node
+@pytest.mark.parametrize("old, new, before, now", [
+    ("Promise.resolve(known.get(id)!)", "Promise.resolve(known.get(id)!.toUpperCase())", 'returned "ann"', 'returned "ANN"'),
+    ("Promise.reject(new RangeError(`no user ${id}`))", "Promise.resolve('')", "threw RangeError: no user 0", 'returned ""'),
+])
+def test_a_function_that_returns_a_promise_without_async_is_compared_by_what_it_comes_to(make_repo, old, new, before, now):
+    # The value was compared, but the finding's test compared the promise with it, failed on the old code, and was dropped
+    repo = make_repo({"src/users.ts": PROMISES}, {"src/users.ts": PROMISES.replace(old, new)})
+    result = _check(repo)
+    finding, = result.findings
+    assert (finding.kind, finding.expected, finding.actual) == ("changed", before, now) and result.stats.dropped == 0
+    assert _by_hand(repo, finding).returncode == 1
+
+
+@needs_node
+def test_a_new_function_whose_promise_fails_on_a_valid_input_is_proven(make_repo):
+    source = """export function first(names: string[]): Promise<string> {
+  return Promise.resolve(names).then((all) => all[0].toUpperCase());
+}
+"""
+    repo = make_repo({"README.md": "# names\n"}, {"src/names.ts": source})
+    result = _check(repo)
+    finding, = result.findings
+    assert (finding.kind, finding.line) == ("crash", 2) and "Cannot read properties of undefined" in finding.actual
+    run = _by_hand(repo, finding)
+    assert run.returncode == 1 and "asynchronous activity" not in run.stdout, run.stdout[-800:]
+
+
+@needs_node
+def test_a_function_that_now_gives_a_promise_is_named_since_code_that_doesnt_wait_for_it_breaks(make_repo):
+    repo = make_repo({"src/price.ts": PRICE}, {"src/price.ts": PRICE.replace("export function", "export async function").replace(
+        "): number", "): Promise<number>")})
+    result = _check(repo)
+    assert not result.findings
+    assert any("src/price.ts:bulkPrice now returns a promise, where it returned a value: code that calls it and doesn't await it "
+               "breaks" in n for n in result.notes), result.notes
+
+
 @needs_node
 def test_commonjs_classes_and_extensionless_imports_are_followed(make_repo):
     cart = ("export class Cart {\n  rate: number;\n  constructor(rate: number) {\n    this.rate = rate;\n  }\n"

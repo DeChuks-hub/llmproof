@@ -26,6 +26,10 @@ const ENDED = Symbol('ended');
 const LIMIT = 200; // items kept from a long array, map, set or object
 const ENGINE_ERROR = /is not a function|is not iterable|Cannot read propert|Cannot set propert|is not defined|is not a constructor|Maximum call stack|Invalid array length|Cannot convert|Cannot destructure|of undefined|of null/;
 
+// A place in a stack: an ES module's is a URL, a CommonJS file's a path
+const PLACE = /^at (?:.*? \()?(?:async )?((?:file:\/\/\/|[A-Za-z]:[\\/]|\/).*?):(\d+):\d+\)?$/;
+const OWN = /[\\/]llmproof[-_](?:guard|harness|resolve)\.mjs$/; // llmproof's own files
+
 // ------------------------------------------------------------------ modules
 
 // What llmproof-resolve.mjs shares: how often a stand-in was used, by which name, and the stand-ins themselves.
@@ -105,11 +109,10 @@ function failure(error) {
   const message = String(error?.message ?? error).slice(0, 500);
   const outcome = { k: 'raise', x: [String(name)], msg: message, engine: ENGINE_ERROR.test(message) };
   for (const line of String(error?.stack ?? '').split('\n').slice(1, 12)) {
-    const match = line.trim().match(/(file:\/\/\/[^\s)]+?):(\d+):\d+\)?\s*$/);
-    if (match) {
-      outcome.at = [fileURLToPath(match[1]), Number(match[2])];
-      break;
-    }
+    const [, place, number] = line.trim().match(PLACE) ?? [];
+    if (!place || OWN.test(place)) continue;
+    outcome.at = [place.startsWith('file:') ? fileURLToPath(place) : place, Number(number)];
+    break;
   }
   return outcome;
 }
@@ -322,15 +325,17 @@ process.on('uncaughtException', (error) => { // a rejected promise that nothing 
 
 async function attempt(call, row, ms) {
   const ended = new Promise((resolve) => { CALL.ended = () => resolve(ENDED); }); // process.exit(), or an error that nothing caught
+  const how = {}; // later: it gave a promise, and what it did is what that came to
   try {
     let value = call(row);
     if (value && typeof value.then === 'function') {
+      how.later = true;
       value = await withTimeout(Promise.race([value, ended]), ms);
       if (value === TIMEOUT) return { k: 'timeout' };
     }
-    return { k: 'ok', r: recipe(value) };
+    return { k: 'ok', r: recipe(value), ...how };
   } catch (error) {
-    return raised(error);
+    return { ...raised(error), ...how };
   }
 }
 

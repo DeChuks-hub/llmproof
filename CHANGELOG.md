@@ -219,6 +219,11 @@
   it: the functions after it were never run, and nothing said so. The call now ends there, its exit code is compared like any
   result (`assert.equal(await exitCode(() => run([])), 1)`), and the check goes on. An error that nothing catches, thrown in a
   timer or an event of the call, counts as the call's own.
+- **Crashes in CommonJS files are proven, and so are functions that return a promise without `async`.** A new function
+  that crashes on a valid input was never reported where its file uses `module.exports`: Node names such a file by its
+  path in an error, and llmproof looked for a URL. A changed function that returns a promise, but isn't written `async`,
+  was compared and then dropped, since its test compared the promise with the value. A note now says when a function
+  returns a promise where it returned a value, as code that doesn't await it breaks.
 - **A changed command is proven.** llmproof now compares what each version asks other programs for: `git push --force` where it
   was `git push`, `docker kill` for `docker stop`, a step left out, other text on a program's input. The test says which:
   `assert programs == ['git push origin main']`. The same thing asked for another way is no change: flags in another order,
