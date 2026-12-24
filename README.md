@@ -131,6 +131,7 @@ The limits: one benchmark, of 27 cases, most of them sympy. The other 6 wrong pa
 2. **Call each function a few hundred times.** First comes a typical call, then the calls your own tests make, then edge cases, then seeded random inputs.
    - Calls in your tests with literal arguments, such as `bulk_price(2.0, 20)`, are reused, as long as each value fits the type hints.
    - The edge cases include the code's own constants and their neighbours: `quantity >= 10` gets 9, 10 and 11.
+   - In a fifth of the inputs, the arguments' values know one another, as a caller's do: the name looked up is a key of the table beside it, the prefix begins the text, the place is the list's last, one table is the other but for an item.
    - Numbers and quoted values in the intent are tried too: "like 20 for 20%" adds 20.
    - A parameter with no type hint takes its type from what the code, old or new, does with it: `f"{value:.16G}"` formats a number, `value.strip()` is a text's.
    - Inputs are built from the type hints. That covers numbers, strings, containers, `Optional` and unions, enums, dataclasses, `Decimal`, dates and paths, plus any class llmproof can build from its constructor.

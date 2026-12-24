@@ -20,6 +20,7 @@ import builtins
 import collections
 import collections.abc as cabc
 import contextlib
+import copy
 import copyreg
 import dataclasses
 import datetime
@@ -2207,9 +2208,131 @@ def _seed_rows(params, seeds, typical):
     return rows
 
 
+_ONE_VALUE = frozenset({"f", "b", "dec", "frac", "date", "dt", "td", "path"})  # recipes of one plain value, with "v"
+
+
+def _leaves(holder, at) -> typing.Iterator[tuple]:
+    """Each plain value in a recipe (a number, a text, a date), as (what holds it, where in that, its sort)."""
+    (kind, val), = holder[at].items()
+    if kind in _ONE_VALUE or (kind == "v" and type(val) in (int, str)):
+        yield holder, at, type(val).__name__ if kind == "v" else kind
+    elif kind in ("l", "t", "it", "s", "fs"):
+        for i in range(len(val)):
+            yield from _leaves(val, i)
+    elif kind == "d":
+        for pair in val:
+            for i in (0, 1):
+                yield from _leaves(pair, i)
+    elif kind in ("new", "newp"):
+        for part in val[2:]:
+            for i in range(len(part)) if isinstance(part, list) else part:
+                yield from _leaves(part, i)
+
+
+def _sorts(holder, at) -> list:
+    return [sort for _, _, sort in _leaves(holder, at)]
+
+
+def _way(recipe, rng) -> list:
+    """The keys and places that lead to one value deep in a table: "ada" and "chess" in users["ada"]["chess"], 1 and 0 in
+    grid[1][0]."""
+    way: list = []
+    while True:
+        (kind, val), = recipe.items()
+        if kind not in ("d", "l", "t") or not val:
+            return way
+        at = len(val) - 1 if rng.random() < 0.3 else rng.randrange(len(val))
+        way.append(val[at][0] if kind == "d" else {"v": at})
+        recipe = val[at][1] if kind == "d" else val[at]
+
+
+def relate(row, params, rng):
+    """The row with values of its arguments taken from one another, as a caller's are: the keys that lead to a value in its
+    table, an item its list holds, the first or last part of its text, a text that has it in it, its length, the same table again.
+    None where no two arguments hold values of one sort. Made up one by one, ``name`` was a key of ``prices`` in 7 of 200
+    inputs."""
+    out = copy.deepcopy(row)
+    free = [j for j, param in enumerate(params) if not param.seed_only and param.kind != "SELF"]
+    tables, how = [i for i, recipe in enumerate(out) if _way(recipe, rng)], rng.random()
+    if tables and how < 0.5:
+        table = rng.choice(tables)
+        way = max((_way(out[table], rng) for _ in range(4)), key=len)
+        for j in free:  # users["ada"]["chess"]: the first text of the call is "ada", the next one "chess"
+            if j != table and way and _sorts(out, j) == _sorts(way, 0):
+                out[j] = way.pop(0)
+    else:
+        rng.shuffle(free)
+        lent: set = set()  # what a value was taken from stays as it is
+        for j in free:
+            if j not in lent:
+                lent |= how > 0.85 and _copied(out, j, params[j], rng) or _borrow(out, j, rng)
+    for j in free:
+        if _twice(out[j]) or not _fits(out[j], params[j]):
+            out[j] = row[j]
+    return out if _sort_key(out) != _sort_key(row) else None
+
+
+def _copied(out: list, j: int, param, rng) -> set:
+    """A table or a list ``j`` as another one is, or but for one item: a table before and after. Gives which one, for relate."""
+    (kind, val), = out[j].items()
+    like = [i for i in range(len(out)) if i != j and kind in ("l", "d", "s", "fs", "new") and kind in out[i] and _fits(out[i], param)]
+    if not like:
+        return set()
+    i = rng.choice(like)
+    out[j] = copy.deepcopy(out[i])
+    val = out[j][kind]
+    if kind != "new" and val and rng.random() < 0.5:
+        del val[rng.randrange(len(val))]
+    return {i}
+
+
+def _borrow(out: list, j: int, rng) -> set:
+    """Some of the plain values in argument ``j`` replaced by values of the same sort from the others. Gives which others, for
+    relate."""
+    known, lent = [], set()
+    for i, recipe in enumerate(out):
+        if i == j:
+            continue
+        (kind, val), = recipe.items()
+        known += [(sort, holder[at], i, holder is out) for holder, at, sort in _leaves(out, i)]
+        if kind in ("l", "t", "s", "fs", "d") or (kind == "v" and isinstance(val, str)):
+            known += [("int", {"v": size}, i, False) for size in (len(val) - 1, len(val), len(val) - 1)]
+    for holder, at, sort in list(_leaves(out, j)):
+        others = [one for one in known if one[0] == sort]
+        if not others or rng.random() < 0.4:
+            continue
+        _, taken, i, whole = rng.choice(others)
+        if sort == "str" and rng.random() < (0.85 if whole and holder is out else 0.2):
+            taken = {"v": _part_of(taken["v"], holder[at]["v"], rng)}
+        holder[at] = dict(taken)
+        lent.add(i)
+    return lent
+
+
+def _part_of(text: str, own: str, rng) -> str:
+    """The first, the last or a middle part of a text; or, of one no longer than ``own``, a text it is a part of."""
+    if len(text) > 1 and (len(text) > len(own) or rng.random() < 0.3):
+        cut, end = rng.randrange(1, len(text)), rng.randrange(1, len(text))
+        return rng.choice([text[:cut], text[cut:], text[min(cut, end):max(cut, end) + 1]])
+    return rng.choice([text + own, own + text, text + own + text, own[:1] + text + own[1:]])
+
+
+def _twice(recipe) -> bool:
+    """Whether a dict in a recipe has one key twice, or a set one item."""
+    (kind, val), = recipe.items()
+    if kind in ("d", "s", "fs"):
+        keys = [_sort_key(one[0] if kind == "d" else one) for one in val]
+        if len(set(keys)) < len(keys):
+            return True
+    inner = [one for pair in val for one in pair] if kind == "d" else val if kind in ("l", "t", "it", "s", "fs") else \
+        list(val[2].values()) if kind == "new" else []
+    return any(map(_twice, inner))
+
+
 def plan(params, count: int, gen: Gen, seeds=None, replay=None):
-    """Inputs for one function: inputs that broke it on an earlier run, a typical call, calls from
-    your tests, edge cases, then random calls."""
+    """Inputs for one function, ``count`` at most: inputs that broke it on an earlier run, a typical call, calls from
+    your tests, edge cases, then random calls; and, where it takes more than one argument, a fifth of them made of those by
+    taking the values of one argument from another (relate)."""
     if not params:
         return [[]]
     typical = [p.default if p.default is not None else gen.typical(p.spec) for p in params]
@@ -2228,14 +2351,23 @@ def plan(params, count: int, gen: Gen, seeds=None, replay=None):
             break
         rows.append([p.default if p.seed_only else gen.rand(p.spec) if gen.rng.random() < 0.75 else gen.rng.choice(es)
                      for p, es in zip(params, edge_lists)])
-    out, seen = [], set()
-    for row in rows:
-        key = _sort_key(row)
-        if key not in seen:
-            seen.add(key)
-            out.append(row)
-        if len(out) >= count:
-            break
+    out: list = []
+    seen: set = set()
+
+    def add(source: typing.Iterator, most: int) -> None:
+        while len(out) < most:
+            row = next(source, None)
+            if row is None:
+                return
+            if _sort_key(row) not in seen:
+                seen.add(_sort_key(row))
+                out.append(row)
+
+    related, left = count // 5 if len(params) > 1 else 0, iter(rows)
+    add(left, count - related)
+    rng = random.Random(f"{len(out)}/{len(params)}")
+    add(filter(None, (relate(row, params, rng) for row in rng.choices(out, k=count if related else 0))), count)
+    add(left, count)  # where too few arguments hold values of one sort
     return out
 
 

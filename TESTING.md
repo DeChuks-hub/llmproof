@@ -33,6 +33,7 @@ folder. If a test leaves one of llmproof's workspaces behind there, the session 
 | `test_crash_fixes.py` | A change that only ends an accidental crash is said to fix it and is no finding, in Python, JavaScript and TypeScript, unless code of yours catches that error |
 | `test_meant.py` | A new function that raises what its docstring, a comment, your tests, a caller or Python's protocols say it raises hasn't crashed, and a crash nobody wrote of, beside it, is still proven |
 | `test_simpler.py` | The input a finding is shown on is the plainest that shows it: one value changes in every place that has it, changes that each hold are made together, and the type hints still allow it |
+| `test_related.py` | Some of the inputs planned hold values that know one another, a key and its table, a text and its prefix, and a break behind such a lookup is proven |
 | `test_jsuses.py` | Which functions a JavaScript change is checked through: those it edits, those it only deletes lines of, and those that use a constant, an import, a field or a private function it alters |
 | `test_jsprojects.py` | JavaScript projects as their build reads them: names given in `tsconfig.json`, stylesheets and pictures, and TypeScript and JSX compiled by the project's own `typescript` or `jiti` |
 | `test_reach.py` | What your machine has running already, none of which a call reaches: a server that must see no connection, database drivers written in C, other applications, the screen, the keyboard, the clipboard |

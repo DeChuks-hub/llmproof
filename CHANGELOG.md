@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Inputs whose values know one another.** llmproof made up each argument on its own, so `name` was a key of `prices`
+  in 7 of 200 inputs of `price_of(prices, name)`, and no text given to `clean(text, prefix)` held the prefix and more.
+  Whatever a change broke behind such a lookup went unseen: of 14 breaks that show only on related values, 9 were
+  proven. A fifth of the inputs now take values from the other arguments: the keys that lead to a value in a table, an
+  item of a list, a part of a text or a text it is a part of, a length, the same table but for one item, each only
+  where the type allows it. All 14 are proven, on calls such as `clean('hello', 'lo')`.
 - **A finding is shown on the plainest input that shows it.** llmproof made one argument simpler at a time, so a value that
   a table and an argument share stayed as it was found, and so did most of what a list or a dict held:
   `widest([{'87O4/': 4, 'abc': 0}, {'H': 0}], 'hello')`. A value is changed now in every place that has it, the items,
