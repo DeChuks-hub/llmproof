@@ -412,7 +412,7 @@ def _run(text: str) -> None:
 
 @pytest.mark.parametrize("asks", REACHES)
 def test_a_package_that_connects_by_itself_reaches_nothing_either(packages, missed, monkeypatch, asks):
-    monkeypatch.syspath_prepend(".")
+    monkeypatch.syspath_prepend(str(Path.cwd()))  # in full: Python 3.9 keeps what it found for "." from another test's folder
     monkeypatch.setattr(sys, "dont_write_bytecode", True)
     error, what = REACHES[asks]
     with pytest.raises(Exception) as raised:
