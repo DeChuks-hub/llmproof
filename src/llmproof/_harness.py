@@ -47,9 +47,7 @@ import pathlib
 import pkgutil
 import random
 import re
-import shutil
 import struct
-import subprocess
 import sys
 import sysconfig
 import textwrap
@@ -119,7 +117,7 @@ class Lacks:
 
     @classmethod
     def ask(cls, kind: str, name: str = "", missed: bool = False) -> None:
-        if cls.loading and not _yours():
+        if cls.loading and not _yours() or _unanswered():  # what it asks for after that came of an answer nobody gave
             return
         cls.tick += 1
         cls.asked[kind, name] = cls.tick
@@ -294,6 +292,7 @@ def block_network() -> None:
 # ------------------------------------------------------------------ what this machine lacks
 
 FILES: typing.Any = None  # your project's files, as the code that runs here finds them (_files.View); None without a home
+PROGRAMS: typing.Any = None  # and the programs it asks for, none of which starts (_programs.Programs)
 
 
 def find_files(home: dict) -> None:
@@ -304,6 +303,33 @@ def find_files(home: dict) -> None:
     FILES = llmproof_files.install(home, Lacks.ask)
 
 
+def stop_programs(home: dict) -> None:
+    """Let the code that runs here find its project's files (find_files) and start no program, but for one that only looks
+    (_programs.py)."""
+    global PROGRAMS
+    import llmproof_programs  # first: it looks for a program with Python's own functions, not with what stands in for them
+
+    find_files(home)
+    PROGRAMS = FILES.programs = llmproof_programs.Programs
+    PROGRAMS.note, PROGRAMS.began, PROGRAMS.folder = _asks_a_program, _started, lambda: FILES.cwd
+    llmproof_programs.install(home["root"])
+    PROGRAMS.again()
+
+
+def _asks_a_program(program: str, missed: bool = False) -> None:
+    Lacks.ask("program", program, missed)
+
+
+def _started(process, program: str) -> None:
+    if not Lacks.loading or _yours():
+        Lacks.started.append((process, program))
+
+
+def _unanswered() -> str:
+    """The program whose answer the call looked at, which nobody gave, or "" where it looked at none."""
+    return "" if PROGRAMS is None else PROGRAMS.unknown
+
+
 def take_part() -> None:
     """In a process your code started with multiprocessing, before any code of yours: what the one that started it has."""
     import llmproof_files
@@ -311,7 +337,7 @@ def take_part() -> None:
     home = llmproof_files.handed_down()
     if home is not None:
         block_network()
-        find_files(home)
+        stop_programs(home)
 
 
 def watch_variables(hidden: list) -> None:
@@ -321,57 +347,13 @@ def watch_variables(hidden: list) -> None:
 
 
 def watch_the_machine(home: dict, name: str) -> None:
-    """Note what the code under test asks this machine for (Lacks), and give it its project's files (FILES)."""
-    find_files(home)
-    _watch_programs()
+    """Note what the code under test asks this machine for (Lacks), give it its project's files (FILES), and start no program
+    for it (PROGRAMS)."""
+    stop_programs(home)
     watch_variables(home.get("hidden") or [])
     sys.stdin = io.TextIOWrapper(io.BufferedReader(_Nobody()), encoding="utf-8")
     sys.argv = _Arguments([name])
     sys.meta_path.append(_NoPackage())
-
-
-def _program(command) -> str:
-    """The program a command starts, by its name: its first word, less its folder. "" for this Python itself."""
-    first = command[0] if isinstance(command, (list, tuple)) and command else command
-    if not isinstance(first, (str, bytes, os.PathLike)):
-        return ""
-    text = os.fsdecode(first)
-    if first is command and isinstance(first, str):
-        word = re.match(r"""\s*(?:"([^"]*)"|'([^']*)'|(\S*))""", text)
-        text = next((part for part in word.groups() if part), "") if word else ""
-    name = os.path.basename(text)
-    return "" if os.path.normcase(text) == os.path.normcase(sys.executable) else name[:-4] if name.lower().endswith(".exe") else name
-
-
-def _watch_programs() -> None:
-    start, system, which = subprocess.Popen.__init__, os.system, shutil.which
-
-    @functools.wraps(start)
-    def started(self, args, *rest, **options):
-        name = _program(args)
-        try:
-            start(self, args, *rest, **options)
-        except OSError:
-            if name:
-                Lacks.ask("program", name, missed=True)
-            raise
-        if name and (not Lacks.loading or _yours()):
-            Lacks.started.append((self, name))
-
-    @functools.wraps(system)
-    def ran(command):
-        code = system(command)
-        Lacks.ask("program", _program(command), missed=bool(code))
-        return code
-
-    @functools.wraps(which)
-    def found(cmd, *args, **kwargs):
-        path = which(cmd, *args, **kwargs)
-        Lacks.ask("program", _program([cmd]), missed=path is None)
-        return path
-
-    subprocess.Popen.__init__ = started  # type: ignore[method-assign]
-    os.system, shutil.which = ran, found
 
 
 def _yours() -> bool:
@@ -462,6 +444,8 @@ _FOR_WANT_OF = "llmproof_for_want_of"  # on an error raised here: what it is for
 
 def _wanting(error: BaseException, since: int) -> list:
     """What this machine lacks that a call raised for want of: what its error says was missing, or one that led to it."""
+    if _unanswered():
+        return [["answer", _unanswered()]]
     found: set = set()
     seen: list = []
     todo = [error]
@@ -481,7 +465,9 @@ def _wanting(error: BaseException, since: int) -> list:
 def _want(error: BaseException, since: int) -> list:
     known = getattr(error, _FOR_WANT_OF, None)
     if known is not None:
-        return [known]
+        return [known] if known else []
+    if PROGRAMS is not None and PROGRAMS.asked and str(PROGRAMS.pid) in _safe_str(error):  # a process that never started
+        return [("answer", PROGRAMS.last)]
     kind, asked = (type(error).__module__, type(error).__name__), [key for key, tick in Lacks.asked.items() if tick > since]
     if isinstance(error, ModuleNotFoundError) and error.name:
         return [] if _known(error.name) else [("package", error.name)]
@@ -605,6 +591,16 @@ def _texts(recipe) -> set:
         elif isinstance(part, list):
             todo += part
     return found
+
+
+def _callers(row: list, params: list) -> set:
+    """The texts and whole numbers the caller gave: a default the code gives is no word of the caller's."""
+    return _texts([value for i, value in enumerate(row) if i >= len(params) or value != params[i].default])
+
+
+def _pieces(texts) -> set:
+    """The words in these texts."""
+    return {piece for text in texts for piece in re.findall(r"[\w-]+", text)}
 
 
 def _given(name: str, texts: set) -> bool:
@@ -2745,10 +2741,11 @@ def _mismatch(value, tp):
 
 def _raised(exc: BaseException) -> dict:
     frames = traceback.extract_tb(exc.__traceback__)
-    while frames and FILES is not None and frames[-1].filename == FILES.source:
+    ours = () if FILES is None else (FILES.source, PROGRAMS and PROGRAMS.source)
+    while frames and frames[-1].filename in ours:
         frames.pop()  # what stands in for a function of Python's own, which has no frame
     line, inner = (frames[-1].line or "").strip() if frames else "", len(frames)
-    while len(frames) > 1 and FILES is not None and FILES.is_pythons(frames[-1].filename):
+    while len(frames) > 1 and FILES is not None and (FILES.is_pythons(frames[-1].filename) or frames[-1].filename in ours):
         frames.pop()  # os.path.join(None) is a mistake of the line that calls it, like len(None), which has no frame
     last, said = frames[-1] if frames else None, _safe_str(exc)
     refused = len(frames) < inner and isinstance(exc, TypeError) and "NoneType" in said  # and so is json.loads(None)
@@ -2934,8 +2931,8 @@ FAULT_MESSAGE = "made to fail by llmproof"
 
 @contextlib.contextmanager
 def fault_patch(fault: dict):
-    """What makes one thing go wrong for a call. fault["gone"]: a file or a folder of your project's isn't there. Else each of
-    fault["places"] fails, as unittest.mock.patch names it ("json.loads", "app.config.open"): (its name, whether to create it
+    """What makes one thing go wrong for a call. fault["gone"]: a file or a folder of your project's isn't there.
+    fault["programs"]: each program fails (1), or isn't installed (None), as _start_again has it. Else each of fault["places"] fails, as unittest.mock.patch names it ("json.loads", "app.config.open"): (its name, whether to create it
     where it is missing, the exception it raises, a built-in one or one named by its module path, and that one's arguments).
     Gives a function that says whether the call met it."""
     from unittest import mock
@@ -2943,6 +2940,9 @@ def fault_patch(fault: dict):
     if "gone" in fault:
         FILES.take(fault["gone"])
         yield lambda: FILES.sought
+        return
+    if "programs" in fault:
+        yield lambda: PROGRAMS.asked
         return
     with contextlib.ExitStack() as patches:
         made = []
@@ -2959,14 +2959,39 @@ def call_once(target: Target, row, watchdog: Watchdog, timeout: float, trace: st
     """One call on an input row. With ``keep``, the values it was given and what it returned are kept there, for
     the laws checked after it (check_laws), and whether it left its arguments as it found them is recorded."""
     before = Away.times, Lacks.tick
-    if FILES is not None:
-        FILES.again()
+    _start_again(fault)
     try:
         values = [build(r) for r in row]
     except BaseException as exc:  # a constructor in the project rejected the input
         return _stayed({"k": "skip", "why": f"could not build the input: {type(exc).__name__}: {_safe_str(exc)}"}, before)
     outcome = _said(_stayed(call_with(target, values, watchdog, timeout, trace, only, fault, keep=keep), before), row, target.params)
-    return _wrote(outcome)
+    return _wrote(_ran(outcome, row, target.params))
+
+
+def _start_again(fault: dict | None = None) -> None:
+    """A call starts, from your files as they are, with no program asked for yet. fault: how each one it asks for ends."""
+    if FILES is not None:
+        FILES.again()
+    if PROGRAMS is not None:
+        PROGRAMS.again((fault or {}).get("programs", 0))
+
+
+MOST_PROGRAMS = 100  # of the commands a call asked for, how many its record holds, and then how many more there were
+
+
+def _ran(outcome: dict, row: list, params: list) -> dict:
+    """The outcome, with the programs the call asked for: "told", those that never started, "read", those of them whose answer
+    your code read ("given": the words in these that the caller gave), "looked", those that only look, and how your code asked
+    ("how", _programs.Programs.how; "others" where a process of its own may have asked for more)."""
+    if PROGRAMS is not None and outcome["k"] in ("ok", "raise") and (PROGRAMS.told or PROGRAMS.looked):
+        how = {*PROGRAMS.how, *(["others"] if FILES.others else [])}
+        told = sorted(PROGRAMS.told) if "thread" in how else PROGRAMS.told
+        more = [f"and {len(told) - MOST_PROGRAMS} more"] if len(told) > MOST_PROGRAMS else []
+        read = PROGRAMS.questions()[:MOST_PROGRAMS]
+        ran = {"told": [*told[:MOST_PROGRAMS], *more], "read": read, "looked": PROGRAMS.looked[:20], "how": sorted(how),
+               "given": sorted(_pieces(read) & _pieces(_callers(row, params))) if read else []}
+        outcome["ran"] = {name: held for name, held in ran.items() if held}
+    return outcome
 
 
 def _wrote(outcome: dict) -> dict:
@@ -2978,12 +3003,12 @@ def _wrote(outcome: dict) -> dict:
 
 def _said(outcome: dict, row: list, params: list) -> dict:
     """The outcome, its lacks marked with whether the caller named them: a path that isn't there is an input like any
-    other, and no lack of this machine's (engine._settle). A default the code gives is no word of the caller's."""
+    other, and no lack of this machine's (engine._settle)."""
     if "lacks" in outcome or Lacks.blank:
-        texts = _texts([value for i, value in enumerate(row) if i >= len(params) or value != params[i].default])
+        texts = _callers(row, params)
         Lacks.settle(texts)
         if "lacks" in outcome:
-            outcome["lacks"] = [[kind, name, kind not in ("kept file", "shared file") and _given(name, texts)]
+            outcome["lacks"] = [[kind, name, kind not in ("kept file", "shared file", "answer") and _given(name, texts)]
                                 for kind, name, *_ in outcome["lacks"]]
     return outcome
 
@@ -2995,10 +3020,13 @@ def _stayed(outcome: dict, before: tuple) -> dict:
     times, tick = before
     if Away.times == times or "away" in outcome:
         Lacks.ended()
-        asked = [[*key] for key, at in Lacks.asked.items() if at > tick]
-        if asked and outcome["k"] in ("ok", "raise"):
+        asked, unanswered = [[*key] for key, at in Lacks.asked.items() if at > tick], _unanswered()
+        if (asked or unanswered) and outcome["k"] in ("ok", "raise"):
             lacks = {(kind, name) for kind, name, *_ in outcome.get("lacks", ())}
             lacks.update(key for key, at in Lacks.missed.items() if at > tick)
+            if unanswered:
+                lacks.add(("answer", unanswered))
+                outcome.pop("law", None)
             outcome.update({"asked": sorted(asked)}, **({"lacks": [[*key] for key in sorted(lacks)]} if lacks else {}))
         return outcome
     left = {"k": "skip", "why": "it reached for another machine", "away": Away.host}
@@ -3113,9 +3141,9 @@ _METHODS: dict = {}  # (class, method) -> its Target, for sequences
 
 def run_sequence(module, cls_name: str, sequence: dict, watchdog: Watchdog, timeout: float) -> dict:
     """One object, then its methods called on it in turn: {"k": "seq", "steps": [each step's outcome, as
-    call_once records it]}. A step that can't be made ends the sequence there."""
-    if FILES is not None:
-        FILES.again()
+    call_once records it]}. A step that can't be made ends the sequence there. The programs a step asked for are its own and
+    those of the steps before it."""
+    _start_again()
     try:
         obj = build(sequence["self"])
     except BaseException as exc:  # the class's constructor rejected the input
@@ -3132,7 +3160,8 @@ def run_sequence(module, cls_name: str, sequence: dict, watchdog: Watchdog, time
         # What a step leaves in the object shows in the steps after it; reading it after each step could change
         # it (an iterator it holds, read to its end), so the next step would find what no caller leaves.
         method = _METHODS[cls_name, name]
-        outcome = _said(call_with(method, [obj, *values], watchdog, timeout, state=False), [sequence["self"], *row], method.params)
+        given = [sequence["self"], *row]
+        outcome = _ran(_said(call_with(method, [obj, *values], watchdog, timeout, state=False), given, method.params), given, method.params)
         outcome.pop("c", None)
         steps.append(outcome)
     return _wrote({"k": "seq", "steps": steps})
@@ -3406,10 +3435,14 @@ def check_laws(target: Target, row: list, kept: dict, plan: dict, watchdog: Watc
     but only as nothing changed), "broke" or "raised" (an extra call it needs raised)}. A law that says nothing about
     this input is left out. state["probe"] names the law being checked, so a call that hangs is recorded against the
     law, not the function (see main)."""
-    found = {}
+    found: dict = {}
+    if _unanswered():  # what the call returned came of an answer nobody gave
+        return found
     for law, check in _LAW_CHECKS.items():
         if law not in plan:
             continue
+        if PROGRAMS is not None:
+            PROGRAMS.unknown = ""
         state["probe"], before, tick = law, Away.times, Lacks.tick
         try:
             found[law] = check(target, row, kept, plan[law], watchdog, timeout)
@@ -3423,8 +3456,8 @@ def check_laws(target: Target, row: list, kept: dict, plan: dict, watchdog: Watc
         finally:
             watchdog.deadline = None
             Lacks.ended()
-            if Away.times != before or any(at > tick for at in Lacks.missed.values()):  # an extra call reached for another
-                found.pop(law, None)  # machine, or for what this one lacks: it says nothing
+            if Away.times != before or _unanswered() or any(at > tick for at in Lacks.missed.values()):  # an extra call reached
+                found.pop(law, None)  # for another machine, or for what this one lacks: it says nothing
     state["probe"] = None
     return found
 
@@ -3530,6 +3563,7 @@ def main(job_path: str) -> None:
     if FILES is not None:
         FILES.settle()
     result["loaded"] = [*([*key] for key in Lacks.asked), *_reached()]
+    result["unsaid"] = _unanswered()  # the program whose answer the module looked at as it loaded, which nobody gave
     # Saved now, and after each function: a run that ends on its own (out of memory, or ended by the system or by the
     # code it calls) keeps what it found, and the engine knows the module imported (see engine._harness)
     result["imported"] = True
@@ -3628,6 +3662,10 @@ def main(job_path: str) -> None:
                 again = call_once(target, calls[i], watchdog, timeout)
                 if not same(outcome, again):
                     entry["nondeterministic"] = True
+                else:
+                    said, then = (one.get("ran", {}).get("told") or [] for one in (outcome, again))
+                    if said != then:  # only its commands (docker tag app 5f3a9c): its result is compared all the same, and how many
+                        entry["varies"] = "varies" if len(said) == len(then) else "others"  # there are, where that doesn't vary
             if back is not None:
                 _relabel(outcome, back)
             entry["outcomes"][i] = outcome
@@ -3635,6 +3673,10 @@ def main(job_path: str) -> None:
                 verdicts = check_laws(target, calls[i], kept, laws, watchdog, timeout, state)
                 if verdicts:
                     outcome.setdefault("law", {}).update(verdicts)
+        varies = {entry.get("varies"), spec.get("varies")} - {None}
+        for outcome in entry["outcomes"] if varies else ():
+            if outcome is not None and "ran" in outcome:
+                outcome["ran"]["how"] = sorted({*outcome["ran"].get("how", ()), *varies})
         state["target"] = None
         watchdog.rest()
         save()

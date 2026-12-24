@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import collections
 import math
+import re
+import shlex
 from pathlib import Path
 
 # Errors that code raises by accident, not on purpose. A crash with one of these on an
@@ -67,11 +70,17 @@ def same_outcome(a: dict | None, b: dict | None, declared: bool = True) -> bool 
     mutant). On inputs whose types were guessed rather than declared, the
     reference raising an error means the input was probably invalid, so the
     pair is not compared. Nor is one where a version went without something this
-    machine lacks that the other never asked for (missing).
+    machine lacks that the other never asked for (missing): of a result that rests
+    on what a program would have said, only the commands are compared.
     """
-    if a is None or b is None or a["k"] in ("skip", "timeout") or b["k"] in ("skip", "timeout") or missing(a, b):
+    if a is None or b is None or a["k"] in ("skip", "timeout") or b["k"] in ("skip", "timeout"):
         return None
-    if not declared and a["k"] == "raise":
+    lost = missing(a, b)
+    if any(kind != ANSWER for kind, *_ in lost) or not declared and a["k"] == "raise" and not rests(a):
+        return None
+    if asks_otherwise(a, b):
+        return False
+    if lost:
         return None
     if a["k"] != b["k"]:
         return False
@@ -80,17 +89,229 @@ def same_outcome(a: dict | None, b: dict | None, declared: bool = True) -> bool 
     return same_value(a["r"], b["r"]) and _same_mutations(a.get("m"), b.get("m"))
 
 
+ANSWER = "answer"  # the kind of lack that is what a program would have said or written: llmproof starts none (_programs.py)
+
+
+def rests(outcome: dict) -> bool:
+    """Whether what a call did rests on what a program would have said: its commands are known only up to there."""
+    return any(kind == ANSWER for kind, *_ in outcome.get("lacks") or ())
+
+
 def missing(a: dict, b: dict) -> list:
     """What one of two calls did what it did for want of, and the other never asked for, as [kind, name] pairs: a program,
     a file, an environment variable (_harness.Lacks). Where the code runs for real it is there, so the two can't be
-    compared. Where both asked for it, each went without, and what differs is what the code does then."""
-    return [lack for one, other in ((a, b), (b, a)) for lack in one.get("lacks") or () if lack not in (other.get("asked") or ())]
+    compared. Where both asked for it, each went without, and what differs is what the code does then. What a program would
+    have said is always missing: who asked for it says nothing about what the code does with it."""
+    found = [lack for one, other in ((a, b), (b, a)) for lack in one.get("lacks") or ()
+             if lack[0] == ANSWER or lack not in (other.get("asked") or ())]
+    unsaid = a.get("unsaid") or "", b.get("unsaid") or ""  # what the module of each looked at as it loaded
+    return found if unsaid[0] == unsaid[1] else [*found, [ANSWER, unsaid[0] or unsaid[1]]]
+
+
+# ---------------------------------------------------------------- the programs a call asked for
+
+# What Python's own library does as well as a program would: a change from one to the other changes nothing. The first only look, or
+# make what does no harm
+_MILD = {"mkdir", "md", "touch", "cat", "type", "echo", "printf", "ls", "dir", "grep", "head", "tail", "wc", "sort", "uniq", "cut",
+         "awk", "date", "pwd", "basename", "dirname", "realpath", "readlink", "stat", "du", "df", "test", "[", "true", "sleep",
+         "clear", "cls", "pause", "md5sum", "sha1sum", "sha256sum", "shasum", "diff", "cmp", "env", "which", "whoami", "hostname"}
+_PYTHONS_TOO = {"rm", "rmdir", "rd", "del", "erase", "cp", "copy", "xcopy", "robocopy", "mv", "move", "ren", "ln", "chmod", "chown",
+                "find", "sed", "tee", "tar", "zip", "unzip", "gzip", "gunzip", "curl", "wget"}
+# Words that say a program does something, and not just tells: `git push`, `docker rm`, `curl -X POST`
+_ACTS = {"add", "apply", "build", "checkout", "chmod", "chown", "clean", "clone", "commit", "copy", "cp", "create", "dd", "delete",
+         "deploy", "destroy", "disable", "down", "drop", "enable", "exec", "import", "init", "install", "kill", "link", "load", "mail",
+         "make", "merge", "mount", "move", "mv", "notify-send", "patch", "post", "prune", "publish", "pull", "push", "put", "reboot",
+         "rebase", "reload", "remove", "rename", "reset", "restart", "restore", "revert", "rm", "rmdir", "rmi", "rsync", "run", "save",
+         "scale", "scp", "send", "sendmail", "set", "shutdown", "start", "stash", "stop", "submit", "switch", "sync", "tag", "terminate",
+         "umount", "uninstall", "unlink", "unset", "up", "update", "upgrade", "upload", "write"}
+_IN_ORDER = {"find", "convert", "magick", "mogrify", "ffmpeg", "sox", "test", "["}  # programs that do what their words say in turn
+_SIGNALS = {"1": "HUP", "2": "INT", "3": "QUIT", "6": "ABRT", "9": "KILL", "10": "USR1", "12": "USR2", "15": "TERM", "18": "CONT",
+            "19": "STOP"}
+_OPENS = {"xdg-open", "open", "start"}
+
+
+def _words(command: str) -> tuple[str, list[str]]:
+    """The folder a command runs in ("": your project's own) and its words, alike however your code gives them."""
+    text, written, said = command.partition(" <<< ")
+    try:
+        words = shlex.split(text)
+    except ValueError:  # a text cut short
+        return "", [command]
+    folder = ""
+    if len(words) > 3 and words[0] == "cd" and words[2] == "&&":
+        folder, words = words[1], words[3:]
+    program = re.fullmatch(r"(py)(?:thon)?w?[\d.]*|(pip)[\d.]+|(node)js", words[0]) if words else None
+    if program:
+        words = ["python" if program[1] else program[2] or program[3], *words[1:]]
+    if words[:2] == ["python", "-m"] and len(words) > 2:
+        words = words[2:]
+    elif words[:1] == ["docker-compose"]:
+        words = ["docker", "compose", *words[1:]]
+    elif words[:2] == ["git", "-C"] and len(words) > 3:
+        folder, words = f"{folder}/{words[2]}".lstrip("/"), ["git", *words[3:]]
+    elif words[:1] == ["kill"] and len(words) > 1:
+        sign = re.fullmatch(r"-(?:SIG)?(\w+)", words[1])
+        words = ["kill", f"-{_SIGNALS.get(sign[1], sign[1])}", *words[2:]] if sign else ["kill", "-TERM", *words[1:]]
+    elif words and words[0] in _OPENS:
+        words = ["open", *(words[1:-3] if words[-3:] == ["in", "a", "browser"] else words[1:])]
+    parted: list[str] = []
+    for word in words:
+        value = re.fullmatch(r"(--[\w-]+)=(.*)|(-[A-Za-z])(\d+)", word, re.DOTALL)
+        parted += [part for part in value.groups() if part is not None] if value else [word]
+    return folder, [*parted, *([f"<<<{said}"] if written else [])]
+
+
+def _alike(one: tuple[str, list[str]], other: tuple[str, list[str]]) -> bool:
+    """Whether two commands may well be one, its flags given another way: in another order, a short one by its long name, several
+    in one word. A program reads them as it likes, so nobody can tell. Not where it does what they say in turn."""
+    if one == other:
+        return True
+    if one[0] != other[0] or not one[1] or one[1][:1] != other[1][:1] or one[1][0] in _IN_ORDER:
+        return False
+    first, second = _by_letters(one[1], other[1]), _by_letters(other[1], one[1])
+    if sorted(first) == sorted(second) and _free(first) == _free(second):
+        return True
+    return _with_flags(first) == _with_flags(second)
+
+
+def _by_letters(words: list[str], other: list[str]) -> list[str]:
+    """A command's words, each flag that the other command hasn't as its letters: -am as -a and -m, --all as -a where that one has
+    an -a that this one hasn't."""
+    letters = {f"-{letter}" for word in other if re.fullmatch(r"-[A-Za-z]+", word) and word not in words for letter in word[1:]}
+    found: list[str] = []
+    for word in words:
+        if word in other or not re.fullmatch(r"--?[A-Za-z][\w-]*", word):
+            found.append(word)
+        elif word.startswith("--"):
+            found.append(word[1:3] if word[1:3] in letters else word)
+        else:
+            found += [f"-{letter}" for letter in word[1:]]
+    return found
+
+
+def _free(words: list[str]) -> list[str]:
+    return [word for word in words if word[:1] != "-"]
+
+
+def _with_flags(words: list[str]) -> tuple:
+    """Each flag with the word after it, which may be its value, and the words that come after none."""
+    pairs: collections.Counter = collections.Counter()
+    free = []
+    for before, word, after in zip(["", *words], words, [*words[1:], "-"]):
+        if word[:1] == "-":
+            pairs[word, after if after[:1] != "-" else ""] += 1
+        elif before[:1] != "-":
+            free.append(word)
+    return pairs, free
+
+
+def told(outcome: dict) -> list[str]:
+    """The commands a call gave other programs, none of which started."""
+    return (outcome.get("ran") or {}).get("told") or []
+
+
+def looked(outcome: dict) -> list[str]:
+    """And those of programs that only look, which did start, where they are here."""
+    return (outcome.get("ran") or {}).get("looked") or []
+
+
+def how(outcome: dict) -> set[str]:
+    """How your code gave them (_harness._ran)."""
+    return {*((outcome.get("ran") or {}).get("how") or ())}
+
+
+def repeats(a: dict, b: dict) -> bool:
+    """Whether a call did the same thing again, as far as anyone can tell: where it rests on what a program would have said, it
+    asked for the same ones."""
+    return same_outcome(a, b) is True or rests(a) and rests(b) and told(a) == told(b)
+
+
+def questions(outcome: dict) -> list[str]:
+    """The commands whose answer the call read, and which may do nothing but give it, as far as your code's own words say:
+    `docker ps`, and not `docker rm`. A word the caller gave says nothing: `ffprobe dd` is about a file called dd."""
+    ran = outcome.get("ran") or {}
+    given = ran.get("given") or ()
+    return [command for command in ran.get("read") or ()
+            if not _ACTS.intersection(word.lstrip("-").lower() for word in _words(command)[1][:6] if word not in given)]
+
+
+def asks_otherwise(a: dict, b: dict) -> bool | None:
+    """Whether two calls plainly ask for different programs, or ask one for something else. ``a`` is the reference, as in
+    same_outcome. The same thing said another way isn't: Python's own library in a program's place, no shell where one read the
+    command, another name for a program or a flag. None where nobody can tell: a question put otherwise may well get the same
+    answer (questions)."""
+    if told(a) == told(b):
+        return False if told(a) else None
+    was, is_ = how(a), how(b)
+    if "others" in was | is_ or "package" in was ^ is_:  # a process of its own, or a package, asks in its own way
+        return None
+    before, now = ([_words(command) for command in (sorted if "thread" in was | is_ else list)(told(side))] for side in (a, b))
+    for side, outcome in ((before, a), (now, b)):
+        for question in map(_words, questions(outcome)):
+            if question in side:
+                side.remove(question)
+    wrote = {*(b.get("wrote") or ())} - {*(a.get("wrote") or ())}
+    for group, harmless in ((_MILD, True), (_PYTHONS_TOO, bool(a.get("wrote")))):
+        counts = [sum(words[0] in group for _, words in side) for side in (before, now)]
+        if counts[0] > counts[1] or counts[0] < counts[1] and harmless:
+            before, now = ([one for one in side if one[1][0] not in group] for side in (before, now))
+    known = min((len(side) for side, outcome in ((before, a), (now, b)) if rests(outcome)), default=max(len(before), len(now)))
+    before, now = before[:known], now[:known]
+    if not (before or now) or len(now) < len(before) and wrote:  # it makes the file itself
+        return None
+    if len(before) == len(now) and ("varies" in was | is_ or all(map(_alike, before, now))):
+        return False
+    return not ("shell" in was - is_ and _as_read(before, now))
+
+
+def _as_read(before: list, now: list) -> bool:
+    """Whether the commands a shell read may be those your code gives without one now: the shell takes quotation marks away, and puts
+    something else in the place of $HOME or *.png."""
+    texts = [" ".join(" ".join([folder, *words]) for folder, words in side) for side in (before, now)]
+    if re.search(r"[*?$`~\[]", texts[0]):
+        return [words[0] for _, words in before] == [words[0] for _, words in now]
+    return re.sub(r"[^\w./-]", "", texts[0]) == re.sub(r"[^\w./-]", "", texts[1])
+
+
+def ran(outcome: dict, other: dict) -> str:
+    """'ran `git push`', 'ran no program', 'ran 12 programs, the 3rd `npm publish`': what a call asked other programs for, from
+    where it parts from what another one did."""
+    mine, others = told(outcome), told(other)
+    if not mine:
+        only = looked(outcome)
+        return f"ran only `{around(only[0])}`{f' and {len(only) - 1} more' if len(only) > 1 else ''}" if only else "ran no program"
+
+    def shown(at: int) -> str:
+        return f"`{around(mine[at], others[at] if at < len(others) else '')}`"
+
+    if len(mine) == 1 or len(mine) <= 3 and len(others) <= 3:
+        said = [shown(at) for at in range(len(mine))]
+        return "ran " + ", ".join(said[:-1]) + (" and " if len(said) > 1 else "") + said[-1]
+    at = min(parts(mine, others), len(mine) - 1)
+    nth = {1: "st", 2: "nd", 3: "rd"}.get((at + 1) % 10 if (at + 1) % 100 not in (11, 12, 13) else 0, "th")
+    return f"ran {len(mine)} programs, the {'last' if at == len(mine) - 1 else f'{at + 1}{nth}'} {shown(at)}"
+
+
+def parts(one: list | str, other: list | str) -> int:
+    """How far two lists, or two texts, are the same."""
+    return next((at for at, pair in enumerate(zip(one, other)) if pair[0] != pair[1]), min(len(one), len(other)))
+
+
+def around(command: str, other: str = "", limit: int = 160) -> str:
+    """A command, cut to what is around the place where it parts from another one."""
+    text, beside = " ".join(command.split()), " ".join(other.split())
+    if len(text) <= limit:
+        return text
+    start = max(0, min(parts(text, beside) - 40, len(text) - 100))
+    if start < 50:
+        return text[:limit - 3] + "..."
+    return f"{text[:40]}...{text[start:start + 100]}" + ("" if start + 100 >= len(text) else "...")
 
 
 def is_crash(outcome: dict | None, root: Path) -> bool:
     """An accidental error (not a deliberate ``raise``) thrown from the project's own code, and not for want of something
     this machine lacks."""
-    if not outcome or outcome["k"] != "raise" or outcome.get("deliberate") or outcome.get("lacks"):
+    if not outcome or outcome["k"] != "raise" or outcome.get("deliberate") or outcome.get("lacks") or outcome.get("unsaid"):
         return False
     if tuple(outcome["x"]) not in ACCIDENTAL_ERRORS or not outcome.get("at"):
         return False
@@ -105,7 +326,7 @@ REGRESSION_ERRORS = ACCIDENTAL_ERRORS | {("builtins", n) for n in ("ValueError",
 def crashes_where_it_returned(before: dict | None, now: dict | None, root: Path) -> bool:
     """The new version raises by accident, in the project's own code (not from a raise statement), where the old
     version returned: a crash no task asks for, even one that asks to change the function."""
-    if not before or before["k"] != "ok" or not now or now["k"] != "raise" or now.get("deliberate"):
+    if not before or before["k"] != "ok" or not now or now["k"] != "raise" or now.get("deliberate") or rests(now):
         return False
     if tuple(now["x"]) not in REGRESSION_ERRORS or not now.get("at"):
         return False
@@ -145,10 +366,12 @@ def describe(outcome: dict | None, value_text) -> str:
 
 def present(described: str) -> str:
     """'returned 25.0' -> 'returns 25.0', for sentences about the code as it is now."""
-    for past, now in (("returned ", "returns "), ("raised ", "raises ")):
+    for past, now in (("returned ", "returns "), ("raised ", "raises "), ("ran ", "runs ")):
         if described.startswith(past):
-            return now + described[len(past):]
-    return described
+            described = now + described[len(past):]
+            break
+    result, both, programs = described.rpartition(", and ran ")
+    return f"{result}, and runs {programs}" if both else described
 
 
 def _short(text: str, limit: int = 90) -> str:

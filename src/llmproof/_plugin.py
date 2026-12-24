@@ -31,8 +31,8 @@ LLMPROOF_GUARD=1      tests an agent wrote (task checks): while each one runs, r
                       check may not do (see _task_guard)
 LLMPROOF_MEMORY_MB    each test process's memory cap, as the harness has (0: half this machine's)
 LLMPROOF_HOME         JSON file naming your project's folders, for a run of llmproof's own tests: the code finds your files
-                      where they are, and changes none of them (see _files.py). For the old version, it finds the old
-                      commit's
+                      where they are, and changes none of them (see _files.py), and starts no program (see
+                      _programs.py; a guarded run refuses to instead). For the old version, it finds the old commit's
 LLMPROOF_HIDDEN       JSON list of the environment variables llmproof keeps from your tests, as they look
                       like secrets: each test's record says which of them it asked for
 """
@@ -51,7 +51,7 @@ import pytest
 
 import llmproof_harness as harness
 from llmproof_harness import (SWITCH, Away, Lacks, Watchdog, block_network, capture_recipe, find_files, install_override,
-                               limit_memory, limit_processes, pick_bug, watch_variables)
+                               limit_memory, limit_processes, pick_bug, stop_programs, watch_variables)
 
 _write_json = json.dump  # taken now: a check that swaps json.dump for something else can't spoil the record
 _line = json.dumps
@@ -126,7 +126,7 @@ if "LLMPROOF_MEMORY_MB" in os.environ:  # a run llmproof started: the same limit
     limit_processes()
 if os.environ.get("LLMPROOF_HOME"):
     with open(os.environ["LLMPROOF_HOME"], encoding="utf-8") as _fh:
-        find_files(json.load(_fh))
+        (find_files if os.environ.get("LLMPROOF_GUARD") == "1" else stop_programs)(json.load(_fh))
     harness.FILES.loading = True  # until the tests start to run (pytest_runtestloop)
 if os.environ.get("LLMPROOF_HIDDEN"):
     watch_variables(json.loads(os.environ["LLMPROOF_HIDDEN"]))
@@ -649,6 +649,8 @@ def pytest_runtest_protocol(item, nextitem):
     _reaches[0], Away.host = Away.times, ""
     if harness.FILES is not None:
         harness.FILES.again()
+    if harness.PROGRAMS is not None:
+        harness.PROGRAMS.again()
     if not _at_first:
         _at_first.append(_asked_hidden(0))
     _since[0] = Lacks.tick

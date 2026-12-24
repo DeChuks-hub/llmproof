@@ -1,5 +1,5 @@
 """What this machine lacks and your code has where it runs for real: a program, a package, a file, an environment variable, an
-answer at the keyboard.
+answer at the keyboard, or from a program (llmproof starts none: _programs.py).
 
 The harness records what each call asked for and went without (_harness.Lacks). A result that came of that says nothing about
 the change, unless the other version asked for the same (outcomes.same_outcome). Here is how the engine tells which environment
@@ -12,6 +12,8 @@ import collections
 import json
 import re
 from collections.abc import Collection, Iterable
+
+from .outcomes import told
 
 VARIABLE = re.compile(r"[A-Za-z_]\w*", re.ASCII)  # a name every system takes
 FIRST, SECOND = 41300, 52400  # an environment variable's made-up value is one of the numbers from here on: valid as a port,
@@ -29,8 +31,9 @@ def each(outcome: dict | None) -> list[dict]:
 
 
 def _said(outcome: dict) -> str:
-    """What a call did, as text: how it ended, what it returned or raised, and what it left in its arguments."""
-    text = json.dumps({key: outcome.get(key) for key in ("k", "r", "x", "msg", "m")}, sort_keys=True)
+    """What a call did, as text: how it ended, what it returned or raised, what it left in its arguments, and the programs it asked
+    for."""
+    text = json.dumps({**{key: outcome.get(key) for key in ("k", "r", "x", "msg", "m")}, "told": told(outcome)}, sort_keys=True)
     return re.sub(r"0x[0-9a-fA-F]+", "0x", text)  # where in memory an object is
 
 
@@ -64,6 +67,7 @@ def rests_on(bare: dict, first: dict | None, second: dict | None, numbers: dict[
 
 _NEEDS = {
     "program": "the program {}, which isn't on this machine or failed",
+    "answer": "an answer from the program {}, which llmproof doesn't start",
     "package": "the package {}, which isn't installed here",
     "library": "the library {}, which isn't on this machine",
     "graphics card": "a graphics card, which this machine lacks or which isn't set up here",

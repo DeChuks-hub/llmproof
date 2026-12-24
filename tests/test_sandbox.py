@@ -785,9 +785,10 @@ def test_a_workspace_holds_the_harness_the_plugin_a_bare_pytest_ini_and_a_tempor
         assert sorted(p.name for p in ws.dir.iterdir()) == [sandbox._LOCK, "bin", "pytest.ini", "tmp"]
         assert sorted(p.name for p in ws.bin.iterdir()) == ["llmproof-resolve.mjs", "llmproof_files.py", "llmproof_harness.mjs",
                                                             "llmproof_harness.py", "llmproof_plugin.py",
-                                                            "llmproof_pytest.py"]
+                                                            "llmproof_programs.py", "llmproof_pytest.py"]
         for copy, original in (("llmproof_harness.py", "_harness.py"), ("llmproof_plugin.py", "_plugin.py"),
-                               ("llmproof_files.py", "_files.py"), ("llmproof_pytest.py", "_pytest_main.py"), ("llmproof_harness.mjs", "_jsharness.mjs"),
+                               ("llmproof_files.py", "_files.py"), ("llmproof_programs.py", "_programs.py"),
+                               ("llmproof_pytest.py", "_pytest_main.py"), ("llmproof_harness.mjs", "_jsharness.mjs"),
                                ("llmproof-resolve.mjs", "_jsresolve.mjs")):
             assert (ws.bin / copy).read_bytes() == (here / original).read_bytes(), copy
         assert (ws.harness, ws.js_harness) == (ws.bin / "llmproof_harness.py", ws.bin / "llmproof_harness.mjs")

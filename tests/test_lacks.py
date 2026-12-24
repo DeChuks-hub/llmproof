@@ -18,9 +18,10 @@ from llmproof.engine import Options, check
 CORPUS = Path(__file__).parent / "false_alarms" / "what-this-machine-lacks"
 
 
-def _ran(project: Path, files: dict, calls: dict, old: dict | None = None) -> dict:
+def _ran(project: Path, files: dict, calls: dict, old: dict | None = None, repeat: int = 0) -> dict:
     """What each call did, run as a check runs it: the harness in a process of its own, which finds your project's files.
-    old: what the old commit had where the change touched it (None for a file it hadn't), for a run of the old version."""
+    old: what the old commit had where the change touched it (None for a file it hadn't), for a run of the old version.
+    repeat: how many of a function's calls to make twice."""
     ws = sandbox.Workspace()
     try:
         home = ws.home(project, ["."], [])
@@ -33,12 +34,14 @@ def _ran(project: Path, files: dict, calls: dict, old: dict | None = None) -> di
                     (folder / rel).write_text(text, encoding="utf-8")
         box, out = ws.scratch(), ws.file("out")
         job = {"module": "app", "paths": [str(project)], "sandbox": str(box), "out": str(out), "home": home,
-               "targets": [{"qualname": name, "inputs": rows, "call_timeout": 10.0, "budget": 60.0} for name, rows in calls.items()]}
+               "targets": [{"qualname": name, "inputs": rows, "call_timeout": 10.0, "budget": 60.0, "repeat": repeat}
+                           for name, rows in calls.items()]}
         run = sandbox.run([sys.executable, str(ws.harness), str(ws.file("job", job))], box, ws.env(), 120)
         assert out.is_file(), run.output[-3000:]
         found = json.loads(out.read_text(encoding="utf-8"))
         assert found["error"] is None and found.get("done"), (found["error"], run.output[-2000:])
-        return {**{name: entry["outcomes"] for name, entry in found["targets"].items()}, "unset": found.get("unset")}
+        return {**{name: entry["outcomes"] for name, entry in found["targets"].items()}, "unset": found.get("unset"),
+                "unsaid": found.get("unsaid")}
     finally:
         ws.cleanup()
 
@@ -141,7 +144,7 @@ def test_what_a_call_asked_this_machine_for_and_went_without_is_recorded_with_wh
     ran = _ran(tmp_path / "project", {"app.py": MACHINE}, {name: [[]] for name in names})
     lacks = {name: [lack[:2] for lack in ran[name][0].get("lacks") or []] for name in names}
     assert lacks == {
-        "variable": [["variable", "LLMPROOF_NOT_SET"]], "program": [["program", "llmproof-not-here"]],
+        "variable": [["variable", "LLMPROOF_NOT_SET"]], "program": [],  # no program starts, here or not (_programs.py)
         "failed": [], "refused": [["program", "git"]],  # this Python itself is no program the machine may lack
         "which": [["program", "llmproof-not-here"]], "typed": [["keyboard", ""]], "piped": [["keyboard", ""]],
         "package": [["package", "llmproof_not_here"]], "relative": [["file", "limits.json"]],
@@ -375,7 +378,7 @@ def test_the_notes_name_what_was_missing_and_nothing_left_out_counts_as_checked(
     assert not result.findings, [(f.kind, f.call, f.actual) for f in result.findings]
     notes = "\n".join(result.notes)
     for said in ("app.headers: each input llmproof tried needs the environment variable LLMPROOF_NOT_SET_STRIPE, which isn't set here",
-                 "app.length: each input llmproof tried needs the program ffprobe-not-here, which isn't on this machine or failed",
+                 "app.length: each input llmproof tried needs an answer from the program ffprobe-not-here, which llmproof doesn't start",
                  "app.rows: each input llmproof tried needs the package polars_not_here, which isn't installed here",
                  "app.confirm: each input llmproof tried needs an answer at the keyboard, which a check can't give",
                  "app.limit: each input llmproof tried needs the file limits.json, which isn't in your project",

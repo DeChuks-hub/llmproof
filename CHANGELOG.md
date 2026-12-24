@@ -190,6 +190,18 @@
   `multiprocessing`. The next call starts from your files as they are. A change by any other way that Python reports is
   refused. A proof whose call changes files names them (`CHANGES`), and the `conftest.py` beside it puts them back when
   you run it by hand, after `llmproof keep` as well.
+- **No program your code asks for starts.** A check of a change to `deploy()` ran its `git push` for real, once for each of a
+  few hundred made-up inputs, and `os.kill(pid)` was called with numbers llmproof made up. Versions 0.1.0 and 0.2.0 do that.
+  Now each program the code asks for ends at once, as if it had done what it was asked, however it is started: `subprocess`,
+  `os.system`, `os.popen`, `asyncio`, `webbrowser`, `os.startfile`. A signal reaches only the code's own processes. A program
+  that only looks does start, if it is installed (`git log`, `node --version`). A proof starts none either when you run it by
+  hand, with `llmproof_programs.py` beside it.
+- **A changed command is proven.** llmproof now compares what each version asks other programs for: `git push --force` where it
+  was `git push`, `docker kill` for `docker stop`, a step left out, other text on a program's input. The test says which:
+  `assert programs == ['git push origin main']`. The same thing asked for another way is no change: flags in another order,
+  `python -m pip` for `pip`, `shutil.rmtree` for `rm -rf`. What a program would have said isn't known, so a result that rests on
+  it is left out, and a question put another way is named in a note. Each program is also made to fail, and to be missing: a
+  `check=True` the change drops is proven, and one it adds is named in a note.
 - **Both versions run in the same place.** The old version ran from a copy of the old commit, so a function that returns
   a path beside its own code, or an error that names a file, was "proven" to change when nothing had. It now runs in
   your project's folder too, and finds each file the change touched as the old commit has it. Of 5 correct changes to
@@ -206,8 +218,8 @@
   `try: open(path)`, `check_output` for `run`, `httpx` for `requests`. And a dropped `if path.exists()` went unseen, as
   nothing said the file could be missing. llmproof now notes the files and folders of your project that a call reads, lists,
   removes or asks about, and calls both versions without each: no such file, whichever way the code looks. The other failures
-  (malformed JSON, a file that can't be written, a folder that can't be made, a program that isn't installed, a server that
-  can't be reached) now fail every call of that kind that either version makes, each with its own library's error. Only an
+  (malformed JSON, a file that can't be written, a folder that can't be made, a program that fails or isn't installed, a server
+  that can't be reached) now meet every call of that kind that either version makes, each with its own library's error. Only an
   input on which both versions met the failure counts. The test names what it runs without (`GONE = ['settings.json']`); the
   `conftest.py` beside it moves that aside and puts it back, also after a test that was stopped halfway. Of 8 correct
   rewrites tried on 23 December, 5 were called broken; none is now. Of 7 dropped safety nets, 3 went unseen; all 7 are proven.

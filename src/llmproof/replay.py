@@ -73,6 +73,8 @@ def replay(root: Path, which=(), out: str = ".llmproof", python: str | None = No
         while path.relative_to(root).as_posix() in files:  # two findings of one name, from different runs
             path, n = folder / f"{stem}_{n}.py", n + 1
         path.write_text(entry["finding"]["test_source"], encoding="utf-8")
+        if render.asks(entry["finding"]["test_source"]):
+            (folder / render.PROGRAMS).write_text(render.programs(), encoding="utf-8")
         files[path.relative_to(root).as_posix()] = entry
     ws = sandbox.Workspace()
     try:

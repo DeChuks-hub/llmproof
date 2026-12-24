@@ -7,6 +7,7 @@ import importlib
 import io
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -705,12 +706,13 @@ def test_a_taken_name_gets_the_next_free_number():
 
 
 def test_argument_variables_never_take_a_name_a_proof_uses_for_something_else():
-    # obj is a method's object; pytest and math, modules a proof imports; once and decoded, what a law's check works out
-    names = ("obj", "pytest", "math", "once", "decoded")
+    # obj is a method's object; pytest, math and contextlib, modules a proof imports; once and decoded, what a law's check
+    # works out; programs, what conftest.py hands it
+    names = ("obj", "pytest", "math", "once", "decoded", "programs", "contextlib")
     meta = _fn(*[(name, "POSITIONAL_OR_KEYWORD", None) for name in names])
-    _, expr = render.body(meta, [{"l": []}] * 5, {"k": "ok", "r": {"v": None}}, render.Imports(),
-                          {str(i): {"l": []} for i in range(5)})
-    assert expr == "f(obj2, pytest2, math2, once2, decoded2)"
+    _, expr = render.body(meta, [{"l": []}] * 7, {"k": "ok", "r": {"v": None}}, render.Imports(),
+                          {str(i): {"l": []} for i in range(7)})
+    assert expr == "f(obj2, pytest2, math2, once2, decoded2, programs2, contextlib2)"
 
 
 def test_a_method_that_changes_its_object_and_an_argument_is_checked_through_obj_and_a_variable():
@@ -748,10 +750,11 @@ def test_the_findings_conftest_is_written_word_for_word():
     # Only plain dotted names are imported first: not a keyword, not text that is no name.
     text = render.conftest("..\\..", ["src", "."], preload=["shop.models", "os", "class.x", "a-b", "shop..x"])
     assert text == "\n".join([
-        '"""Written by llmproof. Lets these tests import your project when you run them on their own, and puts back the files of',
-        'yours that their calls change."""',
+        '"""Written by llmproof. Lets these tests import your project when you run them on their own, puts back the files of yours',
+        'that their calls change, and starts none of the programs these ask for."""',
         "",
         "import filecmp",
+        "import functools",
         "import gc",
         "import os",
         "import shutil",
@@ -779,7 +782,72 @@ def test_the_findings_conftest_is_written_word_for_word():
         "except Exception:  # the check that imports it says why",
         "    pass",
         "", "",
-    ]) + render._PUTS_BACK  # what it does with your files is tried in test_files.py
+    ]) + render._PUTS_BACK + "\n" + render._PROGRAMS  # what they do is tried in test_files.py and test_commands.py
+
+
+ASKS = {"told": ["git push"], "upto": None, "sorted": False, "looked": ""}
+ONE = {"k": "ok", "r": {"v": 1}}
+SILENT = "with contextlib.suppress(Exception, SystemExit):  # "
+
+
+@pytest.mark.parametrize("asks, line", [
+    (ASKS, "assert programs == ['git push']"),
+    (dict(ASKS, upto=1), "assert programs[:1] == ['git push']"),
+    (dict(ASKS, sorted=True), "assert sorted(programs) == ['git push']"),
+    (dict(ASKS, told=[], upto=1), "assert programs[:1] == []"),
+    (dict(ASKS, told=[], looked="git log -1"), "assert programs == []  # besides those that only look: `git log -1`"),
+    (dict(ASKS, told=[], looked="git log 'a\n'"), "assert programs == []"),
+    ({"count": 2}, "assert len(programs) == 2"),
+])
+def test_a_proof_asserts_the_programs_a_call_asks_for(asks, line):
+    meta = _fn(("n", "POSITIONAL_OR_KEYWORD", None))
+    assert render.body(meta, [{"v": 3}], ONE, render.Imports(), {"ran": asks}) == (["assert f(3) == 1", line], "f(3)")
+    method = dict(_fn(("self", "SELF", None), ("n", "POSITIONAL_OR_KEYWORD", None)), qualname="Cart.add")
+    assert render.sequence(_made("Cart"), [(method, [{"v": 3}])] * 2, ONE, render.Imports(), asks)[0] == [
+        "obj = Cart()", "obj.add(3)", "assert obj.add(3) == 1", line]
+
+
+def test_a_proof_asserts_nothing_else_where_the_rest_came_of_an_answer_nobody_gave_or_cant_be_written():
+    meta, told = _fn(("n", "POSITIONAL_OR_KEYWORD", None)), "assert programs == ['git push']"
+
+    def body(expect: dict, **more) -> list:
+        lines, _ = render.body(meta, [{"l": []}], expect, render.Imports(), {"ran": ASKS, **more})
+        return lines
+
+    silent = [SILENT + "what it does next depends on a program's answer, and none starts", "    f([])", told]
+    assert body(dict(ONE, lacks=[["answer", "git"]])) == silent
+    assert body({"k": "raise", "x": ["builtins", "IndexError"], "lacks": [["answer", "git"]]}) == silent
+    assert body({"k": "ok", "r": {"o": ["shop", "Cart", None]}}) == ["f([])", told]
+    assert body({"k": "raise", "x": ["__main__", "Late"]}) == [SILENT + "it raises", "    f([])", told]
+    assert body({"k": "raise", "x": ["builtins", "IndexError"]}) == ["with pytest.raises(IndexError):", "    f([])", told]
+    # and what it left in its arguments, which are variables then
+    assert body(ONE, **{"0": {"l": [{"v": 2}]}}) == ["n = []", "result = f(n)", "assert result == 1", told, "assert n == [2]"]
+    assert body({"k": "raise", "x": ["builtins", "IndexError"]}, **{"0": {"l": [{"v": 2}]}}) == [
+        "n = []", "with pytest.raises(IndexError):", "    f(n)", told, "assert n == [2]"]
+    # the laws a proof asserts say nothing of programs
+    law, _ = render.law_lines(_law_meta("add", "function", "a"), [{"l": []}], "pure", {}, render.Imports(), {"ran": ASKS, "0": {"l": []}})
+    assert law == ["a = []", "add(a)", "assert a == []"]
+
+
+@pytest.mark.parametrize("ends, said", [
+    (0, ""),
+    (1, "PROGRAMS = 1  # each program its call asks for fails: conftest.py starts none\n\n\n"),
+    (None, "PROGRAMS = None  # each program its call asks for is missing: conftest.py starts none\n\n\n"),
+])
+def test_a_test_that_asks_for_programs_takes_what_stands_in_for_them(ends, said):
+    source = render.module_text(["doc"], "test_it", ["f()"], render.Imports(), programs=True, ends=ends)
+    assert source == f'r"""doc\n"""\n\n{said}def test_it(programs):\n    f()\n' and render.asks(source)
+    assert not render.asks(render.module_text(["doc"], "test_it", ["f()"], render.Imports()))
+    imp = render.Imports()
+    imp.name("app", "programs")
+    with pytest.raises(render.NotRenderable, match=r"^something of yours is called programs, "):
+        render.module_text(["doc"], "test_it", ["programs()"], imp, programs=True, ends=ends)
+
+
+def test_what_stands_in_for_programs_goes_beside_the_tests_as_a_file_of_llmproofs():
+    text = render.programs()
+    assert text.startswith("# Written by llmproof. ") and text.partition("\n")[2] == \
+        (Path(render.__file__).parent / "_programs.py").read_text(encoding="utf-8")
 
 
 def test_a_test_file_is_its_doc_then_its_imports_then_its_helpers_then_the_test():

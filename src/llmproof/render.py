@@ -7,6 +7,7 @@ import datetime
 import json
 import keyword
 import re
+from pathlib import Path
 from typing import Callable
 
 MARKER = "Written by llmproof."
@@ -68,6 +69,10 @@ class Imports:
     def module(self, name: str) -> str:
         self._modules.add(name)
         return name
+
+    def binds(self, name: str) -> bool:
+        """Whether one of these imports gives the test something by this name."""
+        return any(name == bound for _, bound in self._names)
 
     def lines(self) -> list[str]:
         out = [f"import {m}" for m in sorted(self._modules)]
@@ -222,7 +227,7 @@ def call(meta: dict, row: list, imp: Imports, as_vars=(), given=None) -> tuple[l
     given = given or {}
     setup: list[str] = []
     names: dict[int, str] = {}
-    taken = {"obj", "result", "pytest", "math", "once", "decoded"}
+    taken = {"obj", "result", "pytest", "math", "once", "decoded", "programs", "contextlib"}
     start = 0
     if kind in ("method", "property"):
         cls, method = qualname.split(".")  # one name each: the harness skips the functions of nested classes
@@ -391,10 +396,17 @@ def body(meta: dict, row: list, expect: dict, imp: Imports, check_args: dict | N
     """Test body asserting ``expect``, plus the call as readable text.
 
     ``check_args`` maps argument positions to the state each should be left in,
-    for functions whose behaviour is a change to their arguments.
+    for functions whose behaviour is a change to their arguments, and "ran" to
+    the programs it should ask for (_asked).
     """
-    positions = {int(k): v for k, v in (check_args or {}).items()}
+    asks = (check_args or {}).get("ran")
+    positions = {int(k): v for k, v in (check_args or {}).items() if k != "ran"}
     setup, expr, names = call(meta, row, imp, as_vars=set(positions))  # a method's own object is `obj` (see call)
+    if asks:
+        checked = _asking(expr, expect, imp, asks) if not positions else [
+            *([f"result = {expr}", *assertion("result", expect, imp)] if expect["k"] == "ok" else assertion(expr, expect, imp)), _asked(asks)]
+        return [*setup, *checked, *(line for index, state in sorted(positions.items())
+                                    for line in assertion(names[index], {"k": "ok", "r": state}, imp))], expr
     if not positions:
         return setup + assertion(expr, expect, imp), expr
     if expect["k"] == "raise":  # it raised: then how it left what it was handed (how often it called a callback)
@@ -404,6 +416,29 @@ def body(meta: dict, row: list, expect: dict, imp: Imports, check_args: dict | N
     for index, state in sorted(positions.items()):
         lines += assertion(names[index], {"k": "ok", "r": state}, imp)
     return lines, expr
+
+
+def _asked(asks: dict) -> str:
+    """The line that asserts which programs a call asked for, from the list conftest.py keeps (_PROGRAMS). asks: the commands
+    ("told"), or how many there are ("count") where they differ from one like call to the next; the first of them only ("upto");
+    in no order of their own ("sorted"); one that only looks, which the list leaves out ("looked"). See engine._asks."""
+    if "count" in asks:
+        return f"assert len(programs) == {asks['count']}"
+    upto = "" if asks["upto"] is None else f"[:{asks['upto']}]"
+    besides = f"  # besides those that only look: `{asks['looked']}`" if asks["looked"] and asks["looked"].isprintable() else ""
+    return f"assert {'sorted(programs)' if asks['sorted'] else 'programs'}{upto} == {asks['told']!r}{besides}"
+
+
+def _asking(expr: str, expect: dict, imp: Imports, asks: dict) -> list[str]:
+    """Lines asserting what a call does, and which programs it asks for. These alone where the rest came of what one of them would
+    have said, or can't be written as Python."""
+    rests = any(kind == "answer" for kind, *_ in expect.get("lacks") or ())
+    try:
+        lines = [] if rests else assertion(expr, expect, imp)
+    except NotRenderable:
+        lines = [expr] if expect["k"] == "ok" else []
+    why = "what it does next depends on a program's answer, and none starts" if rests else "it raises"
+    return [*(lines or [f"with {imp.module('contextlib')}.suppress(Exception, SystemExit):  # {why}", f"    {expr}"]), _asked(asks)]
 
 
 def law_lines(meta: dict, row: list, law: str, info: dict, imp: Imports,
@@ -432,7 +467,7 @@ def law_lines(meta: dict, row: list, law: str, info: dict, imp: Imports,
         return [*setup, f"assert {expr} == {swapped}"], expr
     if law == "pure":
         own = {0} if meta["kind"] in ("method", "property") else set()
-        positions = {int(k): v for k, v in (check_args or {}).items() if int(k) not in own}
+        positions = {int(k): v for k, v in (check_args or {}).items() if k != "ran" and int(k) not in own}
         if not positions:
             raise NotRenderable("the new version changes no argument it is handed")
         setup, named, names = call(meta, row, imp, as_vars=set(positions))
@@ -456,34 +491,38 @@ def _partner(meta: dict, row: list, info: dict, imp: Imports) -> Callable[[str],
     return lambda inner: f"{callee}({inner})"
 
 
-def sequence(self_recipe, steps: list, expect: dict, imp: Imports) -> tuple[list[str], str]:
+def sequence(self_recipe, steps: list, expect: dict, imp: Imports, asks: dict | None = None) -> tuple[list[str], str]:
     """A test body that builds one object, calls its methods in turn, and asserts what the last call
-    gives: ``steps`` are (meta, arguments) for each call. Also the calls as one line of text."""
+    gives: ``steps`` are (meta, arguments) for each call. ``asks``: the programs all of them ask for (_asked). Also the calls
+    as one line of text."""
     lines = [f"obj = {value(self_recipe, imp)}"]
     exprs = []
     for n, (meta, args) in enumerate(steps):
         _, expr, _ = call(dict(meta, kind="method"), [self_recipe, *args], imp)
         exprs.append(expr)
-        lines += assertion(expr, expect, imp) if n == len(steps) - 1 else [expr]
+        lines += [expr] if n < len(steps) - 1 else _asking(expr, expect, imp, asks) if asks else assertion(expr, expect, imp)
     return lines, "; ".join([lines[0], *exprs])
 
 
 def module_text(doc: list[str], name: str, lines: list[str], imp: Imports,
                 decorators: tuple[str, ...] | list[str] = (), changes: list[str] | None = None, folder: str = "",
-                gone: list[str] | None = None) -> str:
+                gone: list[str] | None = None, programs: bool = False, ends: int | None = 0) -> str:
     """A complete test file. changes: the files its call changes; folder: the one it runs in, inside your project; gone: what it
-    runs without (_constants). Raises NotRenderable if the result would not be valid Python."""
+    runs without; ends: how each program its call asks for ends (_constants). programs: whether it asks for any, none of which is
+    to start (_PROGRAMS). Raises NotRenderable if the result would not be valid Python."""
+    if programs and imp.binds("programs"):
+        raise NotRenderable("something of yours is called programs, as what conftest.py hands the test is")
     doc_text = "\n".join(doc).replace('"""', "'''").rstrip("\\")
     parts = ['r"""' + doc_text, '"""', ""]
     imports = imp.lines()
     if imports:
         parts += imports + ["", ""]
-    said = _constants(changes, folder, gone)
+    said = _constants(changes, folder, gone, ends)
     if said:
         parts[-1 if imports else len(parts):] = [*said, "", ""]
     for helper in imp.helpers.values():
         parts += [helper, "", ""]
-    parts += [*decorators, f"def {name}():"] + [("    " + line) if line else "" for line in lines]
+    parts += [*decorators, f"def {name}({'programs' if programs else ''}):"] + [("    " + line) if line else "" for line in lines]
     source = "\n".join(parts) + "\n"
     try:
         ast.parse(source)
@@ -582,12 +621,39 @@ def _remove(path):
 '''
 
 
-def _constants(changes: list[str] | None, folder: str, gone: list[str] | None = None) -> list[str]:
-    """What a test's file says for the conftest.py beside it (_PUTS_BACK): the files its call changes, where it runs, and what it
-    runs without."""
+PROGRAMS = "llmproof_programs.py"  # beside the conftest.py of tests that ask for programs: _programs.py, a copy
+_PROGRAMS = '''
+@pytest.fixture
+def programs(request, monkeypatch):
+    """The commands the call gives other programs, none of which starts (llmproof_programs.py). Each ends as if it had done what
+    it was asked, or as the test's PROGRAMS says: 1, it fails; None, it isn't installed."""
+    monkeypatch.syspath_prepend(str(Path(__file__).parent))
+    import llmproof_programs
+
+    llmproof_programs.install(ROOT, functools.partial(monkeypatch.setattr, raising=False))
+    return llmproof_programs.Programs.again(getattr(request.module, "PROGRAMS", 0))
+'''
+
+
+def asks(source: str) -> bool:
+    """Whether a test needs PROGRAMS beside it."""
+    return re.search(r"^def test_\w+\(programs\):", source, re.MULTILINE) is not None
+
+
+def programs() -> str:
+    """The text of PROGRAMS."""
+    return f"# {MARKER} The conftest.py beside it has this stand in for the programs your code starts.\n" + \
+        (Path(__file__).parent / "_programs.py").read_text(encoding="utf-8")
+
+
+def _constants(changes: list[str] | None, folder: str, gone: list[str] | None = None, ends: int | None = 0) -> list[str]:
+    """What a test's file says for the conftest.py beside it (_PUTS_BACK, _PROGRAMS): the files its call changes, where it runs,
+    what it runs without, and how the programs it asks for end."""
     return ([f"GONE = {gone!r}  # its call finds none: conftest.py moves it aside, and back when the test ends"] if gone else []) + (
         [f"CHANGES = {changes!r}  # what its call changes: conftest.py puts it back when the test ends"] if changes else []) + (
-        [f"FOLDER = {folder!r}  # where its call finds its files: conftest.py runs it there"] if folder else [])
+        [f"FOLDER = {folder!r}  # where its call finds its files: conftest.py runs it there"] if folder else []) + (
+        [] if ends == 0 else [f"PROGRAMS = {ends!r}  # each program its call asks for {'fails' if ends else 'is missing'}: conftest.py "
+                              "starts none"])
 
 
 def with_constants(source: str, changes: list[str], folder: str) -> str:
@@ -609,10 +675,11 @@ def conftest(relative_root: str, import_roots: list[str], preload: tuple[str, ..
                ("try:", f"    import {name}  # noqa: F401", "except Exception:  # the check that imports it says why",
                 "    pass", "")]
     return "\n".join([
-        f'"""{MARKER} Lets these tests import your project when you run them on their own, and puts back the files of',
-        'yours that their calls change."""',
+        f'"""{MARKER} Lets these tests import your project when you run them on their own, puts back the files of yours',
+        'that their calls change, and starts none of the programs these ask for."""',
         "",
         "import filecmp",
+        "import functools",
         "import gc",
         "import os",
         "import shutil",
@@ -632,5 +699,7 @@ def conftest(relative_root: str, import_roots: list[str], preload: tuple[str, ..
         "",
         *imports,
         *_PUTS_BACK.splitlines(),
+        "",
+        *_PROGRAMS.splitlines(),
         "",
     ])

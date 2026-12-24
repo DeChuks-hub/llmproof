@@ -100,8 +100,8 @@ def test_processes_start_from_argument_lists():
 @pytest.mark.skipif(sys.version_info < (3, 10), reason="sys.stdlib_module_names is new in Python 3.10")
 def test_harness_and_plugin_use_only_the_standard_library():
     # They run inside your project's environment, which llmproof must not depend on.
-    allowed = set(sys.stdlib_module_names) | {"__future__", "pytest", "llmproof_harness", "llmproof_files"}
-    for name in ("_harness.py", "_files.py", "_plugin.py", "_pytest_main.py"):
+    allowed = set(sys.stdlib_module_names) | {"__future__", "pytest", "llmproof_harness", "llmproof_files", "llmproof_programs"}
+    for name in ("_harness.py", "_files.py", "_programs.py", "_plugin.py", "_pytest_main.py"):
         tree = ast.parse((PACKAGE / name).read_text(encoding="utf-8"))
         imported = set()
         for node in ast.walk(tree):

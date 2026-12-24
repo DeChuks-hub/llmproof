@@ -275,6 +275,7 @@ class View:
         self.needed: dict[str, None] = {}  # what this call read, removed, listed or asked about of your project, by its path there
         self.taken: list[str] = []  # what this call goes without, to see what the code does then (take)
         self.sought = False  # whether it looked for any of that
+        self.programs: typing.Any = None  # the programs the code asked for, none of which started (_programs.Programs)
         self.copies = os.path.join(real.getcwd(), f"files-{os.getpid()}")  # llmproof's folder for them, with
         self.numbers, self.first = itertools.count(1), 1  # a number before each name, and the first of this call's
         self.new: list[str] = []  # what this call made there
@@ -578,6 +579,21 @@ class View:
         self.note(asked, place is not None, missed=kept_back, inside=inside)
         return place
 
+    def watch(self, full: str, there: bool, inside: bool = False, fails: bool = True) -> None:
+        """The code looks at a file or a folder, or at what a folder holds (inside): a program it asked for, which never started,
+        may have been to make that, or to change it (_programs.Programs.looks_at). Not where Python's own library looks on the way
+        to making something there, or to removing it. fails: where nothing is there, what the code does fails."""
+        if self.programs is None or not self.programs.writer or self.taken and self.without(full):
+            return
+        frame = _caller()
+        while _of(frame, "genericpath", "posixpath", "ntpath"):
+            frame = frame and frame.f_back
+        name = frame.f_code.co_name if frame is not None else ""
+        if (_of(frame, "shutil", "tempfile") or _of(frame, "os") and name == "makedirs") and (
+                there or not fails and not name.startswith(("rmtree", "_rmtree"))):
+            return
+        self.programs.looks_at(full, there, inside)
+
     def missing(self, full: str) -> str:
         """A path where nothing is, in a folder that is there if this one's is: asked for, it fails as this one does."""
         folder, name = os.path.split(full)
@@ -732,7 +748,9 @@ class View:
 
     def listed(self, asked: _Asked) -> dict[str, _Entry]:
         """A folder's entries, less what llmproof keeps back. pytest, which looks for the proofs in one of _APART, finds them."""
-        if self.look(asked, inside=True) is None:
+        there = self.look(asked, inside=True) is not None
+        self.watch(asked.full, there, inside=True)
+        if not there:
             real.listdir(self.missing(asked.full))  # raises
         rel = _inside(asked.full, self.root)
         if rel is not None and not self.installed(asked.full + os.sep) and not _of(_caller(), "_pytest") and (
@@ -772,6 +790,7 @@ def _looks(view: View, function: typing.Callable, itself: bool = False) -> typin
         if asked is None:
             return function(path, *args, **({} if dir_fd is None else {"dir_fd": dir_fd}), **kwargs)
         there = view.look(asked)
+        view.watch(asked.full, there is not None, fails=False)
         if not itself:
             view.needs(asked.full, there)
         return _call(function, asked, there or view.missing(asked.full), *args, **kwargs)
@@ -781,6 +800,7 @@ def _looks(view: View, function: typing.Callable, itself: bool = False) -> typin
 def _functions(view: View) -> dict[str, typing.Callable]:
     """{name: what stands in for os's function of that name}"""
     found: dict[str, typing.Callable] = {}
+    makers = [getattr(real, name) for name in _MAKES if hasattr(real, name)]  # which find nothing where they make something
 
     def changes(function, itself: bool = False):
         """For a function that changes one path: what comes of it is step(the path, its arguments)."""
@@ -790,6 +810,8 @@ def _functions(view: View) -> dict[str, typing.Callable]:
                 asked = view.reach(path, dir_fd, itself or kwargs.get("follow_symlinks") is False)
                 if asked is None:
                     return function(path, *args, **({} if dir_fd is None else {"dir_fd": dir_fd}), **kwargs)
+                if view.found(asked.full) is None and function not in makers:
+                    view.watch(asked.full, there=False)
                 if view.direct(asked.full) or view.lets(asked.full):
                     return _call(function, asked, asked.full, *args, **kwargs)
                 return step(asked, *args, **kwargs)
@@ -812,6 +834,8 @@ def _functions(view: View) -> dict[str, typing.Callable]:
             first, second = view.reach(src, src_dir_fd, itself=True), view.reach(dst, dst_dir_fd, itself=True)
             if first is None or second is None:
                 return function(src, dst)
+            if view.found(first.full) is None:
+                view.watch(first.full, there=False)
             if view.direct(first.full) and view.direct(second.full) or view.lets(second.full):
                 return _call(function, (first, second), [first.full, second.full])
             source = view.look(first)
@@ -865,6 +889,7 @@ def _functions(view: View) -> dict[str, typing.Callable]:
             place = view.to_write(asked, bool(flags & os.O_CREAT), keep=not flags & os.O_TRUNC, only_new=bool(flags & os.O_EXCL))
         else:
             place = view.look(asked) or view.missing(asked.full)
+            view.watch(asked.full, view.found(asked.full) is not None)
             view.needs(asked.full, view.found(asked.full))
         opened = _call(real.open, asked, place, flags, mode)
         view.descriptors.pop(opened, None)
@@ -930,6 +955,8 @@ def _functions(view: View) -> dict[str, typing.Callable]:
         if asked is None:
             return real.chdir(path)
         place = view.look(asked)
+        if place is None:
+            view.watch(asked.full, there=False)
         if place is None or not _is_folder(place):
             return _call(real.chdir, asked, place or view.missing(asked.full))  # refused
         view.cwd = asked.full
@@ -965,6 +992,7 @@ def _opens(view: View) -> typing.Callable:
             place = view.to_write(asked, "r" not in mode, keep="w" not in mode, only_new="x" in mode)
         else:
             there = view.look(asked)
+            view.watch(asked.full, there is not None)
             view.needs(asked.full, there)
             place = there or view.missing(asked.full)
         opened = _call(real.file, asked, place, mode, buffering, encoding, errors, newline, closefd)
@@ -988,6 +1016,8 @@ def _databases(view: View, sqlite3: typing.Any) -> typing.Callable:
             text = urllib.parse.unquote(re.sub(r"^//[^/]*(?=/)", "", text))
             text = text[1:] if os.name == "nt" and re.match(r"/[A-Za-z]:", text) else text
         asked = None if text == ":memory:" or "mode=memory" in query else view.reach(text)
+        if asked is not None:
+            view.watch(asked.full, view.found(asked.full) is not None)
         if asked is None or view.direct(asked.full) or view.lets(asked.full):
             return _trusting(connect, database, *args, **kwargs)
         place = view.place(asked.text, asked.full)

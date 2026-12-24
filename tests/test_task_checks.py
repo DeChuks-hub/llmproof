@@ -411,7 +411,7 @@ def test_conftest_imports_what_the_checks_import_before_they_load_and_only_plain
     ast.parse(text)  # still Python
     plain = ast.parse(render.conftest("../..", ["src"]))  # with none of your modules named: Python's own, and pytest
     assert {alias.name for node in ast.walk(plain) if isinstance(node, ast.Import) for alias in node.names} == {
-        "filecmp", "gc", "os", "shutil", "sys", "warnings", "pytest"}
+        "filecmp", "functools", "gc", "os", "shutil", "sys", "warnings", "pytest", "llmproof_programs"}  # the last from beside it
     assert [node.module for node in ast.walk(plain) if isinstance(node, ast.ImportFrom)] == ["pathlib"]
 
 

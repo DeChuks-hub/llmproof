@@ -12,6 +12,7 @@ import re
 import shutil
 from pathlib import Path
 
+from . import render
 from .render import MARKER
 
 _KEEPABLE = ("catches_bug", "covers_change", "new_behaviour")
@@ -63,4 +64,9 @@ def keep(root: Path, out: str = ".llmproof", dest: str = "tests/llmproof", dry_r
         if text != earlier:
             conftest.write_text(text, encoding="utf-8")
             written.append(conftest)
+        beside = target / render.PROGRAMS
+        if any(render.asks(path.read_text(encoding="utf-8")) for path in files) and (
+                not beside.exists() or MARKER in beside.read_text(encoding="utf-8")[:300]):
+            beside.write_text(render.programs(), encoding="utf-8")
+            written.append(beside)
     return written

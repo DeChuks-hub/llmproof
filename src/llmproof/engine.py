@@ -538,12 +538,29 @@ def _places(params: list) -> dict:
 
 
 def _arg_changes(ref: dict, other: dict | None) -> dict | None:
-    """Arguments that ``ref`` left in a different state than ``other`` did (functions that change their inputs)."""
-    if other is None or ref["k"] != other["k"] or ref["k"] not in ("ok", "raise"):
-        return None  # where both raised: the callbacks they were handed (a Mock's calls, its retries)
-    a, b = ref.get("m") or {}, other.get("m") or {}
-    changed = {k: a[k] for k in a if k not in b or not oc.same_value(a[k], b[k])}
+    """What a test of ``ref`` checks besides its result, where ``other`` did otherwise: each argument it left in a different
+    state, by its place (functions that change their inputs), and the programs it asked for ("ran", _asks)."""
+    if other is None or not {ref["k"], other["k"]} <= {"ok", "raise"}:
+        return None
+    asks = _asks(ref, other)
+    changed: dict = {} if asks is None else {"ran": asks}
+    if ref["k"] == other["k"] and not (asks and (oc.rests(ref) or oc.rests(other))):
+        a, b = ref.get("m") or {}, other.get("m") or {}  # where both raised: the callbacks they were handed (a Mock's calls)
+        changed.update({k: a[k] for k in a if k not in b or not oc.same_value(a[k], b[k])})
     return changed or None
+
+
+def _asks(ref: dict, other: dict) -> dict | None:
+    """What a test checks of the programs ``ref`` asked for, where ``other`` plainly asked for others (render._asked). Where what
+    one of the two did rests on what a program would have said, only as far as the first command that differs: what the code
+    goes on to ask for came of an answer nobody gave."""
+    if not (oc.asks_otherwise(ref, other) or oc.asks_otherwise(other, ref)):
+        return None
+    mine, how = oc.told(ref), oc.how(ref) | oc.how(other)
+    if "varies" in how:
+        return {"count": len(mine)}
+    upto = oc.parts(mine, oc.told(other)) + 1 if oc.rests(ref) or oc.rests(other) else None
+    return {"told": mine[:upto], "upto": upto, "sorted": "thread" in how, "looked": "" if mine else (oc.looked(ref) or [""])[0]}
 
 
 def _law(outcome: dict | None, law: str) -> str | None:
@@ -594,6 +611,11 @@ def _simplicity(row: list, typical: list) -> tuple:
 
 
 _present = oc.present
+
+
+def _ended(text: str) -> str:
+    """A text that ends a sentence, with the full stop it may already have (an error's message)."""
+    return text if text.endswith(".") else f"{text}."
 
 
 def _merge_consts(a: dict, b: dict) -> dict:
@@ -1073,15 +1095,39 @@ _ARGUMENT_ERROR = re.compile(r"missing \d+ required (?:positional|keyword-only) 
 def _describe_pair(a: dict | None, b: dict | None, params: list | None = None) -> tuple[str, str]:
     """Two outcomes as text. Long values that start alike are shown from near where they differ. Where both say the
     same (it raised the same error), what differs in its arguments is said too: how often it called a callback it
-    was handed, or how it left a list. ``params`` names them."""
+    was handed, or how it left a list. ``params`` names them. Where they asked for different programs, that is said, and
+    nothing else where the rest came of what one of these would have said."""
     if a and b and a.get("k") == b.get("k") == "ok":
         text_a, text_b = render.contrast(a["r"], b["r"])
         before, now = oc.describe(a, lambda _r: text_a), oc.describe(b, lambda _r: text_b)
     else:
         before, now = (oc.describe(a, render.text) if a else "", oc.describe(b, render.text) if b else "")
-    if before != now or not (a and b):
+    if not (a and b):
         return before, now
-    return before + _left(a, b, params), now + _left(b, a, params)
+    if before == now:
+        before, now = before + _left(a, b, params), now + _left(b, a, params)
+    if not _asks(a, b):
+        return before, now
+    ran = oc.ran(a, b), oc.ran(b, a)
+    return ran if before == now or oc.rests(a) or oc.rests(b) else (f"{before}, and {ran[0]}", f"{now}, and {ran[1]}")
+
+
+def _first_program(outcome: dict) -> str:
+    """The first command a call asked for."""
+    return (oc.told(outcome) or oc.looked(outcome) or [""])[0]
+
+
+def _runs_programs(c: _Candidate) -> bool:
+    """Whether the call a finding shows asks for a program, in either version: its test is to start none."""
+    return any(oc.told(o) for o in (c.expect, c.other) if o) or "programs" in (c.extra.get("fault") or {})
+
+
+def _keeps(expect: dict, other: dict) -> bool:
+    """Whether a test to keep may pin what this call of your code did, against what the other did: nothing of it comes of something
+    this machine lacks, nor of what a program said of your project as it is today. Of a call that rests on what a program would
+    have said, the programs it asked for, where the two differ in that."""
+    lacking = {kind for kind, *_ in expect.get("lacks") or ()}
+    return not (expect.get("unsaid") or oc.looked(expect)) and (not lacking or lacking == {oc.ANSWER} and bool(_asks(expect, other)))
 
 
 def _left(outcome: dict, other: dict, params: list | None) -> str:
@@ -1278,9 +1324,12 @@ def _reached_for(host: str) -> str:
     return f"reached for {host + ', ' if host else ''}another machine, which llmproof doesn't let your code reach"
 
 
-def _otherwise(host: str | None) -> str:
+def _otherwise(host: str | None, asks: bool = False) -> str:
     """What both versions do on an input when nothing is made to fail there: behave the same, or, when the input
-    reached for another machine (host, "" when it named none), nothing llmproof can compare."""
+    reached for another machine (host, "" when it named none), nothing llmproof can compare. asks: what they do rests on what
+    a program would have said."""
+    if asks:
+        return "with nothing failing, both versions ask for the same programs on this input"
     if host is None:
         return "with nothing failing, both versions behave the same on this input"
     return (f"with nothing failing, both versions reach for {host + ', ' if host else ''}another machine, which llmproof "
@@ -1698,6 +1747,8 @@ def _restore_tests(root: Path, options: Options, targets: list, findings: list) 
             path = folder / f"{Path(f.test_file).stem}_{n}.py"  # this run wrote one of the same name
             n += 1
         sandbox.write_own(path, f.test_source)
+        if render.asks(f.test_source):
+            sandbox.write_own(folder / render.PROGRAMS, render.programs())
         f.test_file = path.relative_to(root).as_posix()
         f.command = f"python -m pytest {f.test_file}"
 
@@ -1764,7 +1815,8 @@ _CANT = ("PermissionError", [FAULT_MESSAGE])
 _JSON = ("json.JSONDecodeError", [FAULT_MESSAGE, "", 0])
 # Calls that fail in ordinary use, by what goes wrong. A rewrite often swaps one for another of the same kind, so they fail
 # together: {what goes wrong: {the call, by its full name, or ".mkdir" for a method of any object's: (what unittest.mock.patch
-# names, the exception the real call raises, its arguments)}}. A missing file or folder needs none (_compare_faults).
+# names, the exception the real call raises, its arguments)}}. A missing file or folder needs none, nor does a program that fails
+# or isn't installed (_compare_faults).
 FAULTS: dict[str, dict[str, tuple[str, str, list]]] = {
     "the JSON is malformed": {name: (name, *_JSON) for name in ("json.loads", "json.load")},
     "the file can't be written": {
@@ -1772,8 +1824,6 @@ FAULTS: dict[str, dict[str, tuple[str, str, list]]] = {
         ".write_text": ("pathlib.Path.write_text", *_CANT), ".write_bytes": ("pathlib.Path.write_bytes", *_CANT)},
     "the folder can't be made": {**{name: (name, *_CANT) for name in ("os.makedirs", "os.mkdir")},
                                  ".mkdir": ("pathlib.Path.mkdir", *_CANT)},
-    "the program isn't installed": {f"subprocess.{name}": (f"subprocess.{name}", "FileNotFoundError", [FAULT_MESSAGE])
-                                    for name in ("run", "check_output", "check_call", "call", "Popen")},
     "the server can't be reached": {
         "urllib.request.urlopen": ("urllib.request.urlopen", "urllib.error.URLError", [FAULT_MESSAGE]),
         **{f"{library}.{verb}": (f"{library}.{verb}", error, [FAULT_MESSAGE])
@@ -2019,6 +2069,7 @@ class _Run:
                 failed = self._compare_faults()
             self._count_checked()
             self._note_left_out(failed)
+            self._note_questions()
             self._apply_intent()
         self._tests_phase()
         if stopped and not self.broken:  # nothing of the change ran in llmproof, and your tests prove nothing against it
@@ -2103,8 +2154,8 @@ class _Run:
         job = dict(job, sandbox=str(cwd))
         if replacement is not None:
             job["override"] = {"file": str(file), "replacement": str(replacement)}
-        merged: dict = {"targets": {}, "error": None, "died": [], "unset": {}, "loaded": []}  # died: (function, input,
-        # why) the run ended on
+        merged: dict = {"targets": {}, "error": None, "died": [], "unset": {}, "loaded": [], "unsaid": ""}  # died: (function,
+        # input, why) the run ended on
         pending = job["targets"]
         for _ in range(HARNESS_RESTARTS):
             out_file = self.ws.file("harness-out")
@@ -2116,6 +2167,7 @@ class _Run:
             out = _read_out(out_file)
             if out is not None:
                 merged["loaded"] = out.get("loaded") or merged["loaded"]
+                merged["unsaid"] = out.get("unsaid") or merged["unsaid"]
                 merged["unset"].update({name: needed or merged["unset"].get(name, False)
                                         for name, needed in (out.get("unset") or {}).items()})
             if out is not None and out.get("error"):
@@ -2244,6 +2296,8 @@ class _Run:
             for o in calls:
                 if out["loaded"] and o["k"] in ("ok", "raise"):
                     o["asked"] = [*(o.get("asked") or ()), *out["loaded"]]
+                if out["unsaid"] and o["k"] in ("ok", "raise"):  # a program whose answer the module looked at as it loaded
+                    o["unsaid"] = out["unsaid"]
                 found = [[kind, name] for kind, name, _ in o.pop("lacks", ()) if (kind, name) in met and self._lacks(kind, name)]
                 if found:
                     o["lacks"] = found
@@ -2332,6 +2386,10 @@ class _Run:
                 "repeat": repeat, **extra}
         if target.used_as:
             spec["used_as"] = target.used_as
+        varies = next((entry["varies"] for entry in (self.current.get(target.key), self.old.get(target.key))
+                       if entry and entry.get("varies")), None)
+        if varies:  # its commands do, from one like call to the next
+            spec["varies"] = varies
         if inputs is None:
             spec.update(examples=self.o.examples, consts=target.consts)
         else:
@@ -2476,18 +2534,30 @@ class _Run:
         machine isn't (_harness.Away), nor one that went without something this machine lacks (lacks.py), unless what it
         does without it is proven to have changed."""
         proven = {c.target.key for c in self.candidates}
-        self.result.stats.functions = sum(1 for key, entry in self.current.items() if key in proven or not self._all_out(entry))
+        self.result.stats.functions = sum(1 for key in self.current if key in proven or not self._all_out(key))
 
     @staticmethod
     def _ran(entry: dict | None) -> list[tuple[int, dict]]:
         """The inputs a function ran on, by number, each with what it did."""
         return [(i, o) for i, o in enumerate((entry or {}).get("outcomes") or []) if o and (o["k"] != "skip" or "away" in o)]
 
-    def _all_out(self, entry: dict) -> bool:
+    def _all_out(self, key: str) -> bool:
         """Whether each input the function ran on reached for another machine, or for something this one lacks: what it did
-        says nothing of the function."""
-        tried = self._ran(entry)
-        return bool(tried) and all("away" in o or o.get("lacks") for _, o in tried)
+        says nothing of the function. Unless what it asked other programs for does (_on_commands)."""
+        tried = self._ran(self.current[key])
+        return bool(tried) and all("away" in o or o.get("lacks") for _, o in tried) and not self._on_commands(key)
+
+    def _on_commands(self, key: str) -> dict[int, list]:
+        """The inputs on which the two versions were compared by the programs they asked for, and by nothing else: what one of
+        them did rests on what a program would have said (outcomes.missing). By number, each with what that is."""
+        olds, found = (self.old.get(key) or {}).get("outcomes") or [], {}
+        for i, o in self._ran(self.current.get(key)):
+            then = olds[i] if i < len(olds) else None
+            if then and {o["k"], then["k"]} <= {"ok", "raise"} and oc.asks_otherwise(then, o) is not None:
+                lost = oc.missing(then, o)
+                if lost and all(kind == oc.ANSWER for kind, *_ in lost):
+                    found[i] = lost
+        return found
 
     def _why_out(self, left: list[dict], needs: str) -> str:
         """Why these inputs were left out, for a note, each for reaching for another machine or for what this one lacks."""
@@ -2498,13 +2568,21 @@ class _Run:
         """Say which inputs were left out of every proof. Each reached for another machine, as only llmproof's network block
         made it end as it did (_harness.Away), or went without something this machine lacks, which the other version never
         asked for (lacks.py). Found on 23 December 2026: a change that read a rate from an API was "proven" to change
-        behaviour, and so were seven correct ones that read a variable, a file or a program's output. failed: the call whose
-        failure each function was compared on (_compare_faults)."""
+        behaviour, and so were seven correct ones that read a variable, a file or a program's output. And say which were compared
+        by the programs they ask for alone, as llmproof starts none. failed: the call whose failure each function was compared
+        on (_compare_faults)."""
         proven = {c.target.key for c in self.candidates}
         for t in self.targets:
             cur, olds = self.current.get(t.key), (self.old.get(t.key) or {}).get("outcomes") or []
-            tried = self._ran(cur)
-            if cur and self._all_out(cur) and t.key not in proven:
+            tried, asked = self._ran(cur), self._on_commands(t.key)
+            if asked:
+                whole = len(asked) == len(tried)
+                self.note(f"{t.name}: {'each input' if whole else f'{len(asked)} of {len(tried)} inputs'} llmproof tried "
+                          f"need{'s' if whole else ''} {self._without(list(asked.values()))}, so only the programs "
+                          f"{'it asks' if whole else 'they ask'} for were compared"
+                          + (f", and what it does when {failed[t.key]}" if t.key in failed else ""))
+                tried = [(i, o) for i, o in tried if i not in asked]
+            if cur and self._all_out(t.key) and t.key not in proven:
                 every = f"{t.name}: each input llmproof tried {self._why_out([o for _, o in tried], 'needs')}"
                 self.note(f"{every}, so it was compared only on what it does when {failed[t.key]}"
                           if t.key in failed else f"skipped {every}")
@@ -2524,6 +2602,19 @@ class _Run:
             elif gone:
                 self.note(f"{t.name}: on {len(gone)} of {len(usable)} inputs llmproof tried, the old version "
                           f"{self._why_out(gone, 'needed')}, so they were left out")
+
+    def _note_questions(self) -> None:
+        """Name a question a function now puts to a program otherwise: what it does with the answer, llmproof can't see."""
+        for t in self.targets:
+            olds = (self.old.get(t.key) or {}).get("outcomes") or []
+            for i, o in self._ran(self.current.get(t.key)):
+                was, now = (oc.questions(one) for one in ((olds[i] if i < len(olds) else None) or {}, o))
+                if was and now and oc.asks_otherwise({"ran": {"told": was}}, {"ran": {"told": now}}):
+                    at = min(oc.parts(was, now), len(was) - 1, len(now) - 1)
+                    self.note(f"{t.name}: it reads what `{oc.around(now[at], was[at])}` says, where it read what "
+                              f"`{oc.around(was[at], now[at])}` says. llmproof starts neither, so it can't tell whether that changes "
+                              "what it does")
+                    break
 
     def _lines_to_trace(self, group: list) -> list | None:
         """For functions of one file, the lines each call records it runs: the file's changed lines, those a caller uses
@@ -2596,7 +2687,7 @@ class _Run:
         for t in self.targets:
             if t.uses:
                 continue  # _note_callers
-            if t.key in self.current and not self._all_out(self.current[t.key]):  # _note_left_out says why for those
+            if t.key in self.current and not self._all_out(t.key):  # _note_left_out says why for those
                 missed += [(t, first) for first in sorted({first for first, last in self._missed(t)})]
         self.result.stats.unreached = len(missed)
         if not missed:
@@ -3044,19 +3135,20 @@ class _Run:
         repeat = (again.get("targets") or {}).get(spec["key"]) or {"outcomes": []}
         steady = [(i, k) for (i, k), o in zip(differ, repeat["outcomes"])  # the same thing twice, or nothing
                   if (o or {}).get("k") == "seq" and len(o["steps"]) > k
-                  and oc.same_outcome(mine["outcomes"][i]["steps"][k], o["steps"][k]) is True]
+                  and oc.repeats(mine["outcomes"][i]["steps"][k], o["steps"][k])]
         for i, k in sorted(steady, key=lambda pair: (pair[1], len(json.dumps(sequences[pair[0]])))):
             sequence, plan = sequences[i], [m for m, _ in sequences[i]["steps"][:k + 1]]
             steps = [(pool[m][0], args) for m, args in sequences[i]["steps"][:k + 1]]
             before_k, now_k = theirs["outcomes"][i]["steps"][k], mine["outcomes"][i]["steps"][k]
+            asks = _asks(before_k, now_k)
             try:
-                _, text = render.sequence(sequence["self"], steps, before_k, render.Imports())
+                _, text = render.sequence(sequence["self"], steps, before_k, render.Imports(), asks)
             except render.NotRenderable:
                 continue
             cause = next(t for t in changed if t.qualname == f"{cls}.{next(m for m in plan if m in starts)}")
             meta = pool[plan[k]][0]
             self.candidates.append(_Candidate(
-                "changed", cause, meta, [sequence["self"], *steps[-1][1]], before_k, now_k, line=cause.lineno,
+                "changed", cause, meta, [sequence["self"], *steps[-1][1]], before_k, now_k, {"ran": asks} if asks else None, line=cause.lineno,
                 extra={"sequence": {"self": sequence["self"], "steps": steps}, "text": text,
                        "differs": len(steady), "compared": compared, "unit": "call sequence"}))
             return
@@ -3081,15 +3173,18 @@ class _Run:
 
     def _compare_faults(self) -> dict[str, str]:
         """What a changed function does when something goes wrong, old version against new, on inputs where both agree when
-        nothing does: a file or a folder of your project's that it reads isn't there, or something it calls fails as the real
-        call fails (malformed JSON, a file that can't be written, a server that can't be reached). A difference is a change in
-        how that is handled, which a rewrite makes when it drops or narrows a try/except, or the test for a missing file.
+        nothing does: a file or a folder of your project's that it reads isn't there, something it calls fails as the real
+        call fails (malformed JSON, a file that can't be written, a server that can't be reached), or a program it asks for
+        fails or isn't installed (_programs.Programs.ends). A difference is a change in how that is handled, which a rewrite
+        makes when it drops or narrows a try/except, or the test for a missing file.
 
         An input counts only where both versions met what went wrong: that the new version can fail where the old one couldn't
         is what the change is, not a change in how a failure is handled. An input on which both reach for another machine counts
         too: what they return there can't be compared (_harness.Away), but what they do when the server can't be reached can.
-        Returns each function compared, with what went wrong."""
+        So does one that rests on what a program would have said: one that fails says nothing. Returns each function compared,
+        with what went wrong."""
         compared: dict[str, str] = {}
+        added: set[str] = set()
         for t in self.targets:
             cur, old = self.current.get(t.key), self.old.get(t.key)
             if not cur or not old or t.uses:
@@ -3119,13 +3214,17 @@ class _Run:
                 named = {call: written for (kind, call), written in points.items() if kind == what}
                 faults.append((f"{next(iter(named.values()))}() fails: {what}",
                                {"what": what, "calls": list(named)}, same[:FAULT_INPUTS] + away[:FAULT_INPUTS]))
+            asked = [i for i, now, then in both if all(oc.told(o) or oc.looked(o) for o in (now, then)) and
+                     (now["k"] == "ok" or oc.rests(now)) and all(kind == oc.ANSWER for o in (now, then) for kind, _ in o.get("lacks") or ())]
+            faults += [("a program it asks for fails", {"programs": 1}, asked[:FAULT_INPUTS]),
+                       ("a program it asks for isn't installed", {"programs": None}, asked[:FAULT_INPUTS])]
             faults = [fault for fault in faults if fault[2]]
             if not faults:
                 continue
             bound = [_bound(tree) for tree in trees]
 
             def broken(fault: dict, module: str) -> dict:
-                return fault if "gone" in fault else {"places": self._places(fault["what"], fault["calls"], module, bound)}
+                return {"places": self._places(fault["what"], fault["calls"], module, bound)} if "what" in fault else fault
 
             def specs(module: str) -> list:
                 return [self._spec(t, inputs=[cur["inputs"][i] for i in rows], key=f"F{n}/{t.qualname}", fault=broken(fault, module))
@@ -3141,8 +3240,20 @@ class _Run:
                 b = (now.get("targets") or {}).get(f"F{n}/{t.qualname}") or {}
                 if a.get("status") != "ran" or b.get("status") != "ran":
                     continue
-                verdicts = [oc.same_outcome(x, y, declared) if x and y and x.get("met") and y.get("met") else None
-                            for x, y in zip(a["outcomes"], b["outcomes"])]
+                for i, x, y in zip(rows, a["outcomes"], b["outcomes"]):
+                    then, now_ = old["outcomes"][i], cur["outcomes"][i]
+                    if oc.told(then) != oc.told(now_) and oc.asks_otherwise(then, now_) is None:  # nor do they compare here
+                        for ran in (o["ran"] for o in (x, y) if o and "ran" in o):
+                            ran["how"] = [*ran.get("how", ()), "others"]
+                # A shell that finds no program says so by a number, and without one Python raises: that change is what it is
+                verdicts = [oc.same_outcome(x, y, declared) if x and y and x.get("met") and y.get("met")
+                            and "unfound" not in oc.how(x) ^ oc.how(y) else None for x, y in zip(a["outcomes"], b["outcomes"])]
+                for j, (x, y) in enumerate(zip(a["outcomes"], b["outcomes"])):
+                    if verdicts[j] is False and "checked" in oc.how(y) - oc.how(x):  # a check the change adds is no net it drops
+                        verdicts[j] = None
+                        if fault.get("programs") and t.key not in added:
+                            added.add(t.key)
+                            self._note_check(t, x, y)
                 diffs = [j for j, same in enumerate(verdicts) if same is False]
                 if any(same is not None for same in verdicts):
                     compared.setdefault(t.key, when.partition(":")[0])
@@ -3152,15 +3263,25 @@ class _Run:
                         render.body(meta, row, was, render.Imports(), _arg_changes(was, now_))
                     except render.NotRenderable:
                         continue
+                    if "programs" in fault:
+                        command = _first_program(was)
+                        when = f"`{oc.around(command)}` fails" if fault["programs"] else f"`{command.split(' ')[0]}` isn't installed"
                     self.candidates.append(_Candidate(
                         "changed", t, meta, row, was, now_, _arg_changes(was, now_), line=t.lineno,
                         extra={"fault": broken(fault, t.module), "when": when, "differs": len(diffs),
                                "compared": sum(1 for same in verdicts if same is not None),
-                               "away": cur["outcomes"][rows[j]].get("away")}))
+                               "away": cur["outcomes"][rows[j]].get("away"), "asks": oc.rests(cur["outcomes"][rows[j]])}))
                     break
                 if diffs:
                     break  # one failure is enough to show the change, for each function
         return compared
+
+    def _note_check(self, t: Target, was: dict, now: dict) -> None:
+        """Name a check the change adds: where a program fails, the old code went on whatever became of it."""
+        before, after = _describe_pair(was, now)
+        does = f"raises {oc.exception_name(now)}" if now["k"] == "raise" else oc.present(after)
+        self.note(f"{t.name}: it now checks whether `{oc.around(_first_program(now))}` fails, which the old code never did. "
+                  f"Where it does, it {does} (the old code {before})")
 
     def _relied_on(self, cur: dict, old: dict, inputs: list[int]) -> list[tuple[str, list[int]]]:
         """What of your project the function read, removed or listed in either version, on these inputs: the three files and
@@ -3931,7 +4052,7 @@ class _Run:
         cur, old = self.current[t.key], self.old[t.key]
         rows, meta = cur["inputs"], changed.meta
         pairs = list(zip(cur["outcomes"], old["outcomes"]))
-        pick = self._pick(rows, changed.extra["diffs"],
+        pick = self._pick(rows, [i for i in changed.extra["diffs"] if _keeps(*pairs[i])],
                           lambda i, imp: render.body(meta, rows[i], pairs[i][0], imp, _arg_changes(*pairs[i])),
                           prefer=lambda row: _uses_any(row, self.intent_consts))
         if pick is None:
@@ -5052,9 +5173,9 @@ class _Run:
             # So are inputs where your code crashes by accident: a test pinning a crash is no test anyone
             # would keep, whether the crash is a bug (reported as one) or comes from something llmproof
             # made up (an empty argparse.Namespace, the **kwargs a function passes on, left empty, an
-            # object before its setup step). A deliberate raise is behaviour, and stays. And so are inputs on which your
-            # code went without something this machine lacks: the test would pin what it does without it.
-            stable = {i: pair for i, pair in pairs.items() if i not in changed and not pair[0].get("lacks")
+            # object before its setup step). A deliberate raise is behaviour, and stays. And so are inputs on which what
+            # your code did says nothing lasting of it (_keeps).
+            stable = {i: pair for i, pair in pairs.items() if i not in changed and _keeps(*pair)
                       and not oc.is_crash(pair[0], self.root) and not _invented(pair[0], rows[i])}
             if stable:
                 return _Survivor(m, "untested" if status == "untested" else "weak-tests", covering, t, stable)
@@ -5118,10 +5239,13 @@ class _Run:
 
     @staticmethod
     def _args_for(killed: list[_Survivor], i: int) -> dict | None:
-        """Argument states the test must check so that it catches every bug in ``killed``."""
+        """Argument states the test must check so that it catches every bug in ``killed``, and the programs asked for."""
         merged: dict = {}
         for s in killed:
-            merged.update(_arg_changes(*s.kills[i]) or {})
+            found = _arg_changes(*s.kills[i]) or {}
+            if "ran" in merged and "ran" in found and len(found["ran"].get("told", ())) < len(merged["ran"].get("told", ())):
+                del found["ran"]  # it says less than the one before
+            merged.update(found)
         return merged or None
 
     # ---------------------------------------------------------------- shrinking and locating
@@ -5164,10 +5288,10 @@ class _Run:
                 changes = _arg_changes(ref, cur)
                 render.law_lines(c.meta, row, c.extra["law"], c.extra["info"], imp, changes)
                 return ref, cur, changes if c.extra["law"] == "pure" else None
-            if c.kind == "cant-fail" and ref is not None and oc.same_outcome(ref, cur, declared) is False:
+            if c.kind == "cant-fail" and ref is not None and oc.same_outcome(ref, cur, declared) is False and _keeps(cur, ref):
                 render.body(c.meta, row, cur, imp, _arg_changes(cur, ref))
                 return cur, ref, _arg_changes(cur, ref)
-            if c.kind in ("weak-tests", "untested") and ref is not None and not cur.get("lacks") \
+            if c.kind in ("weak-tests", "untested") and ref is not None and _keeps(cur, ref) \
                     and oc.same_outcome(cur, ref, declared) is False:
                 render.body(c.meta, row, cur, imp, _arg_changes(cur, ref))
                 return cur, ref, _arg_changes(cur, ref)
@@ -5279,8 +5403,14 @@ class _Run:
         elif reads:
             facts.append(("depends on", f"{reads}: the test pins what the code does on this machine"))
         missing = _working_folder(c.expect, c.other)
-        if missing:
+        if missing and "programs" not in (c.extra.get("fault") or {}):
             facts.append(("depends on", f"the folder it runs in: {missing!r} isn't there, nor in your project's folder"))
+        if _runs_programs(c):
+            ends, asked = (c.extra.get("fault") or {}).get("programs", 0), oc.told(c.expect) or oc.told(c.other or {})
+            these = "these programs" if ends != 0 or "ran" in (c.check_args or {}) else \
+                f"the programs it asks for (`{oc.around(asked[0])}`{f' and {len(asked) - 1} more' if len(asked) > 1 else ''})"
+            facts.append(("programs", f"llmproof starts none of {these}, nor does the test: each " + (
+                "ends at once, as if it had done what it was asked" if ends == 0 else "fails at once" if ends else "is missing")))
         return facts
 
     def _call_text(self, c: _Candidate) -> str:
@@ -5326,9 +5456,11 @@ class _Run:
                 facts.insert(3, ("alone", "each call behaves as before on a fresh object: the change shows only "
                                           "through what the earlier calls left in it"))
             if c.extra.get("fault"):
-                facts.insert(1, ("when", f"{c.extra['when']} ({'the test moves it aside' if 'gone' in c.extra['fault'] else 'made to happen, as the real call fails'})"))
-                facts.insert(4, ("otherwise", _otherwise(c.extra.get("away"))))
-            if c.check_args:
+                how = "the test moves it aside" if "gone" in c.extra["fault"] else \
+                    "made to happen, as the real call fails" if "places" in c.extra["fault"] else "made to happen"
+                facts.insert(1, ("when", f"{c.extra['when']} ({how})"))
+                facts.insert(4, ("otherwise", _otherwise(c.extra.get("away"), c.extra.get("asks", False))))
+            if {*(c.check_args or ())} - {"ran"}:
                 facts.insert(3, ("arguments", "it now leaves its arguments in a different state"))
             if c.extra.get("crash"):
                 facts.insert(3, ("crash", f"it now raises by accident where it returned, on {c.extra['crash']} of "
@@ -5444,7 +5576,7 @@ class _Run:
             before, now = _describe_pair(c.expect, c.other, c.meta.get("params"))
             doc = [f"llmproof: the change breaks {t.name}, which it didn't update", "",
                    f"{t.rel}, line {min(t.aim)}, uses {t.uses}.",
-                   f"Before this change ({short}), {call_text} {before}.", f"Now it {_present(now)}.", "",
+                   f"Before this change ({short}), {call_text} {_ended(before)}", f"Now it {_ended(_present(now))}", "",
                    f"This test pins what it did, so it fails on your code and passes on {short}.",
                    "Update that line, or give back what it uses."]
         elif c.kind == "changed" and c.extra.get("fault"):
@@ -5461,19 +5593,20 @@ class _Run:
                            for n, patch in enumerate(patches)), *(f"    {line}" for line in lines)]
             before, now = _describe_pair(c.expect, c.other)
             doc = [f"llmproof: behaviour changed in {t.name} when {c.extra['when']}", "",
-                   f"When that happens, before this change ({short}), {call_text} {before}.",
-                   f"Now it {_present(now)}.", f"W{_otherwise(c.extra.get('away'))[1:]}.", "",
-                   *(["This test makes the same failure happen, raised the way the real call raises it, and pins the"]
-                     if "places" in fault else [f"This test runs without {fault['gone']}, which conftest.py moves aside for it, and pins the"]),
+                   f"When that happens, before this change ({short}), {call_text} {_ended(before)}",
+                   f"Now it {_ended(_present(now))}", f"W{_otherwise(c.extra.get('away'), c.extra.get('asks', False))[1:]}.", "",
+                   "This test makes the same failure happen, raised the way the real call raises it, and pins the" if "places" in fault
+                   else f"This test runs without {fault['gone']}, which conftest.py moves aside for it, and pins the" if "gone" in fault
+                   else "This test has each program it asks for end so, as conftest.py starts none, and pins the",
                    f"old behaviour: it fails on your code and passes on {short}.",
                    "If you meant to change this, delete the test. If not, it shows the regression."]
         elif c.kind == "changed" and c.extra.get("sequence"):
             sequence = c.extra["sequence"]
-            lines, _ = render.sequence(sequence["self"], sequence["steps"], c.expect, imp)
+            lines, _ = render.sequence(sequence["self"], sequence["steps"], c.expect, imp, (c.check_args or {}).get("ran"))
             before, now = _describe_pair(c.expect, c.other)
             doc = [f"llmproof: behaviour changed in {t.name}, seen through the calls after it", "",
                    f"Before this change ({short}), on one object:", *(f"    {line}" for line in c.extra["text"].split("; ")),
-                   f"the last call {before}. Now it {_present(now)}.",
+                   f"the last call {_ended(before)} Now it {_ended(_present(now))}",
                    "Each call alone, on a fresh object, behaves as before: the change shows only through",
                    "what the earlier calls left in the object.", "",
                    f"This test pins the old behaviour, so it fails on your code and passes on {short}.",
@@ -5482,8 +5615,8 @@ class _Run:
             lines, call_text = render.body(c.meta, c.row, c.expect, imp, c.check_args)
             before, now = _describe_pair(c.expect, c.other, c.meta.get("params"))
             doc = [f"llmproof: behaviour changed in {t.name}", "",
-                   f"Before this change ({short}), {call_text} {before}.",
-                   f"Now it {_present(now)}.", "",
+                   f"Before this change ({short}), {call_text} {_ended(before)}",
+                   f"Now it {_ended(_present(now))}", "",
                    f"This test pins the old behaviour, so it fails on your code and passes on {short}.",
                    "If you meant to change this, delete the test. If not, it shows the regression."]
             if c.extra.get("crash"):  # not from a raise statement: Python or a call stopped it, where it returned
@@ -5504,13 +5637,13 @@ class _Run:
             doc = ["llmproof: your new test can't fail", "",
                    f"{c.extra['tests'][0]} runs {t.name}, but it passes on the old version ({short}) too,",
                    "so it cannot catch the change you asked for.", "",
-                   f"This test can. Before the change, {call_text} {before}.",
-                   f"Now it {_present(now)}. The test pins the new behaviour:",
+                   f"This test can. Before the change, {call_text} {_ended(before)}",
+                   f"Now it {_ended(_present(now))} The test pins the new behaviour:",
                    f"it passes on your code and fails on {short}. Add it to your tests."]
         elif c.kind == "crash":
             lines, call_text = render.crash_lines(c.meta, c.row, c.expect, imp)
             doc = [f"llmproof: {t.name} crashes on a valid input", "",
-                   f"{call_text} {oc.describe(c.expect, render.text)}.",
+                   f"{call_text} {_ended(oc.describe(c.expect, render.text))}",
                    "Every argument matches the function's type hints, so the input is one callers may send."]
         elif c.kind == "contract":
             declared = c.extra.get("declared", "")
@@ -5544,8 +5677,9 @@ class _Run:
             doc += ["", f"Note: {t.name} reads {reads}, so this test pins what it does on the machine that",
                     "wrote it. On another operating system or setup, the expected value may differ."]
         doc += ["", f"Run it:  {command}"]
-        gone = (c.extra.get("fault") or {}).get("gone")
-        return render.module_text(doc, name, lines, imp, decorators, c.extra.get("changes"), c.extra.get("folder", ""), [gone] if gone else None)
+        fault = c.extra.get("fault") or {}
+        return render.module_text(doc, name, lines, imp, decorators, c.extra.get("changes"), c.extra.get("folder", ""),
+                                  [fault["gone"]] if "gone" in fault else None, programs=_runs_programs(c), ends=fault.get("programs", 0))
 
     def _finish(self) -> None:
         for c, phrase in self.intended:
@@ -5618,6 +5752,8 @@ class _Run:
                 c.suspect, rel, path.stem, path.read_text(encoding="utf-8"), command, checked[rel],
                 None if m is None else {"line": m.line, "before": m.before, "after": m.after, "kind": m.op,
                                         "origin": m.origin}, None if c.extra.get("sequence") or c.extra.get("fault") else c.row))
+        if any(render.asks(f.test_source) for f in self.result.findings):
+            sandbox.write_own(self.findings_dir / render.PROGRAMS, render.programs())
         if not self.result.findings:
             _clear(self.findings_dir)
 
