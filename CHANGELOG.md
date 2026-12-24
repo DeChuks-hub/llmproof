@@ -8,6 +8,9 @@
   counted them as checked. A run that gets no further is ended now, the inputs likeliest to end are tried first, and
   each function of the file has its turn. A check that took 292 seconds takes 20. A function that never ended, or that
   no input reached, is named in a note and not counted as checked, and so is an old version that didn't load.
+- **A JavaScript function that llmproof learnt nothing of is not called checked.** With no types to go by, each call can
+  end in an error of the code's own at its first line, in both versions, and the report said "held" of it. Such a
+  function is named in a note now, with the error, and not counted.
 - **What only a browser's `navigator` has is no crash.** Node has a `navigator` too, with six of a browser's members, so
   a new function that calls `navigator.mediaDevices.getUserMedia(...)` "crashed on a valid input". An input that asks
   for such a member is left out now, with a note, as one that asks for `document` is.

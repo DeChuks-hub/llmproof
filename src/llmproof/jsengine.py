@@ -1457,8 +1457,13 @@ class _JsRun:
         def lost(one: dict, other: dict | None) -> bool:
             return one["k"] == "host" or bool(outcomes.missing(one, dict(other, lacks=[])) if other else one.get("lacks"))
 
-        if tried and not proven and all(o["k"] == "host" or o.get("lacks") for _, o in tried):
-            self.note(f"skipped {t.label}: each input llmproof tried {self._why([o for _, o in tried], 'needs')}")
+        without = [o for _, o in tried if o["k"] == "host" or o.get("lacks")]
+        broke = [o for _, o in tried if self._accident(o)]
+        if not proven and len(without) + len(broke) == len(tried):
+            why = ([self._why(without, "needs")] if without else []) + (
+                [f"ended in an error of its own ({describe(broke[0])}), so llmproof can't tell what this function takes, and checked "
+                 "nothing of what it does"] if broke else [])
+            self.note(f"skipped {t.label}: each input llmproof tried {' or '.join(why)}")
             return
         out = [i for i, o in tried if lost(o, then.get(i))]
         self.result.stats.functions += 1

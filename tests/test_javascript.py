@@ -650,6 +650,20 @@ def test_typescript_types_become_inputs():
 
 
 @needs_node
+def test_a_function_on_which_every_input_failed_is_not_called_checked(make_repo):
+    # Found on 24 December 2026: with no types to go by, llmproof calls this with numbers, texts and lists, and each call ends at
+    # the first line, in both versions. The report said "HELD", as if that had checked something.
+    source = ("export function lines(cart) {\n  return cart.lines.map((line) => line.sku.trim()).join(', ');\n}\n\n"
+              "export function show(cart) {\n  if (typeof cart === 'number') document.title = 'one';\n  return cart.lines.pop() + '1';\n}\n")
+    result = _check(make_repo({"src/cart.js": source}, {"src/cart.js": source.replace("', '", "'; '").replace("'1'", "'2'")}))
+    assert not result.findings and result.stats.functions == 0, report.summary(result)
+    said = r"ended in an error of its own \(threw TypeError: .*\), so llmproof can't tell what this function takes, and checked nothing of what it does$"
+    for start in ("skipped src/cart.js:lines: each input llmproof tried ",
+                  "skipped src/cart.js:show: each input llmproof tried used the global document, .* provides or "):
+        assert any(re.match(start + said, note) for note in result.notes), result.notes
+
+
+@needs_node
 def test_calls_that_never_end_cost_seconds_and_no_other_function_its_check(make_repo):
     # Found on 24 December 2026: nothing in Node can stop a loop from inside its process, so llmproof waited out the time of the
     # whole run for each input that made one, up to four times in each version: 292 seconds for one small function. The functions
