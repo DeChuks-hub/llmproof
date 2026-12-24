@@ -26,7 +26,7 @@
   raises it, a test of yours expects it, your code catches it around a call of the function, an assertion asks it of
   the caller, or Python's own protocols raise it (`__getitem__`, `pop`, division). The same error from another line than
   the one your test expects it from is still proven, and so is a `ZeroDivisionError` under a docstring that names only
-  `KeyError`.
+  `KeyError`. "If the name is not sold it raises a KeyError" says that it does; "never raises KeyError" doesn't.
 - **A call your tests make wrong on purpose is no valid input.** `with pytest.raises(AttributeError): label(None)` runs
   as an input like any call your tests make, and the report said that "every argument matches the function's type
   hints". Whether a type allows a value is now told all the way down: each item of a list of lists, each place of a

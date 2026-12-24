@@ -38,6 +38,11 @@ KEY = frozenset({"KeyError", "LookupError"})
     "Lets the KeyError of an unknown name propagate.",
     "A KeyError propagates to the caller.",
     "The price. Fails with KeyError if it isn't sold.",
+    "A KeyError is raised where there is no such name.",  # what is not there, and not that nothing is raised
+    "If the name is not sold it raises a KeyError.",
+    "Where there is no price this raises KeyError.",
+    "An unknown name doesn't give 0 but raises KeyError.",
+    "@throws {KeyError} if there isn't one",
 ])
 def test_what_says_that_an_error_is_raised(text):
     assert meant.tells(text, KEY), text
@@ -57,6 +62,17 @@ def test_what_says_that_an_error_is_raised(text):
     "Raises:\n    MyKeyError: If it isn't sold.",
     "Raises:\n    ValueError: If the name is empty.",
     "Raises an error if it isn't sold.",
+    "A KeyError isn't raised if there is a default.",
+    "A KeyError will no longer be raised.",
+    "No KeyError is raised for a name that isn't sold.",
+    "Raises no KeyError.",
+    "Raises neither KeyError nor ValueError.",
+    "Raises neither ValueError nor KeyError.",
+    "It won't ever raise a KeyError.",
+    "It doesn't even fail with a KeyError.",
+    "Keeps the lookup from raising KeyError.",
+    "Prevents a KeyError from being raised.",
+    "Gives 0 rather than raise a KeyError.",
     "Raises Exception if it isn't sold.",
     "",
 ])

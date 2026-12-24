@@ -48,7 +48,12 @@ _HEADING = re.compile(r"\s*(?:raises?|throws?|exceptions?|errors?|traceback \(mo
 _MARKUP = r"[\s\-*•+`~\"']*(?::\w+:[`~]*)?(?:\w+\.)*"  # what may stand before a name: - `errors.KeyError`, :exc:`KeyError`
 _CLAUSE = re.compile(r"[.;,:()!?—–]+(?=\s|$)|\s-+(?=\s)")
 _SAYS = re.compile(r"\b(?:rais(?:e|es|ed|ing)|throw(?:s|n|ing)?|propagat\w*|bubbl\w*|surfac\w*|fail(?:s|ing)?|let(?:s|ting)?)\b", re.I)
-_DENIES = re.compile(r"\b(?:never|no|not|nor|cannot|without|instead|rather|avoid\w*|prevent\w*)\b|n['’]t\b", re.I)
+# "It never raises KeyError", "doesn't even raise", "0 instead of raising", "keeps the lookup from raising": right before the verb,
+# unlike "if the name is not sold it raises"
+_DENIES = re.compile(r"(?:(?:\b(?:never|not|cannot|nor|neither|without|instead\s+of|rather\s+than)|n['’]t)(?:\s+(?:ever|even|actually|simply|"
+                     r"just|also|itself|again|longer|usually|normally|directly))*|\b(?:avoid|prevent|stop|keep)\w*(?:\s+\S+){0,5}?)\s*$", re.I)
+_NONE = re.compile(r"\b(?:never|no|not|nor|neither|without)\b|n['’]t\b", re.I)  # "raises no KeyError", "a KeyError is never raised"
+_NO_SUCH = re.compile(r"\b(?:never|no|not|nor|neither|without|avoid\w*|prevent\w*|stop\w*)(?:\s+(?:an?|any|the|more|such|single))*[\s`~\"'*:]*$", re.I)
 # What a clause holds that says nothing by itself, so the one before it is read too: "raises ValueError, or a KeyError"
 _FILLER = re.compile(r"\b(?:\w*(?:Error|Exception|Iteration)|and|or|either|both|an?|the|also)\b|[`~\"'\s]|:\w+:", re.I)
 
@@ -70,12 +75,14 @@ def tells(text: str, names: frozenset[str]) -> bool:
     for found in re.finditer(rf"(?<!\w){name}", flat):
         pieces = _CLAUSE.split(flat[:found.start()])
         after = _CLAUSE.split(flat[found.end():], maxsplit=1)[0]
-        if _SAYS.search(after) and not _DENIES.search(f"{pieces[-1]} {after}"):  # a KeyError is raised
+        verb = _SAYS.search(after)
+        if verb and not _NONE.search(after[:verb.start()]) and not _NO_SUCH.search(pieces[-1]):  # a KeyError is raised
             return True
         before = pieces.pop()
         while pieces and not _FILLER.sub("", before):  # raises ValueError, or KeyError
             before = f"{pieces.pop()} {before}"
-        if _SAYS.search(before) and not _DENIES.search(before):  # raises KeyError
+        verbs = list(_SAYS.finditer(before))
+        if verbs and not _DENIES.search(before[:verbs[-1].start()]) and not _NONE.search(before[verbs[-1].end():]):  # raises KeyError
             return True
     return False
 
