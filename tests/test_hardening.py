@@ -537,7 +537,7 @@ def test_an_input_that_reaches_another_machine_is_left_out_and_never_proven_a_ch
     assert left and 0 < int(left[1]) < int(left[2]), result.notes  # 'USD' never reaches for it, and is compared
     assert (f"rates.convert: on each input llmproof tried, the old version reached for fx.example.com, {UNREACHABLE}, "
             "so none was compared") in result.notes, result.notes
-    assert result.stats.functions == 2  # rate and convert: status ran on no input llmproof could compare
+    assert result.stats.functions == 1  # rate: of convert and of status, nothing was compared, as the notes say
 
 
 FALLBACK = """import json

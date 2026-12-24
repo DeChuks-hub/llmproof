@@ -25,6 +25,7 @@ import copyreg
 import dataclasses
 import datetime
 import decimal
+import dis
 import enum
 import faulthandler
 import fractions
@@ -821,7 +822,7 @@ _ANY = ("any",)
 _ANYKEY = ("anykey",)
 _ALIAS = getattr(typing, "TypeAliasType", None)  # type X = ...: Python 3.12 on
 _HASHABLE_KINDS = {"int", "float", "bool", "str", "bytes", "none", "decimal", "fraction", "date",
-                   "datetime", "timedelta", "path", "enum", "literal", "anykey", "classes", "callable"}
+                   "datetime", "timedelta", "path", "enum", "literal", "anykey", "classes", "callable", "written", "parted", "json"}
 
 
 def _hashable(spec) -> bool:
@@ -830,7 +831,7 @@ def _hashable(spec) -> bool:
         return True
     if kind == "tuple" or kind == "union":
         return all(_hashable(s) for s in spec[1])
-    if kind in ("tuplevar", "frozenset"):
+    if kind in ("tuplevar", "frozenset", "near"):
         return _hashable(spec[1])
     if kind == "class":
         return spec[3]
@@ -1002,6 +1003,10 @@ def _errors(tp):
     return ("made", tp, recipes) if recipes else None
 
 
+# llmproof's own files, where a check runs them, and what Python itself has in C beside its library on Windows (_hashlib)
+_NOT_YOURS = {os.path.normcase(os.path.realpath(path)) for path in (os.path.dirname(os.path.abspath(__file__)), os.path.join(sys.base_prefix, "DLLs"))}
+
+
 def _own_module(name: str) -> bool:
     """A module of the project being checked: one with a file, outside the standard library and installed packages."""
     path = getattr(sys.modules.get(name), "__file__", None)
@@ -1009,6 +1014,8 @@ def _own_module(name: str) -> bool:
         return False
     real, paths = os.path.normcase(os.path.realpath(path)), sysconfig.get_paths()
     if {"site-packages", "dist-packages"} & set(real.split(os.sep)):  # installed: in a venv, the system or your home
+        return False
+    if os.path.dirname(real) in _NOT_YOURS:
         return False
     for key in ("stdlib", "platstdlib", "purelib", "platlib"):
         folder = os.path.normcase(os.path.realpath(paths[key])) if paths.get(key) else ""
@@ -1280,6 +1287,318 @@ def _spec_from_name(name: str):
         if pattern.search(lowered):
             return spec
     return _ANY
+
+
+# ------------------------------------------------------------------ what a value is, by what the code reads of it
+#
+# For a parameter that says little of its values (no type hint, dict, list, Any), _shapes.py calls the old version with
+# stand-ins and tells what it reads of them: {"is": "record", "of": {"lines": {"is": "list", ...}}}. A record is a dict whose keys the
+# code names, an object something whose attributes it does.
+
+_SEEN_AS = {"int": ("int",), "float": ("float",), "str": ("str",), "bytes": ("bytes",), "bool": ("bool",), "none": ("none",), "date": ("date",),
+            "datetime": ("datetime",), "timedelta": ("timedelta",), "path": ("path",), "list": ("list", _ANY), "tuple": ("tuplevar", _ANY),
+            "dict": ("dict", _ANYKEY, _ANY), "set": ("set", _ANYKEY), "iterator": ("iter", _ANY), "any": _ANY}
+_UNKNOWN = ("union", [("str",), ("int",)])  # what a dict or an object holds under a name the code only passes on: a text or a number
+_MOMENTS = tuple(datetime.datetime.fromisoformat(text) for text in (
+    "2024-03-15T10:30:00", "2024-02-29T23:59:59", "2023-12-31T12:00:00", "2024-01-01T00:00:00", "1999-07-04T08:05:09", "2030-10-11T17:45:00"))
+
+
+def _vague(spec) -> bool:
+    """Whether a spec says little of a value: dict, list or Any somewhere in it, or an object whose constructor has no hints."""
+    kind = spec[0]
+    if kind in ("list", "iter", "set", "frozenset", "tuplevar"):
+        return _vague(spec[1])
+    if kind in ("tuple", "union"):
+        return any(map(_vague, spec[1]))
+    if kind == "dict":
+        return _vague(spec[2])
+    if kind == "class":
+        return bool(_guesses(spec)) or any(_vague(field) for _, field, _ in spec[2])
+    return spec == _ANY
+
+
+def _guesses(spec) -> set:
+    """The arguments of a class's constructor with nothing but their names to go by: no hint, and no default that says more."""
+    try:
+        bare = {p.name for p in inspect.signature(spec[1]).parameters.values() if p.annotation is p.empty}
+    except (TypeError, ValueError):
+        return set()
+    return {name for name, _, default in spec[2] if name in bare and default in (None, {"v": None})}
+
+
+def _guess(p: Param) -> bool:
+    """Whether a parameter has nothing but its name to go by."""
+    return p.hint is inspect.Parameter.empty and p.kind != "SELF" and p.default in (None, {"v": None}) and p.spec[0] not in ("class", "made")
+
+
+def refine(spec, seen: dict, guess: bool = False):
+    """``spec`` with what the code reads of the value put where it says little of it, or where it is a guess by a name."""
+    kind, shape = spec[0], seen["is"]
+    if shape == "plain" and not any(seen[one] for one in ("kinds", "near", "form", "apart", "hashed", "tested", "or")):
+        return spec  # the code only passes it on
+    if guess or spec == _ANY:
+        return seen_spec(seen)
+    if not _vague(spec):
+        return spec
+    if kind == "union":
+        parts = [refine(part, seen) if _vague(part) else part for part in spec[1]]
+        return _union([(part, True) for part in parts])[0]
+    if kind == "dict" and shape == "record":
+        return seen_spec(dict(seen, **{"or": []}))
+    if kind == "dict" and shape == "table":
+        key = _key_spec(seen_spec(seen["key"]))
+        return ("dict", key if spec[1] == _ANYKEY and _hashable(key) else spec[1], refine(spec[2], seen["value"]))
+    if kind in ("list", "iter", "tuplevar") and shape == "list":
+        return (kind, refine(spec[1], seen["item"]))
+    if kind in ("list", "tuplevar") and shape == "tuple":
+        return ("row" if kind == "list" else "tuple", [refine(spec[1], one) for one in seen["of"]])
+    if kind == "class" and shape == "object":
+        guesses = _guesses(spec)
+        return ("class", spec[1], [(name, refine(field, seen["of"][name], name in guesses) if name in seen["of"] else field, default)
+                                   for name, field, default in spec[2]], spec[3])
+    return spec
+
+
+def seen_spec(seen: dict):
+    """A spec for a value of which only what the code does with it is known (_shapes.Seen.tree)."""
+    shape, spec = seen["is"], None
+    if shape == "object" and seen.get("class"):
+        try:
+            spec = describe(_resolve(*seen["class"]))[0]
+        except Exception:  # the change took the class away
+            spec = None
+        spec = refine(spec, seen) if spec is not None else None
+        if spec is not None and spec[0] == "class" and _vague(spec) and not set(seen["of"]) - set(seen["methods"]) <= {name for name, *_ in spec[2]}:
+            spec = None  # nothing says what its constructor takes for what the code reads: Account(opening), for account.balance
+    if spec is None and shape in ("record", "object"):
+        spec = (shape, [(name, _called(one) if name in seen.get("methods", ()) else seen_spec(one), name in seen["maybe"])
+                        for name, one in seen["of"].items()])
+    elif shape == "table":
+        key = _key_spec(seen_spec(seen["key"]))
+        spec = ("dict", key if _hashable(key) else _ANYKEY, seen_spec(seen["value"]))
+    elif shape == "tuple":
+        spec = ("tuple", [seen_spec(one) for one in seen["of"]])
+    elif shape == "list":
+        spec = ("list", seen_spec(seen["item"]))
+    elif shape == "json":
+        spec = ("json", seen_spec(seen["of"]))
+    elif shape == "call":
+        spec = _called(seen)
+    elif spec is None:
+        spec = _plain_spec(seen)
+    others = [_SEEN_AS[kind] for kind in seen["or"] if kind in _SEEN_AS and _SEEN_AS[kind] != spec]
+    return ("union", [spec, *others]) if others else spec
+
+
+def _called(seen: dict):
+    """A function the code calls, by what it does with what that gives."""
+    gives = seen_spec(seen["of"]) if seen["is"] == "call" else _ANY
+    return ("callable", gives, gives == _ANY)
+
+
+def _plain_spec(seen: dict):
+    """A number, a text, a date: by what is done with it, then by its name, with what the code compares it to."""
+    kinds, guess = seen["kinds"], _spec_from_name(seen["name"])
+    if seen["apart"]:
+        return ("parted", *seen["apart"], bool(seen["form"]))
+    if seen["form"]:
+        return ("written", seen["form"])
+    if not kinds:
+        spec = guess if guess != _ANY and (_hashable(guess) or not seen["hashed"]) else _UNKNOWN
+        return ("union", [("bool",), spec]) if seen["tested"] else spec
+    if guess[0] in kinds:
+        spec = guess
+    elif "int" in kinds and "float" in kinds:
+        spec = ("float",) if any(type(value) is float for value in seen["near"]) else ("union", [("int",), ("float",)])
+    else:
+        spec = next((_SEEN_AS[kind] for kind in kinds if kind in _SEEN_AS), guess)
+    texts = spec == ("str",)
+    near = [to_recipe(value) for value in seen["near"] if (type(value) is str) == texts]
+    return ("near", spec, near) if near and (texts or "int" in kinds or "float" in kinds) else spec
+
+
+def _parted(sep: str, count: int, digits: bool) -> list:
+    """Texts that come apart at ``sep`` into so many parts, or into any number (0): "1=2", "a=2", "12=7". ``digits``: numbers only."""
+    if not count:
+        ways = [] if digits else [["a", "b", "c"], ["hello"], ["b", "a"], ["a", "", "b"], [" a ", "b"]]
+        return [sep.join(parts) for parts in [*ways, ["1", "2", "3"], ["12"], ["7", "0"], ["3", "3", "1"]]]
+    plain = [str(at + 1) for at in range(count)]
+    ways = [plain, plain[::-1], ["12", *plain[1:]], [*plain[:-1], "0"], [*plain[:-1], "2.5"], [f" {part} " for part in plain]]
+    if not digits:
+        ways += [[*plain[:at], word, *plain[at + 1:]] for at in range(count) for word in ("a", "hello")] + [["a", "b", "c", "d", "e", "f", "g", "h", "i"][:count]]
+    return list(dict.fromkeys(sep.join(parts) for parts in ways))
+
+
+def _written(form: str) -> list:
+    """Texts written as the code reads them: a whole number, a number, a date or a time as ISO 8601 has it, or by strptime's format."""
+    if form == "int":
+        return ["12", "0", "7", "-3", "100", "1"]
+    if form == "float":
+        return ["2.5", "0", "19.99", "-1.5", "100", "0.1"]
+    return list(dict.fromkeys(_in_form(moment, form) for moment in _MOMENTS))
+
+
+def _in_form(moment: datetime.datetime, form: str) -> str:
+    return moment.date().isoformat() if form == "date" else moment.isoformat() if form == "datetime" else moment.strftime(form)
+
+
+def _random_text(spec, rng) -> str:
+    """Another text like those of _parted or _written."""
+    if spec[0] == "written":
+        form, day = spec[1], datetime.datetime(1980 + rng.randrange(60), rng.randint(1, 12), rng.randint(1, 28), rng.randrange(24), rng.randrange(60))
+        return str(rng.randint(-1000, 1000)) if form == "int" else str(round(rng.uniform(-1000, 1000), 2)) if form == "float" else _in_form(day, form)
+    _, sep, count, digits = spec
+    parts = [str(rng.randint(0, 999)) if digits or rng.random() < 0.6 else "".join(rng.choice(_LETTERS) for _ in range(rng.randint(1, 6)))
+             for _ in range(count or rng.choice((1, 2, 3, 4)))]
+    return sep.join(parts)
+
+
+def _names_read(seen: dict) -> set:
+    """Every key and attribute the code reads in a value, however deep."""
+    of = seen.get("of", ())
+    named = {} if not of or isinstance(of, list) or "is" in of else of
+    held = [*named.values()] if named else [of] if isinstance(of, dict) and of else [*of]
+    return {*named}.union(*map(_names_read, [*held, *(seen[part] for part in ("item", "key", "value") if part in seen)]))
+
+
+def _said_as_values(spec: dict) -> dict | None:
+    """The constants in a function's code to make values of: not the keys it reads its arguments by."""
+    consts, shapes = spec.get("consts"), spec.get("shapes")
+    if not consts or not shapes:
+        return consts
+    names = set().union(*map(_names_read, shapes.values()))
+    return dict(consts, str=[text for text in consts.get("str", []) if text not in names])
+
+
+def _holding(kind: str, held: list) -> dict:
+    """The recipe of a dict with these keys, or of an object with these attributes: [(name, recipe), ...]."""
+    return {"d": [[{"v": name}, recipe] for name, recipe in held]} if kind == "record" else {"new": ["types", "SimpleNamespace", dict(held)]}
+
+
+def _as_json(recipe: dict) -> dict:
+    return {"v": json.dumps(build(recipe), default=str)}
+
+
+TURNS = 20  # calls in a row that show nothing new, where a parameter takes its values by lot: size is Size.L, behind two other ifs
+
+
+def _plain(spec) -> bool:
+    """Whether a hint says a number, a text, or yes or no. A stand-in for one shows what the code does either way: mode == "slow"."""
+    return spec[0] in ("int", "float", "str", "bool", "literal") or \
+        spec[0] == "union" and all(part == ("none",) or _plain(part) for part in spec[1])
+
+
+def _watched(shapes, spec, name: str, guess: bool, roots: list, lots: random.Random, none: bool = False) -> tuple:
+    """How to make a value for a call with stand-ins, and how to tell what the code did with it, or None for one whose hint says all.
+    ``none``: it may be None, as its default is. ``lots``: which of its values one takes that no stand-in can be."""
+    if spec[0] == "class" and not guess and _vague(spec):
+        guesses = _guesses(spec)
+        parts = {field: _watched(shapes, inner, field, field in guesses, roots, lots, default == {"v": None}) for field, inner, default in spec[2]}
+        return (lambda: spec[1](**{field: make() for field, (make, _) in parts.items()}),
+                lambda: {"is": "object", "name": name, "of": {field: tell() for field, (_, tell) in parts.items() if tell}, "maybe": [], "or": [],
+                         "class": None})
+    if guess or _vague(spec) or _plain(spec):
+        seen = shapes.Seen(name)
+        if not guess:
+            seen.expect(spec)
+        roots.append(seen)
+        none = none or spec[0] == "union" and ("none",) in spec[1]
+        return (lambda: None if none and lots.random() < 0.3 else shapes.given(seen)), (None if _plain(spec) and not guess else seen.tree)
+    recipes = [Gen(0).typical(spec), *Gen(0).edges(spec)[:8]]
+    return (lambda: build(lots.choice(recipes))), None
+
+
+def watch_reads(target: Target, watchdog: Watchdog, timeout: float, named: list) -> dict:
+    """What a function reads of each parameter that says little of its values: the parameter's name -> what _shapes.py saw, with the class of
+    yours that has as much, where there is one. ``named``: the texts in its code."""
+    import llmproof_shapes as shapes  # beside this file, where llmproof runs it
+
+    roots: list = []
+    lots = random.Random(0)
+    ways = [(p, *_watched(shapes, p.spec, p.name, _guess(p), roots, lots, p.default == {"v": None})) for p in target.params if not p.seed_only]
+    if not any(tell for *_, tell in ways):
+        return {}
+
+    def call():
+        _start_again()
+        watchdog.ready(timeout)
+        watchdog.deadline = time.monotonic() + timeout
+        made = {p.name: make() for p, make, _ in ways}
+        called, args, kwargs = target.bind([made[p.name] if p.name in made else build(p.default) for p in target.params])
+        return called(*args, **kwargs)
+
+    try:
+        by_lot = len(roots) < len(ways) or any(p.default == {"v": None} for p, *_ in ways)
+        shapes.look(roots, call, named, _is_yours, TURNS if by_lot else 2)
+    finally:
+        watchdog.deadline = None
+    trees = {p.name: tell() for p, _, tell in ways if tell is not None}
+    for tree in trees.values():
+        _name_classes(tree)
+    return trees
+
+
+def _name_classes(seen: dict) -> None:
+    """Say, beside what was seen of a value and of what it holds, which class of yours has all that the code reads of it."""
+    if seen["is"] == "object" and "class" not in seen:
+        seen["class"] = _class_with(seen)
+    of = seen.get("of", ())
+    held = [*of.values()] if isinstance(of, dict) and "is" not in of else [of] if isinstance(of, dict) else [*of]
+    for one in [*held, *(seen[part] for part in ("item", "key", "value") if part in seen)]:
+        _name_classes(one)
+
+
+def _class_with(seen: dict) -> list | None:
+    """The class of yours whose objects have every attribute the code reads of a value: the one named as the value is, or the one with the
+    fewest others."""
+    names, called, found = set(seen["of"]), "".join(filter(str.isalnum, seen["name"])).lower(), []
+    for cls in _your_classes():
+        if names <= _named_in(cls):
+            has = _has(cls)
+            if names <= has:
+                found.append((cls.__name__.lower() != called, len(has - names), cls.__module__, cls.__qualname__))
+    for *_, name, qualname in sorted(found)[:5]:
+        spec, _ = describe(_resolve(name, qualname))
+        if spec is not None and spec[0] in ("class", "made"):
+            return [name, qualname]
+    return None
+
+
+_is_yours = functools.lru_cache(maxsize=None)(_own_module)
+
+
+def _your_classes() -> typing.Iterator[typing.Any]:
+    """The classes that the modules of yours loaded so far define, past errors and enums."""
+    for module in [one for name, one in list(sys.modules.items()) if name != "__main__" and _is_yours(name)]:
+        for cls in list(vars(module).values()):
+            if isinstance(cls, type) and cls.__module__ == module.__name__ and not issubclass(cls, (BaseException, enum.Enum)) \
+                    and "<locals>" not in cls.__qualname__:
+                yield cls
+
+
+@functools.lru_cache(maxsize=None)
+def _named_in(cls: type) -> frozenset:
+    """The attributes of a class and of its bases, those they annotate, and every name their methods use."""
+    names = {name for name in dir(cls) if not name.startswith("__")}
+    for base in cls.__mro__[:-1]:
+        with contextlib.suppress(Exception):  # an annotation Python 3.14 works out only now
+            names |= {*(getattr(base, "__annotations__", None) or ())}
+        names |= {name for code in _codes(base) for name in code.co_names}
+    return frozenset(names)
+
+
+@functools.lru_cache(maxsize=None)
+def _has(cls: type) -> frozenset:
+    """The attributes an object of this class has, as far as its code says: of the names above, those a method sets, or no method uses."""
+    used = {name for base in cls.__mro__[:-1] for code in _codes(base) for name in code.co_names}
+    made = {one.argval for base in cls.__mro__[:-1] for code in _codes(base) for one in dis.get_instructions(code) if one.opname == "STORE_ATTR"}
+    return frozenset(name for name in _named_in(cls) if name in made or name not in used or hasattr(cls, name))
+
+
+def _codes(cls: type) -> list:
+    """The compiled code of each method a class defines."""
+    return [inspect.unwrap(made).__code__ for made in vars(cls).values() if isinstance(made, types.FunctionType)
+            and isinstance(inspect.unwrap(made), types.FunctionType)]
 
 
 # ------------------------------------------------------------------ recipes
@@ -1875,18 +2194,26 @@ class Gen:
                  "path": {"path": "data.txt"}, "any": {"v": 3}, "anykey": {"v": "a"}}
         if kind in plain:
             return plain[kind]
+        if kind in ("written", "parted"):
+            return self.edges(spec)[0]
+        if kind in ("record", "object"):
+            return _holding(kind, [(name, self.typical(held, depth + 1)) for name, held, _ in spec[1]])
+        if kind == "near":  # what the code compares a text to; of a number, that is one of its edges
+            return spec[2][0] if spec[1] == ("str",) else self.typical(spec[1], depth)
+        if kind == "json":
+            return _as_json(self.typical(spec[1], depth + 1))
         if depth > 3:
             return {"l": []} if kind == "list" else self.typical(_ANY)
         if kind == "list":
-            return {"l": self.samples(spec[1], 3, depth + 1)}
+            return {"l": self.samples(spec[1], 2 if spec[1][0] in ("record", "object") else 3, depth + 1)}
         if kind == "iter":
             return {"it": self.samples(spec[1], 3, depth + 1)}
         if kind in ("set", "frozenset"):
             return {"s" if kind == "set" else "fs": _dedupe(self.samples(spec[1], 2, depth + 1))}
         if kind == "tuplevar":
             return {"t": self.samples(spec[1], 2, depth + 1)}
-        if kind == "tuple":
-            return {"t": [self.typical(s, depth + 1) for s in spec[1]]}
+        if kind in ("tuple", "row"):
+            return {"t" if kind == "tuple" else "l": [self.typical(s, depth + 1) for s in spec[1]]}
         if kind == "dict":
             return {"d": [[self.typical(spec[1], depth + 1), self.typical(spec[2], depth + 1)]]}
         if kind == "union":
@@ -1909,6 +2236,11 @@ class Gen:
             return [{"f": s} for s in ("1.5", "2.5", "4.0")[:count]]
         if kind == "str":
             return [{"v": s} for s in ("a", "b", "c")[:count]]
+        if kind in ("record", "object"):  # each with values of its own
+            columns = [(name, self.samples(held, count, depth + 1)) for name, held, _ in spec[1]]
+            return [_holding(kind, [(name, held[at % len(held)]) for name, held in columns]) for at in range(count)]
+        if kind == "near":
+            return _dedupe([*spec[2], *self.samples(spec[1], count, depth)])[:count]
         edges = self.edges(spec, depth)
         return (edges[:count] or [self.typical(spec, depth)])
 
@@ -1966,10 +2298,18 @@ class Gen:
             return list(_ANYKEY_POOL)
         if kind == "literal":
             return [_literal_recipe(v) for v in spec[1]]
+        if kind in ("written", "parted"):
+            return [{"v": text} for text in (_written if kind == "written" else _parted)(*spec[1:])]
         if kind == "enum":
             return [_enum_recipe(m) for m in spec[1]]
+        if kind == "near":  # past a text the code compares it to, few others go further than that
+            return _dedupe([*spec[2], *self._around(spec), *self.edges(spec[1], depth)[:6 if spec[1] == ("str",) else None]])
         if depth > 3:
             return [self.typical(spec, depth)]
+        if kind == "json":
+            return _dedupe([_as_json(one) for one in self.edges(spec[1], depth + 1)])
+        if kind in ("record", "object"):
+            return self._holding_edges(spec, depth)
         if kind == "union":
             lists = [self.edges(s, depth + 1) for s in spec[1]]
             mixed = [r for group in itertools.zip_longest(*lists) for r in group if r is not None]
@@ -1985,14 +2325,14 @@ class Gen:
             if kind in ("set", "frozenset"):
                 shapes = [_dedupe(s) for s in shapes]
             return _dedupe([{tag: s} for s in shapes])
-        if kind == "tuple":
-            base = [self.typical(s, depth + 1) for s in spec[1]]
-            out = [{"t": base}]
+        if kind in ("tuple", "row"):
+            base, tag = [self.typical(s, depth + 1) for s in spec[1]], "t" if kind == "tuple" else "l"
+            out = [{tag: base}]
             for i, s in enumerate(spec[1]):
                 for e in self.edges(s, depth + 1)[:4]:
                     row = list(base)
                     row[i] = e
-                    out.append({"t": row})
+                    out.append({tag: row})
             return _dedupe(out)
         if kind == "dict":
             k, v = self.typical(spec[1], depth + 1), self.typical(spec[2], depth + 1)
@@ -2014,9 +2354,47 @@ class Gen:
             return _dedupe(out)[:12]
         return [self.typical(spec, depth)]
 
+    def _holding_edges(self, spec, depth: int) -> list:
+        """A record or an object with one of its values at an edge, taken in turn, and without what the code can do without."""
+        kind, held = spec
+        base = [(name, self.typical(one, depth + 1)) for name, one, _ in held]
+        out, maybe = [_holding(kind, base)], [name for name, _, maybe in held if maybe]
+        for gone in [*([name] for name in maybe), maybe]:
+            out.append(_holding(kind, [pair for pair in base if pair[0] not in gone]))
+        for edges in itertools.zip_longest(*(self.edges(one, depth + 1)[:8] for _, one, _ in held)):
+            for at, edge in enumerate(edges):
+                if edge is not None:
+                    out.append(_holding(kind, [(name, edge if at == i else recipe) for i, (name, recipe) in enumerate(base)]))
+        return _dedupe(out)
+
+    def _around(self, spec) -> list:
+        """What the code compares a value to, and what is just beside it."""
+        out = []
+        for recipe in spec[2]:
+            (key, val), = recipe.items()
+            if isinstance(val, bool) or val is None:
+                out.append([recipe])
+            elif isinstance(val, int):
+                out.append([recipe, {"v": val - 1}, {"v": val + 1}])
+            elif key == "f":
+                out.append([recipe, _f(float(val) - 0.5), _f(float(val) + 0.5)])
+            else:
+                out.append([recipe, *({"v": text} for text in (val.upper(), val.lower(), val + " ", val[:-1]))])
+        return [one for group in itertools.zip_longest(*out) for one in group if one is not None]
+
     # -- random values
     def rand(self, spec, depth=0):
         rng, kind = self.rng, spec[0]
+        if kind == "near":
+            roll, texts = rng.random(), spec[1] == ("str",)
+            return rng.choice(spec[2]) if texts and roll < 0.6 else rng.choice(self._around(spec)) if roll < (0.75 if texts else 0.35) else \
+                self.rand(spec[1], depth)
+        if kind in ("written", "parted"):
+            return {"v": _random_text(spec, rng)} if rng.random() < 0.7 else rng.choice(self.edges(spec))
+        if kind == "json":
+            return _as_json(self.rand(spec[1], depth + 1))
+        if kind in ("record", "object"):
+            return _holding(kind, [(name, self.rand(held, depth + 1)) for name, held, maybe in spec[1] if not maybe or rng.random() < 0.7])
         if kind == "made":
             return rng.choice(spec[2])
         if kind == "classes":
@@ -2083,8 +2461,8 @@ class Gen:
             items = [self.rand(spec[1], depth + 1) for _ in range(rng.choice((0, 1, 2, 3, 4, 6, 8)))]
             tag = {"list": "l", "iter": "it", "set": "s", "frozenset": "fs", "tuplevar": "t"}[kind]
             return {tag: _dedupe(items) if kind in ("set", "frozenset") else items}
-        if kind == "tuple":
-            return {"t": [self.rand(s, depth + 1) for s in spec[1]]}
+        if kind in ("tuple", "row"):
+            return {"t" if kind == "tuple" else "l": [self.rand(s, depth + 1) for s in spec[1]]}
         if kind == "dict":
             pairs = [[self.rand(spec[1], depth + 1), self.rand(spec[2], depth + 1)] for _ in range(rng.choice((0, 1, 2, 3)))]
             return {"d": _dedupe_keys(pairs)}
@@ -2112,6 +2490,36 @@ def _fits(recipe, param) -> bool:
         return _accepts(build(recipe), recipe, param)
     except Exception:
         return False
+
+
+def _shaped(recipe: dict, spec) -> bool:
+    """Whether a value has what the code reads of it (refine): a record its keys, a list items that do."""
+    (tag, val), = recipe.items()
+    kind = spec[0]
+    if kind == "union":
+        return any(_shaped(recipe, one) for one in spec[1])
+    if kind == "near":
+        return _shaped(recipe, spec[1])
+    if kind in ("record", "object"):
+        if tag != ("d" if kind == "record" else "new"):
+            return False
+        held = {_sort_key(key): one for key, one in val} if kind == "record" else {_sort_key({"v": name}): one for name, one in val[2].items()}
+        return all(maybe if _sort_key({"v": name}) not in held else _shaped(held[_sort_key({"v": name})], one) for name, one, maybe in spec[1])
+    if kind == "class":
+        return tag == "new" and val[:2] == [spec[1].__module__, spec[1].__qualname__]
+    if kind == "dict":
+        return tag == "d" and all(_shaped(one, spec[2]) for _, one in val)
+    if kind == "list":
+        return tag == "l" and all(_shaped(one, spec[1]) for one in val)
+    if kind in ("tuple", "row"):
+        return tag == ("t" if kind == "tuple" else "l") and len(val) == len(spec[1]) and all(map(_shaped, val, spec[1]))
+    plain = {"int": int, "str": str, "bool": bool, "none": type(None)}.get(kind)
+    return tag == "v" and type(val) is plain if plain else kind != "float" or tag == "f" or tag == "v" and type(val) is int
+
+
+def _suits(recipe: dict, param) -> bool:
+    """Whether a value made of another argument's is one the parameter takes: by its type hint, and by what the code reads of it."""
+    return _fits(recipe, param) and (not param.seen or _shaped(recipe, param.spec))
 
 
 def _accepts(value, recipe, param) -> bool:
@@ -2267,7 +2675,7 @@ def relate(row, params, rng):
             if j not in lent:
                 lent |= how > 0.85 and _copied(out, j, params[j], rng) or _borrow(out, j, rng)
     for j in free:
-        if _twice(out[j]) or not _fits(out[j], params[j]):
+        if _twice(out[j]) or not _suits(out[j], params[j]):
             out[j] = row[j]
     return out if _sort_key(out) != _sort_key(row) else None
 
@@ -2275,7 +2683,7 @@ def relate(row, params, rng):
 def _copied(out: list, j: int, param, rng) -> set:
     """A table or a list ``j`` as another one is, or but for one item: a table before and after. Gives which one, for relate."""
     (kind, val), = out[j].items()
-    like = [i for i in range(len(out)) if i != j and kind in ("l", "d", "s", "fs", "new") and kind in out[i] and _fits(out[i], param)]
+    like = [i for i in range(len(out)) if i != j and kind in ("l", "d", "s", "fs", "new") and kind in out[i] and _suits(out[i], param)]
     if not like:
         return set()
     i = rng.choice(like)
@@ -2450,9 +2858,17 @@ def nudge(recipe, spec, gen, depth: int = 0):
     (key, val), = recipe.items()
     if depth > 4:
         return None
+    if kind == "near":
+        return nudge(recipe, spec[1], gen, depth) if rng.random() < 0.5 else gen.rand(spec, depth)
     if kind in ("int", "float", "str", "bytes", "bool"):
         steps = _steps(recipe, gen)
         return rng.choice(steps) if steps else gen.rand(spec, depth)
+    if kind in ("record", "object") and key == ("d" if kind == "record" else "new"):
+        fields = {name: field for name, field, _ in spec[1]}
+        held = [(pair[0]["v"], pair[1]) for pair in val] if kind == "record" else [*val[2].items()]
+        at = rng.randrange(len(held)) if held else 0
+        changed = nudge(held[at][1], fields[held[at][0]], gen, depth + 1) if held and held[at][0] in fields else None
+        return None if changed is None else _holding(kind, [*held[:at], (held[at][0], changed), *held[at + 1:]])
     if kind in ("list", "iter", "set", "frozenset", "tuplevar") and key in ("l", "it", "s", "fs", "t"):
         items, roll = list(val), rng.random()
         if items and roll < 0.4:
@@ -2470,10 +2886,10 @@ def nudge(recipe, spec, gen, depth: int = 0):
         else:
             items = []
         return {key: _dedupe(items) if kind in ("set", "frozenset") else items}
-    if kind == "tuple" and key == "t" and val and len(val) == len(spec[1]):
+    if kind in ("tuple", "row") and key in ("t", "l") and val and len(val) == len(spec[1]):
         at = rng.randrange(len(val))
         changed = nudge(val[at], spec[1][at], gen, depth + 1)
-        return None if changed is None else {"t": [*val[:at], changed, *val[at + 1:]]}
+        return None if changed is None else {key: [*val[:at], changed, *val[at + 1:]]}
     if kind == "dict" and key == "d":
         pairs, roll = [list(pair) for pair in val], rng.random()
         if pairs and roll < 0.5:
@@ -2500,7 +2916,7 @@ def nudge(recipe, spec, gen, depth: int = 0):
     if key in ("newp", "new"):  # made as your tests or factories make it: what its arguments must be isn't known
         return _nudge_plain(recipe, gen, depth)
     if kind in ("union", "literal", "enum", "none", "path", "classes", "made", "callable", "ndarray", "decimal",
-                "fraction", "date", "datetime", "timedelta", "any", "anykey", "class"):
+                "fraction", "date", "datetime", "timedelta", "any", "anykey", "class", "json", "record", "object"):
         return gen.rand(spec, depth)
     return None
 
@@ -2650,6 +3066,7 @@ class Param:
         self.default, self.annotation, self.hint = default, annotation, hint
         self.inferred = inferred  # no type given: read from what its code does with it (used_as)
         self.seed_only = seed_only  # *args or **kwargs with no type: only what your tests pass there, else nothing
+        self.seen = False  # its spec holds what the code reads of it, where its type says little (refine)
 
     def meta(self) -> dict:
         return {"name": self.name, "kind": self.kind, "declared": self.declared, "inferred": self.inferred,
@@ -3849,6 +4266,16 @@ def main(job_path: str) -> None:
             kind = (spec.get("used_as") or {}).get(p.name)
             if kind in _USED_AS and not p.declared and not p.inferred and p.default is None and p.kind != "SELF":
                 p.spec, p.inferred = _USED_AS[kind], True
+        if spec.get("watch") is not None:  # no inputs yet: what does its code read of the parameters that say little?
+            entry["shapes"] = watch_reads(target, watchdog, spec.get("call_timeout", 2.0), spec["watch"])
+            watchdog.rest()
+            save()
+            continue
+        for p in target.params:
+            seen = (spec.get("shapes") or {}).get(p.name)
+            if seen is not None and (_guess(p) or _vague(p.spec)):
+                known, p.spec = p.spec, refine(p.spec, seen, _guess(p))
+                p.seen = p.spec != known
         entry["kind"] = target.kind
         entry["forwards"] = forwards_arguments(module, spec["qualname"])
         entry["params"] = [p.meta() for p in target.params]
@@ -3863,7 +4290,7 @@ def main(job_path: str) -> None:
         inputs = spec.get("inputs")
         back = None  # where each of this version's parameters sits in the inputs given, when they're laid out otherwise
         if inputs is None:
-            inputs = plan(target.params, spec.get("examples", 200), Gen(job.get("seed", 0), spec.get("consts")),
+            inputs = plan(target.params, spec.get("examples", 200), Gen(job.get("seed", 0), _said_as_values(spec)),
                           spec.get("seeds"), spec.get("replay"))
             if target.kind == "method" and target.attr in _COMPARISONS and len(target.params) >= 2 \
                     and target.params[1].spec == target.params[0].spec:

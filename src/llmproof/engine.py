@@ -43,7 +43,7 @@ from . import intent as intent_mod
 from . import outcomes as oc
 from . import seeds as seeds_mod
 from . import session as session_mod
-from . import absent, beside, lacks, meant, simpler
+from . import _shapes, absent, beside, lacks, meant, simpler
 from . import callers as callers_mod
 from . import uses as uses_mod
 from .targets import (ADDED, BESIDE, DELETED, UNPARSED, Target, changed_tests, changes_loose_code, code_targets, find_targets,
@@ -127,6 +127,7 @@ LAW_MIN_CHANGED = 2  # on this many of which the function changed something: not
 # asks "equal means equal hash" of every class, so that one needs no example of an equal pair (most pairs are unequal)
 # Words of an intent that ask for a function to change what it is handed: then breaking "pure" is what was asked for
 _IN_PLACE = re.compile(r"\bin[- ]?place\b|\bmutat", re.IGNORECASE)
+FEW = 10  # inputs two versions were compared on, at most, for which a note says so where most others ended in an error in both
 BROKEN_LIMIT = 10  # of your failing tests, the most checked against the old code: each runs four times
 # Why a failing test of yours is no proof that the change broke it (Stats.left_out, and the notes): only a test that
 # fails on the old code too already fails. Found on SWE-bench: 48 of scikit-learn's tests a wrong patch broke were
@@ -1878,6 +1879,46 @@ def _invented(outcome: dict, row: list) -> bool:
     return _invented_key(outcome, row) or _invented_attribute(outcome, row)
 
 
+def _name_wanted(fresh: list[dict], outcome: dict) -> dict | None:
+    """The name (Target.fresh) for want of which a call ended: a key, an attribute, a place."""
+    error, said = outcome["x"][1], outcome.get("msg") or ""
+    for name in fresh:
+        if name["is"] == "record" and (error == "KeyError" and said == repr(name["name"]) or  # or an object, where it was one
+                                       "not subscriptable" in said or "has no attribute 'get'" in said) or \
+                name["is"] == "object" and error == "AttributeError" and f"has no attribute {name['name']!r}" in said or \
+                name["is"] == "tuple" and (error == "IndexError" or error == "ValueError" and "to unpack" in said):
+            return name
+    return None
+
+
+def _as_read(name: dict) -> str:
+    """How code reads such a name: `line['discount']`, `request.query`, `row[2]`."""
+    whole = f"{name['of']}.{name['name']}" if name["is"] == "object" else f"{name['of']}[{name['name']!r}]"
+    return f"`{whole[:60].replace('`', '')}`"
+
+
+def _lines_reading(path: Path, name: str) -> set[int]:
+    """The lines of a file whose code only reads this name off a value: line["qty"], line.get("qty"), line.qty."""
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+    except (OSError, SyntaxError, UnicodeDecodeError, ValueError):
+        return set()
+    reads: set[int] = set()
+    others: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Constant) and node.slice.value == name or \
+                isinstance(node, ast.Attribute) and node.attr == name:
+            (reads if isinstance(node.ctx, ast.Load) else others).add(node.end_lineno or node.lineno)
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "get" and node.args \
+                and isinstance(node.args[0], ast.Constant) and node.args[0].value == name:
+            reads.add(node.args[0].lineno)
+        elif isinstance(node, ast.Dict):
+            others |= {key.lineno for key in node.keys if isinstance(key, ast.Constant) and key.value == name}
+        elif isinstance(node, (ast.keyword, ast.arg)) and node.arg == name:
+            others.add(node.lineno)
+    return reads - others
+
+
 _MISSING_FILE = re.compile(r"No such file or directory: '([^']+)'")
 
 
@@ -1913,6 +1954,8 @@ class _Run:
         self.current: dict[str, dict] = {}  # function -> what your code did on each input
         self.old: dict[str, dict] = {}  # function -> what the base version did on the same inputs
         self.changed_inputs: dict[str, set] = {}  # function -> inputs whose behaviour changed
+        self.compared: dict[str, int] = {}  # function -> how many inputs its two versions could be compared on
+        self.given: dict[str, bool] = {}  # a name that only the new code reads -> whether anything of yours gives it (_gives)
         self.uncovered: dict[str, list] = {}  # function -> survivors whose effect is the change itself
         self.candidates: list[_Candidate] = []
         self.intended: list[tuple] = []  # (candidate, the words in the intent that name it)
@@ -2009,6 +2052,7 @@ class _Run:
             with self.clock("deep"):
                 self._deep()
         with self.clock("inputs"):
+            self._learn_shapes()
             self._run_current()
             self._import_modules()
             self._import_regressions()
@@ -2034,6 +2078,7 @@ class _Run:
                 failed = self._compare_faults()
             self._count_checked()
             self._note_left_out(failed)
+            self._note_uncompared()
             self._note_questions()
             self._apply_intent()
         self._tests_phase()
@@ -2355,6 +2400,8 @@ class _Run:
                 "repeat": repeat, **extra}
         if target.used_as:
             spec["used_as"] = target.used_as
+        if target.shapes:
+            spec["shapes"] = target.shapes
         varies = next((entry["varies"] for entry in (self.current.get(target.key), self.old.get(target.key))
                        if entry and entry.get("varies")), None)
         if varies:  # its commands do, from one like call to the next
@@ -2393,6 +2440,41 @@ class _Run:
             return None
         return ".".join(parts[k:] + [module]), "/".join(parts[:k])
 
+    def _learn_shapes(self) -> None:
+        """What a changed function reads of the parameters that say little of their values, no hint or only dict, list or Any: its inputs
+        are made of that. ``total(order)`` never got past ``order["lines"]`` otherwise, in either version, and was held. Each version is
+        watched in a run of its own, and what the old one reads is what your callers give (_shapes.agreed)."""
+        vague = [t for t in self.targets if t.vague and not t.uses]
+        if not vague:
+            return
+        groups: dict[tuple, list[Target]] = {}
+        for t in vague:
+            groups.setdefault((t.module, t.import_root, False), []).append(t)
+        if any(t.in_base for t in vague) and self._export_base():
+            for t in vague:
+                if t.in_base:
+                    groups.setdefault((*self._base_module(t), True), []).append(t)
+        read: dict[tuple, dict] = {}  # (function, whether its old version) -> {parameter: what that reads of it}
+
+        def watch(module: str, import_root: str, old: bool) -> None:
+            group = groups[module, import_root, old]
+            specs = [{"qualname": t.qualname, "call_timeout": self.o.call_timeout, "watch": t.consts.get("str", [])} for t in group]
+            for _ in range(2):  # again where your code imports it from the folder above its package (_lift)
+                out = self._run_harness(self._job(module, self._paths(self.root, import_root), specs, old=old))
+                lifted = self._lift(module, import_root, _last_line(out["error"]["detail"])) if out["error"] else None
+                if lifted is None:
+                    break
+                module, import_root = lifted
+            for t in group:
+                read[t.key, old] = (out["targets"].get(t.qualname) or {}).get("shapes") or {}
+
+        with ThreadPoolExecutor(max_workers=self._workers()) as pool:
+            list(pool.map(lambda key: watch(*key), list(groups)))
+        for t in vague:
+            new, old = read.get((t.key, False), {}), read.get((t.key, True), {})
+            t.shapes = {name: _shapes.agreed(old[name], new[name], t.fresh) if name in old and name in new else old.get(name) or new[name]
+                        for name in {**new, **old}}
+
     def _run_current(self) -> None:
         for (module, import_root), group in self._groups(self.targets):
             lines = self._lines_to_trace(group)
@@ -2423,8 +2505,8 @@ class _Run:
                     continue
                 if entry.get("unfinished"):
                     done = sum(1 for o in entry["outcomes"] if o is not None)
-                    self.note(f"{t.name}: checked on {done} of {len(entry['outcomes'])} inputs; the rest were not "
-                              "tried, after calls that kept hanging")
+                    self.note(f"{t.name}: tried on {done} of {len(entry['outcomes'])} inputs; the rest were left out, "
+                              "after calls that kept hanging")
                     self.incomplete.add(t.key)
                 if t.uses and (entry["status"] != "ran" or entry.get("nondeterministic")):
                     self.skipped[t.key] = entry.get("reason") or "it gives different results for the same input"
@@ -2503,7 +2585,7 @@ class _Run:
         machine isn't (_harness.Away), nor one that went without something this machine lacks (lacks.py), unless what it
         does without it is proven to have changed."""
         proven = {c.target.key for c in self.candidates}
-        self.result.stats.functions = sum(1 for key in self.current if key in proven or not self._all_out(key))
+        self.result.stats.functions = sum(1 for key in self.current if key in proven or not self._all_out(key) and self.compared.get(key) != 0)
 
     @staticmethod
     def _ran(entry: dict | None) -> list[tuple[int, dict]]:
@@ -2571,6 +2653,31 @@ class _Run:
             elif gone:
                 self.note(f"{t.name}: on {len(gone)} of {len(usable)} inputs llmproof tried, the old version "
                           f"{self._why_out(gone, 'needed')}, so they were left out")
+
+    def _note_uncompared(self) -> None:
+        """Name the functions llmproof made no input for that their old version takes: each call ended in an error in both, so "held"
+        would say nothing of them. They don't count as checked (_count_checked). And those it made hardly any for, by how many; and
+        those no call of which ended in time."""
+        proven = {c.target.key for c in self.candidates}
+        for t in self.targets:
+            olds = [o for o in (self.old.get(t.key) or {}).get("outcomes") or [] if o and o["k"] != "skip"]
+            broke = [o for o in olds if o["k"] == "raise" and not o.get("lacks") and "away" not in o]
+            compared, hung = self.compared.get(t.key), [o for o in olds if o["k"] == "timeout"]
+            tried = [o for o in (self.current.get(t.key) or {}).get("outcomes") or [] if o and o["k"] != "skip"]
+            if compared == 0 and tried and all(o["k"] == "timeout" for o in tried) and t.key not in proven:
+                then = "in the old version too" if len(hung) == len(olds) else f"where {len(olds) - len(hung)} of the old version's ended"
+                self.note(f"skipped {t.name}: each call llmproof made of it ran past its time limit ({self.o.call_timeout:g} s), {then}, "
+                          "so nothing of what it does was compared (see --call-timeout)")
+                continue
+            if compared is None or compared > FEW or len(broke) + compared < len(olds) or len(broke) <= 4 * compared or t.key in proven:
+                continue
+            error, _ = collections.Counter(f"{o['x'][1]}: {o.get('msg') or ''}".rstrip(": ") for o in broke).most_common(1)[0]
+            if compared:
+                self.note(f"{t.name}: in the old version too, {len(broke)} of the {len(olds)} inputs llmproof made ended in an error ({error[:120]}), so its "
+                          f"two versions were compared on {compared} only: a call in your tests shows llmproof what it takes")
+            else:
+                self.note(f"skipped {t.name}: in the old version too, each input llmproof made ended in an error ({error[:120]}), so it can't tell what "
+                          "this function takes, and compared nothing of what it does")
 
     def _note_questions(self) -> None:
         """Name a question a function now puts to a program otherwise: what it does with the answer, llmproof can't see."""
@@ -2922,12 +3029,17 @@ class _Run:
         allowed = set(usable)
         pairs = [(trimmed(a), trimmed(b)) for a, b in zip(old["outcomes"], cur["outcomes"])]
         verdicts = [oc.same_outcome(a, b, self._declared(cur, i)) if i in allowed else None for i, (a, b) in enumerate(pairs)]
+        ended, made_up = self._ended_short(t, cur, pairs, [i for i, v in enumerate(verdicts) if v is False])
+        verdicts = [None if i in ended else v for i, v in enumerate(verdicts)]
+        self._note_fresh(t, cur, ended, made_up)
+        usable = [i for i in usable if i not in ended]
         diffs = [i for i, v in enumerate(verdicts) if v is False]
+        self.compared[t.key] = sum(1 for v in verdicts if v is not None)
         self.changed_inputs[t.key] = set(diffs)
         # A law can break where no input's own result changed: f(x) as before, f(f(x)) not.
         self._compare_laws(t, old, cur, usable, meta, added=[p["name"] for p in old["params"]] != [p["name"] for p in
                                                                                              cur["params"]])
-        diffs = self._without_crashes(t, meta, rows, pairs, diffs, sum(1 for v in verdicts if v is not None))
+        diffs = self._without_crashes(t, meta, rows, pairs, diffs, self.compared[t.key])
         if not diffs:
             return
         # Where it now raises by accident on an input the old version returned on, and whose values llmproof didn't
@@ -2944,8 +3056,72 @@ class _Run:
         before, now = pairs[pick]
         self.candidates.append(_Candidate(
             "changed", t, meta, rows[pick], before, now, _arg_changes(before, now), line=t.lineno,
-            extra={"differs": len(diffs), "compared": sum(1 for v in verdicts if v is not None), "diffs": diffs,
+            extra={"differs": len(diffs), "compared": self.compared[t.key], "diffs": diffs,
                    "crash": len(crashes) if pick in crashes else 0, "unfit": pick in cur.get("unfit", ())}))
+
+    def _ended_short(self, t: Target, cur: dict, pairs: list, diffs: list[int]) -> tuple[set[int], list]:
+        """The inputs on which the new version ended for want of what only it reads (Target.fresh). llmproof made them of what the old one
+        reads, and your callers may give more by now: ``line["discount"]``, which the same change adds to each line. Unless the change made
+        the name up, as far as your project shows (_made_up): then that is what it breaks. And the names it made up."""
+        yours, found, made_up = set(cur.get("yours", ())), set(), []
+        for i in diffs if t.fresh else ():
+            before, now = pairs[i]
+            if before["k"] == "ok" and now["k"] == "raise" and i not in yours:
+                name = _name_wanted(t.fresh, now)
+                if name is not None and self._made_up(t, name):
+                    made_up.append(name)
+                elif name is not None or now.get("deliberate"):
+                    found.add(i)
+        return found, made_up
+
+    def _made_up(self, t: Target, name: dict) -> bool:
+        """Whether a name that only the new code reads is an invention of the change's: it reads that in place of one the old code read, or of a
+        class of yours the value is named after, and nothing of yours names it."""
+        if name["is"] == "record":
+            code = set(re.findall(r"\w+", self._code_of(t)))
+            likely = any(set(re.findall(r"\w+", one)) - code for one in name["gone"])
+        else:
+            cls = (name["class"] or ["", ""])[1].rpartition(".")[2]
+            likely = name["is"] == "object" and bool(cls) and cls.lower() == "".join(filter(str.isalnum, name["of"])).lower()
+        word = str(name["name"])
+        if likely and word not in self.given:
+            self.given[word] = self._gives(word)
+        return likely and not self.given[word]
+
+    def _code_of(self, t: Target) -> str:
+        """The lines of a changed function, as they are now."""
+        try:
+            lines = (self.root / t.rel).read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeDecodeError):
+            return ""
+        return "\n".join(lines[t.lineno - 1:t.end_lineno])
+
+    def _gives(self, name: str) -> bool:
+        """Whether anything of yours names this, past what the changed functions read: the code that makes the data, a test, a fixture."""
+        try:
+            said = gitdiff.git(self.root, "grep", "--untracked", "-z", "-I", "-n", "-w", "-F", "-e", name, "--", ".",
+                               *gitdiff.not_yours([".llmproof"]))
+        except gitdiff.GitError:  # its answer when nothing does
+            return False
+        reads = {t.rel: _lines_reading(self.root / t.rel, name) for t in self.targets}
+        for hit in said.split("\n"):
+            rel, _, rest = hit.partition("\0")
+            line = int(rest.partition("\0")[0] or 0)
+            if rel and not any(t.rel == rel and t.lineno <= line <= t.end_lineno and line in reads[rel] for t in self.targets):
+                return True
+        return False
+
+    def _note_fresh(self, t: Target, cur: dict, ended: set[int], made_up: list) -> None:
+        """Say what only the new version reads: no input had it, unless a call your tests make does. A finding says it of what the change
+        made up."""
+        given = json.dumps([cur["inputs"][i] for i in cur.get("yours", ())])
+        names = list(dict.fromkeys(_as_read(one) for one in t.fresh if one not in made_up and json.dumps(one["name"]) not in given))
+        if names:
+            what = ", ".join(names[:3]) + (f" and {len(names) - 3} more" if len(names) > 3 else "")
+            it = "them" if len(names) > 1 else "it"
+            self.note(f"{t.name}: the change reads {what}, which the old code did not. llmproof's inputs hold what the old code reads, so " + (
+                f"{len(ended)} of {len(cur['inputs'])} ended there and were not compared: check that each caller gives {it}" if ended else
+                f"what the change does with {it} was not tried"))
 
     def _without_crashes(self, t: Target, meta: dict, rows: list, pairs: list, diffs: list[int], compared: int) -> list[int]:
         """``diffs`` without the inputs on which the old version crashed by accident (outcomes.ends_a_crash). What the change made

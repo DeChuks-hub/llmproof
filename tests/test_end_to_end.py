@@ -374,11 +374,14 @@ def total(order: dict, *extras: int, fee: int = 0) -> int:
         return sum(items) + fee - 5
     return sum(items) + fee
 """
-COUPONS = """_CODES = {"SPRING" + "-" + str(6 * 4)}  # made when it runs: written nowhere
+COUPONS = """import zlib
+
+_CODES = {"SPRING" + "-" + str(6 * 4)}  # made when it runs: written nowhere
+_SUMS = {zlib.crc32(code.encode()) for code in _CODES}
 
 
 def is_valid(code):
-    return code in _CODES
+    return zlib.crc32(str(code).encode()) in _SUMS
 """
 COUPON_TEST = """from types import MappingProxyType
 
@@ -397,7 +400,8 @@ def test_a_read_only_order_adds_up_too():
 
 
 def test_a_changed_line_only_a_call_in_your_tests_runs_is_run_on_both_versions_and_the_change_proven(make_repo):
-    # The coupon is made at run time, so neither llmproof's inputs nor its search can know it, and the test that passes
+    # The coupon is made at run time and compared by its checksum, so neither llmproof's inputs nor its search can know it (one the
+    # code compares as it is, llmproof hears: _shapes.py), and the test that passes
     # one writes no call out for llmproof to read. Recorded as the test runs, its call is an input like any other: its
     # values go by name, since the function's code lists fee before extras, and its signature after.
     files = {"shop.py": COUPON_SHOP, "coupons.py": COUPONS, "test_shop.py": COUPON_TEST}
@@ -2422,7 +2426,7 @@ def test_a_function_whose_calls_hang_never_keeps_the_next_one_from_being_checked
     options = Options(path=str(repo), python=sys.executable, examples=10, jobs=1, mutants=False, call_timeout=0.5)
     result = check(options)
     assert [(f.kind, f.function) for f in result.findings] == [("changed", "m.later")], result.notes
-    assert any(n.startswith("m.stuck: checked on") for n in result.notes), result.notes  # and says how little
+    assert any(n.startswith("m.stuck: tried on") for n in result.notes), result.notes  # and says how little
     assert not any("ended llmproof's harness itself" in n for n in result.notes), result.notes  # a hang, not a death
 
 
@@ -2453,8 +2457,11 @@ def test_a_module_that_no_longer_imports_after_a_hang_keeps_what_the_runs_before
     assert not any("could not import" in n for n in result.notes), result.notes
     assert any(n.startswith(f"m: after a call that hung, the module no longer imported when llmproof's harness "
                             f"started again ({said}") for n in result.notes), result.notes
-    assert any(n.startswith("m.stuck: checked on 1 of 10 inputs") for n in result.notes), result.notes
-    assert result.stats.functions == 2 and not result.stopped, result.notes  # later, and stuck's one input
+    assert any(n.startswith("m.stuck: tried on 1 of 10 inputs") for n in result.notes), result.notes
+    # later is checked, as the runs before had found; stuck isn't, as its one call never ended, before the change or after it
+    assert result.stats.functions == 1 and not result.stopped, result.notes
+    assert any(n.startswith("skipped m.stuck: each call llmproof made of it ran past its time limit (0.5 s), in the old version too")
+               for n in result.notes), result.notes
 
 
 def test_a_function_the_harness_never_reached_is_said_and_checked_again_next_time(make_repo, monkeypatch):

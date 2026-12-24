@@ -21,6 +21,7 @@ from coverage import CoverageData
 
 SRC = Path(__file__).resolve().parents[1] / "src" / "llmproof"
 COPIES = {"llmproof_harness.py": "_harness.py", "llmproof_files.py": "_files.py", "llmproof_programs.py": "_programs.py",
+          "llmproof_shapes.py": "_shapes.py",
           "llmproof_plugin.py": "_plugin.py", "llmproof_pytest.py": "_pytest_main.py"}
 
 

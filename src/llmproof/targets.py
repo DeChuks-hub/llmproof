@@ -42,6 +42,9 @@ class Target:
     base_rel: str | None = None
     reason: str = "changed"
     used_as: dict = field(default_factory=dict)  # what the old version's code does with each parameter (used_as)
+    vague: bool = False  # it has a parameter whose type hint says little of its values, or none (the old version, where there is one)
+    shapes: dict = field(default_factory=dict)  # what its code reads of those (_harness.watch_reads, _shapes.agreed)
+    fresh: list = field(default_factory=list)  # and the names that only the new version reads, which no input has
     # For a caller the change forgot (callers.py): what it uses that the change took away or altered, as "shop.total,
     # which the change removed"; the lines it does so on, which the search for inputs heads for; where else your code
     # does ("feeds.py:9"); whether the source alone says those lines break; and, where it doesn't, what the failure must
@@ -200,6 +203,53 @@ def _used_in(node) -> dict:
     args = node.args
     found = {a.arg: used_as(node, a.arg) for a in args.posonlyargs + args.args + args.kwonlyargs}
     return {name: kind for name, kind in found.items() if kind}
+
+
+_LOOSE = frozenset({"Any", "object", "dict", "Dict", "Mapping", "MutableMapping", "OrderedDict", "defaultdict", "list", "List", "tuple", "Tuple",
+                    "set", "Set", "Sequence", "Iterable", "Iterator", "Collection"})
+
+
+def _says_little(hint, loose: frozenset | set) -> bool:
+    """Whether a type hint leaves open what a value holds: dict, list[Any], or a class that ``loose`` names. None says nothing."""
+    if hint is None:
+        return True
+    if isinstance(hint, ast.Constant) and isinstance(hint.value, str):
+        try:
+            return _says_little(ast.parse(hint.value, mode="eval").body, loose)
+        except (SyntaxError, ValueError):
+            return False
+    if isinstance(hint, ast.Subscript):
+        held = hint.slice.elts if isinstance(hint.slice, ast.Tuple) else [hint.slice]
+        return any(_says_little(one, loose) for one in held)
+    if isinstance(hint, ast.BinOp):
+        return _says_little(hint.left, loose) or _says_little(hint.right, loose)
+    name = hint.id if isinstance(hint, ast.Name) else hint.attr if isinstance(hint, ast.Attribute) else ""
+    return name in loose
+
+
+def _open_arguments(node, loose: frozenset | set, skip_first: bool) -> bool:
+    """Whether a function has a parameter whose hint says little, or one with no hint and no default that says more."""
+    args = node.args
+    placed, defaults = args.posonlyargs + args.args, args.defaults
+    every = list(zip(placed, [None] * (len(placed) - len(defaults)) + defaults))[1 if skip_first else 0:] + list(zip(args.kwonlyargs, args.kw_defaults))
+    return any(_says_little(arg.annotation, loose) and (arg.annotation is not None or default is None or
+                                                        isinstance(default, ast.Constant) and default.value is None) for arg, default in every)
+
+
+def _leaves_open(qualname: str, node, tree: ast.Module | None) -> bool:
+    """Whether llmproof must see what a function reads to make its inputs (_shapes.py): a parameter of its own, or of the constructor
+    of the class it takes or belongs to, says little of its values."""
+    if node is None or tree is None:
+        return False
+    loose = set(_LOOSE)
+    for cls in [one for one in tree.body if isinstance(one, ast.ClassDef)]:
+        made = [one for one in cls.body if isinstance(one, ast.FunctionDef) and one.name == "__init__"]
+        if any(_open_arguments(one, _LOOSE, True) for one in made) or \
+                any(isinstance(one, ast.AnnAssign) and _says_little(one.annotation, _LOOSE) for one in cls.body):
+            loose.add(cls.name)
+    owner = qualname.rpartition(".")[0]
+    plain = any(_decorator_name(one) == "staticmethod" for one in node.decorator_list)
+    return owner in loose and not plain or _open_arguments(node, loose, bool(owner) and not plain)
 
 
 def _class_attributes(tree: ast.Module | None) -> dict[str, dict[str, str]]:
@@ -472,7 +522,8 @@ def find_targets(root: Path, changes: list[gitdiff.ChangedFile], base_sha: str) 
                                 _merge(constants(node), constants(old) if old is not None else None),
                                 in_base=old is not None or inherited,
                                 base_rel=change.old_path if old is not None or inherited else None,
-                                reason=reason, used_as=_used_in(old)))
+                                reason=reason, used_as=_used_in(old),
+                                vague=_leaves_open(qualname, old or node, old_tree if old is not None else tree)))
         listed = {t.qualname for t in found if t.rel == change.path}
         for cls, names in sorted(_changed_class_attributes(old_tree, tree).items()):
             for qualname, owner, node in _readers(tree, cls, names):
@@ -486,5 +537,6 @@ def find_targets(root: Path, changes: list[gitdiff.ChangedFile], base_sha: str) 
                                     set(), _merge(constants(node), constants(old) if old is not None else None),
                                     in_base=cls in old_classes and old is not None,
                                     base_rel=change.old_path if cls in old_classes and old is not None else None,
-                                    reason=f"reads {cls}.{read}, which changed", used_as=_used_in(old)))
+                                    reason=f"reads {cls}.{read}, which changed", used_as=_used_in(old),
+                                    vague=_leaves_open(qualname, old or node, old_tree if old is not None else tree)))
     return found, notes

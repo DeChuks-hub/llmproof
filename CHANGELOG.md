@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- **Functions that don't say what they take are tested too.** For a parameter with no type hint, or one that says only
+  `dict`, `list` or `Any`, llmproof made up values without knowing what the code reads of them. Each call of
+  `total(order)` ended in `KeyError: 'lines'`, in the old version too, so nothing was compared, and the report said
+  "held". Of 26 plain breaks in such functions it proved 1. It now calls the code with stand-ins first, which note
+  what it does with them: the keys and attributes it reads, what it loops over, adds, or compares to what. The inputs
+  are made of that, `total({'lines': [{'price': 1.5, 'qty': 1}]})` or `owing(Account(balance=0.0, limit=-1))`, and all
+  26 are proven. The inputs hold what the old version reads. A key or an attribute that only the new one reads is
+  named in a note, so that you can check that each caller gives it, and counts as a break only where the change made
+  it up: `line['quantity']` in place of `line['qty']`, with nothing in your project that names it. A function that
+  none of the inputs got through, in the old version either, or whose calls all ran past their time limit, is named in
+  a note that says so, and no longer counted as checked.
 - **Inputs whose values know one another.** llmproof made up each argument on its own, so `name` was a key of `prices`
   in 7 of 200 inputs of `price_of(prices, name)`, and no text given to `clean(text, prefix)` held the prefix and more.
   Whatever a change broke behind such a lookup went unseen: of 14 breaks that show only on related values, 9 were
