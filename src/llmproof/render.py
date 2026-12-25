@@ -79,6 +79,10 @@ class Imports:
         self._modules.add(name)
         return name
 
+    def other(self, kind: str, held) -> str:
+        """What stands for a recorded value that no code can rebuild: nothing, in a test."""
+        raise NotRenderable(f"a recorded {kind!r} value cannot be written as code")
+
     def binds(self, name: str) -> bool:
         """Whether one of these imports gives the test something by this name."""
         return any(name == bound for _, bound in self._names)
@@ -89,6 +93,24 @@ class Imports:
         for module, name in sorted(self._names):
             grouped.setdefault(module, []).append(name)
         return out + [f"from {module} import {', '.join(names)}" for module, names in grouped.items()]
+
+
+class _Words(Imports):
+    """For a report, which names what a test can't write: ``[<Line object>, 3]``."""
+
+    def name(self, module: str, qualname: str) -> str:
+        return super().name(module, qualname) if module == "builtins" else qualname.rpartition("<locals>.")[2]
+
+    def other(self, kind: str, held) -> str:
+        if kind in ("o", "cycle"):
+            return f"<{held[1]} object>"
+        if kind == "exc":
+            return f"{held[1]}({held[2]!r})"
+        if kind == "io":
+            return f"<{held[1]}, {held[2]}>"
+        if kind == "ndh":
+            return f"<{held[0]} array of shape {tuple(held[1])}>"
+        return held if kind == "r" else "<value>"
 
 
 def value(recipe: dict, imp: Imports) -> str:
@@ -179,7 +201,7 @@ def value(recipe: dict, imp: Imports) -> str:
         return f"{imp.name('io', val[1])}({value(val[2], imp)})"  # an in-memory stream, holding what it held
     if key == "o" and val[:2] == ["types", "SimpleNamespace"] and val[2] is not None:  # equal to another with the same attributes
         return value({"new": [*val[:2], {name["v"]: held for name, held in val[2]["d"]}]}, imp)
-    raise NotRenderable(f"a recorded {key!r} value cannot be written as code")
+    return imp.other(key, val)
 
 
 def _nested_shape(recipe) -> list:
@@ -196,11 +218,9 @@ def _nested_shape(recipe) -> list:
 def _whole(recipe: dict) -> str:
     """A value as readable text for reports, however long."""
     try:
-        return value(recipe, Imports())
+        return value(recipe, _Words())
     except NotRenderable:
-        (key, val), = recipe.items()
-        return f"<{val[1]} object>" if key == "o" else f"<{val[1]}, {val[2]}>" if key == "io" else \
-            f"<{val[0]} array of shape {tuple(val[1])}>" if key == "ndh" else val if key == "r" else "<value>"
+        return "<value>"
 
 
 def text(recipe: dict, limit: int = 80) -> str:
@@ -233,6 +253,36 @@ def _cut(full_a: str, full_b: str, limit: int) -> tuple[str, str]:
         return "..." + full[start:start + width] + ("..." if start + width < len(full) else "")
 
     return cut(full_a), cut(full_b)
+
+
+def _reached(expr: str, way: list, imp: Imports) -> str:
+    """The source of what is at the end of a way."""
+    for step, *more in way:
+        if step == "attr":
+            expr = f"{expr}.{_name(more[0], dotted=False)}"
+        elif step == "item":
+            expr = f"{expr}[{value(more[0], imp)}]"
+        else:
+            expr = f"type({expr}).{more[0]}" if step == "type" else f"{step}({expr})"
+    return expr
+
+
+def _at_places(expr: str, places: list | None, imp: Imports) -> list[str]:
+    """Lines asserting what is at each of these places (apart.shown) of what ``expr`` gives. No place: the call alone, where it is one."""
+    if places is None:
+        raise NotRenderable("what differs can't be written as code")
+    if not places:
+        return [] if expr.isidentifier() else [expr]
+    lines, given = [], all(way[:1] == [["list"]] for way, _ in places)  # an iterator gives what it has once
+    if len(places) > 1 and (given or not expr.isidentifier()):
+        lines, expr = [f"result = {f'list({expr})' if given else expr}"], "result"
+        places = [[way[1:] if given else way, held] for way, held in places]
+    for way, held in places:
+        if way and way[-1][0] == "has":
+            lines.append(f"assert {value(way[-1][1], imp)} {'in' if held['v'] else 'not in'} {_reached(expr, way[:-1], imp)}")
+        else:
+            lines += assertion(_reached(expr, way, imp), {"k": "ok", "r": held}, imp)
+    return lines
 
 
 def _short(full: str, limit: int) -> str:
@@ -451,6 +501,8 @@ def assertion(expr: str, outcome: dict, imp: Imports) -> list[str]:
         raise NotRenderable(f"a {outcome['k']} outcome cannot be asserted")
     result = outcome["r"]
     (key, val), = result.items()
+    if key == "at":  # of a value that can't be written whole, where it differs from the other version's
+        return _at_places(expr, val, imp)
     if key == "f" and val == "nan":
         return [f"assert {imp.module('math')}.isnan({expr})"]
     if key == "nd":  # a NumPy array: its dtype, then its values, NaN equal to NaN, and its shape
@@ -468,14 +520,14 @@ def assertion(expr: str, outcome: dict, imp: Imports) -> list[str]:
         return [f"{imp.module('numpy')}.testing.assert_equal({expr}, {value(result, imp)})"]
     if _has_nan(result):
         raise NotRenderable("NaN inside a container never equals itself")
-    if key == "o":
-        if val[2] is None:
-            raise NotRenderable("an object without readable attributes")
-        return [f"assert vars({expr}) == {value(val[2], imp)}"]
     if key == "r":
         return [f"assert repr({expr}) == {val!r}"]
     if key == "it":
         return [f"assert list({expr}) == {value({'l': val}, imp)}"]
+    if key == "o":
+        if val[2] is None:
+            raise NotRenderable("an object without readable attributes")
+        return [f"assert vars({expr}) == {value(val[2], imp)}"]
     if key == "io":  # a file or stream, recorded without reading it (see _harness._stream)
         got = expr if expr.isidentifier() else "result"
         return ([] if got == expr else [f"result = {expr}"]) + [f"assert {_stream_check(got, val[2], imp)}"]
@@ -500,16 +552,18 @@ def body(meta: dict, row: list, expect: dict, imp: Imports, check_args: dict | N
     """Test body asserting ``expect``, plus the call as readable text.
 
     ``check_args`` maps argument positions to the state each should be left in,
-    for functions whose behaviour is a change to their arguments, and "ran" to
-    the programs it should ask for (_asked).
+    for functions whose behaviour is a change to their arguments, "ran" to
+    the programs it should ask for (_asked), and "result" to what is asserted
+    of a result that can't be written whole (apart.shown).
     """
     asks = (check_args or {}).get("ran")
-    positions = {int(k): v for k, v in (check_args or {}).items() if k != "ran"}
+    expect = as_shown(expect, check_args)
+    positions = _positions(check_args)
     setup, expr, names = call(meta, row, imp, as_vars=set(positions))  # a method's own object is `obj` (see call)
     text = _text(meta, row, expr, set(positions))
     if asks:
         checked = _asking(expr, expect, imp, asks) if not positions else [
-            *([f"result = {expr}", *assertion("result", expect, imp)] if expect["k"] == "ok" else assertion(expr, expect, imp)), _asked(asks)]
+            *(_kept(expr, expect, imp) if expect["k"] == "ok" else assertion(expr, expect, imp)), _asked(asks)]
         return [*setup, *checked, *(line for index, state in sorted(positions.items())
                                     for line in assertion(names[index], {"k": "ok", "r": state}, imp))], text
     if not positions:
@@ -517,10 +571,25 @@ def body(meta: dict, row: list, expect: dict, imp: Imports, check_args: dict | N
     if expect["k"] == "raise":  # it raised: then how it left what it was handed (how often it called a callback)
         lines = setup + assertion(expr, expect, imp)
     else:
-        lines = setup + [f"result = {expr}"] + assertion("result", expect, imp)
+        lines = setup + _kept(expr, expect, imp)
     for index, state in sorted(positions.items()):
         lines += assertion(names[index], {"k": "ok", "r": state}, imp)
     return lines, text
+
+
+def as_shown(expect: dict, check_args: dict | None) -> dict:
+    """An outcome with what a test asserts of its result in the result's place, where that can't be written whole (apart.shown)."""
+    return dict(expect, r=check_args["result"]) if check_args and "result" in check_args else expect
+
+
+def _positions(check_args: dict | None) -> dict[int, dict]:
+    """The arguments that a test checks, by place, each with the state it should be left in."""
+    return {int(k): v for k, v in (check_args or {}).items() if k not in ("ran", "result")}
+
+
+def _kept(expr: str, expect: dict, imp: Imports) -> list[str]:
+    """Lines that make a call whose arguments are looked at after it, and assert what it gives."""
+    return [expr] if expect["r"] == {"at": []} else [f"result = {expr}", *assertion("result", expect, imp)]
 
 
 def _asked(asks: dict) -> str:
@@ -573,7 +642,7 @@ def law_lines(meta: dict, row: list, law: str, info: dict, imp: Imports,
         return [*setup, f"assert {expr} == {swapped}"], text
     if law == "pure":
         own = {0} if meta["kind"] in ("method", "property") else set()
-        positions = {int(k): v for k, v in (check_args or {}).items() if k != "ran" and int(k) not in own}
+        positions = {k: v for k, v in _positions(check_args).items() if k not in own}
         if not positions:
             raise NotRenderable("the new version changes no argument it is handed")
         setup, named, names = call(meta, row, imp, as_vars=set(positions))

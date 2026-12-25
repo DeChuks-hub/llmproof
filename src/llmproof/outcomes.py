@@ -23,10 +23,65 @@ def _close(x: float, y: float) -> bool:
     return math.isclose(x, y, rel_tol=1e-9, abs_tol=1e-12)  # an infinity is close only to itself
 
 
-def same_value(a: dict, b: dict) -> bool:
-    """Equality of two recorded values, as Python's ``==`` would see them (floats with a tiny tolerance)."""
+_CUT = {"trunc": "cut"}  # what canon left out of a value too large or too deep to record whole: nothing can be said of it
+
+
+def attributes(recorded: dict) -> dict[str, dict] | None:
+    """What a recorded object of a class holds, by attribute; None for any other value, or where no more than its class is known."""
+    (kind, val), = recorded.items()
+    held = val[2] if kind in ("o", "dc") else None
+    if kind == "o":
+        return {str(name.get("v")): one for name, one in held["d"]} if held and "d" in held else None
+    return held
+
+
+_KEPT = {"t": "l", "fs": "s"}  # in a private attribute, a tuple does for a list
+
+
+def _sort(recorded: dict) -> str:
+    """What sort of thing a private attribute holds. One that a change turned from None or a list into something else says how the class
+    keeps what it knows, and not that it knows something else."""
+    (kind, val), = recorded.items()
+    if kind == "v":
+        return "f" if type(val) is int else type(val).__name__  # 2 does for 2.0
+    return f"{val[0]}.{val[1]}" if kind in ("o", "dc", "nt", "exc") else _KEPT.get(kind, kind)
+
+
+def _same_object(a: list, b: list, mine: dict[str, dict] | None, theirs: dict[str, dict] | None, private: bool) -> bool:
+    """Whether code that reads the first of two objects finds the same in the second: they are of one class, and hold the same under each
+    name that the first has. One more attribute breaks nothing that was there. A private one is the class's own affair: it may go, or be
+    kept in another way (_sort), and only something else in the same place counts."""
+    if a[:2] != b[:2]:
+        return False
+    if mine is None or theirs is None:
+        return mine is theirs
+    for name, value in mine.items():
+        own = private or name.startswith("_")
+        if name not in theirs:
+            if not own:
+                return False
+        elif not same_value(value, theirs[name], own):
+            return False
+    return True
+
+
+def same_value(a: dict, b: dict, private: bool = False) -> bool:
+    """Whether code that reads the first of two recorded values finds the same in the second: as Python's ``==`` would see them (floats with
+    a tiny tolerance), and of an object what it holds, where ``==`` often sees another object and nothing more (_same_object). ``private``:
+    they are what a private attribute holds."""
     (ka, va), = a.items()
     (kb, vb), = b.items()
+    if _CUT in (a, b) or private and _sort(a) != _sort(b):
+        return True
+    if "cycle" in (ka, kb):  # an object, or a list, that holds itself: compared where it does
+        kind = kb if ka == "cycle" else ka
+        return kind in ("l", "t", "d") or kind in ("o", "dc", "cycle") and va[:2] == vb[:2]
+    if ka in ("o", "dc") and kb in ("o", "dc"):  # [module, class, attributes, or None when only the class is known]
+        return _same_object(va, vb, attributes(a), attributes(b), private)
+    if ka == "t" and kb == "nt":  # (1, 2) that is a Pair(1, 2) now
+        kb, vb = "t", vb[2]
+    if private:
+        ka, kb = _KEPT.get(ka, ka), _KEPT.get(kb, kb)
     if ka != kb:
         if {ka, kb} == {"v", "f"}:  # 2 == 2.0
             number = va if ka == "v" else vb
@@ -36,20 +91,14 @@ def same_value(a: dict, b: dict) -> bool:
     if ka == "f":
         return _close(float(va), float(vb))
     if ka in ("l", "t", "s", "fs", "it"):
-        return len(va) == len(vb) and all(same_value(x, y) for x, y in zip(va, vb))
+        return len(va) == len(vb) and all(same_value(x, y, private) for x, y in zip(va, vb))
     if ka == "d":
-        return len(va) == len(vb) and all(same_value(k1, k2) and same_value(v1, v2)
+        return len(va) == len(vb) and all(same_value(k1, k2) and same_value(v1, v2, private)
                                           for (k1, v1), (k2, v2) in zip(va, vb))
-    if ka in ("dc", "new"):  # [module, class, {field: value}]
+    if ka == "new":  # a call that makes an object: [module, class, {argument: value}]
         return va[:2] == vb[:2] and set(va[2]) == set(vb[2]) and all(same_value(va[2][k], vb[2][k]) for k in va[2])
-    if ka == "o":  # [module, class, attributes as a recorded dict, or None when only the type is known]
-        if va[:2] != vb[:2]:
-            return False
-        if va[2] is None or vb[2] is None:
-            return va[2] is None and vb[2] is None
-        return same_value(va[2], vb[2])
     if ka == "nt":
-        return va[:2] == vb[:2] and len(va[2]) == len(vb[2]) and all(same_value(x, y) for x, y in zip(va[2], vb[2]))
+        return va[:2] == vb[:2] and len(va[2]) == len(vb[2]) and all(same_value(x, y, private) for x, y in zip(va[2], vb[2]))
     if ka == "trunc":
         return True
     if ka in ("nd", "ng"):  # [dtype, (shape,) values]: floats in an array as floats anywhere

@@ -204,7 +204,8 @@ def test_objects_compare_by_their_class_and_fields_as_pythons_eq_sees_them():
 
     assert oc.same_value(dc("Item", a=1, b=2), dc("Item", b=2, a=1))
     assert not oc.same_value(dc("Item", a=1), dc("Item", a=2)) and not oc.same_value(dc("Item", a=1), dc("Bag", a=1))
-    assert not oc.same_value(dc("Item", a=1), dc("Item", a=1, b=2))
+    assert not oc.same_value(dc("Item", a=1, b=2), dc("Item", a=1))
+    assert oc.same_value(dc("Item", a=1), dc("Item", a=1, b=2))  # code that reads the first finds the same in the second
     attrs = {"d": [[{"v": "n"}, {"v": 1}]]}
     assert oc.same_value({"o": ["shop", "Cart", attrs]}, {"o": ["shop", "Cart", attrs]})
     assert oc.same_value({"o": ["shop", "Cart", None]}, {"o": ["shop", "Cart", None]})  # only the type known, on both

@@ -91,24 +91,26 @@ def calls_in(recorded: dict, name: str) -> list[tuple[str, list]]:
     return [one for at, held in enumerate(val) for one in calls_in(held, f"{name}[{at}]")] if kind in ("l", "t") else []
 
 
-def differing(a: dict, b: dict, same: Same) -> dict:
-    """What an argument was left as, ``a``, without what the other version left the same (_SAME), and None for its calls."""
+def differing(a: dict, b: dict, same: Same, shown: Callable[[dict, dict], dict] = lambda a, _: a) -> dict:
+    """What an argument was left as, ``a``, without what the other version left the same (_SAME), and None for its calls. ``shown``: what is
+    asserted of anything else in it that differs (apart.shown)."""
     (ka, va), = a.items()
     (kb, vb), = b.items()
     if same(a, b):
         return dict(_SAME)
     if ka == kb == "calls":
         gives, theirs = _gives(va), _gives(vb)
-        within = {"gives": differing(gives, theirs, same)} if gives and theirs else {}
+        within = {"gives": differing(gives, theirs, same, shown)} if gives and theirs else {}
         beside = {name: held for name, held in (va[2] if len(va) > 2 else {}).items() if name != "awaited" or held != awaited(vb)} | within
         return {"calls": [va[0], None if same_calls(va, vb, same) else va[1], *([beside] if beside else [])]}
-    if ka == kb == "o" and va[:2] == vb[:2] and va[2] and vb[2]:
-        return {"o": [*va[:2], differing(va[2], vb[2], same)]}
+    if ka == kb == "o" and va[:2] == vb[:2] and va[2] and vb[2] and "d" in va[2] and "d" in vb[2]:
+        others = {key["v"]: held for key, held in vb[2]["d"]}  # which may hold more
+        return {"o": [*va[:2], {"d": [[key, differing(held, others[key["v"]], same, shown) if key["v"] in others else held] for key, held in va[2]["d"]]}]}
     if ka == kb == "d" and [key for key, _ in va] == [key for key, _ in vb]:
-        return {"d": [[key, differing(x, y, same)] for (key, x), (_, y) in zip(va, vb)]}
+        return {"d": [[key, differing(x, y, same, shown)] for (key, x), (_, y) in zip(va, vb)]}
     if ka == kb and ka in ("l", "t") and len(va) == len(vb):
-        return {ka: [differing(x, y, same) for x, y in zip(va, vb)]}
-    return a
+        return {ka: [differing(x, y, same, shown) for x, y in zip(va, vb)]}
+    return shown(a, b)
 
 
 def left_out(before: dict | None, now: dict | None, same: Same) -> bool:

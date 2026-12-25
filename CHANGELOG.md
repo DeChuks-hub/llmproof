@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- **A change inside objects of your own is proven, wherever they sit.** Python's `==` finds two objects equal only
+  where their class says so, and no code rebuilds one from what it holds. So a function that gives a list of orders,
+  an order that holds another, or any object beside a lock or a logger could break without a word: llmproof had no way
+  to write such a difference as a test. Of 24 plain breaks of that kind it proved 4, and all 24 now. The test asserts
+  the places that differ, `assert lines([3])[0].price == 6`, and where even that can't be written, as in a set of
+  objects, a note says that the two versions differ.
+- **A class can keep more, or keep it another way.** `self.note = ""`, added to an `__init__`, was "Behaviour changed"
+  on every method, and so was a private attribute by another name, or a dict in the place of a list: of 8 correct
+  changes to a class 6 were called broken, and none now. What counts is what code that reads the old object finds in
+  the new one: the same class, and the same under each name it had. One attribute more takes nothing from it. One
+  whose name starts with `_` is the class's own affair, and may go or hold another sort of thing.
+- **Of an object, only what it holds is recorded.** A logger's cache of what it writes, or a thread's number, differed
+  from one run to the next, and could use up what llmproof records of one value. A dataclass with a field that isn't
+  set yet turned a call that returned into an error. What an object keeps in `__slots__` was missed.
 - **A finding on a method says what the object was, and what became of it.** It read `input obj.rate()`, with no word
   on what `obj` was, and of a method that changes its object "left self as <Cart object>", which was said of both
   versions: only the test told more. It says `Price(amount=3).rate()` now, and "left self.items as [1, 2, 3, 3]"

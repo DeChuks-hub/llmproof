@@ -44,7 +44,7 @@ from . import outcomes as oc
 from . import seeds as seeds_mod
 from . import session as session_mod
 from . import told as told_mod
-from . import _shapes, absent, beside, lacks, meant, simpler
+from . import _shapes, absent, apart, beside, lacks, meant, simpler
 from . import callers as callers_mod
 from . import uses as uses_mod
 from .targets import (ADDED, BESIDE, DELETED, UNPARSED, Target, changed_tests, changes_loose_code, code_targets, find_targets,
@@ -542,14 +542,18 @@ def _places(params: list) -> dict:
 
 def _arg_changes(ref: dict, other: dict | None) -> dict | None:
     """What a test of ``ref`` checks besides its result, where ``other`` did otherwise: each argument it left in a different
-    state, by its place (functions that change their inputs), and the programs it asked for ("ran", _asks)."""
+    state, by its place (functions that change their inputs), and the programs it asked for ("ran", _asks). Of a result that can't be
+    written whole, what is asserted in its place ("result", apart.shown)."""
     if other is None or not {ref["k"], other["k"]} <= {"ok", "raise"}:
         return None
     asks = _asks(ref, other)
     changed: dict = {} if asks is None else {"ran": asks}
+    if ref["k"] == "ok":
+        result = apart.shown(ref["r"], other.get("r"))
+        changed.update({} if result is ref["r"] else {"result": result})
     if ref["k"] == other["k"] and not (asks and (oc.rests(ref) or oc.rests(other))):
         a, b = ref.get("m") or {}, other.get("m") or {}  # where both raised: the callbacks they were handed (a Mock's calls)
-        changed.update({k: told_mod.differing(a[k], b[k], oc.same_value) if k in b and told_mod.holds(a[k]) else a[k]
+        changed.update({k: told_mod.differing(a[k], b[k], oc.same_value, apart.shown) if k in b and told_mod.holds(a[k]) else apart.shown(a[k], b.get(k))
                         for k in a if k not in b or not oc.same_value(a[k], b[k])})
     return changed or None
 
@@ -1067,14 +1071,14 @@ def _describe_pair(a: dict | None, b: dict | None, params: list | None = None) -
     was handed, or how it left a list. ``params`` names them. Where they asked for different programs, that is said, and
     nothing else where the rest came of what one of these would have said."""
     if a and b and a.get("k") == b.get("k") == "ok":
-        text_a, text_b = render.contrast(a["r"], b["r"])
+        text_a, text_b = apart.said(a["r"], b["r"])
         before, now = oc.describe(a, lambda _r: text_a), oc.describe(b, lambda _r: text_b)
     else:
         before, now = (oc.describe(a, render.text) if a else "", oc.describe(b, render.text) if b else "")
     if not (a and b):
         return before, now
     if before == now:
-        before, now = before + _left(a, b, params), now + _left(b, a, params)
+        before, now = map("".join, zip((before, now), _left(a, b, params)))
     if not _asks(a, b):
         return before, now
     ran = oc.ran(a, b), oc.ran(b, a)
@@ -1106,56 +1110,30 @@ def _keeps(expect: dict, other: dict) -> bool:
     return not (expect.get("unsaid") or oc.looked(expect)) and (not lacking or lacking == {oc.ANSWER} and bool(_asks(expect, other)))
 
 
-def _left(outcome: dict, other: dict, params: list | None) -> str:
-    """What ``outcome`` left in the arguments where ``other`` left them otherwise: " after calling load 3 times"."""
-    mine, theirs = outcome.get("m") or {}, other.get("m") or {}
-    said = []
+def _left(a: dict, b: dict, params: list | None) -> tuple[str, str]:
+    """What each of two outcomes left in the arguments where the other left them otherwise: " after calling load 3 times"."""
+    mine, theirs = a.get("m") or {}, b.get("m") or {}
+    said = ["", ""]
     for key in sorted(set(mine) | set(theirs), key=int):
-        if key in mine and key in theirs and oc.same_value(mine[key], theirs[key]):
-            continue
         name = params[int(key)]["name"] if params and int(key) < len(params) else f"argument {int(key) + 1}"
-        state = mine.get(key)
-        if state is not None and key in theirs and told_mod.holds(state):
-            said.append(_said_to(name, state, theirs[key]))
-        elif isinstance(state, dict) and "calls" in state:
-            count = state["calls"][0]
-            said.append(f" after calling {name} " + ("once" if count == 1 else "twice" if count == 2 else
-                                                     plural(count, "time")))
-        elif state is not None:
-            said.append(" and left " + _became(name, state, theirs[key]) if key in theirs else f" and left {name} as {render.text(state)}")
-    return "".join(said)
-
-
-def _became(name: str, state: dict, other: dict) -> str:
-    """What an argument was left as, where the other version left it otherwise: of an object of yours the attributes that differ, at most
-    two, as they are all that tells the two apart: "self.items as [1, 3]"."""
-    places = _apart(name, state, other)
-    more = len(places) - 2
-    return " and ".join(f"{place} as {text}" if text else f"no {place}" for place, text in places[:2]) + \
-        (f" ({more} more differ{'s' * (more == 1)})" if more > 0 else "")
-
-
-def _attributes(recorded: dict) -> dict[str, dict] | None:
-    """What a recorded object of yours holds, by attribute; None for any other value, or where no more than its class is known."""
-    (kind, val), = recorded.items()
-    held = val[2] if kind in ("o", "dc") else None
-    if kind == "o":
-        return {str(name.get("v")): one for name, one in held["d"]} if held and "d" in held else None
-    return held
-
-
-def _apart(name: str, state: dict, other: dict) -> list[tuple[str, str]]:
-    """The places in a value that another version left otherwise, each as text, "" for one that it alone has: [("self.items", "[1, 3]")]."""
-    mine, others = _attributes(state), _attributes(other)
-    if mine is None or others is None or [*state.values()][0][:2] != [*other.values()][0][:2]:  # another class, or no object
-        return [(name, render.contrast(state, other)[0])]
-    found: list[tuple[str, str]] = []
-    for key in dict.fromkeys([*mine, *others]):
-        if key not in mine or key not in others:
-            found.append((f"{name}.{key}", render.text(mine[key]) if key in mine else ""))
-        elif not oc.same_value(mine[key], others[key]):
-            found += _apart(f"{name}.{key}", mine[key], others[key])
-    return found
+        was, now = mine.get(key), theirs.get(key)
+        if was is None or now is None:  # only one of them says how it left this one
+            became = tuple(f" and left {name} as {render.text(state)}" if state else "" for state in (was, now))
+        elif oc.same_value(was, now):
+            continue
+        else:
+            became = tuple(f" and left {text}" for text in apart.where(apart.places(was, now), name))
+        for at, (state, other) in enumerate(((was, now), (now, was))):
+            if state is None:
+                continue
+            if other is not None and told_mod.holds(state):
+                said[at] += _said_to(name, state, other) or became[at]
+            elif "calls" in state:
+                count = state["calls"][0]
+                said[at] += f" after calling {name} " + ("once" if count == 1 else "twice" if count == 2 else plural(count, "time"))
+            else:
+                said[at] += became[at]
+    return said[0], said[1]
 
 
 def _method(path: str, params: list) -> str:
@@ -1166,7 +1144,7 @@ def _method(path: str, params: list) -> str:
 
 def _said_to(name: str, state: dict, other: dict) -> str:
     """What an argument was told that the other version didn't tell it: " after calling mailer.send('a', subject='Hello b')", or
-    " without calling db.commit". At most two such calls."""
+    " without calling db.commit". At most two such calls; "" where it was told the same."""
     theirs, said = dict(told_mod.calls_in(other, name)), []
     for path, calls in told_mod.calls_in(told_mod.differing(state, other, oc.same_value), name):
         called, others = path.replace(".return_value", "()").replace(".enter_result", ""), theirs.get(path) or [0, []]
@@ -1181,7 +1159,7 @@ def _said_to(name: str, state: dict, other: dict) -> str:
         times = "once" if calls[0] == 1 else "twice" if calls[0] == 2 else plural(calls[0], "time")
         said.append(f" without calling {called}" if not calls[0] else f" after calling {render.told_as(called, only[0], (instead or [None])[0])}" if only else
                     f" after calling {called} {times}")
-    return " and".join(said[:2]) if said else f" and left {_became(name, state, other)}"
+    return " and".join(said[:2])
 
 
 def _scalars(recipe):
@@ -3188,12 +3166,24 @@ class _Run:
             pick = self._pick(rows, diffs, lambda i, imp: render.body(meta, rows[i], pairs[i][0], imp,
                                                                       _arg_changes(*pairs[i])))
         if pick is None:
+            self._note_unwritten(t, cur, pairs, diffs)
             return
         before, now = pairs[pick]
         self.candidates.append(_Candidate(
             "changed", t, meta, rows[pick], before, now, _arg_changes(before, now), line=t.lineno,
             extra={"differs": len(diffs), "compared": self.compared[t.key], "diffs": diffs,
                    "crash": len(crashes) if pick in crashes else 0, "unfit": pick in cur.get("unfit", ())}))
+
+    def _note_unwritten(self, t: Target, cur: dict, pairs: list, diffs: list[int]) -> None:
+        """Say that the versions differ where no test can show it, as the values that do can't be written as Python: never counted."""
+        rows, meta = cur["inputs"], self._meta(t, cur)
+        i = min(diffs, key=lambda i: simpler.weight(rows[i], rows[0]))
+        before, now = pairs[i]
+        before, now = _describe_pair(before, now, meta["params"])
+        with contextlib.suppress(render.NotRenderable):
+            call = render.spoken(meta, rows[i])
+            self.note(f"{t.name}: does something else on {len(diffs)} of the {plural(self.compared[t.key], 'input')} compared, which llmproof can't "
+                      f"write as a test. " + (f"One is {call}." if before == now else f"{call} {before} before, and {_present(now)} now."))
 
     def _ended_short(self, t: Target, cur: dict, pairs: list, diffs: list[int]) -> tuple[set[int], list]:
         """The inputs on which the new version ended for want of what only it reads (Target.fresh). llmproof made them of what the old one
@@ -3492,15 +3482,15 @@ class _Run:
             sequence, plan = sequences[i], [m for m, _ in sequences[i]["steps"][:k + 1]]
             steps = [(pool[m][0], args) for m, args in sequences[i]["steps"][:k + 1]]
             before_k, now_k = theirs["outcomes"][i]["steps"][k], mine["outcomes"][i]["steps"][k]
-            asks = _asks(before_k, now_k)
+            checks = _arg_changes(before_k, now_k)
             try:
-                _, text = render.sequence(sequence["self"], steps, before_k, render.Imports(), asks)
+                _, text = render.sequence(sequence["self"], steps, render.as_shown(before_k, checks), render.Imports(), (checks or {}).get("ran"))
             except render.NotRenderable:
                 continue
             cause = next(t for t in changed if t.qualname == f"{cls}.{next(m for m in plan if m in starts)}")
             meta = pool[plan[k]][0]
             self.candidates.append(_Candidate(
-                "changed", cause, meta, [sequence["self"], *steps[-1][1]], before_k, now_k, {"ran": asks} if asks else None, line=cause.lineno,
+                "changed", cause, meta, [sequence["self"], *steps[-1][1]], before_k, now_k, checks, line=cause.lineno,
                 extra={"sequence": {"self": sequence["self"], "steps": steps}, "text": text,
                        "differs": len(steady), "compared": compared, "unit": "call sequence"}))
             return
@@ -5610,7 +5600,11 @@ class _Run:
             found = _arg_changes(*s.kills[i]) or {}
             if "ran" in merged and "ran" in found and len(found["ran"].get("told", ())) < len(merged["ran"].get("told", ())):
                 del found["ran"]  # it says less than the one before
-            merged.update(found)
+            for name, state in found.items():
+                if "at" in state and "at" in merged.get(name, {}):  # the places of each (apart.shown), or None where one can't be shown
+                    places, more = merged[name]["at"], state["at"]
+                    state = {"at": None if None in (places, more) else places + [place for place in more if place not in places]}
+                merged[name] = state
         return merged or None
 
     # ---------------------------------------------------------------- shrinking and locating
@@ -5856,7 +5850,7 @@ class _Run:
                     "made to happen, as the real call fails" if "places" in c.extra["fault"] else "made to happen"
                 facts.insert(1, ("when", f"{c.extra['when']} ({how})"))
                 facts.insert(4, ("otherwise", _otherwise(c.extra.get("away"), c.extra.get("asks", False))))
-            left = [state for name, state in (c.check_args or {}).items() if name != "ran"]
+            left = [state for name, state in (c.check_args or {}).items() if name not in ("ran", "result")]
             if left and not self._new_defaults_within(c) and not (  # its objects were others from the start, or it is said there already
                     all(map(told_mod.holds, left)) and " calling " in before + now):
                 facts.insert(3, ("arguments", "it now leaves its arguments in a different state"))
@@ -6002,7 +5996,7 @@ class _Run:
                    "If you meant to change this, delete the test. If not, it shows the regression."]
         elif c.kind == "changed" and c.extra.get("sequence"):
             sequence = c.extra["sequence"]
-            lines, _ = render.sequence(sequence["self"], sequence["steps"], c.expect, imp, (c.check_args or {}).get("ran"))
+            lines, _ = render.sequence(sequence["self"], sequence["steps"], render.as_shown(c.expect, c.check_args), imp, (c.check_args or {}).get("ran"))
             before, now = _describe_pair(c.expect, c.other)
             doc = [f"llmproof: behaviour changed in {t.name}, seen through the calls after it", "",
                    f"Before this change ({short}), on one object:", *(f"    {line}" for line in c.extra["text"].split("; ")),

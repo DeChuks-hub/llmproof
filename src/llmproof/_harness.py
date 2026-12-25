@@ -42,6 +42,7 @@ import itertools
 import json
 import linecache
 import locale
+import logging
 import mmap
 import numbers
 import os
@@ -1996,13 +1997,85 @@ def _same_kinds(made, kept) -> bool:
     return True
 
 
-def canon(x, depth: int = 0, budget=None):
-    """A JSON form of a value, for comparing results across processes and writing them into tests."""
+_CACHED = {"cached_property", "reify", "lazyproperty", "memoized_property"}  # functools', and other libraries'
+
+
+@functools.lru_cache(maxsize=None)
+def _slots(cls: type) -> tuple:
+    """The names in the ``__slots__`` of a class of yours, or of a dataclass, and of those it comes from, as Python keeps them (_Cart__items)."""
+    return tuple(name for base in reversed(cls.__mro__) if _is_yours(base.__module__) or "__dataclass_fields__" in vars(base)
+                 for name, made in vars(base).items() if isinstance(made, types.MemberDescriptorType))
+
+
+@functools.lru_cache(maxsize=None)
+def _not_its_own(cls: type) -> frozenset:
+    """The attributes that say nothing of what an object holds: what a cached property keeps, and what a class of yours has from one of
+    _MACHINES, a thread's number, say."""
+    kept = {name for base in cls.__mro__ for name, made in vars(base).items() if type(made).__name__ in _CACHED}
+    return frozenset(kept | {one.argval for base in cls.__mro__ if _machine(base) for code in _codes(base)
+                             for one in dis.get_instructions(code) if one.opname == "STORE_ATTR"})
+
+
+# Python's own whose objects do something and hold nothing of yours: each is recorded by its class
+_MACHINES = {"asyncio", "concurrent", "logging", "multiprocessing", "selectors", "socket", "ssl", "subprocess", "threading"}
+
+
+def _machine(cls: type) -> bool:
+    return cls.__module__.partition(".")[0] in _MACHINES and not _is_yours(cls.__module__)
+
+
+def _has_attributes(x) -> bool:
+    """Whether an object holds things by attribute, in a ``__dict__`` or in slots."""
+    cls: typing.Any = type(x)
+    return hasattr(x, "__dict__") or bool(_slots(cls))
+
+
+def _held_by(x) -> dict:
+    """What an object holds, by attribute: in its ``__dict__`` and in its slots."""
+    cls: typing.Any = type(x)
+    held: dict = {}
+    for name in _slots(cls):
+        with contextlib.suppress(AttributeError):  # one that isn't set
+            held[name] = inspect.getattr_static(cls, name).__get__(x, cls)
+    if cls is functools.partial:
+        held.update(func=x.func, args=x.args, keywords=x.keywords)
+    more = _not_its_own(cls)
+    return {**held, **{name: one for name, one in (vars(x) if hasattr(x, "__dict__") else {}).items() if name not in more}}
+
+
+def _object(x, depth: int, budget: list, within: tuple) -> dict:
+    """What canon records of an object with attributes: its class, and what it holds. One of a library's (an ORM's state, say) can hold all
+    there is: it gets a part of the budget, so that what is beside it is recorded too."""
+    cls = type(x)
+    if _machine(cls):
+        return {"o": [cls.__module__, cls.__qualname__, {"d": [[{"v": "name"}, {"v": x.name}]]} if isinstance(x, logging.Logger) else None]}
+    if _is_yours(cls.__module__) or cls.__module__ in ("argparse", "functools", "types"):
+        return {"o": [cls.__module__, cls.__qualname__, canon(_held_by(x), depth, budget, within)]}
+    part = min(budget[0], 1000)
+    left = [part]
+    held = canon(_held_by(x), depth, left, within)
+    budget[0] -= part - max(left[0], 0)
+    return {"o": [cls.__module__, cls.__qualname__, held]}
+
+
+@functools.lru_cache(maxsize=None)
+def _by_its_fields(cls: type) -> bool:
+    """Whether a dataclass is made from its fields, all of them, and equal to another made from the same: a test can write it out then."""
+    fields = dataclasses.fields(cls)  # type: ignore[arg-type]
+    try:
+        taken = set(inspect.signature(cls).parameters)
+    except (TypeError, ValueError):
+        return False
+    return cls.__eq__ is not object.__eq__ and all(f.init and f.compare for f in fields) and {f.name for f in fields} == taken
+
+
+def canon(x, depth: int = 0, budget=None, within: tuple = ()):
+    """A JSON form of a value, for comparing results across processes and writing them into tests. ``within``: the ids of what holds it."""
     if budget is None:
         budget = [4000]
     budget[0] -= 1
     if budget[0] < 0 or depth > 8:
-        return {"trunc": type(x).__name__}
+        return {"trunc": "cut"}
     if x is None or isinstance(x, bool):
         return {"v": x}
     if isinstance(x, str):
@@ -2031,11 +2104,15 @@ def canon(x, depth: int = 0, budget=None):
     named = _named(x)
     if named is not None:
         return {"ref": named}  # a class or function itself, by the name a test imports it by
+    if id(x) in within:  # it holds itself, as a child holds its parent
+        return {"cycle": [type(x).__module__, type(x).__qualname__]}
+    within = (*within, id(x))
     np = sys.modules.get("numpy")  # never imported here: only where your code uses NumPy
     if np is not None and (type(x) is np.ndarray or isinstance(x, np.generic)):
         return _numpy(np, x, sub, budget)
     if _is_spy(x) and "_llmproof_held" in vars(x):  # an object of _magic's: by its attributes
-        return {"o": ["unittest.mock", "MagicMock", {"d": [[{"v": name}, canon(getattr(x, name), sub, budget)] for name in vars(x)["_llmproof_held"]]}]}
+        return {"o": ["unittest.mock", "MagicMock", {"d": [[{"v": name}, canon(getattr(x, name), sub, budget, within)]
+                                                            for name in vars(x)["_llmproof_held"]]}]}
     if _is_spy(x):  # a Mock: by the calls it got
         calls, how = x.call_args_list, vars(x).get("_llmproof_how", ())
         if "quiet" in how:
@@ -2045,26 +2122,24 @@ def canon(x, depth: int = 0, budget=None):
         if len(then) == len(kept):  # a list the code changed after it had sent it says nothing of what was sent
             kept = [now if now == was else [_since(*pair) for pair in zip(now, was)] for now, was in zip(kept, then)]
         # and those of what it gives, by the same budget: conn.cursor().execute("SELECT ...")
-        gives = canon(vars(x)["_mock_return_value"], sub, budget) if "used" in how else None
+        gives = canon(vars(x)["_mock_return_value"], sub, budget, within) if "used" in how else None
         more = {**({"used": True} if "used" in how else {}), **({"gives": gives} if _holds_calls(gives) else {}),
                 **({"awaited": x.await_count} if "awaited" in how else {}), **({"new": True} if "new" in how else {})}
         return {"calls": [len(calls), kept, *([more] if more else [])]}
-    if dataclasses.is_dataclass(x) and not isinstance(x, type):
-        cls = type(x)
-        return {"dc": [cls.__module__, cls.__qualname__,
-                       {f.name: canon(getattr(x, f.name), sub, budget) for f in dataclasses.fields(x)}]}
+    if dataclasses.is_dataclass(x) and not isinstance(x, type) and _by_its_fields(type(x)):
+        return {"dc": [type(x).__module__, type(x).__qualname__, {f.name: canon(getattr(x, f.name), sub, budget, within) for f in dataclasses.fields(x)}]}
     if isinstance(x, tuple) and hasattr(x, "_fields"):
         named = type(x)
-        return {"nt": [named.__module__, named.__qualname__, [canon(v, sub, budget) for v in x]]}
+        return {"nt": [named.__module__, named.__qualname__, [canon(v, sub, budget, within) for v in x]]}
     if isinstance(x, tuple):
-        return {"t": [canon(v, sub, budget) for v in x]}
+        return {"t": [canon(v, sub, budget, within) for v in x]}
     if isinstance(x, list):
-        return {"l": [canon(v, sub, budget) for v in x]}
+        return {"l": [canon(v, sub, budget, within) for v in x]}
     if isinstance(x, (set, frozenset)):
-        items = sorted((canon(v, sub, budget) for v in x), key=_sort_key)
+        items = sorted((canon(v, sub, budget, within) for v in x), key=_sort_key)
         return {"fs" if isinstance(x, frozenset) else "s": items}
     if isinstance(x, dict):
-        items = sorted(([canon(k, sub, budget), canon(v, sub, budget)] for k, v in x.items()),
+        items = sorted(([canon(k, sub, budget, within), canon(v, sub, budget, within)] for k, v in x.items()),
                        key=lambda kv: _sort_key(kv[0]))
         return {"d": items}
     if isinstance(x, BaseException):
@@ -2075,10 +2150,9 @@ def canon(x, depth: int = 0, budget=None):
         if _UNREAD[0]:  # an argument as it is before the call (_snapshot): reading it would empty it for the call
             return {"trunc": "iterator"}
         items = list(itertools.islice(x, 1001))
-        return {"it": [canon(v, sub, budget) for v in items[:1000]]} if len(items) <= 1000 else {"trunc": "iterator"}
-    if hasattr(x, "__dict__") and not isinstance(x, (type, types.ModuleType, types.FunctionType, types.MethodType)):
-        cls = type(x)
-        return {"o": [cls.__module__, cls.__qualname__, canon(dict(vars(x)), sub, budget)]}
+        return {"it": [canon(v, sub, budget, within) for v in items[:1000]]} if len(items) <= 1000 else {"trunc": "iterator"}
+    if _has_attributes(x) and not isinstance(x, (type, types.ModuleType, types.FunctionType, types.MethodType)):
+        return _object(x, sub, budget, within)
     try:
         text = repr(x)
     except Exception:
@@ -2213,7 +2287,7 @@ def _mutable(value) -> bool:
     np = sys.modules.get("numpy")
     if np is not None and type(value) is np.ndarray:  # no __dict__, yet `values *= 2` changes it
         return True
-    return hasattr(value, "__dict__") and not isinstance(value, (type, types.ModuleType, types.FunctionType, enum.Enum))
+    return _has_attributes(value) and not isinstance(value, (type, types.ModuleType, types.FunctionType, enum.Enum))
 
 
 # ------------------------------------------------------------------ input planning
@@ -4183,10 +4257,24 @@ def _pure(before: dict, after: dict) -> str | None:
     none it could change, or one whose state couldn't be read in full."""
     if not before:
         return None
-    pairs = [(_sort_key(was), _sort_key(after.get(str(i), {"trunc": ""}))) for i, was in before.items()]
-    if any('"trunc":' in was or '"trunc":' in now for was, now in pairs):
+    pairs = [(was, after.get(str(i), {"trunc": ""})) for i, was in before.items()]
+    if any('"trunc":' in _sort_key(one) for pair in pairs for one in pair):
         return None
-    return "held" if all(was == now for was, now in pairs) else "broke"
+    return "held" if all(_as_it_was(*pair) for pair in pairs) else "broke"
+
+
+def _as_it_was(was: dict, now: dict) -> bool:
+    """Whether a call left a value as it found it. An attribute that an object has gained takes nothing from it, and a private one, such as
+    a total its class keeps once it has worked it out, is the class's own affair."""
+    (kind, val), (other, held) = *was.items(), *now.items()
+    if kind == other and kind in ("l", "t", "s", "fs"):
+        return len(val) == len(held) and all(map(_as_it_was, val, held))
+    if kind == other == "d":
+        return [key for key, _ in val] == [key for key, _ in held] and all(_as_it_was(one, two) for (_, one), (_, two) in zip(val, held))
+    if kind == other and kind in ("o", "dc") and val[:2] == held[:2] and val[2] and held[2]:
+        mine, theirs = ({key["v"]: one for key, one in made["d"]} if kind == "o" else made for made in (val[2], held[2]))
+        return all(name in theirs and _as_it_was(one, theirs[name]) for name, one in mine.items() if not name.startswith("_"))
+    return _sort_key(was) == _sort_key(now)
 
 
 def _undo_names(name: str) -> list[tuple[str, bool]]:
