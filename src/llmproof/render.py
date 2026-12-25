@@ -10,6 +10,8 @@ import re
 from pathlib import Path
 from typing import Callable
 
+from . import told
+
 MARKER = "Written by llmproof."
 
 
@@ -124,12 +126,18 @@ def value(recipe: dict, imp: Imports) -> str:
     if key == "nd":  # a NumPy array
         made = f"{imp.module('numpy')}.array({value(val[2], imp)}, dtype={val[0]!r})"
         return made if _nested_shape(val[2]) == list(val[1]) else f"{made}.reshape({tuple(val[1])!r})"
-    if key == "mock":  # a callback that records its calls
-        mock = imp.module("unittest.mock")
+    if key == "mock":  # a callback that records its calls, or a method that does
+        mock = f"{imp.module('unittest.mock')}.{'AsyncMock' if 'awaited' in val.get('how', ()) else 'Mock'}"
         if "raise" in val:
             module, qualname, message = val["raise"]
-            return f"{mock}.Mock(side_effect={imp.name(module, qualname)}({message!r}))"
-        return f"{mock}.Mock(return_value={value(val['ret'], imp)})"
+            return f"{mock}(side_effect={imp.name(module, qualname)}({message!r}))"
+        return f"{mock}(return_value={value(val['ret'], imp)})"
+    if key == "magic":  # an object with these attributes that can be looped over, or entered by a with
+        held, does = val
+        names = [*held, *does, *(["__exit__"] if "__enter__" in does else [])]
+        given = [f"spec={names!r}", *(f"{_name(name, dotted=False)}={value(one, imp)}" for name, one in held.items())]
+        special = ", ".join(f"{name + '.return_value'!r}: {value(one, imp)}" for name, one in does.items())
+        return f"{imp.module('unittest.mock')}.MagicMock({', '.join(given)}, **{{{special}}})"
     if key == "ng":  # a NumPy number; numpy.bool went from NumPy 1.24 to 2.0
         return f"{imp.module('numpy')}.{_name('bool_' if val[0] == 'bool' else val[0], dotted=False)}" \
                f"({value(val[1], imp)})"
@@ -169,6 +177,8 @@ def value(recipe: dict, imp: Imports) -> str:
         return f"{imp.name('pathlib', 'Path')}({val!r})"
     if key == "io" and val[0] in ("io", "_io") and val[1] in ("StringIO", "BytesIO") and isinstance(val[2], dict):
         return f"{imp.name('io', val[1])}({value(val[2], imp)})"  # an in-memory stream, holding what it held
+    if key == "o" and val[:2] == ["types", "SimpleNamespace"] and val[2] is not None:  # equal to another with the same attributes
+        return value({"new": [*val[:2], {name["v"]: held for name, held in val[2]["d"]}]}, imp)
     raise NotRenderable(f"a recorded {key!r} value cannot be written as code")
 
 
@@ -195,23 +205,38 @@ def _whole(recipe: dict) -> str:
 
 def text(recipe: dict, limit: int = 80) -> str:
     """A value as short readable text for reports."""
-    out = _whole(recipe)
-    return out if len(out) <= limit else out[: limit - 3] + "..."
+    return _short(_whole(recipe), limit)
 
 
 def contrast(a: dict, b: dict, limit: int = 80) -> tuple[str, str]:
     """Two values as short text. If they start alike for longer than ``limit`` allows, each is shown
     from near the first place they differ, so the reader sees the difference instead of a shared start."""
-    full_a, full_b = _whole(a), _whole(b)
+    return _cut(_whole(a), _whole(b), limit)
+
+
+def told_as(name: str, call: list, instead: list | None, limit: int = 120) -> str:
+    """A call an object got, as code would write it. ``instead``: the one it got from the other version, if any: of two long ones, what
+    they start alike with is cut."""
+    said, other = (", ".join([*map(_whole, one[0].get("t", ())), *(f"{key.get('v')}={_whole(value)}" for key, value in one[1].get("d", ()))])
+                   for one in (call, instead or call))
+    return f"{name}({_cut(said, other, limit)[0]})"
+
+
+def _cut(full_a: str, full_b: str, limit: int) -> tuple[str, str]:
+    """Two texts cut to so many characters: from the start, or from near where they first differ."""
     same = next((i for i, (x, y) in enumerate(zip(full_a, full_b)) if x != y), min(len(full_a), len(full_b)))
     if (len(full_a) <= limit and len(full_b) <= limit) or same < limit - 20:
-        return text(a, limit), text(b, limit)
+        return _short(full_a, limit), _short(full_b, limit)
     start, width = same - limit // 3, limit - 6
 
     def cut(full: str) -> str:
         return "..." + full[start:start + width] + ("..." if start + width < len(full) else "")
 
     return cut(full_a), cut(full_b)
+
+
+def _short(full: str, limit: int) -> str:
+    return full if len(full) <= limit else full[: limit - 3] + "..."
 
 
 def _same(a, b) -> bool:
@@ -336,7 +361,7 @@ def _keywords(recipe: dict, imp: Imports) -> list[str]:
 def _calls_check(expr: str, val: list, imp: Imports) -> list[str]:
     """Lines asserting how a Mock was called: how many times, then each call's arguments, where they can be
     written (only the first 50 were recorded one by one)."""
-    count, kept = val
+    count, kept = val[:2]
     lines = [f"assert {expr}.call_count == {count}"]
     if not kept:
         return lines
@@ -352,8 +377,45 @@ def _mock_call(recorded: list, imp: Imports) -> str:
     args, kwargs = recorded
     if "t" not in args or "d" not in kwargs:
         raise NotRenderable("a call recorded in part")
-    given = [value(a, imp) for a in args["t"]] + _keywords(kwargs, imp)
-    return f"{imp.module('unittest.mock')}.call({', '.join(given)})"
+    mock, anything, written = imp.module("unittest.mock"), [], []
+
+    def one(held: dict) -> str:
+        try:
+            written.append(value(held, imp))
+        except NotRenderable:  # an object of yours, or a list your code changed after the call
+            anything.append(held)
+            return f"{mock}.ANY"
+        return written[-1]
+
+    given = [one(held) for held in args["t"]] + [f"{_name(key['v'], dotted=False)}={one(held)}" if _is_keyword(key) else ""
+                                                 for key, held in kwargs["d"]]
+    if anything and not written or "" in given:
+        raise NotRenderable("nothing it was given can be written")
+    return f"{mock}.call({', '.join(given)})"
+
+
+def _is_keyword(key: dict) -> bool:
+    word = key.get("v")
+    return isinstance(word, str) and word.isidentifier() and not keyword.iskeyword(word)
+
+
+def _told_lines(expr: str, recorded: dict, imp: Imports) -> list[str]:
+    """Lines asserting what an argument was left as, where it holds mocks: what each was told, and its other attributes. Without what
+    the other version left the same (told.differing), and of a mock that the code only asked, without how often."""
+    (key, val), = recorded.items()
+    if key == "trunc":
+        return []
+    if key == "calls":
+        own, more = _calls_check(expr, val, imp) if val[1] is not None else [], val[2] if len(val) > 2 else {}
+        waited = [f"assert {expr}.await_count == {more['awaited']}"] if "awaited" in more else []
+        return (own[1:] or own) + waited + (_told_lines(f"{expr}.return_value", more["gives"], imp) if more.get("gives") else [])
+    if key == "o" and val[2] is not None:
+        return [line for name, held in val[2]["d"] for line in _told_lines(f"{expr}.{_name(name['v'], dotted=False)}", held, imp)]
+    if key == "d":
+        return [line for name, held in val for line in _told_lines(f"{expr}[{value(name, imp)}]", held, imp)]
+    if key in ("l", "t"):
+        return [line for at, held in enumerate(val) for line in _told_lines(f"{expr}[{at}]", held, imp)]
+    return assertion(expr, {"k": "ok", "r": recorded}, imp)
 
 
 def _holds(recipe, key: str) -> bool:
@@ -389,8 +451,13 @@ def assertion(expr: str, outcome: dict, imp: Imports) -> list[str]:
         np, got = imp.module("numpy"), expr if expr.isidentifier() else "result"
         return ([] if got == expr else [f"result = {expr}"]) + [
             f"assert {got}.dtype == {np}.dtype({val[0]!r})", f"{np}.testing.assert_array_equal({got}, {value(result, imp)})"]
-    if key == "calls":  # a Mock it was handed: how many calls it got, then what each was given
+    if key == "calls" and len(val) == 2 and val[1] is not None:  # a Mock it was handed: how many calls it got, then what each was given
         return _calls_check(expr, val, imp)
+    if told.holds(result):  # an object with mocks in it, or a method's own
+        lines = _told_lines(expr, result, imp)
+        if not lines:
+            raise NotRenderable("nothing that can be written differs in what it was told")
+        return lines
     if _holds(result, "nd"):  # arrays in a list, tuple or dict, which == can't compare
         return [f"{imp.module('numpy')}.testing.assert_equal({expr}, {value(result, imp)})"]
     if _has_nan(result):

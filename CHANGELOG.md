@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **What a function tells the objects it is handed is compared.** `mailer.send(user.email, subject=...)`,
+  `db.execute(sql, values)`, `db.commit()` and `out.write(line)` are often all a function does, and nothing of them is
+  in what it returns. So a mail with another subject, a query without its condition or a dropped `commit()` showed
+  nowhere, and the report said "held": of 15 plain breaks of that kind llmproof proved one, and all 15 now. An object
+  that your code only calls is made of mocks, which record each call, what it was given and whether it was awaited; a
+  file to write to is one in memory. The test asserts what differs: `assert mailer.send.call_args_list ==
+  [unittest.mock.call('a', subject='Welcome, b')]`. The same said in other words is no change: an argument passed by
+  its name, an SQL statement laid out otherwise or with named values, a time limit added, two writes in one. A call
+  that stands in the place of another, `executemany` for a loop of `execute`, is named in a note and not compared, as
+  a mock can't say whether the two come to the same. So is a call that only the change makes.
 - **A function that parses two dates is tested.** To learn what a function takes, llmproof calls it with stand-ins, and
   gives a plain value in the place of one that a part of Python written in C refuses, such as `strptime` or
   `", ".join`. The next refusal in the same words it took for a wrong guess. So it never got past the second date of

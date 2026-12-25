@@ -8,6 +8,8 @@ import re
 import shlex
 from pathlib import Path
 
+from . import told as told_mod
+
 # Errors that code raises by accident, not on purpose. A crash with one of these on an
 # input that matches every type hint is a bug report the developer cannot argue with.
 ACCIDENTAL_ERRORS = {("builtins", n) for n in ("IndexError", "KeyError", "ZeroDivisionError", "AttributeError",
@@ -52,9 +54,12 @@ def same_value(a: dict, b: dict) -> bool:
         return True
     if ka in ("nd", "ng"):  # [dtype, (shape,) values]: floats in an array as floats anywhere
         return va[:-1] == vb[:-1] and same_value(va[-1], vb[-1])
-    if ka == "calls":  # a Mock's [count, [[args, kwargs], ...]]
-        return va[0] == vb[0] and len(va[1]) == len(vb[1]) and all(
-            same_value(x[0], y[0]) and same_value(x[1], y[1]) for x, y in zip(va[1], vb[1]))
+    if ka == "calls":  # a Mock's [count, [[args, kwargs], ...], and of a method llmproof made what it gives, if that was told something]
+        if told_mod.new(va) or told_mod.new(vb):
+            return True
+        gives, others = (calls[2].get("gives") if len(calls) > 2 else None for calls in (va, vb))
+        return told_mod.same_calls(va, vb, same_value) and told_mod.awaited(va) == told_mod.awaited(vb) and (
+            gives is None or others is None or same_value(gives, others))
     return va == vb
 
 
@@ -86,7 +91,10 @@ def same_outcome(a: dict | None, b: dict | None, declared: bool = True) -> bool 
         return False
     if a["k"] == "raise":  # the same error, and the callbacks it was handed called alike before it (its retries)
         return a["x"] == b["x"] and _same_mutations(a.get("m"), b.get("m"))
-    return same_value(a["r"], b["r"]) and _same_mutations(a.get("m"), b.get("m"))
+    alike, then, now = same_value(a["r"], b["r"]), a.get("m"), b.get("m")
+    if alike and _same_mutations(then, now):
+        return True
+    return None if told_mod.left_out(then, now, same_value) or alike and told_mod.elsewhere(then, now, same_value) else False
 
 
 ANSWER = "answer"  # the kind of lack that is what a program would have said or written: llmproof starts none (_programs.py)

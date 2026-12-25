@@ -69,6 +69,12 @@ def test_simpler_rows_move_towards_a_typical_call_first():
     assert [typical[0], *row[1:]] in rows and [*row[:3], typical[3]] in rows
 
 
+def test_true_is_not_one_to_a_reader():
+    on, one = [{"d": [[v("active"), v(True)]]}], [{"d": [[v("active"), v(1)]]}]
+    assert simpler.weight(on, on) < simpler.weight(one, on)
+    assert simpler.rows(one, on)[0] == on and simpler.rows(on, on)[:1] != [one]
+
+
 def test_the_texts_of_an_input_become_letters_in_turn():
     typical = [{"l": []}, v("hello")]
     row = [{"l": [table(qy=v(0), hello=v(0)), table(b=v(0), a=v(0)), table(qy=v(0))]}, v("hello")]

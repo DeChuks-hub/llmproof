@@ -797,7 +797,8 @@ def test_a_function_no_input_got_through_is_named_and_not_counted_and_one_that_l
     assert not result.findings and result.stats.functions == 1, report.text(result)
     notes = " ".join(result.notes)
     assert "skipped seal.opened: in the old version too, each input llmproof made ended in an error (ValueError: damaged)" in notes, report.text(result)
-    assert re.search(r"seal\.settled: in the old version too, 1\d\d of the 200 inputs .+ were compared on \d only", notes), report.text(result)
+    few = re.search(r"seal\.settled: in the old version too, (\d+) of the (\d+) inputs .+ were compared on (\d) only", notes)
+    assert few and int(few[1]) + int(few[3]) == int(few[2]) >= 200, report.text(result)
 
 
 # --------------------------------------------------------- what llmproof had not seen

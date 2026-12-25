@@ -43,6 +43,7 @@ from . import intent as intent_mod
 from . import outcomes as oc
 from . import seeds as seeds_mod
 from . import session as session_mod
+from . import told as told_mod
 from . import _shapes, absent, beside, lacks, meant, simpler
 from . import callers as callers_mod
 from . import uses as uses_mod
@@ -548,7 +549,8 @@ def _arg_changes(ref: dict, other: dict | None) -> dict | None:
     changed: dict = {} if asks is None else {"ran": asks}
     if ref["k"] == other["k"] and not (asks and (oc.rests(ref) or oc.rests(other))):
         a, b = ref.get("m") or {}, other.get("m") or {}  # where both raised: the callbacks they were handed (a Mock's calls)
-        changed.update({k: a[k] for k in a if k not in b or not oc.same_value(a[k], b[k])})
+        changed.update({k: told_mod.differing(a[k], b[k], oc.same_value) if k in b and told_mod.holds(a[k]) else a[k]
+                        for k in a if k not in b or not oc.same_value(a[k], b[k])})
     return changed or None
 
 
@@ -1113,13 +1115,41 @@ def _left(outcome: dict, other: dict, params: list | None) -> str:
             continue
         name = params[int(key)]["name"] if params and int(key) < len(params) else f"argument {int(key) + 1}"
         state = mine.get(key)
-        if isinstance(state, dict) and "calls" in state:
+        if state is not None and key in theirs and told_mod.holds(state):
+            said.append(_said_to(name, state, theirs[key]))
+        elif isinstance(state, dict) and "calls" in state:
             count = state["calls"][0]
             said.append(f" after calling {name} " + ("once" if count == 1 else "twice" if count == 2 else
                                                      plural(count, "time")))
         elif state is not None:
             said.append(f" and left {name} as {render.text(state)}")
     return "".join(said)
+
+
+def _method(path: str, params: list) -> str:
+    """A method that got calls, "1.cursor.return_value.execute" by its argument's place (told.calls_in), as the code calls it."""
+    at, _, called = path.partition(".")
+    return f"{params[int(at)]['name']}.{called}".replace(".return_value", "()").replace(".enter_result", "")
+
+
+def _said_to(name: str, state: dict, other: dict) -> str:
+    """What an argument was told that the other version didn't tell it: " after calling mailer.send('a', subject='Hello b')", or
+    " without calling db.commit". At most two such calls."""
+    theirs, said = dict(told_mod.calls_in(other, name)), []
+    for path, calls in told_mod.calls_in(told_mod.differing(state, other, oc.same_value), name):
+        called, others = path.replace(".return_value", "()").replace(".enter_result", ""), theirs.get(path) or [0, []]
+        if calls[1] is None:  # the same, but for how many of them were awaited, or for what it gives, which was told something else
+            count = told_mod.awaited(calls)
+            if count is not None:
+                said.append(f" after awaiting {called} {'once' if count == 1 else 'twice' if count == 2 else plural(count, 'time')}" if count else
+                            f" without awaiting {called}")
+            continue
+        only, instead = ([x for x in one if not any(told_mod.same_call(*pair, oc.same_value) for pair in ((x, y) for y in two))]
+                         for one, two in ((calls[1], others[1]), (others[1], calls[1])))
+        times = "once" if calls[0] == 1 else "twice" if calls[0] == 2 else plural(calls[0], "time")
+        said.append(f" without calling {called}" if not calls[0] else f" after calling {render.told_as(called, only[0], (instead or [None])[0])}" if only else
+                    f" after calling {called} {times}")
+    return " and".join(said[:2]) if said else f" and left {name} as {render.text(state)}"
 
 
 def _scalars(recipe):
@@ -1902,10 +1932,15 @@ def _name_wanted(fresh: list[dict], outcome: dict) -> dict | None:
         if name["is"] == "record" and (error == "KeyError" and said == repr(name["name"]) or  # or an object, where it was one
                                        "not subscriptable" in said or "has no attribute 'get'" in said) or \
                 name["is"] == "object" and error == "AttributeError" and f"has no attribute {name['name']!r}" in said or \
-                name["is"] == "tuple" and (error == "IndexError" or error == "ValueError" and "to unpack" in said):
+                name["is"] == "tuple" and (error == "IndexError" or error == "ValueError" and "to unpack" in said) or \
+                name["is"] in _DONE_WITH and any(word in said for word in _DONE_WITH[name["is"]][1:]):
             return name
     return None
 
+
+# What only the new version does with a value (Target.fresh): as code has it, and what Python says of one that takes no such thing
+_DONE_WITH = {"item": ("for ... in {}", "is not iterable"), "enters": ("with {}", "context manager", "__enter__", "__aenter__"),
+              "await": ("await {}", "'await' expression"), "told": ("{}",)}
 
 _NOT_MADE = re.compile(r"(?:'types\.SimpleNamespace'|Mock) object has no attribute '(\w+)'")
 
@@ -1926,7 +1961,8 @@ def _unlearnt(shapes: dict[str, dict], outcome: dict, row: list, code: str) -> d
 
 def _as_read(name: dict) -> str:
     """How code reads such a name: `line['discount']`, `request.query`, `row[2]`."""
-    whole = f"{name['of']}.{name['name']}" if name["is"] == "object" else f"{name['of']}[{name['name']!r}]"
+    whole = f"{name['of']}.{name['name']}" + "()" * (name["is"] == "told") if name["is"] in ("object", "told") else \
+        _DONE_WITH[name["is"]][0].format(name["of"]) if name["is"] in _DONE_WITH else f"{name['of']}[{name['name']!r}]"
     return f"`{whole[:60].replace('`', '')}`"
 
 
@@ -2967,7 +3003,8 @@ class _Run:
         was = _defaults((self.old.get(c.target.key) or {}).get("params") or [])
         return [(p["name"], was[p["name"]], recipe) for p, recipe in zip(c.meta.get("params") or (), c.row)
                 if p.get("default") is not None and json.dumps(recipe, sort_keys=True) == json.dumps(p["default"], sort_keys=True)
-                and p["name"] in was and json.dumps(was[p["name"]], sort_keys=True) != json.dumps(recipe, sort_keys=True)]
+                and p["name"] in was and json.dumps(was[p["name"]], sort_keys=True) != json.dumps(recipe, sort_keys=True)] \
+            + self._new_defaults_within(c)
 
     def _new_defaults_within(self, c: _Candidate) -> list[tuple[str, dict, dict]]:
         """The same of the objects in it: what each of your classes gives an argument that the call leaves out (_harness.left_out)."""
@@ -3098,7 +3135,7 @@ class _Run:
         verdicts = [oc.same_outcome(a, b, self._declared(cur, i)) if i in allowed else None for i, (a, b) in enumerate(pairs)]
         ended, made_up = self._ended_short(t, cur, pairs, [i for i, v in enumerate(verdicts) if v is False])
         verdicts = [None if i in ended else v for i, v in enumerate(verdicts)]
-        self._note_fresh(t, cur, ended, made_up)
+        self._note_fresh(t, cur, ended, made_up, self._note_elsewhere(t, cur, pairs, verdicts))
         usable = [i for i in usable if i not in ended]
         diffs = [i for i, v in enumerate(verdicts) if v is False]
         self.compared[t.key] = sum(1 for v in verdicts if v is not None)
@@ -3182,11 +3219,27 @@ class _Run:
                 return True
         return False
 
-    def _note_fresh(self, t: Target, cur: dict, ended: set[int], made_up: list) -> None:
+    def _note_elsewhere(self, t: Target, cur: dict, pairs: list, verdicts: list) -> list[str]:
+        """Say what the change tells an object by another call than the old code did (told.elsewhere): on that, the two are not compared.
+        The names of the calls it makes instead."""
+        moved = [found for (a, b), verdict in zip(pairs, verdicts) if verdict is None and a and b and a["k"] == b["k"] == "ok"
+                 for found in [told_mod.elsewhere(a.get("m"), b.get("m"), oc.same_value)] if found]
+        named = [tuple(_method(path, cur["params"]) for path in pair) for pair in dict.fromkeys(moved)]
+        for was, now in named[:2]:
+            self.note(f"{t.name}: the change " + (f"tells `{now}` in fewer calls what the old code told it in more" if was == now else
+                                                  f"calls `{now}` where the old code called `{was}`, with all that was told") +
+                      ". Whether the two come to the same, llmproof can't tell, so it did not compare that")
+        return [now for _, now in named]
+
+    def _note_fresh(self, t: Target, cur: dict, ended: set[int], made_up: list, said: list[str]) -> None:
         """Say what only the new version reads: no input had it, unless a call your tests make does. A finding says it of what the change
-        made up."""
+        made up; ``said``: what a note has told already."""
         given = json.dumps([cur["inputs"][i] for i in cur.get("yours", ())])
-        names = list(dict.fromkeys(_as_read(one) for one in t.fresh if one not in made_up and json.dumps(one["name"]) not in given))
+        told = [one for one in dict.fromkeys(_as_read(one) for one in t.fresh if one["is"] == "told") if one.strip("`()") not in said]
+        if told:
+            self.note(f"{t.name}: the change calls {', '.join(told[:3])}, which the old code did not. It makes nothing of what that gives, so the rest was "
+                      "compared, but not this")
+        names = list(dict.fromkeys(_as_read(one) for one in t.fresh if one["is"] != "told" and one not in made_up and json.dumps(one["name"]) not in given))
         if names:
             what = ", ".join(names[:3]) + (f" and {len(names) - 3} more" if len(names) > 3 else "")
             it = "them" if len(names) > 1 else "it"
@@ -5760,7 +5813,7 @@ class _Run:
                     ("differs on", f"{c.extra['differs']} of {plural(c.extra['compared'], 'input')} that ran that line")]
         if c.kind == "changed":
             before, now = _describe_pair(c.expect, c.other, c.meta.get("params"))
-            unit, within = c.extra.get("unit", "input"), self._new_defaults_within(c)  # its objects were others from the start
+            unit = c.extra.get("unit", "input")
             facts = [("input", call), ("before", before), ("now", now),
                      ("differs on", f"{c.extra['differs']} of {plural(c.extra['compared'], unit)} tried")]
             if c.extra.get("sequence"):
@@ -5771,9 +5824,10 @@ class _Run:
                     "made to happen, as the real call fails" if "places" in c.extra["fault"] else "made to happen"
                 facts.insert(1, ("when", f"{c.extra['when']} ({how})"))
                 facts.insert(4, ("otherwise", _otherwise(c.extra.get("away"), c.extra.get("asks", False))))
-            if {*(c.check_args or ())} - {"ran"} and not within:
+            left = [state for name, state in (c.check_args or {}).items() if name != "ran"]
+            if left and not (all(map(told_mod.holds, left)) and " calling " in before + now):  # said there already
                 facts.insert(3, ("arguments", "it now leaves its arguments in a different state"))
-            for name, was, new in reversed([*self._new_defaults(c), *within]):
+            for name, was, new in reversed(self._new_defaults(c)):
                 facts.insert(1, ("left out", f"{name}, whose default was {render.text(was)} and is {render.text(new)} now"))
             if c.extra.get("crash"):
                 facts.insert(3, ("crash", f"it now raises by accident where it returned, on {c.extra['crash']} of "

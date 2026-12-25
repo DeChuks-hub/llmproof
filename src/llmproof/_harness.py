@@ -1349,7 +1349,7 @@ def refine(spec, seen: dict, guess: bool = False):
         key = _key_spec(seen_spec(seen["key"]))
         return ("dict", key if spec[1] == _ANYKEY and _hashable(key) else spec[1], refine(spec[2], seen["value"]))
     if kind in ("list", "iter", "tuplevar") and shape == "list":
-        return (kind, refine(spec[1], seen["item"]))
+        return (kind, refine(spec[1], seen["item"]), seen["least"])
     if kind in ("list", "tuplevar") and shape == "tuple":
         return ("row" if kind == "list" else "tuple", [refine(spec[1], one) for one in seen["of"]])
     if kind == "class" and shape == "object":
@@ -1370,18 +1370,23 @@ def seen_spec(seen: dict):
         spec = refine(spec, seen) if spec is not None else None
         if spec is not None and spec[0] == "class" and _vague(spec) and not set(seen["of"]) - set(seen["methods"]) <= {name for name, *_ in spec[2]}:
             spec = None  # nothing says what its constructor takes for what the code reads: Account(opening), for account.balance
+    if spec is None and shape == "object" and seen["file"]:
+        spec = _file_spec(seen)
     if spec is None and shape in ("record", "object"):
-        spec = (shape, [(name, _called(one) if name in seen.get("methods", ()) else seen_spec(one), name in seen["maybe"])
-                        for name, one in seen["of"].items()])
+        methods, told = seen.get("methods", ()), _LOG.search(seen["name"]) is None  # what a logger is told is no behaviour
+        fields = [(name, _spy_spec(one, told) if name in methods else seen_spec(one), name in seen["maybe"]) for name, one in seen["of"].items()]
+        does = [(name, ("list", seen_spec(seen["item"])) if name == "__iter__" else seen_spec(seen["enters"]), False)
+                for name, part in (("__iter__", "item"), ("__enter__", "enters")) if seen.get(part)]
+        spec = (shape, fields + does)
     elif shape == "table":
         key = _key_spec(seen_spec(seen["key"]))
         spec = ("dict", key if _hashable(key) else _ANYKEY, seen_spec(seen["value"]))
     elif shape == "tuple":
         spec = ("tuple", [seen_spec(one) for one in seen["of"]])
     elif shape == "list":
-        spec = ("list", seen_spec(seen["item"]))
-    elif shape == "json":
-        spec = ("json", seen_spec(seen["of"]))
+        spec = ("list", seen_spec(seen["item"]), seen["least"])
+    elif shape in ("json", "context"):
+        spec = (shape, seen_spec(seen["of"]))
     elif shape == "call":
         spec = _called(seen)
     elif spec is None:
@@ -1391,9 +1396,33 @@ def seen_spec(seen: dict):
 
 
 def _called(seen: dict):
-    """A function the code calls, by what it does with what that gives."""
-    gives = seen_spec(seen["of"]) if seen["is"] == "call" else _ANY
-    return ("callable", gives, gives == _ANY)
+    """A function the code calls, by what it does with what that gives. Where that is nothing, what it is told is all there is to see."""
+    if not seen["used"] or seen["awaited"]:
+        return _spy_spec(seen)
+    gives = seen_spec(seen["of"])
+    return ("callable", _ANY, True) if gives == _UNKNOWN else ("callable", gives, False)
+
+
+# What these are told says how the code is doing, and is no part of what it does
+_LOG = re.compile(r"(?:^|_)(?:log(?:ger|ging|s)?|metrics?|statsd|telemetry|tracer|span|console|progress|p?bar)$", re.IGNORECASE)
+
+
+def _file_spec(seen: dict):
+    """A file in memory, with what the code reads of it: ("stream", "text" or "bytes", a spec of that or None, whether of each line)."""
+    gives = {name: one["of"] for name, one in seen["of"].items() if one["is"] == "call"}
+    if "read" in gives:
+        return ("stream", seen["file"], seen_spec(gives["read"]), False)
+    line = seen["item"] or gives.get("readline") or gives.get("readlines", {}).get("item")
+    reads = line is not None or not {"read", "readline", "readlines"}.isdisjoint(seen["of"])
+    return ("stream", seen["file"], seen_spec(line) if line else ("str",) if reads else None, True)
+
+
+def _spy_spec(seen: dict, told: bool = True):
+    """A method of an object llmproof makes: a mock, which notes its calls. ("spy", what it gives, and how: "used", where the code uses
+    that, "awaited", "quiet", where what it is told doesn't count, "new", where only the change calls it)"""
+    used, awaited = seen["is"] == "call" and seen["used"], seen["is"] == "call" and seen["awaited"]
+    return ("spy", seen_spec(seen["of"]) if used else ("none",),
+            [how for how, so in (("used", used), ("awaited", awaited), ("quiet", not told), ("new", seen.get("new"))) if so])
 
 
 def _plain_spec(seen: dict):
@@ -1405,7 +1434,9 @@ def _plain_spec(seen: dict):
         return ("written", seen["form"])
     if not kinds:
         spec = guess if guess != _ANY and (_hashable(guess) or not seen["hashed"]) else _UNKNOWN
-        return ("union", [("bool",), spec]) if seen["tested"] else spec
+        if not seen["tested"]:
+            return spec
+        return ("union", [("bool",), spec]) if spec == _UNKNOWN else ("union", [spec, ("none",)])  # if user.email: a text, or none
     if guess[0] in kinds:
         spec = guess
     elif "int" in kinds and "float" in kinds:
@@ -1458,7 +1489,7 @@ def _names_read(seen: dict) -> set:
     of = seen.get("of", ())
     named = {} if not of or isinstance(of, list) or "is" in of else of
     held = [*named.values()] if named else [of] if isinstance(of, dict) and of else [*of]
-    return {*named}.union(*map(_names_read, [*held, *(seen[part] for part in ("item", "key", "value") if part in seen)]))
+    return {*named}.union(*map(_names_read, [*held, *(seen[part] for part in ("item", "key", "value", "enters") if seen.get(part))]))
 
 
 def _said_as_values(spec: dict) -> dict | None:
@@ -1470,9 +1501,52 @@ def _said_as_values(spec: dict) -> dict | None:
     return dict(consts, str=[text for text in consts.get("str", []) if text not in names])
 
 
+def _nths(held: list) -> list[int]:
+    """Of a record's keys, how many before each hold values of its kind."""
+    kinds = [_plainly(spec) for _, spec, _ in held]
+    return [kinds[:at].count(kind) for at, kind in enumerate(kinds)]
+
+
+def _plainly(spec):
+    """What a typical value of it is: a text, of one that may be missing, or that the code only passes on."""
+    if spec[0] == "union":
+        some = [one for one in spec[1] if one != ("none",)]
+        return _plainly(some[0]) if some and (spec == _UNKNOWN or len(some) == 1) else spec
+    return spec
+
+
 def _holding(kind: str, held: list) -> dict:
-    """The recipe of a dict with these keys, or of an object with these attributes: [(name, recipe), ...]."""
-    return {"d": [[{"v": name}, recipe] for name, recipe in held]} if kind == "record" else {"new": ["types", "SimpleNamespace", dict(held)]}
+    """The recipe of a dict with these keys, or of an object with these attributes: [(name, recipe), ...]. One of them may be
+    ``__iter__``, what a loop over the object gives, or ``__enter__``, what a with does."""
+    if kind == "record":
+        return {"d": [[{"v": name}, recipe] for name, recipe in held]}
+    does = {name: recipe for name, recipe in held if name.startswith("__")}
+    return {"magic": [{name: recipe for name, recipe in held if name not in does}, does]} if does else {"new": ["types", "SimpleNamespace", dict(held)]}
+
+
+def _spied(spec, gives: dict) -> dict:
+    """The recipe of a mock that gives this."""
+    return {"mock": {"ret": gives, **({"how": spec[2]} if spec[2] else {})}}
+
+
+def _poured(spec, held: list) -> dict:
+    """The recipe of a file in memory with these texts in it, each a line where the code reads it by lines."""
+    texts = [val if key == "v" and type(val) is str else bytes.fromhex(val).decode("utf-8", "replace") if key == "b" else "hello"
+             for recipe in held for key, val in recipe.items()]
+    text = "".join(one + "\n" * spec[3] for one in texts)
+    if spec[1] == "bytes":
+        return {"new": ["io", "BytesIO", {"initial_bytes": {"b": text.encode().hex()}} if text else {}]}
+    return {"new": ["io", "StringIO", {"initial_value": {"v": text}} if text else {}]}
+
+
+def _least(spec) -> int:
+    """How many items a list must have for what the code takes of it: 1 for row[0]."""
+    return spec[2] if len(spec) > 2 else 0
+
+
+def _entered(recipe: dict) -> dict:
+    """What a with gives this of, and nothing else can be done with."""
+    return {"new": ["contextlib", "nullcontext", {"enter_result": recipe}]}
 
 
 def _as_json(recipe: dict) -> dict:
@@ -1550,7 +1624,8 @@ def _name_classes(seen: dict) -> None:
 def _class_with(seen: dict) -> list | None:
     """The class of yours whose objects have every attribute the code reads of a value: the one named as the value is, or the one with the
     fewest others."""
-    names, called, found = set(seen["of"]), "".join(filter(str.isalnum, seen["name"])).lower(), []
+    names = {*seen["of"], *(name for name, part in (("__iter__", "item"), ("__enter__", "enters")) if seen[part])}
+    called, found = "".join(filter(str.isalnum, seen["name"])).lower(), []
     for cls in _your_classes():
         if names <= _named_in(cls):
             has = _has(cls)
@@ -1666,6 +1741,8 @@ def build(recipe):
         return importlib.import_module("numpy").dtype(val[0]).type(build(val[1]))
     if key == "mock":
         return _spy(val)
+    if key == "magic":
+        return _magic(*val)
     raise ValueError(f"unknown recipe {key!r}")
 
 
@@ -1673,11 +1750,35 @@ def _spy(val):
     """A callback that records each call (a unittest.mock.Mock), so how your code calls it is compared too: whether,
     how often, and with what. It returns a value (``{"ret": recipe}``), or raises an error (``{"raise": [module,
     class, message]}``), the same error at each call, as a callback that keeps failing does: retries are counted."""
+    mock, how = importlib.import_module("unittest.mock"), val.get("how", ())
+    told: list = []
+    fails = _resolve(*val["raise"][:2])(val["raise"][2]) if "raise" in val else None
+
+    def note(*args, **kwargs):
+        if len(told) < _CALLS_KEPT and "quiet" not in how:
+            told.append(_told(args, kwargs))
+        if fails is not None:
+            raise fails
+        return mock.DEFAULT
+
+    made = (mock.AsyncMock if "awaited" in how else mock.Mock)(return_value=build(val["ret"]) if "ret" in val else None, side_effect=note)
+    vars(made).update(_llmproof_how=how, _llmproof_told=told)  # for canon
+    return made
+
+
+def _told(args: tuple, kwargs: dict) -> list:
+    """One call a mock got, as canon records it: [by place, by name]."""
+    return [canon(tuple(args), 1, [500]), canon(dict(kwargs), 1, [500])]
+
+
+def _magic(held: dict, does: dict):
+    """An object with these attributes that can be looped over or entered too, which a SimpleNamespace can't: a database's cursor."""
     mock = importlib.import_module("unittest.mock")
-    if "raise" in val:
-        module, qualname, message = val["raise"]
-        return mock.Mock(side_effect=_resolve(module, qualname)(message))
-    return mock.Mock(return_value=build(val["ret"]))
+    names = [*held, *does, *(["__exit__"] if "__enter__" in does else [])]
+    made = mock.MagicMock(spec=names, **{name: build(one) for name, one in held.items()},
+                          **{f"{name}.return_value": build(one) for name, one in does.items()})
+    vars(made)["_llmproof_held"] = [*held]  # for canon
+    return made
 
 
 def _lambda(val):
@@ -1696,7 +1797,7 @@ def _lambda(val):
 
 
 _BUILDABLE = {"v", "f", "b", "l", "t", "s", "fs", "d", "it", "e", "new", "newp", "call", "dec", "frac", "date", "dt",
-              "td", "path", "ref", "lam", "nd", "ng", "mock", "obj"}
+              "td", "path", "ref", "lam", "nd", "ng", "mock", "magic", "obj"}
 
 
 def _buildable(recipe) -> bool:
@@ -1717,6 +1818,8 @@ def _buildable(recipe) -> bool:
         return val == ["arg"] or (len(val) == 2 and val[0] == "ret" and isinstance(val[1], dict) and _buildable(val[1]))
     if key in ("nd", "ng"):
         return isinstance(val[-1], dict) and _buildable(val[-1])
+    if key == "magic":
+        return all(_buildable(one) for part in val for one in part.values())
     if key == "mock":
         made = val.get("ret") if isinstance(val, dict) else None
         return isinstance(made, dict) and _buildable(made) or \
@@ -1914,10 +2017,21 @@ def canon(x, depth: int = 0, budget=None):
     np = sys.modules.get("numpy")  # never imported here: only where your code uses NumPy
     if np is not None and (type(x) is np.ndarray or isinstance(x, np.generic)):
         return _numpy(np, x, sub, budget)
+    if _is_spy(x) and "_llmproof_held" in vars(x):  # an object of _magic's: by its attributes
+        return {"o": ["unittest.mock", "MagicMock", {"d": [[{"v": name}, canon(getattr(x, name), sub, budget)] for name in vars(x)["_llmproof_held"]]}]}
     if _is_spy(x):  # a Mock: by the calls it got
-        calls = x.call_args_list
-        return {"calls": [len(calls), [[canon(tuple(c.args), sub, budget), canon(dict(c.kwargs), sub, budget)]
-                                      for c in calls[:_CALLS_KEPT]]]}
+        calls, how = x.call_args_list, vars(x).get("_llmproof_how", ())
+        if "quiet" in how:
+            return {"trunc": "Mock"}
+        kept = [_told(c.args, c.kwargs) for c in calls[:_CALLS_KEPT]]
+        then = vars(x).get("_llmproof_told") or []  # as each call was made, or awaited where it is to be
+        if len(then) == len(kept):  # a list the code changed after it had sent it says nothing of what was sent
+            kept = [now if now == was else [_since(*pair) for pair in zip(now, was)] for now, was in zip(kept, then)]
+        # and those of what it gives, by the same budget: conn.cursor().execute("SELECT ...")
+        gives = canon(vars(x)["_mock_return_value"], sub, budget) if "used" in how else None
+        more = {**({"used": True} if "used" in how else {}), **({"gives": gives} if _holds_calls(gives) else {}),
+                **({"awaited": x.await_count} if "awaited" in how else {}), **({"new": True} if "new" in how else {})}
+        return {"calls": [len(calls), kept, *([more] if more else [])]}
     if dataclasses.is_dataclass(x) and not isinstance(x, type):
         cls = type(x)
         return {"dc": [cls.__module__, cls.__qualname__,
@@ -1959,6 +2073,33 @@ def canon(x, depth: int = 0, budget=None):
 
 _ARRAY_ITEMS = 1000  # a longer array is compared by a digest of its bytes, and can't be written in a test
 _CALLS_KEPT = 50  # the calls of a Mock recorded one by one; past them, only how many there were
+
+
+def _since(now: dict, then: dict) -> dict:
+    """What a call was given, as canon records its arguments, without those that the code changed after it."""
+    (kind, val), (_, was) = *now.items(), *then.items()
+    if kind == "t":
+        return {"t": [one if one == other else {"trunc": "changed since"} for one, other in zip(val, was)]}
+    return {"d": [[name, one if one == other else {"trunc": "changed since"}] for (name, one), (_, other) in zip(val, was)]} if kind == "d" else now
+
+
+def _holds_calls(recorded) -> bool:
+    """Whether what canon recorded of a value holds the calls of a Mock, however deep."""
+    if isinstance(recorded, list):
+        return any(map(_holds_calls, recorded))
+    return isinstance(recorded, dict) and (isinstance(recorded.get("calls"), list) or any(map(_holds_calls, recorded.values())))
+
+
+def _only_calls(recorded: dict) -> dict:
+    """What canon recorded of a value, with nothing but the calls in it."""
+    (kind, val), = recorded.items()
+    if kind == "calls":
+        return recorded
+    if kind == "o" and val[2] is not None:
+        return {"o": [*val[:2], _only_calls(val[2])]}
+    if kind == "d":
+        return {"d": [[name, _only_calls(one)] for name, one in val]}
+    return {kind: [_only_calls(one) for one in val]} if kind in ("l", "t") else {"trunc": kind}
 
 
 def _is_spy(value) -> bool:
@@ -2196,17 +2337,22 @@ class Gen:
         if kind in ("written", "parted"):
             return self.edges(spec)[0]
         if kind in ("record", "object"):
-            return _holding(kind, [(name, self.typical(held, depth + 1)) for name, held, _ in spec[1]])
+            return _holding(kind, self._typicals(spec[1], depth))
         if kind == "near":  # what the code compares a text to; of a number, that is one of its edges
             return spec[2][0] if spec[1] == ("str",) else self.typical(spec[1], depth)
         if kind == "json":
             return _as_json(self.typical(spec[1], depth + 1))
+        if kind == "spy":
+            return _spied(spec, self.typical(spec[1], depth))
+        if kind == "context":
+            return _entered(self.typical(spec[1], depth))
+        if kind == "stream":
+            return _poured(spec, [] if spec[2] is None else self.samples(spec[2], 3, depth + 1) if spec[3] else [self.typical(spec[2], depth + 1)])
         if depth > 3:
             return {"l": []} if kind == "list" else self.typical(_ANY)
-        if kind == "list":
-            return {"l": self.samples(spec[1], 2 if spec[1][0] in ("record", "object") else 3, depth + 1)}
-        if kind == "iter":
-            return {"it": self.samples(spec[1], 3, depth + 1)}
+        if kind in ("list", "iter"):
+            held = self.samples(spec[1], 2 if spec[1][0] in ("record", "object") else 3, depth + 1)
+            return {"l" if kind == "list" else "it": [*held, *(held[at % len(held)] for at in range(len(held), _least(spec)))]}
         if kind in ("set", "frozenset"):
             return {"s" if kind == "set" else "fs": _dedupe(self.samples(spec[1], 2, depth + 1))}
         if kind == "tuplevar":
@@ -2226,18 +2372,35 @@ class Gen:
             return _new(spec, {n: d if d is not None else self.typical(s, depth + 1) for n, s, d in spec[2]})
         return {"v": None}
 
+    def _typicals(self, held: list, depth: int) -> list:
+        """A typical value for each of a record's keys, and for several of one kind one of its own each: first='a', last='b'."""
+        kinds, out = [_plainly(spec) for _, spec, _ in held], []
+        for (name, spec, _), kind, nth in zip(held, kinds, _nths(held)):
+            few = self.samples(kind, 8) if kinds.count(kind) > 1 and kind[0] in ("int", "float", "str") else []
+            out.append((name, few[nth % len(few)] if few else self.typical(spec, depth + 1)))
+        return out
+
     def samples(self, spec, count, depth=0):
         """A few distinct, simple values: the contents of a typical list."""
         kind = spec[0]
         if kind == "int":
-            return [{"v": n} for n in (1, 2, 3)[:count]]
+            return [{"v": n} for n in (1, 2, 3, 4, 5, 6, 7, 8)[:count]]
         if kind == "float":
-            return [{"f": s} for s in ("1.5", "2.5", "4.0")[:count]]
+            return [{"f": s} for s in ("1.5", "2.5", "4.0", "5.5", "7.0", "8.5", "10.0", "11.5")[:count]]
         if kind == "str":
-            return [{"v": s} for s in ("a", "b", "c")[:count]]
+            return [{"v": s} for s in ("a", "b", "c", "d", "e", "f", "g", "h")[:count]]
         if kind in ("record", "object"):  # each with values of its own
-            columns = [(name, self.samples(held, count, depth + 1)) for name, held, _ in spec[1]]
-            return [_holding(kind, [(name, held[at % len(held)]) for name, held in columns]) for at in range(count)]
+            columns = [(name, self.samples(held, 8, depth + 1), nth) for (name, held, _), nth in zip(spec[1], _nths(spec[1]))]
+            return [_holding(kind, [(name, held[(at + nth) % len(held)]) for name, held, nth in columns]) for at in range(count)]
+        if spec == _UNKNOWN:
+            return self.samples(("str",), count)
+        if kind == "list" and len(spec) > 2:  # rows, each as long as the code needs it
+            held = self.samples(spec[1], 8, depth + 1)
+            return [{"l": [held[(at + i) % len(held)] for i in range(spec[2] or 2)]} for at in range(count)]
+        if kind in ("spy", "context"):
+            return [_spied(spec, one) if kind == "spy" else _entered(one) for one in self.samples(spec[1], count, depth)]
+        if kind == "stream":
+            return [self.typical(spec, depth)]
         if kind == "near":
             return _dedupe([*spec[2], *self.samples(spec[1], count, depth)])[:count]
         edges = self.edges(spec, depth)
@@ -2307,6 +2470,14 @@ class Gen:
             return [self.typical(spec, depth)]
         if kind == "json":
             return _dedupe([_as_json(one) for one in self.edges(spec[1], depth + 1)])
+        if kind == "spy":
+            fails = {"mock": {"raise": list(_CALLBACK_ERROR), **({"how": spec[2]} if spec[2] else {})}}
+            return [*(_spied(spec, one) for one in self.edges(spec[1], depth)[:8]), fails]
+        if kind == "context":
+            return [_entered(one) for one in self.edges(spec[1], depth)[:8]]
+        if kind == "stream":
+            held = self.edges(spec[2], depth + 1)[:8] if spec[2] is not None else []
+            return _dedupe([self.typical(spec, depth), _poured(spec, []), *(_poured(spec, [one]) for one in held), *([_poured(spec, held)] if spec[3] else [])])
         if kind in ("record", "object"):
             return self._holding_edges(spec, depth)
         if kind == "union":
@@ -2323,6 +2494,8 @@ class Gen:
             tag = {"list": "l", "iter": "it", "set": "s", "frozenset": "fs", "tuplevar": "t"}[kind]
             if kind in ("set", "frozenset"):
                 shapes = [_dedupe(s) for s in shapes]
+            if _least(spec):  # row[0]: those with nothing there come last
+                shapes = [*(s for s in [[t] * _least(spec), *shapes] if len(s) >= _least(spec)), *(s for s in shapes if len(s) < _least(spec))]
             return _dedupe([{tag: s} for s in shapes])
         if kind in ("tuple", "row"):
             base, tag = [self.typical(s, depth + 1) for s in spec[1]], "t" if kind == "tuple" else "l"
@@ -2356,7 +2529,7 @@ class Gen:
     def _holding_edges(self, spec, depth: int) -> list:
         """A record or an object with one of its values at an edge, taken in turn, and without what the code can do without."""
         kind, held = spec
-        base = [(name, self.typical(one, depth + 1)) for name, one, _ in held]
+        base = self._typicals(held, depth)
         out, maybe = [_holding(kind, base)], [name for name, _, maybe in held if maybe]
         for gone in [*([name] for name in maybe), maybe]:
             out.append(_holding(kind, [pair for pair in base if pair[0] not in gone]))
@@ -2392,6 +2565,12 @@ class Gen:
             return {"v": _random_text(spec, rng)} if rng.random() < 0.7 else rng.choice(self.edges(spec))
         if kind == "json":
             return _as_json(self.rand(spec[1], depth + 1))
+        if kind == "spy":
+            return _spied(spec, self.rand(spec[1], depth))
+        if kind == "context":
+            return _entered(self.rand(spec[1], depth))
+        if kind == "stream":
+            return _poured(spec, [] if spec[2] is None else [self.rand(spec[2], depth + 1) for _ in range(rng.randint(0, 5) if spec[3] else 1)])
         if kind in ("record", "object"):
             return _holding(kind, [(name, self.rand(held, depth + 1)) for name, held, maybe in spec[1] if not maybe or rng.random() < 0.7])
         if kind == "made":
@@ -2457,7 +2636,7 @@ class Gen:
         if depth > 3:
             return self.typical(spec, depth)
         if kind in ("list", "iter", "set", "frozenset", "tuplevar"):
-            items = [self.rand(spec[1], depth + 1) for _ in range(rng.choice((0, 1, 2, 3, 4, 6, 8)))]
+            items = [self.rand(spec[1], depth + 1) for _ in range(max(rng.choice((0, 1, 2, 3, 4, 6, 8)), _least(spec)))]
             tag = {"list": "l", "iter": "it", "set": "s", "frozenset": "fs", "tuplevar": "t"}[kind]
             return {tag: _dedupe(items) if kind in ("set", "frozenset") else items}
         if kind in ("tuple", "row"):
@@ -2500,9 +2679,10 @@ def _shaped(recipe: dict, spec) -> bool:
     if kind == "near":
         return _shaped(recipe, spec[1])
     if kind in ("record", "object"):
-        if tag != ("d" if kind == "record" else "new"):
+        if tag not in (("d",) if kind == "record" else ("new", "magic")):
             return False
-        held = {_sort_key(key): one for key, one in val} if kind == "record" else {_sort_key({"v": name}): one for name, one in val[2].items()}
+        held = {_sort_key(key): one for key, one in val} if tag == "d" else \
+            {_sort_key({"v": name}): one for name, one in (val[2] if tag == "new" else {**val[0], **val[1]}).items()}
         return all(maybe if _sort_key({"v": name}) not in held else _shaped(held[_sort_key({"v": name})], one) for name, one, maybe in spec[1])
     if kind == "class":
         return tag == "new" and val[:2] == [spec[1].__module__, spec[1].__qualname__]
@@ -2512,6 +2692,8 @@ def _shaped(recipe: dict, spec) -> bool:
         return tag == "l" and all(_shaped(one, spec[1]) for one in val)
     if kind in ("tuple", "row"):
         return tag == ("t" if kind == "tuple" else "l") and len(val) == len(spec[1]) and all(map(_shaped, val, spec[1]))
+    if kind in ("spy", "stream"):
+        return tag == "mock" if kind == "spy" else tag == "new" and val[0] == "io"
     plain = {"int": int, "str": str, "bool": bool, "none": type(None)}.get(kind)
     return tag == "v" and type(val) is plain if plain else kind != "float" or tag == "f" or tag == "v" and type(val) is int
 
@@ -2915,7 +3097,7 @@ def nudge(recipe, spec, gen, depth: int = 0):
     if key in ("newp", "new"):  # made as your tests or factories make it: what its arguments must be isn't known
         return _nudge_plain(recipe, gen, depth)
     if kind in ("union", "literal", "enum", "none", "path", "classes", "made", "callable", "ndarray", "decimal",
-                "fraction", "date", "datetime", "timedelta", "any", "anykey", "class", "json", "record", "object"):
+                "fraction", "date", "datetime", "timedelta", "any", "anykey", "class", "json", "record", "object", "spy", "context", "stream"):
         return gen.rand(spec, depth)
     return None
 
@@ -3793,7 +3975,8 @@ def _call_with(target: Target, values: list, watchdog: Watchdog, timeout: float,
         if verdict is not None:
             out["law"] = {"pure": verdict}
     elif out["k"] == "raise" and state:  # how often it called a failing callback before it gave up: its retries
-        spies = {str(i): _state(v) for i, v in enumerate(values) if _is_spy(v)}
+        states = {str(i): _state(v) for i, v in enumerate(values) if _mutable(v)}
+        spies = {i: _only_calls(state) for i, state in states.items() if _holds_calls(state)}
         if spies:
             out["m"] = spies
     return out

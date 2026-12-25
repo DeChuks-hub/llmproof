@@ -44,6 +44,8 @@ _BUILT_IN: dict = {"str": str, "bytes": bytes, "list": list, "dict": dict, "set"
                    "datetime": datetime.datetime, "timedelta": datetime.timedelta, "path": pathlib.Path}
 _HAS = {kind: {name for name in dir(cls) if not name.startswith("_")} for kind, cls in _BUILT_IN.items()}
 _CALLED = {kind: {name for name in names if callable(getattr(_BUILT_IN[kind], name, None))} for kind, names in _HAS.items()}
+_BESIDES = {"flush", "getvalue", "isatty", "readable", "seek", "seekable", "tell", "truncate", "writable"}
+_OF_A_FILE = {"read", "readline", "readlines", "write", "writelines", *_BESIDES}  # what an in-memory one has too, and keeps what is written
 _NUMBER = ("int", "float")
 _ORDERED = ("int", "float", "str", "date", "datetime")  # what one is less than another of
 _TEXT_OF = {datetime.date: "date", datetime.datetime: "datetime"}
@@ -82,6 +84,11 @@ class Seen:
         self.value: Seen | None = None
         self.looked: list[Seen] = []  # the values it was looked up by
         self.gives: Seen | None = None  # what a call of it gives
+        self.enters: Seen | None = None  # what ``with`` gives of it
+        self.awaited = False
+        self.kept = False  # the code gives it back, passes it on or writes it out
+        self.binary = False  # bytes are written to it
+        self.unlike: set = set()  # built-in kinds whose method of that name takes no such call: client.get(url, timeout=5)
         self.inner: Seen | None = None  # what json.loads makes of it
         self.form = ""  # of a text: "int", "float", "date", "datetime", or how strptime is told to read it
         self.apart: tuple | None = None  # of a text the code splits: at what, and into how many parts (0: any number)
@@ -111,6 +118,11 @@ class Seen:
             self.near = [value for value in spec[1] if kind_of(value) in ("int", "float", "str")][:12]
             self.hint = kind_of(spec[1][0]) if len(set(map(kind_of, spec[1]))) == 1 else ""
 
+    def keep(self) -> None:
+        if not self.kept:
+            self.kept = True
+            self.news()
+
     def sign(self, *kinds: str) -> None:
         if kinds not in self.signs:
             self.news()
@@ -136,7 +148,10 @@ class Seen:
     def part(self, which: str, name: str = "") -> Seen:
         """Its item, key, value, what it gives or what its text holds."""
         if getattr(self, which) is None:
-            setattr(self, which, Seen(name or self.name, self))
+            part = Seen(name or self.name, self)
+            if which in ("gives", "enters", "inner"):  # conn.cursor() is one step in, as conn.cursor is
+                part.depth = self.depth
+            setattr(self, which, part)
             self.news()
         return getattr(self, which)
 
@@ -151,7 +166,7 @@ class Seen:
                 for key, held in getattr(one, where).items():
                     mine = getattr(both, where)
                     mine[key] = mine[key].join(held) if key in mine else held
-            for which in ("item", "key", "value", "gives", "inner"):
+            for which in ("item", "key", "value", "gives", "inner", "enters"):
                 held = getattr(one, which)
                 if held is not None:
                     setattr(both, which, getattr(both, which).join(held) if getattr(both, which) is not None else held)
@@ -162,6 +177,8 @@ class Seen:
             both.size, both.least, both.form = max(both.size, one.size), max(both.least, one.least), both.form or one.form
             both.tested, both.other = both.tested or one.tested, both.other or one.other
             both.apart, both.hashed = both.apart or one.apart, both.hashed or one.hashed
+            both.awaited, both.kept, both.unlike = both.awaited or one.awaited, both.kept or one.kept, both.unlike | one.unlike
+            both.binary = both.binary or one.binary
         both.maybe = {name for name in self.maybe | other.maybe if all(name in one.maybe or name not in (*one.keys, *one.attrs) for one in (self, other))}
         return both
 
@@ -171,8 +188,22 @@ class Seen:
         if not self.attrs or set(self.attrs) == {"name"}:
             return []
         called = {name for name in self.attrs if name in self.methods}
-        return [kind for kind in _BUILT_IN if set(self.attrs) <= _HAS[kind]
+        return [kind for kind in _BUILT_IN if kind not in self.unlike and set(self.attrs) <= _HAS[kind]
                 and called == {name for name in self.attrs if name in _CALLED[kind]}]
+
+    def file(self) -> str:
+        """Of what the code writes to, or reads of, and does nothing else with: whether it holds "text" or "bytes"."""
+        if not set(self.attrs) <= _OF_A_FILE or self.methods.isdisjoint(_OF_A_FILE - _BESIDES) or self.enters is not None \
+                or any(one.gives is not None and one.gives.awaited for one in self.attrs.values()):
+            return ""
+        read = [one.gives for name, one in self.attrs.items() if name in ("read", "readline") and one.gives is not None]
+        if any(one.shape() not in ("", "json") or one.kinds() and not {"str", "bytes"} & {*one.kinds()} for one in read):
+            return ""  # sensor.read() * 2
+        return "bytes" if self.binary or any(one.kinds() == ["bytes"] for one in read) else "text"
+
+    def used(self) -> bool:
+        """Whether the code makes something of it. Of what ``mailer.send(...)`` gives, it makes nothing."""
+        return bool(self.kept or self.tested or self.near or self.asked or self.signs or self.shape())
 
     def votes(self) -> dict[str, int]:
         found: dict[str, int] = {}
@@ -201,6 +232,8 @@ class Seen:
             return ""
         if self.attrs and not fits and not self.hint:
             return "object"
+        if self.enters is not None and not self.keys:
+            return "context"
         if self.inner is not None and not self.keys:
             return "json"
         if self.keys:
@@ -235,6 +268,10 @@ class Seen:
             out["maybe"] = sorted(name for name in self.maybe if name in held)
             if shape == "object":
                 out["methods"] = sorted(name for name in self.methods if name in held)
+                out["file"] = self.file()
+                # besides its attributes: ``for row in cursor``, ``with connection:``
+                out["item"] = self.item.tree(depth + 1) if self.item is not None else None
+                out["enters"] = self.enters.tree(depth) if self.enters is not None else None
         elif shape == "table":
             looked = next((one for one in self.looked if one is self.item), next(iter(self.looked), Seen("key")))
             out["key"], out["value"] = (self.key or looked).tree(depth + 1), (self.value or Seen("value")).tree(depth + 1)
@@ -249,10 +286,13 @@ class Seen:
             others = [kind for kind in others if kind not in ("list", "tuple", "set")]
         elif shape == "json":
             assert self.inner is not None
-            out["of"] = self.inner.tree(depth + 1)
+            out["of"] = self.inner.tree(depth)
         elif shape == "call":
             assert self.gives is not None
-            out["of"] = self.gives.tree(depth + 1)
+            out["of"], out["used"], out["awaited"] = self.gives.tree(depth), self.gives.used(), self.gives.awaited
+        elif shape == "context":
+            assert self.enters is not None
+            out["of"] = self.enters.tree(depth)
         else:
             out["kinds"], out["near"], out["form"], out["tested"] = self.kinds(), self.near, self.form, self.tested
             out["apart"], out["hashed"] = self.apart and [*self.apart], self.hashed
@@ -285,19 +325,32 @@ def agreed(old: dict, new: dict, fresh: list) -> dict:
         out["of"] = {name: one if name in gone else agreed(one, new["of"][name], fresh) for name, one in old["of"].items()}
         if not gone and new.get("class"):  # a class of yours that has what both of them read
             out["class"] = new["class"]
-        fresh += [{"name": name, "of": old["name"], "is": shape, "needed": name not in new["maybe"], "gone": gone, "class": out.get("class")}
-                  for name in new["of"] if name not in old["of"]]
+        for name in new["of"]:
+            if name in old["of"] or old.get("file") and name in _OF_A_FILE:
+                continue
+            # conn.close(): the old code never asked it of its conn, and the new one makes nothing of what that gives
+            told = shape == "object" and name in new["methods"] and not (new["of"][name]["is"] == "call" and new["of"][name]["used"]) and not out["class"]
+            if told:
+                out["of"][name], out["methods"] = dict(new["of"][name], new=True), [*out["methods"], name]
+            fresh.append({"name": name, "of": old["name"], "is": "told" if told else shape, "needed": name not in new["maybe"], "gone": gone,
+                          "class": out.get("class")})
     elif shape == "tuple":
         out["of"] = [agreed(one, other, fresh) for one, other in zip(old["of"], new["of"])] + old["of"][len(new["of"]):]
         fresh += [{"name": at, "of": old["name"], "is": shape, "needed": True, "gone": [], "class": None}
                   for at in range(len(old["of"]), len(new["of"]))]
+    elif shape == "call":
+        out["used"] = old["used"] or new["used"]
+        if new["awaited"] and not old["awaited"]:
+            fresh.append({"name": "await", "of": old["name"], "is": "await", "needed": True, "gone": [], "class": None})
     elif shape == "plain":
         out["kinds"] = [kind for kind in old["kinds"] if kind in new["kinds"]] or old["kinds"] or new["kinds"]
         out["near"] = [*old["near"], *(value for value in new["near"] if value not in old["near"])]
         out.update({name: old[name] or new[name] for name in ("form", "apart", "tested", "hashed")})
-    for part in ("key", "value", "item", *(["of"] if shape in ("json", "call") else [])):
-        if part in out:
+    for part in ("key", "value", "item", "enters", *(["of"] if shape in ("json", "call", "context") else [])):
+        if out.get(part) is not None and new[part] is not None:
             out[part] = agreed(out[part], new[part], fresh)
+        elif new.get(part) is not None:
+            fresh.append({"name": part, "of": old["name"], "is": part, "needed": True, "gone": [], "class": None})
     return out
 
 
@@ -632,7 +685,7 @@ def _rounds(watch: Watch, call: typing.Callable[[], object], enough: int) -> str
         mended, ended = False, ""
         try:
             with watch.asking():
-                _whole(call())
+                _keep(_whole(call()))
             for seen in watch.denied:
                 seen.other = True
             for seen in watch.nothing:  # so may what holds it be, under the same name: node.left
@@ -666,33 +719,43 @@ def _raised_here(error: BaseException) -> bool:
 def _whole(result):
     """What a lazy result comes to: a coroutine is run, and a generator read, a little."""
     if type(result) is Stand:
-        return
+        return result
     if isinstance(result, collections.abc.AsyncIterator):
         async def read():
-            left = 20
-            async for _ in result:
-                left -= 1
-                if not left:
+            items = []
+            async for item in result:
+                items.append(item)
+                if len(items) == 20:
                     break
+            return items
 
-        asyncio.run(read())
-        return
+        return asyncio.run(read())
     if inspect.isawaitable(result):
         async def wait():
             return await result
 
-        _whole(asyncio.run(wait()))
-    elif isinstance(result, collections.abc.Iterator):
-        for _ in itertools.islice(result, 20):
-            pass
+        return _whole(asyncio.run(wait()))
+    return [*itertools.islice(result, 20)] if isinstance(result, collections.abc.Iterator) else result
+
+
+def _keep(value, depth: int = 0) -> None:
+    """The code gives a value back, or passes it on: noted for each stand-in in it."""
+    if type(value) is Stand:
+        _seen(value).keep()
+    elif depth < 3 and type(value) in (list, tuple, set, dict):
+        for one in list(value.values() if type(value) is dict else value)[:50]:
+            _keep(one, depth + 1)
 
 
 def _walk(seen: Seen, depth: int = 0) -> typing.Iterator[Seen]:
     yield seen
     if depth < 6:
-        for one in (*seen.keys.values(), *seen.attrs.values(), *seen.places.values(), seen.item, seen.key, seen.value, seen.gives, seen.inner):
+        for one in (*seen.keys.values(), *seen.attrs.values(), *seen.places.values(), seen.item, seen.key, seen.value):
             if one is not None:
                 yield from _walk(one, depth + 1)
+        for one in (seen.gives, seen.inner, seen.enters):
+            if one is not None:
+                yield from _walk(one, depth)
 
 
 def _asker() -> types.FrameType | None:
@@ -784,12 +847,14 @@ def plain(seen: Seen, depth: int = 0):
         one = functools.reduce(Seen.join, held) if held else Seen(seen.name)
         return [plain(one, depth + 1) for _ in range(max(seen.least, 2))]
     if shape == "json" and seen.inner is not None:
-        return json.dumps(plain(seen.inner, depth + 1), default=str)
+        return json.dumps(plain(seen.inner, depth), default=str)
+    if shape == "context" and seen.enters is not None:
+        return contextlib.nullcontext(plain(seen.enters, depth))
     return _giving(seen, depth) if shape == "call" else sample(seen)
 
 
 def _giving(seen: Seen, depth: int):
-    gives = plain(seen.gives, depth + 1) if seen.gives is not None else None
+    gives = plain(seen.gives, depth) if seen.gives is not None else None
     return lambda *args, **kwargs: gives
 
 
@@ -819,6 +884,7 @@ class Stand:
 
     def __setattr__(self, name: str, value) -> None:
         _WATCH[0].step()
+        _keep(value)
         _kids(self)[("set", name)] = value
         _seen(self).held("attrs", name).beside(value)
         _seen(self).maybe.add(name)
@@ -827,13 +893,41 @@ class Stand:
         watch = _WATCH[0]
         watch.step()
         seen, owner = _seen(self), object.__getattribute__(self, "_llmproof_owner")
+        _keep(args)
+        _keep(kwargs)
+        if owner is not None and seen.name == "write" and args and isinstance(args[0], (bytes, bytearray)):
+            _seen(owner).binary = True
         if owner is None:
             return _kid(self, "gives", None, seen.part("gives"))
         if seen.name not in _seen(owner).methods:
             _seen(owner).methods.add(seen.name)
             watch.news += 1
-        kinds = [kind for kind in _BUILT_IN if seen.name in _CALLED[kind]]
+        named = [kind for kind in _BUILT_IN if seen.name in _CALLED[kind]]
+        kinds = [kind for kind in named if _takes(kind, seen.name, args, kwargs)] if not _asks_a_server(_seen(owner), seen.name, args) else []
+        _seen(owner).unlike |= {*named} - {*kinds}
         return _method(owner, seen.name, kinds, args, kwargs) if kinds else _kid(self, "gives", None, seen.part("gives"))
+
+    # -- awaited, or entered by a with
+    def __await__(self):
+        seen = _seen(self)
+        if not seen.awaited:
+            seen.awaited = True
+            seen.news()
+        return self
+        yield  # a generator, as Python asks of what is awaited
+
+    def __enter__(self):
+        _WATCH[0].step()
+        return _kid(self, "enters", None, _seen(self).part("enters"))
+
+    def __exit__(self, *error) -> None:
+        pass
+
+    async def __aenter__(self):
+        return self.__enter__()
+
+    async def __aexit__(self, *error) -> None:
+        pass
 
     # -- a container
     def __getitem__(self, key):
@@ -855,6 +949,7 @@ class Stand:
             seen.part("value")
         if type(key) is not slice:
             _kids(self)[("[]", key)] = value
+        _keep(value)
 
     def __delitem__(self, key) -> None:
         self[key]
@@ -865,6 +960,8 @@ class Stand:
         watch.step()
         if type(value) is Stand:
             _note_lookup(seen, _seen(value))
+        elif _made_up(value):
+            seen.part("key", "key").sign("str")
         elif type(value) is str:
             seen.sign("dict", "list", "str", "set")
             seen.maybe.add(value)
@@ -913,12 +1010,15 @@ class Stand:
 
     # -- a text
     def __str__(self) -> str:
-        return str(sample(_used(_seen(self))))
+        seen = _used(_seen(self))
+        seen.keep()
+        return str(sample(seen))
 
     __repr__ = __str__
 
     def __format__(self, spec: str) -> str:
         seen = _used(_seen(self))
+        seen.keep()
         if spec[-1:] and spec[-1:] in "eEfFgG%n,":
             seen.sign(*_NUMBER)
         elif spec[-1:] and spec[-1:] in "dxXob":
@@ -1003,6 +1103,10 @@ def _note_lookup(seen: Seen, key: Seen) -> None:
 def _look(stand: Stand, key):
     """What ``value[key]`` gives."""
     seen = _seen(stand)
+    if _made_up(key):
+        seen.sign("dict")
+        seen.part("key", "key").sign("str")
+        return _kid(stand, "value", key, seen.part("value", _one_of(seen.name)))
     if type(key) is str:
         seen.sign("dict")
         return _kid(stand, "keys", key, seen.held("keys", key))
@@ -1036,6 +1140,9 @@ def _method(holder: Stand, name: str, kinds: list, args: tuple, kwargs: dict):
         if type(key) is Stand:
             _note_lookup(owner, _seen(key))
             at, seen = id(key), owner.part("value", _one_of(owner.name))
+        elif _made_up(key):
+            owner.part("key", "key").sign("str")
+            at, seen = key, owner.part("value", _one_of(owner.name))
         elif type(key) is str:
             new = key not in owner.keys
             where, at, seen = "keys", key, owner.held("keys", key)
@@ -1077,6 +1184,41 @@ def _method(holder: Stand, name: str, kinds: list, args: tuple, kwargs: dict):
     of = next((_SAMPLES[kind] for kind in likely if kind in _SAMPLES), None) if likely != ["str"] and likely else None
     of = sample(owner, text=True) if of is None else of
     return getattr(of, name)(*map(_apart, args), **{k: _apart(v) for k, v in kwargs.items()})
+
+
+_CLIENT = re.compile(r"client|session|http|request|api$|conn|gateway|service", re.IGNORECASE)
+
+
+def _asks_a_server(owner: Seen, name: str, args: tuple) -> bool:
+    """Whether it is client.get(url), and no dict's get: by the name, where the code doesn't write the key itself."""
+    return name in ("get", "pop") and bool(args) and _CLIENT.search(owner.name) is not None and not owner.keys \
+        and (type(args[0]) is Stand or _made_up(args[0]))
+
+
+def _made_up(key) -> bool:
+    """Whether the code put a key together from what it was given, f"{sku}-{size}", and doesn't write it out itself."""
+    frame = _asker()
+    return type(key) is str and frame is not None and key not in frame.f_code.co_consts and \
+        any(len(text) < len(key) and text in key for text in _WATCH[0].texts if text)
+
+
+@functools.lru_cache(maxsize=None)
+def _signature(kind: str, name: str) -> inspect.Signature | None:
+    try:
+        return inspect.signature(getattr(_BUILT_IN[kind], name))
+    except ValueError:  # Python doesn't say what it takes
+        return None
+
+
+def _takes(kind: str, name: str, args: tuple, kwargs: dict) -> bool:
+    """Whether a method of a built-in kind takes such a call. A dict's get doesn't take ``client.get(url, timeout=5)``."""
+    signature = _signature(kind, name)
+    try:
+        if signature is not None:
+            signature.bind(None, *args, **kwargs)
+    except TypeError:
+        return False
+    return True
 
 
 def _likely(owner: Seen, kinds: list) -> list:

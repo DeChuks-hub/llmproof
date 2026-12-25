@@ -27,8 +27,12 @@ def weight(row: list, typical: list) -> tuple:
     counts as longer than 'a': it reads as if its being empty made the difference."""
     text = json.dumps(row)
     signs = sum(map(text.count, _SIGNS)) + 2 * (text.count('[[{"v": ""}') + text.count('], [{"v": ""}'))
-    unlike = sum(1 for a, b in zip(row, typical) if a != b)
-    return unlike, len(text) + signs, -len(_LETTERS.sub("", text)), text.swapcase()  # 'a' before 'A'
+    return len(_unlike(row, typical)), len(text) + signs, -len(_LETTERS.sub("", text)), text.swapcase()  # 'a' before 'A'
+
+
+def _unlike(row: list, typical: list) -> list[int]:
+    """The arguments that aren't a typical call's. To Python, {"v": True} equals {"v": 1}."""
+    return [i for i, (a, b) in enumerate(zip(row, typical)) if a != b or json.dumps(a) != json.dumps(b)]
 
 
 def rows(row: list, typical: list, limit: int = 60) -> list[list]:
@@ -114,7 +118,7 @@ def _repeats(recipe: dict) -> bool:
 
 
 def _changes(row: list, typical: list) -> Iterator[Change]:
-    unlike = [i for i, (a, b) in enumerate(zip(row, typical)) if a != b]
+    unlike = _unlike(row, typical)
     for i in unlike:
         yield {(i,): typical[i]}
         yield {(j,): typical[j] for j in unlike if j != i}
