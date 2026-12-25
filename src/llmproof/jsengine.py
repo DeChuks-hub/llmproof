@@ -5,13 +5,14 @@ llmproof runs your project's own Node (22.18 or later, which runs TypeScript by 
 types, or transformed when it has enums, namespaces or parameter properties, which removing types
 can't run). Its harness imports each changed module, says where every exported function, class and
 method sits in the file, and calls the changed ones on planned inputs. Those come from your
-TypeScript types or JSDoc tags, from literal calls in your tests, from numbers the code compares
-against, and from values the intent names. The old version runs the same inputs, in the same folder,
-where it finds each file the change touched as the old commit has it:
+TypeScript types, read wherever your files and packages declare them (jstypes.py), or JSDoc tags,
+from literal calls in your tests, from what the code compares against, and from values the intent
+names. The old version runs the same inputs, in the same folder, where it finds each file the
+change touched as the old commit has it:
 
 - a difference is a behaviour change;
-- a new, fully typed function that trips over its own inputs (an error Node itself raised, such
-  as "Cannot read properties of undefined") has crashed on a valid input.
+- a new function that trips over an input its types allow (an error Node itself raised, such as
+  "Cannot read properties of undefined") has crashed on a valid input.
 
 Every finding is a node:test file, run twice on your code, and on the old code where that matters.
 
@@ -23,6 +24,7 @@ temporary folder, and any program.
 
 from __future__ import annotations
 
+import functools
 import json
 import math
 import os
@@ -38,7 +40,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import gitdiff, jsuses, lacks, outcomes, sandbox
+from . import gitdiff, jstypes, jsuses, lacks, outcomes, sandbox
+from .jstypes import NUMBERS, STRINGS
 
 JS_SUFFIXES = (".js", ".mjs", ".cjs", ".ts", ".mts", ".cts")
 _TESTS = re.compile(r"(^|/)(__tests__|tests?|spec|e2e)/|\.(test|spec)\.[cm]?[jt]s$")
@@ -285,110 +288,14 @@ def jsdoc_types(source_lines: list[str], start: int) -> dict[str, str]:
     return {m.group(2): m.group(1) for m in re.finditer(r"@param\s+\{([^}]*)\}\s+\[?([A-Za-z_$][\w$]*)", block)}
 
 
-NUMBERS = [1, 0, -1, 2, 10, 100, 2.5, -0.5, 1000000, 2147483647]
-STRINGS = ["hello", "", "a", " ", "Hello World", "0", "ünïcödé", "x" * 40]
-DATES = ["2024-01-15T10:30:00.000Z", "1970-01-01T00:00:00.000Z", "2000-02-29T23:59:59.000Z"]
-GENERIC: list[dict] = [{"v": 1}, {"v": "hello"}, {"v": 0}, {"v": ""}, {"v": True}, {"v": False}, {"v": None}, {"u": 1},
+UNDEFINED = {"u": 1}
+GENERIC: list[dict] = [{"v": 1}, {"v": "hello"}, {"v": 0}, {"v": ""}, {"v": True}, {"v": False}, {"v": None}, UNDEFINED,
            {"v": -1}, {"v": 2.5}, {"a": []}, {"a": [{"v": 1}, {"v": 2}]}, {"o": []}, {"o": [["a", {"v": 1}]]}]
 
 
-def _unique(items: list) -> list:
-    seen, out = set(), []
-    for item in items:
-        key = json.dumps(item, sort_keys=True)
-        if key not in seen:
-            seen.add(key)
-            out.append(item)
-    return out
-
-
-def candidates(kind: str, consts: dict, depth: int = 0) -> list[dict] | None:
-    """Values for a parameter of TypeScript type ``kind``, typical first; None when llmproof can't
-    make one (an interface, a class, a type alias defined elsewhere)."""
-    t = kind.strip()
-    if not t or depth > 3:
-        return None
-    if t.startswith("(") and t.endswith(")") and next((i for i, _ in _top(t[1:-1], ")")), None) is None:
-        t = t[1:-1].strip()
-    union = split_top(t, "|")
-    if len(union) > 1:
-        out = []
-        for part in union:
-            more = candidates(part, consts, depth + 1)
-            if more is None:
-                return None
-            out += more
-        return _unique(out)
-    if t == "number":
-        return _unique([{"v": n} for n in [*consts.get("numbers", []), *NUMBERS]])
-    if t == "string":
-        return _unique([{"v": s} for s in [*consts.get("strings", []), *STRINGS]])
-    if t == "boolean":
-        return [{"v": True}, {"v": False}]
-    if t in ("true", "false"):
-        return [{"v": t == "true"}]
-    if t == "bigint":
-        return [{"bi": n} for n in ("1", "0", "-1", "9007199254740993")]
-    if t == "null":
-        return [{"v": None}]
-    if t in ("undefined", "void"):
-        return [{"u": 1}]
-    if re.fullmatch(r"-?\d+(?:\.\d+)?", t):
-        return [{"v": float(t) if "." in t else int(t)}]
-    if len(t) >= 2 and t[0] == t[-1] and t[0] in "'\"":
-        return [{"v": t[1:-1]}]
-    if t == "Date":
-        return [{"d": d} for d in DATES]
-    if t.startswith("readonly "):
-        return candidates(t[9:], consts, depth)
-    inner = t[:-2] if t.endswith("[]") else None
-    match = re.fullmatch(r"(?:Readonly)?Array<(.+)>", t)
-    element = inner if inner is not None else match.group(1) if match else None
-    if element is not None:
-        items = candidates(element, consts, depth + 1)
-        if items is None:
-            return None
-        first, rest = items[0], items[1:] or items
-        return [{"a": [first]}, {"a": []}, {"a": [first, rest[0]]}, {"a": [rest[-1], first, rest[0]]}]
-    match = re.fullmatch(r"(?:Set|ReadonlySet)<(.+)>", t)
-    if match:
-        items = candidates(match.group(1), consts, depth + 1)
-        return None if items is None else [{"s": items[:1]}, {"s": []}, {"s": _unique(items[:3])}]
-    match = re.fullmatch(r"Record<\s*string\s*,(.+)>", t) or re.fullmatch(r"\{\s*\[\s*\w+\s*:\s*string\s*\]\s*:(.+)\}", t)
-    if match:
-        items = candidates(match.group(1), consts, depth + 1)
-        return None if items is None else [{"o": [["a", items[0]]]}, {"o": []},
-                                           {"o": [["a", items[0]], ["b", items[-1]]]}]
-    if t.startswith("[") and t.endswith("]"):
-        slots = [candidates(part, consts, depth + 1) for part in split_top(t[1:-1], ",")]
-        known = [s for s in slots if s is not None]
-        if len(known) < len(slots):
-            return None
-        return [{"a": [s[0] for s in known]}, {"a": [s[-1] for s in known]}]
-    if t.startswith("{") and t.endswith("}"):
-        return _object_type(t[1:-1], consts, depth)
-    return None
-
-
-def _object_type(body: str, consts: dict, depth: int) -> list[dict] | None:
-    members = []
-    for piece in split_top(body.replace("\n", ";"), ";,"):
-        colon = next((i for i, _ in _top(piece, ":")), -1)
-        if colon < 0:
-            return None
-        name = piece[:colon].strip().removeprefix("readonly ").strip()
-        optional = name.endswith("?")
-        name = name.rstrip("?").strip().strip("'\"")
-        values = candidates(piece[colon + 1:], consts, depth + 1)
-        if values is None or not re.fullmatch(r"[\w$]+", name):
-            return None
-        members.append((name, optional, values))
-    typical = [[n, v[0]] for n, _, v in members]
-    out = [{"o": typical}, {"o": [[n, v[0]] for n, optional, v in members if not optional]}]
-    for i, (name, _, values) in enumerate(members):
-        for value in values[1:3]:
-            out.append({"o": typical[:i] + [[name, value]] + typical[i + 1:]})
-    return _unique(out)
+def candidates(kind: str, consts: dict) -> list[dict] | None:
+    """Values for a parameter of TypeScript type ``kind``, typical first; None where llmproof can't tell which it allows."""
+    return jstypes.Types(None, consts).values(kind)
 
 
 def _default_candidates(default: str | None) -> list[dict] | None:
@@ -407,17 +314,22 @@ def _default_candidates(default: str | None) -> list[dict] | None:
     return [{"u": 1}, value]
 
 
-def param_values(param: Param, doc: dict, consts: dict) -> tuple[list[dict], bool]:
-    """(values to try, whether they come from a declared type) for one parameter."""
-    kind = param.type or doc.get(param.name or "", "")
-    if param.rest and kind:
-        kind = kind[:-2] if kind.endswith("[]") else re.sub(r"^(?:Readonly)?Array<(.+)>$", r"\1", kind)
-    values = candidates(kind, consts)
+def param_values(param: Param, doc: dict, types: jstypes.Types, typed: str = "", place: int = 0) -> tuple[list[dict], bool]:
+    """(values to try, whether they come from a declared type) for one parameter. typed: the type written for the whole function,
+    which says what each argument is by its place."""
+    kind, name = param.type or doc.get(param.name or "", ""), param.name or ""
+    how = (kind, name, param.rest) if kind else (typed, name, False, place)
+    values = types.values(*how) if kind or typed else None
     declared = values is not None
+    if values is None and (kind or typed):
+        values = types.guesses(*how)
+    if values is None and not kind and re.fullmatch(r"true|false|-?[\d.]+|'[^'\\]*'|\"[^\"\\]*\"", param.default or ""):
+        declared = True  # TypeScript reads its type from its default: threshold = 0.5
     if values is None:
         values = _default_candidates(param.default) or list(GENERIC)
-    if param.optional and {"u": 1} not in values:
-        values = values + [{"u": 1}]
+    if param.optional and not (declared and UNDEFINED in values):
+        others = [value for value in values if value != UNDEFINED]
+        values = [*others, UNDEFINED] if declared else [UNDEFINED, *others]  # left out, it is right whatever its type is
     return values, declared
 
 
@@ -591,6 +503,13 @@ def js_value(recipe: dict) -> str:
         return "new Map([" + ", ".join(f"[{js_value(k)}, {js_value(v)}]" for k, v in val) + "])"
     if key == "s":
         return "new Set([" + ", ".join(js_value(v) for v in val) + "])"
+    if key == "f":
+        returned = js_value(val)
+        return f"() => ({returned})" if returned.startswith("{") else f"() => {returned}"
+    if key == "p":
+        return f"Promise.resolve({js_value(val)})"
+    if key == "new" and val[0] in jstypes.MADE:
+        return f"new {val[0]}({', '.join(js_value(v) for v in val[1])})"
     raise NotRenderable(key)
 
 
@@ -771,6 +690,59 @@ def plan_rows(values: list[list], seeds: list[list], examples: int, rng: random.
     return rows[:examples]
 
 
+def call_rows(params: list[Param], values: list[tuple[list[dict], bool]], seeds: list[list], examples: int,
+              rng: random.Random) -> list[tuple[list[dict], bool]]:
+    """Argument lists to try, each with whether the types let a caller send it: the literal calls from your tests, which may be wrong on
+    purpose; a typical call; the plain one, with only what must be given; none, two and three of a rest parameter's; then as plan_rows.
+    values: of each parameter, and whether a declared type says so (param_values)."""
+    options = [some for some, _ in values]
+    first = [some[0] for some in options]
+    plain = [[UNDEFINED if p.optional else value for p, value in zip(params, first)]]
+    if params and params[-1].rest:
+        plain += [first[:-1] + options[-1][i:i + n] for i, n in ((0, 0), (0, 2), (0, 3), (3, 3), (6, 3))]
+
+    def cut(row: list) -> list:  # an argument that may be left out, and is, at the end
+        while row and row[-1] == UNDEFINED and len(row) <= len(params) and (params[len(row) - 1].optional or params[len(row) - 1].rest):
+            row = row[:-1]
+        return row
+
+    def right(row: list) -> bool:
+        return all(declared or ((p.optional or p.rest) and all(value == UNDEFINED for value in (row[i:] if p.rest else row[i:i + 1])))
+                   for i, (p, (_, declared)) in enumerate(zip(params, values)))
+
+    written = {json.dumps(row): row for row in map(cut, seeds)}
+    made = {json.dumps(row): row for row in map(cut, plan_rows(options, [first, *plain], examples, rng))}
+    return [(row, key in made and right(row)) for key, row in list({**written, **made}.items())[:examples]]
+
+
+def _simplified(row: dict, ways: list[tuple]) -> dict:
+    """An input with each of these changes made in it (_JsRun._simpler)."""
+    made = {}
+    for whose, values in row.items():
+        mine = [[(at, what) for of, k, at, what in ways if (of, k) == (whose, i)] for i in range(len(values))]
+        made[whose] = [jstypes.changed(value, some) for value, some in zip(values, mine) if ((), None) not in some]
+    return made
+
+
+def _weight(row: dict) -> int:
+    return sum(jstypes.weight(value) for values in row.values() for value in values)
+
+
+def _gain(row: dict, way: tuple) -> int:
+    return _weight(row) - _weight(_simplified(row, [way]))
+
+
+def _best_first(inputs: list[dict], found: list[int]) -> list[int]:
+    """The inputs a finding may be shown on, the best of them first: the shortest, and with an object or a list in one, the most
+    typical (what makes no difference in it goes later: _JsRun._shrink)."""
+    if any(_weight(inputs[i]) > len(inputs[i]["args"]) + len(inputs[i].get("self", [])) for i in found):
+        return sorted(found)
+    return sorted(found, key=lambda i: len(json.dumps(inputs[i])))
+
+
+_NAME = re.compile(r"[A-Za-z_$][\w$]*")
+
+
 @dataclass
 class Target:
     rel: str
@@ -786,7 +758,11 @@ class Target:
     in_base: bool = False
     old_params: list[Param] | None = None
     consts: dict = field(default_factory=dict)
-    declared: bool = False
+    valid: set[str] = field(default_factory=set)  # the inputs planned for it that its types let a caller send, each as JSON
+    generics: str = ""  # its own type parameters, as written: T extends object
+    overloads: list[tuple[list[Param], str]] = field(default_factory=list)  # the parameters and generics of each signature callers see
+    typed: str = ""  # the type written for the whole of it: const total: Pricer = (a, b) => ...
+    types: list = field(default_factory=list)  # what the types its file names stand for (jstypes.Types)
     uses: str = ""  # what it uses that the change altered, for one the change doesn't edit itself (jsuses.py)
 
     @property
@@ -799,11 +775,16 @@ class Target:
 
     @property
     def member(self) -> str:
-        return self.name.rsplit(".", 1)[-1]
+        """Its own name in its class, which may be any text: 'user.created'() {...}."""
+        return self.name.split(".", 2 if self.kind == "method" else 1)[-1]
 
     @property
     def label(self) -> str:
         return f"{self.rel}:{self.name.replace('.prototype.', '#')}"
+
+    def takes(self, row: dict) -> bool:
+        """Whether its types let a caller send this input, one of those planned for it."""
+        return json.dumps(row) in self.valid
 
 
 @dataclass
@@ -814,17 +795,43 @@ class _Candidate:
     expect: dict
     other: dict | None
     extra: dict = field(default_factory=dict)
+    valid: bool = True  # whether the function's types let a caller send its input
+
+
+_CONSTANT = r"""(?:(?<![\w.$])(-?\d+(?:\.\d+)?)(?![\w.])|'([^'\\\n]{1,40})'|"([^"\\\n]{1,40})")"""
+_COMPARED = re.compile(rf"([\w$]+)\s*(?:[<>]=?|[=!]==?)\s*{_CONSTANT}")  # order.status === 'paid', quantity > 10
+_COMPARES = re.compile(rf"{_CONSTANT}\s*(?:[<>]=?|[=!]==?)\s*(?:[\w$]+\??\.)*([\w$]+)")
+_SWITCH = re.compile(r"\bswitch\s*\(\s*(?:[\w$]+\??\.)*([\w$]+)\s*\)\s*(?=\{)")
+_CASE = re.compile(rf"\bcase\s+{_CONSTANT}\s*:")
+
+
+LONG = 40  # items of a list, or characters of a text, that is long enough for code that takes a page of them, or a fixed place
 
 
 def _code_constants(lines: list[str], start: int, end: int) -> dict:
-    """Numbers the function compares against (and their neighbours), and its short strings."""
+    """What a function's code holds: its numbers and their neighbours, its short strings, those it compares with what goes by a name
+    ({"named": {"status": ["paid"]}}), and the lengths of a list or a text that it goes by."""
     body = "\n".join(lines[start - 1:end])
-    numbers: list[float] = []
-    for raw in re.findall(r"(?<![\w.$])\d+(?:\.\d+)?(?![\w.])", body):
+
+    def near(raw: str) -> list:
         value = float(raw) if "." in raw else int(raw)
-        numbers += [value - 1, value, value + 1] if isinstance(value, int) else [value]
-    strings = [s for s in re.findall(r"""['"]([^'"\\\n]{1,20})['"]""", body)]
-    return {"numbers": list(dict.fromkeys(numbers))[:12], "strings": list(dict.fromkeys(strings))[:8]}
+        return [value - 1, value, value + 1] if isinstance(value, int) else [value]
+
+    numbers = [n for raw in re.findall(r"(?<![\w.$])\d+(?:\.\d+)?(?![\w.])", body) for n in near(raw)]
+    strings = re.findall(r"""['"]([^'"\\\n]{1,20})['"]""", body)
+    plain = re.sub(r"\btypeof\s+[\w$.?]+", "typeof", body)  # typeof x === 'string' says nothing of what x holds
+    pairs = [(m[1], m[2], m[3] or m[4]) for m in _COMPARED.finditer(plain)] + [(m[4], m[1], m[2] or m[3]) for m in _COMPARES.finditer(plain)]
+    for found in _SWITCH.finditer(plain):
+        rest = plain[found.end():]
+        pairs += [(found[1], m[1], m[2] or m[3]) for m in _CASE.finditer(rest[:jsuses.closing(rest)])]
+    named: dict[str, list] = {}
+    for name, number, text in pairs:
+        named.setdefault(name, []).extend(near(number) if number else [text] if text else [])
+    lengths = [n for n in (*named.get("length", []), *named.get("size", [])) if isinstance(n, int)]
+    lengths += [n for raw in re.findall(r"\.(?:slice|substring|substr|splice)\(\s*(?:0\s*,\s*)?-?(\d+)\s*\)", body) for n in near(raw)]
+    return {"numbers": list(dict.fromkeys(numbers))[:12], "strings": list(dict.fromkeys(strings))[:8],
+            "named": {name: list(dict.fromkeys(values))[:8] for name, values in named.items()},
+            "lengths": [*[n for n in dict.fromkeys(lengths) if 3 < n <= 500][:6], LONG]}
 
 
 _VERSIONS: dict[str, tuple[int, int]] = {}  # each Node find_node found, and its version
@@ -874,6 +881,8 @@ class _JsRun:
         from .engine import TITLES, Finding, plural  # here, not at the top: engine imports this module
         self.TITLES, self.Finding, self.plural = TITLES, Finding, plural
         self.root, self.base, self.changes, self.intent = root, base, changes, intent
+        self.old_paths = {c.path: c.old_path for c in changes}
+        self.fixed: list[_Candidate] = []  # the crashes that the change only fixes
         self.o, self.ws, self.say, self.result, self.node = options, ws, say, result, node
         self.memory = options.memory_mb or sandbox.default_memory_mb()
         self.findings_dir = root / options.out / "findings"
@@ -958,14 +967,15 @@ class _JsRun:
     def _says_compiled(self, rel: str) -> None:
         self.note(f"your project's own {self.compiler(rel)} compiled the files llmproof ran, as Node can't run them as they are written")
 
-    def discover(self, rel: str, old: bool = False) -> tuple[list | None, str]:
+    def discover(self, rel: str, old: bool = False) -> tuple[list | None, list, str]:
+        """(the functions a file exports, what the types they name stand for, why there are none where it can't be imported)."""
         source = str((self.ws.base if old else self.root) / rel)
-        data, run, _ = self._harness({"mode": "discover", "source": source}, rel, 60, old)
+        data, run, _ = self._harness({"mode": "discover", "source": source, "types": not old}, rel, 60, old)
         if data is None:
-            return None, "timed out" if run.timed_out else _last_line(run.output)
+            return None, [], "timed out" if run.timed_out else _last_line(run.output)
         if data.get("error"):
-            return None, _last_line(data["error"]["detail"])
-        return data["callables"], ""
+            return None, [], _last_line(data["error"]["detail"])
+        return data["callables"], jstypes.tables(data.get("types")), ""
 
     # -------------------------------------------------------------- what changed
 
@@ -979,7 +989,7 @@ class _JsRun:
                 self.note(f"could not read {change.path}: {exc}")
                 continue
             lines = text.splitlines()
-            callables, error = self.discover(change.path)
+            callables, types, error = self.discover(change.path)
             if callables is None:
                 self.note(f"could not import {change.path}: {error}")
                 self.import_errors.append((change.path, error))
@@ -997,7 +1007,9 @@ class _JsRun:
                 t = Target(change.path, c["name"], c["kind"], c["start"], c["end"], parse_params(c["params"]),
                            jsdoc_types(lines, c["start"]), c["async"],
                            ctor=parse_params(owner["params"]) if owner else [],
-                           ctor_doc=jsdoc_types(lines, owner["start"]) if owner else {})
+                           ctor_doc=jsdoc_types(lines, owner["start"]) if owner else {},
+                           generics=c["generics"], typed=c["typed"], types=types,
+                           overloads=[(parse_params(o["params"]), o["generics"]) for o in c["overloads"]])
                 t.consts = _code_constants(lines, c["start"], c["end"])
                 t.uses = beside.get(c["name"], "")
                 found.append(t)
@@ -1014,10 +1026,9 @@ class _JsRun:
         if len(found) > limit:
             self.note(f"{len(found)} JavaScript/TypeScript functions changed; only the first {limit} were checked")
             found = found[:limit]
-        old_paths = {c.path: c.old_path for c in self.changes}
         if found and self._export_base() and self.base_dir is not None:
-            for rel in sorted({t.rel for t in found if old_paths.get(t.rel)}):
-                callables, error = self.discover(old_paths[rel], old=True)
+            for rel in sorted({t.rel for t in found if self.old_paths.get(t.rel)}):
+                callables, _, error = self.discover(self.old_paths[rel], old=True)
                 if callables is None:
                     self.note(f"{rel}: its old version didn't load ({error}), so llmproof couldn't compare what its functions did before")
                 old = {c["name"]: c for c in callables or []}
@@ -1068,16 +1079,21 @@ class _JsRun:
         return found
 
     def plan(self, t: Target, seeds: list) -> list[dict]:
-        consts = {k: [*t.consts.get(k, []), *self.intent_consts.get(k, [])] for k in ("numbers", "strings")}
-        pairs = [param_values(p, t.doc, consts) for p in t.params]
-        rows = plan_rows([v for v, _ in pairs], seeds, self.o.examples, self.rng)
-        t.declared = all(declared for _, declared in pairs)
-        if t.kind != "method":
-            return [{"args": row} for row in rows]
-        made = [param_values(p, t.ctor_doc, consts) for p in t.ctor]
-        t.declared = t.declared and all(declared for _, declared in made)
-        selves = plan_rows([v for v, _ in made], [], 4, self.rng) or [[]]
-        return [{"self": selves[0], "args": row} for row in rows] + [{"self": s, "args": rows[0]} for s in selves[1:]]
+        consts = {**t.consts, **{k: [*t.consts.get(k, []), *self.intent_consts.get(k, [])] for k in ("numbers", "strings")}}
+        calls: list[tuple[list, bool]] = []
+        written = t.overloads or [(t.params, t.generics)]  # callers may send only what one of its overloads takes
+        for n, (params, generics) in enumerate(written):
+            types = jstypes.Types(t.types, consts, generics)
+            values = [param_values(p, t.doc, types, t.typed, i) for i, p in enumerate(params)]
+            calls += call_rows(params, values, [] if n else seeds, max(self.o.examples // len(written), 1), self.rng)
+        rows = [({"args": row}, right) for row, right in calls]
+        if t.kind == "method":
+            types = jstypes.Types(t.types, consts)
+            (own, sure), *others = call_rows(t.ctor, [param_values(p, t.ctor_doc, types) for p in t.ctor], [], 4, self.rng)
+            rows = [({"self": own, "args": row}, right and sure) for row, right in calls] + [
+                ({"self": made, "args": calls[0][0]}, right and calls[0][1]) for made, right in others]
+        t.valid = {json.dumps(row) for row, right in rows if right}
+        return [row for row, _ in rows]
 
     # -------------------------------------------------------------- running both versions
 
@@ -1146,28 +1162,31 @@ class _JsRun:
     def compare(self, t: Target, inputs: list, cur: list, old: list) -> _Candidate | None:
         names = [p.name for p in t.params]
         old_names = [p.name for p in t.old_params or []]
-        if names[:len(old_names)] != old_names or any(not p.optional for p in t.params[len(old_names):]):
+        if names[:len(old_names)] != old_names or any(not (p.optional or p.rest) for p in t.params[len(old_names):]):
             self.note(f"{t.label}: its parameters changed, so old and new behaviour were not compared")
             return None
-        width = len(old_names)
-        usable = [i for i, row in enumerate(inputs) if all(a == {"u": 1} for a in row["args"][width:])]
-        verdicts = {i: same_outcome(old[i], cur[i], t.declared) for i in usable}
+        width = None if t.old_params and t.old_params[-1].rest else len(old_names)  # a rest parameter takes any number
+        usable = [i for i, row in enumerate(inputs) if width is None or all(a == UNDEFINED for a in row["args"][width:])]
+        verdicts = {i: same_outcome(old[i], cur[i], t.takes(inputs[i])) for i in usable}
         diffs = [i for i, v in verdicts.items() if v is False]
         broke = [] if self.o.strict else [i for i in diffs if self._accident(old[i]) and cur[i]["k"] in ("ok", "raise")]
         if broke and not self._catches(t.member):  # the old version had no behaviour there to keep (outcomes.ends_a_crash)
-            self._says_fixed(t, inputs, old, cur, [i for i in broke if not self._accident(cur[i])],
-                             sum(v is not None for v in verdicts.values()))
+            fixed = [i for i in broke if not self._accident(cur[i])]
+            for i in _best_first(inputs, fixed)[:1]:
+                self.fixed.append(_Candidate("fixed", t, inputs[i], old[i], cur[i],
+                                             {"fixed": len(fixed), "compared": sum(v is not None for v in verdicts.values())},
+                                             valid=t.takes(inputs[i])))
             diffs = [i for i in diffs if i not in broke]
         if not diffs:
             return None
-        for i in sorted(diffs, key=lambda i: len(json.dumps(inputs[i]))):
+        for i in _best_first(inputs, diffs):
             try:
                 self._assertion(t, inputs[i], old[i])
             except NotRenderable:
                 continue
             return _Candidate("changed", t, inputs[i], old[i], cur[i],
                               {"differs": len(diffs), "compared": sum(v is not None for v in verdicts.values()),
-                               "diffs": diffs})
+                               "diffs": diffs}, valid=t.takes(inputs[i]))
         return None
 
     def _accident(self, outcome: dict | None) -> bool:
@@ -1202,21 +1221,9 @@ class _JsRun:
                 return True
         return False
 
-    def _says_fixed(self, t: Target, inputs: list, old: list, cur: list, fixed: list[int], compared: int) -> None:
-        for i in sorted(fixed, key=lambda i: len(json.dumps(inputs[i]))):
-            try:
-                call = self._call(t, inputs[i])
-            except NotRenderable:
-                continue
-            self.result.intended.append({"function": t.label, "call": call, "before": describe(old[i]), "now": describe(cur[i]),
-                                         "fixed": len(fixed), "compared": compared})
-            return
-
     def crash(self, t: Target, inputs: list, cur: list) -> _Candidate | None:
-        if not t.declared:
-            return None  # without declared types, llmproof can't tell a bad input from a bug
-        broke = [i for i, o in enumerate(cur) if self._accident(o)]
-        for i in sorted(broke, key=lambda i: len(json.dumps(inputs[i]))):
+        broke = [i for i, o in enumerate(cur) if self._accident(o) and t.takes(inputs[i])]  # any other may be a bad input, and no bug
+        for i in _best_first(inputs, broke):
             try:
                 self._call(t, inputs[i])
             except NotRenderable:
@@ -1224,21 +1231,129 @@ class _JsRun:
             return _Candidate("crash", t, inputs[i], cur[i], None, {"count": len(broke), "total": len(inputs)})
         return None
 
+    def _shrink(self, found: list[_Candidate]) -> None:
+        """Each of these on the least input llmproof finds that shows it: an object goes without what makes no difference."""
+
+        def take(c: _Candidate, held: list[tuple | None]) -> bool:
+            least = min(filter(None, held), key=lambda shown: _weight(shown[0]), default=None)
+            if least is None or _weight(least[0]) >= _weight(c.row):
+                return False
+            c.row, c.expect, c.other = least
+            return True
+
+        for _ in range(6):
+            ways = [(c, sorted(self._simpler(c.target, c.row), key=functools.partial(_gain, c.row), reverse=True)[:120]) for c in found]
+            ways = [(c, some) for c, some in ways if some]
+            alone = self._still([(c, [_simplified(c.row, [way]) for way in some]) for c, some in ways])
+            found, together = [], []
+            for (c, some), held in zip(ways, alone):
+                good = [way for way, holds in zip(some, held) if holds]
+                parts = (good, good[:len(good) // 2], good[::2], good[1::2])  # what holds alone may not hold together
+                more = [_simplified(c.row, part) for part in parts if len(part) > 1]
+                if take(c, held):
+                    found.append(c)
+                    if more and self._simpler(c.target, c.row):
+                        together.append((c, more))
+            for (c, _), held in zip(together, self._still(together)):
+                take(c, held)
+            if not found:
+                return
+
+    @staticmethod
+    def _typed(t: Target, row: dict):
+        """Each object and list in the input of a call: (whose argument, which, it, the types it may name, how its own is asked for)."""
+        for whose, params, doc, typed in (("self", t.ctor, t.ctor_doc, ""), ("args", t.params, t.doc, t.typed)):
+            types = jstypes.Types(t.types, {}, t.generics)
+            for i, value in enumerate(row.get(whose, [])):
+                p = params[min(i, len(params) - 1)] if params else None
+                kind = p and (p.type or doc.get(p.name or "", ""))
+                if p and (kind or typed) and ("a" in value or "o" in value):
+                    yield whose, i, value, types, ((kind, p.rest, None) if kind else (typed, False, i))
+
+    def _simpler(self, t: Target, row: dict) -> list[tuple]:
+        """[(whose arguments, which, place in it, what goes there)]: what may be simpler in the input of a call."""
+        ways = [(whose, i, at, what) for whose, i, value, types, (text, each, place) in self._typed(t, row)
+                for at, what in types.simpler(text, value, each, place)]
+        for whose, params in (("self", t.ctor), ("args", t.params)):
+            last = len(row.get(whose, [])) - 1
+            if last >= 0 and params and not t.overloads and (params[min(last, len(params) - 1)].optional or params[-1].rest):
+                ways.append((whose, last, (), None))  # an argument that may be left out goes
+        return ways
+
+    def _longer(self, t: Target, row: dict, items: int) -> dict:
+        """An input with this many items in each list of it."""
+        long = {whose: list(values) for whose, values in row.items()}
+        for whose, i, value, types, (text, each, place) in self._typed(t, row):
+            long[whose][i] = types.longer(text, value, items, each, place)
+        return long
+
+    def _long_ones(self, crashes: list[_Candidate]) -> list[_Candidate]:
+        """Those of these crashes that the length of a list explains: a function that reads the twelfth of the 33 points it is always
+        given crashes on a list of three, whatever its type says, and on no long one."""
+        if self.o.strict:
+            return []
+        asked = [(c, [self._longer(c.target, c.row, n) for n in (3, LONG)]) for c in crashes]
+        asked = [(c, rows) for c, rows in asked if rows[0] != rows[1]]
+        return [c for (c, _), (few, many) in zip(asked, self._still(asked)) if few and not many]
+
+    def _still(self, asked: list[tuple[_Candidate, list[dict]]]) -> list[list[tuple | None]]:
+        """For each input asked about: (it, what the old version does, what yours does) where it shows the same finding; else None."""
+        rows: dict[str, tuple[Target, list]] = {}
+        for c, inputs in asked:
+            rows.setdefault(c.target.key, (c.target, []))[1].extend(inputs)
+
+        def outcomes_of(old: bool) -> dict[str, list]:
+            some = [(t, inputs) for t, inputs in rows.values() if inputs and (t.in_base or not old)]
+            ran = self.run(some, repeat=0, rel_of=lambda t: self.old_paths[t.rel] if old else t.rel, old=old, hangs=1) if some else {}
+            return {t.key: ran.get(t.key, {}).get("outcomes") or [None] * len(inputs) for t, inputs in some}
+
+        now, then, found = outcomes_of(old=False), outcomes_of(old=True), []
+        for c, inputs in asked:
+            key, shown = c.target.key, []
+            for row in inputs:
+                after = now[key].pop(0)
+                shown.append(self._shows(c, row, then[key].pop(0) if key in then else None, after))
+            found.append(shown)
+        return found
+
+    def _shows(self, c: _Candidate, row: dict, was: dict | None, now: dict | None) -> tuple | None:
+        """(input, what the finding expects, what the code does now) where this input shows it just as its own does."""
+        def alike(one: dict | None, other: dict | None) -> bool:
+            return bool(one and other) and all((one or {}).get(key) == (other or {}).get(key) for key in ("k", "x", "code"))
+
+        shown: tuple
+        if c.kind == "crash":
+            if not (now and alike(now, c.expect) and self._accident(now) and now["at"] == c.expect["at"]):
+                return None
+            shown = (row, now, None)
+        else:
+            if not (was and alike(was, c.expect) and alike(now, c.other) and self._accident(was) == self._accident(c.expect)
+                    and same_outcome(was, now, c.valid) is False):
+                return None
+            shown = (row, was, now)
+        try:
+            self._call(c.target, row)
+            if was and c.kind == "changed":
+                self._assertion(c.target, row, was)
+        except NotRenderable:
+            return None
+        return shown
+
     def _call(self, t: Target, row: dict) -> str:
         args = ", ".join(js_value(a) for a in row["args"])
-        binding = self._binding(t)
+        binding, member = self._binding(t), f".{t.member}" if _NAME.fullmatch(t.member) else f"[{json.dumps(t.member)}]"
         if t.kind == "function":
             return f"{binding}({args})"
         if t.kind == "class":
             return f"new {binding}({args})"
         if t.kind == "static":
-            return f"{binding}.{t.member}({args})"
+            return f"{binding}{member}({args})"
         ctor = ", ".join(js_value(a) for a in row.get("self", []))
-        return f"new {binding}({ctor}).{t.member}({args})"
+        return f"new {binding}({ctor}){member}({args})"
 
     @staticmethod
     def _binding(t: Target) -> str:
-        return t.owner if re.fullmatch(r"[A-Za-z_$][\w$]*", t.owner) and t.owner != "default" else "subjectDefault"
+        return t.owner if _NAME.fullmatch(t.owner) and t.owner != "default" else "subjectDefault"
 
     def _assertion(self, t: Target, row: dict, expect: dict, later: bool = False) -> list[str]:
         """later: one of the two versions gives a promise, and what a call did is what that came to."""
@@ -1398,11 +1513,10 @@ class _JsRun:
                           "(randomness, the clock, or shared state)")
             else:
                 ran.append(t)
-        old_paths = {c.path: c.old_path for c in self.changes}
         olds = [t for t in ran if t.in_base]
         unrun = {t.key: [i for i, o in enumerate(current[t.key]["outcomes"]) if not o or o["k"] == "timeout"] for t in olds}
         some = [(t, plans[t.key]) for t in olds if len(unrun[t.key]) < len(plans[t.key])]
-        old = self.run(some, repeat=0, rel_of=lambda t: old_paths[t.rel], old=True, skip=unrun) if some and self.base_dir else {}
+        old = self.run(some, repeat=0, rel_of=lambda t: self.old_paths[t.rel], old=True, skip=unrun) if some and self.base_dir else {}
         candidates, intended = [], []
         for t in ran:
             cur, then = current[t.key]["outcomes"], old.get(t.key, {})
@@ -1427,9 +1541,14 @@ class _JsRun:
                 intended.append((found, phrase))
             else:
                 candidates.append(found)
-        for c, phrase in intended:
+        for c in self._long_ones([c for c in candidates if c.kind == "crash"]):
+            self.note(f"{c.target.label} {describe(c.expect)}, on lists of up to 3 items and not on lists of {LONG}, so llmproof takes it "
+                      "that callers give it long ones")
+            candidates.remove(c)
+        self._shrink([*self.fixed, *(c for c, _ in intended), *candidates[: self.o.max_findings]])
+        for c, why in [*((c, c.extra) for c in self.fixed), *((c, {"matched": phrase}) for c, phrase in intended)]:
             self.result.intended.append({"function": c.target.label, "call": self._call(c.target, c.row),
-                                         "before": describe(c.expect), "now": describe(c.other), "matched": phrase})
+                                         "before": describe(c.expect), "now": describe(c.other), **why})
         self.finish(candidates)
 
     def _why(self, left: list[dict], needs: str) -> str:

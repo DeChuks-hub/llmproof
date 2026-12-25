@@ -25,7 +25,7 @@
 // It uses only Node's own modules.
 
 import { createHash } from 'node:crypto';
-import fs, { existsSync, readFileSync, statSync } from 'node:fs';
+import fs, { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import module from 'node:module';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -129,7 +129,15 @@ function isFile(name) {
 
 const existing = (full) => [full, ...candidates(full)].find(isFile);
 
-function aliased(specifier, parent) {
+function declaring(full) {
+  // As `existing`, for one who reads types: TypeScript's own file, else the declarations beside the code (price.d.ts, for price.js)
+  const found = existing(full);
+  if (/\.[cm]?tsx?$/.test(found ?? '')) return found;
+  const plain = full.replace(/\.[cm]?jsx?$/, '');
+  return [`${plain}.d.ts`, `${plain}.d.mts`, `${plain}.d.cts`, path.join(full, 'index.d.ts')].find(isFile) ?? found;
+}
+
+function aliased(specifier, parent, find = existing) {
   // The file that a name of your project's own stands for, by the "paths" of its tsconfig.json: the closest pattern first.
   const { paths = {}, baseUrl, from } = configFor(path.dirname(parent));
   const matches = [];
@@ -143,14 +151,14 @@ function aliased(specifier, parent) {
   }
   for (const { targets, star } of matches.sort((a, b) => b.close - a.close)) {
     for (const target of targets) {
-      const found = existing(path.resolve(baseUrl ?? from, target.replace('*', () => star)));
+      const found = find(path.resolve(baseUrl ?? from, target.replace('*', () => star)));
       if (found) return found;
     }
   }
   return undefined;
 }
 
-function customary(specifier, parent) {
+function customary(specifier, parent, find = existing) {
   // A name no "paths" explain, as projects use such names: from "baseUrl", or '@/' and '~/' for the package's src folder or its own.
   const { baseUrl } = configFor(path.dirname(parent));
   let folder = path.dirname(parent);
@@ -158,8 +166,45 @@ function customary(specifier, parent) {
   const rest = specifier.replace(/^[@~]\//, '');
   const places = rest === specifier ? [baseUrl, folder].map((base) => base && path.join(base, specifier))
     : ['src', '.', 'app'].map((name) => path.join(folder, name, rest));
-  return places.filter(Boolean).map(existing).find(Boolean);
+  return places.filter(Boolean).map((place) => find(place)).find(Boolean);
 }
+
+function typesAt(folder, rest) {
+  // Where a package says its types are, for its own name (rest: undefined) or a part of it: by "exports", else by "types"
+  let says = {};
+  try {
+    says = JSON.parse(readFileSync(path.join(folder, 'package.json'), 'utf8')) ?? {};
+  } catch {} // it says nothing
+  const { types, typings, source, main, exports } = says;
+  const from = (entry) => { // one of its conditions: the types it names, else the declarations beside the code it names
+    if (typeof entry === 'string') return declaring(path.join(folder, entry));
+    const order = entry && !Array.isArray(entry) ? ['types', 'import', 'node', 'default', 'require'] : [];
+    return order.filter((name) => entry[name]).map((name) => from(entry[name])).find(Boolean);
+  };
+  const byName = (name) => (typeof exports === 'object' && exports !== null && Object.keys(exports).some((key) => key.startsWith('.'))
+    ? exports[name] : name === '.' ? exports : undefined);
+  const said = from(byName(rest ? `./${rest}` : '.'));
+  const places = rest ? [rest, `src/${rest}`] : [types, typings, source, main, 'src/index', 'index'];
+  const found = [said, ...places.filter((place) => typeof place === 'string').map((place) => declaring(path.join(folder, place)))];
+  return found.find((file) => /\.[cm]?tsx?$/.test(file ?? ''));
+}
+
+host.find ??= (specifier, parent) => {
+  // The file that an import reaches, for one who reads its types: TypeScript or a declaration file, else the code itself, for your
+  // project's own; undefined for Node's own modules, and for a package that says no types.
+  if (module.isBuiltin(specifier)) return undefined;
+  if (/^\.\.?(?:\/|$)/.test(specifier)) return declaring(path.resolve(path.dirname(parent), specifier));
+  const own = aliased(specifier, parent, declaring);
+  if (own) return own;
+  const [, name, rest] = specifier.match(/^((?:@[\w.-]+\/)?[\w.-]+)(?:\/(.+))?$/) ?? [];
+  if (!name) return customary(specifier, parent, declaring);
+  for (const asked of [name, `@types/${name.replace(/^@/, '').replace('/', '__')}`]) {
+    const place = installed(asked, path.dirname(parent));
+    const found = place && typesAt(realpathSync(place), rest); // by its real place, where pnpm keeps what it needs beside it
+    if (found) return found;
+  }
+  return installed(name, path.dirname(parent)) ? undefined : customary(specifier, parent, declaring);
+};
 
 // ---- what a build makes of files that aren't code
 

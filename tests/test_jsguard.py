@@ -467,6 +467,6 @@ def test_code_that_ends_the_process_or_lets_an_error_escape_costs_no_other_funct
     result = _check(repo)
     found = _proven(result)
     assert set(found) == {"src/cli.ts:price", "src/cli.ts:main"}, (found, result.notes)  # save and stop fail as they did
-    assert found["src/cli.ts:price"] == ("price(2)", "returned 4", "returned 6")
+    assert found["src/cli.ts:price"] == ("price(1)", "returned 2", "returned 3")
     assert found["src/cli.ts:main"] == ("main([])", "ended the process with exit code 1", "ended the process with exit code 2")
     assert result.stats.functions == 4

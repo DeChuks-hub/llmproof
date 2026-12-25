@@ -57,6 +57,12 @@ function build(recipe) {
       return value.map(build);
     case 'o':
       return Object.fromEntries(value.map(([name, item]) => [name, build(item)]));
+    case 'f':
+      return () => build(value);
+    case 'p':
+      return Promise.resolve(build(value));
+    case 'new': // of one of Node's own classes (jstypes.MADE)
+      return new globalThis[value[0]](...value[1].map(build));
     case 'd':
       return new Date(value);
     case 'm':
@@ -150,6 +156,7 @@ function skipQuoted(text, at) {
   for (let i = at + 1; i < text.length; i++) {
     if (text[i] === '\\') i++;
     else if (text[i] === quote) return i + 1;
+    else if (text[i] === '\n' && quote !== '`') return i; // no string goes over a line's end: an apostrophe in JSX, or in a pattern
   }
   return text.length;
 }
@@ -173,24 +180,20 @@ function matching(text, at) {
 }
 
 function signature(source, at, length) {
-  // The parameter list and return type of the function whose text starts at ``at``, as written
-  // (with its TypeScript types), and where its parameter list starts.
+  // The parameter list of the function whose text starts at ``at``, as written (with its TypeScript types), and the type
+  // parameters before it: T extends object, of <T extends object>(items: T[]). past: where what follows them starts.
   const text = source.slice(at, at + length);
   const arrow = text.match(/^\s*(?:async\s+)?([A-Za-z_$][\w$]*)\s*=>/);
-  if (arrow) return { params: arrow[1], returns: '' };
-  let i = 0;
-  let depth = 0; // inside <...> type parameters
-  for (; i < text.length; i++) {
-    const c = text[i];
-    if (c === '<') depth++;
-    else if (c === '>' && depth) depth--;
-    else if (c === '(' && !depth) break;
-  }
-  const close = matching(text, i);
-  if (close < 0) return { params: '', returns: '' };
-  const rest = text.slice(close + 1);
-  const returns = rest.match(/^\s*:\s*([^{=]*?)\s*(?:=>|\{)/);
-  return { params: text.slice(i + 1, close), returns: returns ? returns[1] : '' };
+  if (arrow) return { params: arrow[1], generics: '', past: length };
+  const opens = onward(text, 0, (c) => c === '(' || c === '<');
+  const end = text[opens] === '<' ? onward(text, opens + 1, (c, i) => c === '>' && text[i - 1] !== '=') : -1;
+  const start = end < 0 ? opens : onward(text, end + 1, (c) => c === '(');
+  const close = matching(text, start);
+  return {
+    params: close < 0 ? '' : text.slice(start + 1, close),
+    generics: end < 0 ? '' : text.slice(opens + 1, end),
+    past: close < 0 ? length : close + 1,
+  };
 }
 
 function constructorSpan(classText) {
@@ -318,6 +321,296 @@ function drawnBy(name, value, inner, text, file) {
   return /^use[A-Z0-9]/.test(called) && /\buse[A-Z]\w*\)?\s*\(/.test(text.replace(/^(?:async\s+)?function\s*[\w$]*/, '')) ? 'hook' : undefined;
 }
 
+// ------------------------------------------------------------------ the types your files declare
+
+const OPENS = { '(': ')', '[': ']', '{': '}', '<': '>' };
+
+function onward(text, at, stop) {
+  // The first place from ``at`` on, outside quotes, comments and any bracket that opens after it, where stop(character, place) holds
+  const closing = [];
+  for (let i = at; i < text.length; i++) {
+    const c = text[i];
+    if (c === '"' || c === "'" || c === '`' || (c === '/' && (text[i + 1] === '/' || text[i + 1] === '*'))) {
+      i = skipQuoted(text, i) - 1;
+      continue;
+    }
+    if (!closing.length && stop(c, i)) return i;
+    if (OPENS[c]) closing.push(OPENS[c]);
+    else if (c === closing.at(-1) && !(c === '>' && text[i - 1] === '=')) closing.pop(); // the > of => closes nothing
+  }
+  return text.length;
+}
+
+function parted(text, mark) {
+  // What stands between the marks of a list
+  const parts = [];
+  for (let at = 0; at <= text.length;) {
+    const end = onward(text, at, (c) => mark.includes(c));
+    parts.push(text.slice(at, end).trim());
+    at = end + 1;
+  }
+  return parts.filter(Boolean);
+}
+
+const PATTERN = /\/(?![*/])(?:[^\\/[\n]|\\.|\[(?:[^\\\]\n]|\\.)*\])+\//y;
+const BEFORE_PATTERN = /(?:^|[(,=:[!&|?{};+\-*%<>~^\n]|\b(?:return|typeof|case|in|of|delete|void|throw|new|else|do|await|yield))\s*$/;
+
+function uncommented(text) {
+  // The text with spaces where its comments are, so that everything else stays where it was
+  let out = '';
+  let from = 0;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (c === '"' || c === "'" || c === '`') {
+      i = skipQuoted(text, i) - 1;
+    } else if (c === '/' && (text[i + 1] === '/' || text[i + 1] === '*')) {
+      const end = skipQuoted(text, i);
+      out += text.slice(from, i) + text.slice(i, end).replace(/[^\n]/g, ' ');
+      from = end;
+      i = end - 1;
+    } else if (c === '/' && BEFORE_PATTERN.test(text.slice(Math.max(0, i - 20), i))) {
+      PATTERN.lastIndex = i; // a pattern, which may hold a quote
+      i += (text.match(PATTERN)?.[0].length ?? 1) - 1;
+    }
+  }
+  return out + text.slice(from);
+}
+
+const GOES_ON = /(?:[|&=<,(:?]|=>|\b(?:extends|keyof|typeof|readonly|infer|is|new|asserts|unique|abstract))$/;
+const CARRIED_ON = /^(?:[|&?:]|=>|extends\b)/;
+
+function typeFrom(text, at) {
+  // The type written from ``at`` on: up to a bracket that closes one before it, a ; a , or a =, the { of a body, or a line's end
+  // where neither line carries the type on
+  const end = onward(text, at, (c, i) => {
+    if (c === '>' || c === '=') return c === '>' ? text[i - 1] !== '=' : text[i + 1] !== '>';
+    if (')]};,'.includes(c)) return true;
+    if (c !== '\n' && c !== '{') return false;
+    const before = text.slice(at, i).trimEnd();
+    if (!before.trim() || GOES_ON.test(before)) return false;
+    let next = i;
+    while (c === '\n' && /\s/.test(text[next] ?? '')) next++;
+    return c === '{' || !CARRIED_ON.test(text.slice(next, next + 10));
+  });
+  return text.slice(at, end).trim();
+}
+
+const DECLARES = /^(?:export[ \t]+)?(default[ \t]+)?(?:declare[ \t]+)?(interface|type|(?:const[ \t]+)?enum|(?:abstract[ \t]+)?class|const|let|var)[ \t]+([A-Za-z_$][\w$]*)/gm;
+const HANDS_ON = /^(import|export)\s+(?:type\s+)?([\w$\s,{}*]*?)\s*\bfrom\s*(['"])([^'"\n]+)\3/gm;
+const EXPORTS = /^export\s+(?:type\s+)?\{([^}]*)\}(?!\s*from\b)/gm;
+const DEFAULT = /^export\s+default\s+([A-Za-z_$][\w$]*)\s*;?\s*$/gm;
+const declaredIn = new Map(); // by file, what it declares, takes from other files and hands on: read once
+let unread = 8_000_000; // characters left to read of declarations: the types of a few packages, whole
+// The packages whose types llmproof knows by name (jstypes.Types.of_library): it goes into no file of theirs
+const BY_NAME = /^(?:react|react-dom|preact|preact\/compat|next|class-variance-authority|clsx|framer-motion|motion\/react|lucide-react|react-icons(?:\/\w+)?)$/;
+
+function renamed(list) {
+  // [name there, name here] of each in { A, B as C, type D }
+  return list.split(',').map((item) => item.trim().replace(/^type\s+(?=[\w$])/, '').split(/\s+as\s+/)).filter(([name]) => name)
+    .map(([name, as = name]) => [name.trim(), as.trim()]);
+}
+
+function declarations(file) {
+  if (declaredIn.has(file)) return declaredIn.get(file);
+  const found = { text: '', names: new Map(), taken: new Map(), passed: new Map(), stars: [] };
+  declaredIn.set(file, found);
+  try {
+    const written = real.readFileSync(file, 'utf8');
+    unread -= written.length;
+    if (unread < 0) return found;
+    found.text = uncommented(written.replaceAll('\r\n', '\n'));
+  } catch {
+    return found; // one that can't be read declares nothing llmproof knows
+  }
+  for (const match of found.text.matchAll(DECLARES)) {
+    const kind = match[2].split(/\s+/).at(-1);
+    found.names.set(match[3], [...(found.names.get(match[3]) ?? []), [kind, match.index + match[0].length]]);
+    if (match[1]) found.passed.set('default', { name: match[3] });
+  }
+  for (const [, way, clause, , specifier] of found.text.matchAll(HANDS_ON)) {
+    const to = way === 'import' ? found.taken : found.passed;
+    for (const [name, as] of renamed(clause.match(/\{([^}]*)\}/)?.[1] ?? '')) to.set(as, { specifier, name });
+    const [, all] = clause.match(/\*\s*as\s+([\w$]+)/) ?? [];
+    if (all) to.set(all, { specifier, name: '*' });
+    else if (clause.includes('*')) found.stars.push(specifier);
+    const [own] = clause.match(/^[A-Za-z_$][\w$]*/) ?? [];
+    if (own && way === 'import') to.set(own, { specifier, name: 'default' });
+  }
+  for (const [, list] of found.text.matchAll(EXPORTS)) for (const [name, as] of renamed(list)) found.passed.set(as, { name });
+  for (const [, name] of found.text.matchAll(DEFAULT)) found.passed.set('default', { name });
+  return found;
+}
+
+function enumerated(body) {
+  // [name, its value as written] of each of an enum's members; one worked out has no value llmproof knows
+  let next = 0;
+  return parted(body, ',').map((item) => {
+    const [, quoted, plain, value] = item.match(/^(?:['"](.*?)['"]|([\w$]+))\s*(?:=\s*([^]+))?$/) ?? [];
+    const written = value === undefined ? String(next) : value.trim();
+    const number = /^-?[\d_]+(?:\.\d+)?$/.test(written);
+    next = number ? Number(written.replaceAll('_', '')) + 1 : NaN;
+    return [quoted ?? plain, (number && written !== 'NaN') || /^(['"])(?:(?!\1)[^\\\n]|\\.)*\1$/.test(written) ? written : undefined];
+  }).filter(([name, value]) => name && value !== undefined);
+}
+
+function stated(text, places, of, member) {
+  // What a declaration says its name stands for, as the text of a type: { params, text }, and const where each member of a constant
+  // keeps its own value. of: asked for as `typeof name`. member: ['Red'], of Color.Red. No text for one llmproof can't tell (a class).
+  let params = '';
+  const parts = [];
+  let settled = false;
+  for (const [kind, from] of places) {
+    let at = from;
+    while (/\s/.test(text[at] ?? '')) at++;
+    if (text[at] === '<') {
+      const end = onward(text, at + 1, (c, i) => c === '>' && text[i - 1] !== '=');
+      params ||= text.slice(at + 1, end);
+      at = end + 1;
+    }
+    if (kind === 'interface' && !of) {
+      const open = onward(text, at, (c) => c === '{');
+      parts.push(...parted(text.slice(at, open).replace(/^\s*extends\b/, ''), ','), text.slice(open, matching(text, open) + 1));
+    } else if (kind === 'type' && !of) {
+      parts.push(typeFrom(text, onward(text, at, (c) => c === '=') + 1));
+    } else if (kind === 'enum') {
+      const open = text.indexOf('{', at);
+      const members = enumerated(text.slice(open + 1, matching(text, open)));
+      settled = true;
+      if (of) parts.push(`{ ${members.map(([name, value]) => `${JSON.stringify(name)}: ${value}`).join(', ')} }`);
+      else if (member.length) parts.push(members.find(([name]) => name === member[0])?.[1] ?? '');
+      else parts.push(members.map(([, value]) => value).join(' | '));
+    } else if (of && /^(?:const|let|var)$/.test(kind)) {
+      if (text[at] === ':') {
+        settled = true;
+        parts.push(typeFrom(text, at + 1));
+        continue;
+      }
+      at = onward(text, at, (c) => c === '=') + 1;
+      const [frozen] = text.slice(at, at + 200).match(/^\s*(?:Object\.freeze\s*\()?\s*/);
+      at += frozen.length;
+      const end = '[{'.includes(text[at]) ? matching(text, at) + 1 : 0;
+      const value = end ? text.slice(at, end) : typeFrom(text, at);
+      settled = frozen.includes('(') || (kind === 'const' && (/^\s*as\s+const\b/.test(text.slice(end, end + 20)) || !end));
+      parts.push(value.replace(/\s+as\s+const$/, ''));
+    }
+  }
+  const whole = parts.length > 1 ? parts.map((part) => (/^[\w$.]+$|^\{/.test(part) ? part : `(${part})`)).join(' & ') : parts[0] ?? '';
+  const inner = member.length && of && whole ? `(${whole})${member.map((name) => `['${name}']`).join('')}` : whole;
+  return { params, text: inner, ...(settled ? { const: true } : {}) };
+}
+
+function declaration(file, name, outside = false, deep = 0) {
+  // Where a type is declared that a file names, through its imports and what other files hand on: { file, name, params, text }, or
+  // { from, name } for a package's; undefined for one no file declares. outside: another file asks for it.
+  const [, of = '', first, rest = ''] = name.match(/^(typeof )?([\w$]+)((?:\.[\w$]+)*)$/) ?? [];
+  if (deep > 12 || !first) return undefined;
+  const { text, names, taken, passed, stars } = declarations(file);
+  const onto = ({ specifier, name: there }) => {
+    const next = there === '*' ? rest.slice(1) : there + rest;
+    const other = BY_NAME.test(specifier) ? undefined : HOST.find?.(specifier, file);
+    if (!next) return undefined;
+    return other ? declaration(other, of + next, true, deep + 1) : { from: specifier, name: of + next };
+  };
+  const handed = outside ? passed.get(first) : undefined;
+  if (handed) return handed.specifier ? onto(handed) : declaration(file, of + handed.name + rest, false, deep + 1);
+  if (names.has(first)) return { file, name, ...stated(text, names.get(first), Boolean(of), rest.split('.').slice(1)) };
+  if (taken.has(first)) return onto(taken.get(first));
+  for (const specifier of outside ? stars : []) {
+    const found = onto({ specifier, name: first });
+    if (found?.file) return found;
+  }
+  return undefined;
+}
+
+function typesNamed(file, texts) {
+  // What the types stand for that these texts of a file name, and those that each rests on: a table for each file that declares
+  // some, the file's own first (jstypes.Types says how each entry reads)
+  const files = [file];
+  const tables = [Object.create(null)];
+  const left = texts.map((text) => [0, text]);
+  let room = 300_000;
+  for (let n = 0; n < left.length && n < 2000 && room > 0; n++) {
+    const [at, text] = left[n];
+    const bare = text.replace(/'(?:[^'\\\n]|\\.)*'|"(?:[^"\\\n]|\\.)*"/g, "''");
+    for (const [, of, name] of bare.matchAll(/(?<![\w$]|[^.]\.)(typeof\s+)?([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)/g)) {
+      const asked = (of ? 'typeof ' : '') + name;
+      if (asked in tables[at]) continue;
+      const found = declaration(files[at], asked);
+      if (!found) continue;
+      if (!found.file) {
+        tables[at][asked] = found;
+        continue;
+      }
+      let to = files.indexOf(found.file);
+      if (to < 0) {
+        to = files.push(found.file) - 1;
+        tables.push(Object.create(null));
+      }
+      if (to !== at || found.name !== asked) tables[at][asked] = { at: to, name: found.name };
+      if (found.name in tables[to]) continue;
+      const { file: _, name: known, ...said } = found;
+      tables[to][known] = said;
+      room -= said.text.length;
+      left.push([to, `${said.params} ${said.text}`]);
+    }
+  }
+  return tables;
+}
+
+function typedAs(source, from) {
+  // The type written for a function where it is made, and not on its own parameters: const Badge: FC<Props> = (props) => ..., or
+  // forwardRef<HTMLButtonElement, Props>((props, ref) => ...)
+  const above = source.slice(Math.max(0, from - 2000), from);
+  const head = [...above.matchAll(/^(?:export\s+)?(?:const|let|var)\s+[\w$]+\s*/gm)].at(-1);
+  if (!head) return '';
+  const start = head.index + head[0].length;
+  let said = above[start] === ':' ? typeFrom(above, start + 1) : '';
+  let at = said ? above.indexOf(said, start) + said.length : start;
+  const past = (pattern) => { // what stands there, and past it
+    const [found] = above.slice(at).match(pattern) ?? [''];
+    at += found.length;
+    return found.trim();
+  };
+  if (past(/^\s*=\s*/) !== '=') return '';
+  while (!/^\s*(?:async\s*)?$/.test(above.slice(at))) { // each call it is wrapped in: memo(forwardRef<A, B>(
+    const name = past(/^[\w$.]+\s*/);
+    const end = above[at] === '<' ? onward(above, at + 1, (c, i) => c === '>' && above[i - 1] !== '=') : -1;
+    if (end >= 0) {
+      said ||= name + above.slice(at, end + 1);
+      at = end + 1;
+    }
+    if (!name || !past(/^\s*\(\s*/)) return ''; // more stands between them: it is another's
+  }
+  return said;
+}
+
+const MODIFIERS = /(?:\b(?:export|default|declare|async|public|private|protected|static|override)\s+)+$/;
+
+function overloads(source, from, called, kind) {
+  // The signatures that callers see of a function written with several, first to last: each stands just above its code, or above
+  // the next one, and has no body of its own.
+  const name = `${(called ?? '').replace(/\W/g, '\\$&')}\\s*(?=[<(])`;
+  const head = new RegExp(kind === 'function' ? `\\bfunction\\s*\\*?\\s*${name}`
+    : `^[ \\t]*(?:(?:public|private|protected|static|override|async)[ \\t]+)*${name}`, 'gm');
+  const found = [];
+  let above = called ? source.slice(Math.max(0, from - 5000), from) : '';
+  for (;;) {
+    above = above.replace(MODIFIERS, '');
+    const last = [...above.matchAll(head)].at(-1);
+    if (!last) return found;
+    const { params, generics, past } = signature(above, last.index, above.length - last.index);
+    const rest = uncommented(above.slice(last.index + past)).trim();
+    const returned = rest[0] === ':' ? typeFrom(rest, 1) : '';
+    const after = returned ? rest.slice(rest.indexOf(returned, 1) + returned.length) : rest;
+    if (after.replace(';', '').trim()) return found; // code of something else
+    found.unshift({ params, generics });
+    above = above.slice(0, last.index);
+  }
+}
+
+// Its own name in its class, which may be any text: 'user.created'() {...}, of Hooks.prototype.user.created
+const memberOf = (name, kind) => name.slice(name.indexOf('.') + (kind === 'static' ? '.' : '.prototype.').length);
+
 function discover(mod, source, view, file) {
   const found = [];
   const seen = new Set();
@@ -330,10 +623,12 @@ function discover(mod, source, view, file) {
     if (line < 0) return;
     const from = view.byLine ? headOf(source, line, text) : line;
     const to = Math.max(from, view.at(at + length - 1, true));
-    const { params, returns } = signature(source, from, to - from + 1);
+    const { params, generics } = signature(source, from, to - from + 1);
+    const called = kind === 'function' ? text.match(/^(?:async\s+)?function\s*\*?\s*([\w$]+)/)?.[1]
+      : kind === 'class' ? 'constructor' : memberOf(name, kind);
     found.push({
-      name, kind, params, returns,
-      start: lineOf(source, from), end: lineOf(source, to),
+      name, kind, params, generics, typed: kind === 'function' ? typedAs(source, from) : '',
+      overloads: overloads(source, from, called, kind), start: lineOf(source, from), end: lineOf(source, to),
       async: fn.constructor?.name === 'AsyncFunction', react,
     });
   };
@@ -365,12 +660,12 @@ function discover(mod, source, view, file) {
 
 function resolveTarget(mod, name, kind) {
   const exports = exported(mod);
-  const [owner, ...rest] = name.split('.');
+  const [owner] = name.split('.', 1);
   const top = exports[owner];
   if (typeof top !== 'function') throw new Error(`${owner} is not an exported function`);
   if (kind === 'function') return (row) => top(...row.args.map(build));
   if (kind === 'class') return (row) => new top(...row.args.map(build));
-  const member = rest[rest.length - 1];
+  const member = memberOf(name, kind);
   if (kind === 'static') return (row) => top[member](...row.args.map(build));
   return (row) => new top(...(row.self ?? []).map(build))[member](...row.args.map(build));
 }
@@ -499,6 +794,10 @@ async function main(jobPath) {
   if (job.mode === 'discover') {
     const source = real.readFileSync(job.source ?? job.file, 'utf8');
     result.callables = discover(mod, source, layout(job.file, source), job.file);
+    if (job.types) {
+      result.types = typesNamed(job.source, result.callables.flatMap(({ params, generics, typed, overloads: more }) => [
+        params, generics, typed, ...more.flatMap((one) => [one.params, one.generics])]));
+    }
     save();
     return leave;
   }

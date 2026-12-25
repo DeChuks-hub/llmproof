@@ -863,7 +863,7 @@ NULLS = [{"o": [["a", {"v": None}]]}, {"o": []}, {"o": [["a", {"v": None}], ["b"
     ("bigint", [{"bi": "1"}, {"bi": "0"}, {"bi": "-1"}, {"bi": "9007199254740993"}]),  # one past exact Numbers
     ("Date", [{"d": "2024-01-15T10:30:00.000Z"}, {"d": "1970-01-01T00:00:00.000Z"}, {"d": "2000-02-29T23:59:59.000Z"}]),
     ("readonly boolean[]", [{"a": [{"v": True}]}, {"a": []}, {"a": [{"v": True}, {"v": False}]},
-                            {"a": [{"v": False}, {"v": True}, {"v": False}]}]),
+                            {"a": [{"v": False}, {"v": True}, {"v": False}]}, {"a": [{"v": False}]}]),
     ("ReadonlyArray<null>", [{"a": [{"v": None}]}, {"a": []}, {"a": [{"v": None}] * 2}, {"a": [{"v": None}] * 3}]),
     ("ReadonlySet<'a' | 'b'>", [{"s": [{"v": "a"}]}, {"s": []}, {"s": [{"v": "a"}, {"v": "b"}]}]),
     ("Record<string, null>", NULLS), ("{ [key: string]: null }", NULLS),

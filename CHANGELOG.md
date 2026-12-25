@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- **TypeScript types are read where they are declared.** For `quote(order: Order)`, llmproof knew only a name: it called
+  the function with numbers and texts, and every call ended at the first property, in both versions alike. An interface,
+  an alias, an enum, a class's shape or a generic is read now from your files, through imports, re-exports and
+  `declare` blocks, and from the types of the packages they import, and inputs are made of it: members by what their
+  names say, the texts and numbers the code compares each with, a union's every branch, an optional member there and
+  not there. Each signature of an overloaded function has its inputs.
+- **What a TypeScript finding shows is what matters.** An order with twelve members, of which one makes the difference,
+  is shown with the ones its type demands, each as plain as it can be. What the type lets go, goes.
+- **The plain call is tried.** `price(2)`, with only what must be given, was never among the inputs of `price(amount,
+  rate = 0.2, ...extras)`, so a changed default went unseen; and a rest parameter always got one argument. It gets
+  none, one, two and three now, and as many as the code asks about.
+- **Lists and texts as long as the code looks.** `points[11]`, `name.slice(0, 80)` or `ids.length > 20` gets a list or a
+  text long enough. A new function that reads a fixed place of a list no longer "crashes on a valid input" on a short
+  one, where a list of that length works: its type can't say how many there always are, and the code does.
+- **In JavaScript too, a call your tests make wrong on purpose is no valid input.** `assert.throws(() => total(null))`
+  ran as an input like any other call, and a crash there was called one on a valid input. Each input goes by its own
+  types now, not by whether the function has some.
 - **What a function prints is compared, where printing is what it does.** A report that prints its lines, or a
   program's `main`, returns nothing of them. So a total rounded otherwise, or a line that is no longer printed, showed
   nowhere, and the report said "held". llmproof records what each call writes to `sys.stdout`, and the test asserts
