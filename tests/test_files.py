@@ -58,7 +58,8 @@ def _ran(ws: sandbox.Workspace, how: str, work: Path, project: Path, operations:
 
 def _both(ws: sandbox.Workspace, tmp_path: Path, project: Path, operations: str, checkout: Path | None = None,
           old: dict | None = None) -> dict:
-    """{name: (how it ended for real, how it ended as llmproof runs it)} for each operation that didn't end the same."""
+    """{name: (how it ended for real, how it ended as llmproof runs it)} for each operation that didn't end the same, that left
+    something in files that llmproof doesn't tell as it is, or that changed one that it doesn't name."""
     work = tmp_path / "real"
     work.mkdir()
     with ThreadPoolExecutor(2) as pool:
@@ -70,7 +71,9 @@ def _both(ws: sandbox.Workspace, tmp_path: Path, project: Path, operations: str,
     ended = {name: [{key: one[name][key] for key in how if key in one[name]} for one in (wanted, found)] for name in wanted}
     return {**{name: (real, view) for name, (real, view) in ended.items() if real != view},
             **{f"{name}'s files": (wanted[name]["left"], found[name]["holds"]) for name in wanted
-               if not _as_left(wanted[name]["left"], found[name]["holds"])}}
+               if not _as_left(wanted[name]["left"], found[name]["holds"])},
+            **{f"{name}'s names": (wanted[name]["left"], found[name]["changed"]) for name in wanted
+               if not all(any(f"{rel}/".startswith(f"{changed}/") for changed in found[name]["changed"]) for rel in wanted[name]["left"])}}
 
 
 def _as_left(left: dict, holds: dict) -> bool:
@@ -98,7 +101,7 @@ def test_code_finds_and_changes_files_as_it_would_in_your_project_and_yours_stay
     before = _held(project)
     try:
         apart = _both(workspace, tmp_path, project, "operations")
-        for name in ("in_a_pool", "in_a_process"):  # what another process changes in files isn't told
+        for name in ("in_a_pool", "in_a_process"):  # what another process leaves in files isn't told, only which it changes
             apart.pop(f"{name}'s files", None)
         assert apart == {}
         assert _held(project) == before
@@ -557,6 +560,66 @@ def call_none():
     assert found["call_lists"]["value"] == ["1.txt"] and ["shared file", "parts", True] in found["call_lists"]["asked"]
     assert [found[name]["value"] for name in ("call_neither", "call_looks", "call_none")] == ["kept", True, "kept"]
     assert not [name for call in ("call_neither", "call_looks", "call_none") for _, name, missed in found[call]["asked"] if missed]
+
+
+def test_what_a_process_of_the_codes_own_changes_is_named(tmp_path, workspace):
+    """So that the test of such a call puts it back: run by hand, it changes your files for real."""
+    found = _calls(workspace, tmp_path, '''
+import multiprocessing
+import os
+from concurrent.futures import ProcessPoolExecutor
+
+SPAWN = multiprocessing.get_context("spawn")
+KEPT = []
+
+
+def _part(n):
+    with open(f"out/part-{n}.txt", "w") as fh:
+        fh.write(str(n))
+
+
+def _process(target, *args):
+    child = SPAWN.Process(target=target, args=args)
+    child.start()
+    child.join()
+
+
+def _hands_on(name):
+    _process(os.remove, name)
+
+
+def call_writes():
+    with ProcessPoolExecutor(2, mp_context=SPAWN) as pool:
+        list(pool.map(_part, range(2)))
+
+
+def call_moves():
+    _process(os.replace, "data.txt", "old.txt")
+
+
+def call_hands_on():
+    _process(_hands_on, "data.txt")
+
+
+def call_keeps_a_pool():
+    KEPT.append(ProcessPoolExecutor(1, mp_context=SPAWN))
+    KEPT[0].submit(_part, 7).result()
+
+
+def call_uses_it_again():
+    KEPT[0].submit(_part, 8).result()
+
+
+def call_ends_it():
+    KEPT[0].shutdown()
+
+
+def call_none():
+    pass
+''', {"data.txt": "kept", "out/a.txt": "a"})
+    assert {name[5:]: one["changed"] for name, one in found.items()} == {
+        "writes": ["out/part-0.txt", "out/part-1.txt"], "moves": ["data.txt", "old.txt"], "hands_on": ["data.txt"],
+        "keeps_a_pool": ["out/part-7.txt"], "uses_it_again": ["out/part-8.txt"], "ends_it": [], "none": []}
 
 
 def test_a_call_says_what_it_needs_of_your_project_and_can_go_without_it(tmp_path, workspace):

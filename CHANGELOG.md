@@ -378,8 +378,8 @@
   llmproof calls finds each file of your project where it is, by any path, a relative one too, and what it changes, it
   changes in a copy: with `open`, `os`, `pathlib`, `shutil`, `tempfile` or `sqlite3`, or in a process it starts with
   `multiprocessing`. The next call starts from your files as they are. A change by any other way that Python reports is
-  refused. A proof whose call changes files names them (`CHANGES`), and the `conftest.py` beside it puts them back, a link
-  as a link, when you run it by hand, after `llmproof keep` as well.
+  refused. A proof whose call changes files, itself or in a process it starts, names them (`CHANGES`), and the
+  `conftest.py` beside it puts them back, a link as a link, when you run it by hand, after `llmproof keep` as well.
 - **No program your code asks for starts.** A check of a change to `deploy()` ran its `git push` for real, once for each of a
   few hundred made-up inputs, and `os.kill(pid)` was called with numbers llmproof made up. Versions 0.1.0 and 0.2.0 do that.
   Now each program the code asks for ends at once, as if it had done what it was asked, however it is started: `subprocess`,

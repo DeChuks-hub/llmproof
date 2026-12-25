@@ -295,6 +295,9 @@ class View:
         self.ask = ask  # notes what the code asks for: (kind, name, whether it went without)
         self.loading = False  # as the module loads, what a package it uses writes outside your project is its own cache
         self.others = False  # whether the code has a process of its own running: neither sees what the other changes
+        self.family = False  # whether it has started any. Each writes down which files it changes, in a file
+        self.told: str | None = None  # of its own (None in the process that llmproof started, which reads them)
+        self.read: dict[str, int] = {}  # and how much of each this one had read as the call started
         self.from_here = False  # whether the code asked which folder it runs in
         self.cwd = self.root
         self.at: dict[str, tuple[str | None, str]] = {}  # path -> where what the code finds there is (None: nothing), the path
@@ -312,6 +315,8 @@ class View:
         self.programs: typing.Any = None  # the programs the code asked for, none of which started (_programs.Programs)
         self.sees: typing.Any = None  # what refuses a socket an address of your machine's or another's (_programs.sees)
         self.copies = os.path.join(real.getcwd(), f"files-{os.getpid()}")  # llmproof's folder for them, with
+        if home.get("child"):
+            self.tells()
         self.numbers, self.first = itertools.count(1), 1  # a number before each name, and the first of this call's
         self.new: list[str] = []  # what this call made there
         self.sockets: set[str] = set()  # and the sockets the code made, each in a folder of their own (socket)
@@ -334,6 +339,7 @@ class View:
         for place in self.new:
             _clear(place)
         self.others = self.others and bool(sys.modules["multiprocessing"].active_children())
+        self.read = {name: len(told) for name, told in self.theirs().items()}
         if self.moved:
             self.at, self.made, self.moved = dict(at), set(made), False
         self.first, self.new = next(self.numbers), []
@@ -382,6 +388,7 @@ class View:
         """The code starts a process of its own, which has copies of its own. So whatever either finds in a file from now on may
         be for want of what the other did there, as may what the new one finds where this call changed something already."""
         self.others = True
+        self.family = True
         for key, (place, full) in list(self.at.items()):
             if self._start[0].get(key) != (place, full):
                 self.keeps_back(full, "shared file")
@@ -390,11 +397,26 @@ class View:
         """This is a process the code forked: what it changes, it changes in a folder of its own."""
         self.copies, self.new = f"{self.copies}-{os.getpid()}", []
         self.kept.clear()
+        self.tells()
+
+    def tells(self) -> None:
+        """This is a process the code started: it writes down which files it changes."""
+        self.told = os.path.join(os.path.dirname(self.copies), f"changed-{os.getpid()}")
+
+    def theirs(self) -> dict[str, list[str]]:
+        """Which files each process that the code has started changed, as it wrote them down."""
+        found = {}
+        for entry in list(real.scandir(os.path.dirname(self.copies))) if self.family else ():
+            if entry.name.startswith("changed-"):
+                with real.file(entry.path, encoding="utf-8") as file:
+                    found[entry.name] = [json.loads(line) for line in file if line.endswith("\n")]
+        return found
 
     def changed(self) -> list[str]:
         """The files and folders the call changed, made or removed: from your project's folder, from ~, or in full. Not one it
-        made and removed again."""
-        return [self._called(path) for path in sorted({*self._altered(), *self.through})]
+        made and removed again, unless a process of its own did."""
+        theirs = {path for name, told in self.theirs().items() for path in told[self.read.get(name, 0):]}
+        return [self._called(path) for path in sorted({*self._altered(), *self.through, *theirs})]
 
     def _altered(self) -> list[str]:
         """The same by their paths in full, and none that lies in another of them, unless that was a link: the folder it led to is still
@@ -753,6 +775,9 @@ class View:
         key = _key(full)
         self.at[key], self.moved = (place, full), True
         self.made.add(key)
+        if self.told:
+            with real.file(self.told, "a", encoding="utf-8") as file:
+                file.write(json.dumps(full) + "\n")
 
     def drop(self, full: str) -> dict[str, str | None]:
         """Forget what stood in this folder, giving it back: {its path in the folder: where it was}."""
@@ -1283,7 +1308,7 @@ def _in_children(view: View, home: dict, spawn: typing.Any) -> None:
     def prepared(name):
         view.starts_another()
         with real.file(os.path.join(folder, _HANDED_DOWN), "w", encoding="utf-8") as fh:
-            json.dump(home, fh)
+            json.dump({**home, "child": True}, fh)
         found = dict(prepare(name), dir=folder)  # it starts there
         if "init_main_from_path" not in found:
             found.pop("init_main_from_name", None)
