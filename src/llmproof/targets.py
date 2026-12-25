@@ -172,7 +172,7 @@ def _merge(a: dict, b: dict | None) -> dict:
 
 def _code(node) -> str:
     """The function's code without its docstring, for spotting docstring- or comment-only edits."""
-    clone = copy.deepcopy(node)
+    clone = copy.copy(node)
     if _docstring(clone) is not None:
         clone.body = clone.body[1:] or [ast.Pass()]
     return ast.dump(clone)
@@ -490,12 +490,15 @@ def find_targets(root: Path, changes: list[gitdiff.ChangedFile], base_sha: str) 
         if not module:
             continue
         old_funcs: dict = {}
+        old_codes: dict[str, set[str]] = {}  # each name's, as a file may define one twice: singledispatch's functions are all called _
         old_classes: set[str] = set()
         old_tree = None
         if change.old_path:
             try:
                 old_tree = ast.parse(gitdiff.show(root, base_sha, change.old_path))
                 old_funcs = dict(functions_in(old_tree))
+                for qualname, node in functions_in(old_tree):
+                    old_codes.setdefault(qualname, set()).add(_code(node))
                 old_classes = {node.name for node in old_tree.body if isinstance(node, ast.ClassDef)}
             except (gitdiff.GitError, SyntaxError, ValueError):
                 old_funcs, old_tree = {}, None
@@ -506,11 +509,12 @@ def find_targets(root: Path, changes: list[gitdiff.ChangedFile], base_sha: str) 
             start = min([node.lineno] + [d.lineno for d in node.decorator_list])
             end = node.end_lineno or node.lineno
             changed = {line for line in change.lines if start <= line <= end}
-            touched = bool(changed) or any(start <= line <= end for line in change.deletions)
             old = old_funcs.get(qualname)
+            if old is None:
+                touched = bool(changed) or any(start <= line <= end for line in change.deletions)
+            else:  # by its code: another comment is no change, and where its last line gave way to code after it, none of its lines is new
+                touched = _code(node) not in old_codes[qualname]
             reason = "changed"
-            if touched and old is not None and _code(old) == _code(node):
-                continue  # only a docstring or comments changed
             if not touched:
                 used = _uses(node, module_names) if module_names else None
                 if used is None:

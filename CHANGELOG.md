@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **A function counts as changed by its code, not by where the new lines stand.** Where `self.total = price * 2`, the
+  last line of an `__init__`, gives way to `def total(self)`, the diff holds no new line inside `__init__`: they all
+  stand after it. So llmproof took it for unchanged and never said that it no longer sets `total`. It compares each
+  function's code with the old one now. And an edited comment no longer keeps a function that uses a changed constant
+  from being checked.
 - **What a function leaves in files is compared.** `save(scores)` returns nothing, and what stood in `scores.json`
   after it llmproof never looked at. A count that is always 0, a file opened with `"w"` where it was `"a"`, two
   columns the other way around, a cache that is no longer removed: of 13 such breaks it proved 1, and 13 now. Each

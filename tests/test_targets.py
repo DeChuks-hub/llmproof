@@ -86,6 +86,37 @@ def test_changed_functions_include_users_of_a_changed_constant_but_not_docstring
     assert double.module == "pkg.calc" and double.in_base and double.consts["int"] == []
 
 
+def test_a_function_that_lost_its_last_line_to_what_follows_it_is_changed(make_repo):
+    """The diff puts the new lines in the place of the old one, and they stand outside the function."""
+    before = "class Cart:\n    def __init__(self, price):\n        self.price = price\n        self.total = price * 2\n\n\ndef last(x):\n    y = x + 1\n    return y\n"
+    after = before.replace("        self.total = price * 2\n", "\n    def total(self):\n        return self.price * 2\n").replace(
+        "    return y\n", "\n\nLIMIT = 3\n")
+    repo = make_repo({"shop.py": before}, {"shop.py": after})
+    base = gitdiff.resolve_base(repo)
+    found, _ = find_targets(repo, gitdiff.changed_files(repo, base.sha), base.sha)
+    assert sorted((t.qualname, t.reason) for t in found) == [("Cart.__init__", "changed"), ("Cart.total", "changed"), ("last", "changed")]
+
+
+def test_of_two_functions_with_one_name_only_the_one_that_changed_counts(make_repo):
+    """As singledispatch's: each of them is called ``_``, and the old version's last one isn't the others' old code."""
+    before = ("import functools\n\n\n@functools.singledispatch\ndef show(x):\n    return str(x)\n\n\n"
+              "@show.register\ndef _(x: int):\n    return hex(x)\n\n\n@show.register\ndef _(x: list):\n    return ', '.join(x)\n\n\n"
+              "def other(x):\n    return x + 1\n")
+    repo = make_repo({"shop.py": before}, {"shop.py": before.replace("return x + 1", "return x + 2")})
+    base = gitdiff.resolve_base(repo)
+    found, _ = find_targets(repo, gitdiff.changed_files(repo, base.sha), base.sha)
+    assert [(t.qualname, t.reason) for t in found] == [("other", "changed")]
+
+
+def test_an_edited_comment_does_not_hide_that_the_function_uses_what_changed(make_repo):
+    before = "LIMIT = 10\n\n\ndef capped(x):\n    # at most ten\n    return min(x, LIMIT)\n\n\ndef plain(x):\n    # as it is\n    return x\n"
+    repo = make_repo({"shop.py": before},
+                     {"shop.py": before.replace("= 10", "= 5").replace("at most ten", "at most five").replace("as it is", "as given")})
+    base = gitdiff.resolve_base(repo)
+    found, _ = find_targets(repo, gitdiff.changed_files(repo, base.sha), base.sha)
+    assert [(t.qualname, t.reason) for t in found] == [("capped", "uses LIMIT, which changed")]
+
+
 def test_test_files_and_files_that_do_not_parse_are_not_targets(make_repo):
     repo = make_repo({"app.py": "def f():\n    return 1\n"},
                      {"app.py": "def f(:\n", "tests/test_app.py": "def test_f():\n    assert True\n"})
