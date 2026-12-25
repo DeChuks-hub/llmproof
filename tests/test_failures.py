@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from conftest import git, write
-from llmproof import cli
+from llmproof import cli, report
 from llmproof.engine import Options, check
 from llmproof.errors import EXIT_PROOF, EXIT_STOPPED
 
@@ -217,3 +217,12 @@ def test_a_module_that_ends_the_process_as_it_loads_stops_the_check_with_why(mak
     result = check(Options(path=str(repo), python=sys.executable, jobs=2, mutants=False))
     assert result.stopped == ("could not import the changed code: shop: the harness ended before the module had imported: it ended with exit code 3."
                               " llmproof can't tell whether the change or this machine is why.") and not result.findings
+
+
+def test_an_input_the_old_version_never_answered_says_nothing_of_how_it_copes_with_a_failure(make_repo):
+    """Found on 26 December 2026 by a change that gives a slow recursion a cache: the old version ran out of time, which left no outcome
+    for the inputs after it, and the comparison of what both do when something goes wrong ended the whole check with an AttributeError."""
+    old = "def settled(n: int) -> int:\n    while n > 2:\n        pass\n    return n\n"
+    repo = make_repo({"shop.py": old}, {"shop.py": "def settled(n: int) -> int:\n    return min(n, 2)\n"})
+    result = check(Options(path=str(repo), python=sys.executable, jobs=1, mutants=False, call_timeout=0.3))
+    assert result.verdict == "held" and result.stats.functions == 1, report.text(result)

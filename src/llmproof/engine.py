@@ -3729,7 +3729,7 @@ class _Run:
             simplest = sorted(set(usable) - self.changed_inputs.get(t.key, set()),
                               key=lambda i: simpler.weight(cur["inputs"][i], cur["inputs"][0]))
             both = [(i, cur["outcomes"][i] or {}, old["outcomes"][i] or {}) for i in simplest]
-            same = [i for i, now, then in both if now.get("k") == "ok" and "away" not in then
+            same = [i for i, now, then in both if now.get("k") == then.get("k") == "ok" and "away" not in then
                     and not now.get("lacks") and not then.get("lacks")]
             away = [i for i, now, then in both if "away" in now and "away" in then]
             # What goes wrong, in words; as _harness.fault_patch takes it, but for the names it patches; and the inputs to try it on

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **A function whose old version is too slow for some inputs no longer ends the check.** `fib(30)`, a recursion that
+  the change gives a cache, ran out of time in the old version, and the inputs after it have no result there. The
+  comparison of what both versions do when something goes wrong took them for inputs on which the two agree, and
+  llmproof stopped with an `AttributeError`.
 - **An attribute that became a property reads as before.** `self.total = price * count` that gives way to a property
   `total` is a common rewrite, and nobody who reads `cart.total` can tell. llmproof saw only what an object stores, so
   `total` was gone from every cart: a dataclass whose field became a property was "Behaviour changed", and in any
