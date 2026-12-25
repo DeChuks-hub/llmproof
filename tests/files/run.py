@@ -35,6 +35,38 @@ def ended(function, root: str) -> dict:
                 **{name: plain(getattr(error, name, None), root) for name in ("errno", "winerror", "filename", "filename2")}}
 
 
+def left(root: str, project: str) -> dict:
+    """What an operation left for real: {name: its bytes in hex, "gone", "folder" for an empty one it made, or "-> name" for a link}, by
+    what differs from the project it began with. As llmproof names them (View.contents): a folder that is gone once, one that is new by
+    its files."""
+    found = {}
+
+    def compare(rel: str) -> None:
+        now, was = os.path.join(root, rel), os.path.join(project, rel)
+        if os.path.islink(now):
+            leads = os.path.join(os.path.dirname(now), os.readlink(now))
+            found[rel] = "-> " + os.path.relpath(leads, root).replace(os.sep, "/")
+        elif not os.path.exists(now):
+            found[rel] = "gone"
+        elif os.path.isdir(now):
+            inner = set(os.listdir(now)) | (set(os.listdir(was)) if os.path.isdir(was) else set())
+            for one in sorted(inner - {"__pycache__"}):
+                compare(f"{rel}/{one}" if rel else one)
+            if not inner and not os.path.isdir(was):
+                found[rel] = "folder"
+        else:
+            data = held(now)
+            if not os.path.isfile(was) or held(was) != data:
+                found[rel] = data
+
+    def held(path: str) -> str:
+        with open(path, "rb") as file:
+            return file.read().hex()
+
+    compare("")
+    return found
+
+
 def for_real(job: dict) -> dict:
     """In a copy of the project, put back as it was before each operation."""
     root, found = os.path.join(job["work"], "copy"), {}
@@ -53,7 +85,7 @@ def for_real(job: dict) -> dict:
                 shutil.rmtree(entry.path) if entry.is_dir(follow_symlinks=False) else os.remove(entry.path)
         shutil.copytree(job["project"], root, dirs_exist_ok=True)
         os.chdir(root)
-        found[name] = ended(getattr(operations, name), root)
+        found[name] = {**ended(getattr(operations, name), root), "left": left(root, job["project"])}
     return found
 
 
@@ -73,8 +105,8 @@ def through_the_view(job: dict) -> dict:
         asked.clear()
         for rel in job["old"].get("without", {}).get(name, ()):
             view.take(rel)
-        found[name] = {**ended(getattr(operations, name), root), "changed": view.changed(), "asked": [list(a) for a in asked],
-                       "needs": list(view.needed), "sought": view.sought}
+        found[name] = {**ended(getattr(operations, name), root), "changed": view.changed(), "holds": view.contents(), "stood": view.stood,
+                       "asked": [list(a) for a in asked], "needs": list(view.needed), "sought": view.sought}
     return found
 
 

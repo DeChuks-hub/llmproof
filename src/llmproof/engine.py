@@ -541,10 +541,14 @@ def _places(params: list) -> dict:
     return out
 
 
+KEPT = "as it was"  # what a call left in a file that it left alone
+
+
 def _arg_changes(ref: dict, other: dict | None) -> dict | None:
     """What a test of ``ref`` checks besides its result, where ``other`` did otherwise: each argument it left in a different
     state, by its place (functions that change their inputs), the programs it asked for ("ran", _asks), and, where only that
-    differs, what it printed ("out"). Of a result that can't be written whole, what is asserted in its place ("result", apart.shown)."""
+    differs, what it printed ("out") or left in files ("files"). Of a result that can't be written whole, what is asserted in its place
+    ("result", apart.shown)."""
     if other is None or not {ref["k"], other["k"]} <= {"ok", "raise"}:
         return None
     asks = _asks(ref, other)
@@ -556,8 +560,12 @@ def _arg_changes(ref: dict, other: dict | None) -> dict | None:
         a, b = ref.get("m") or {}, other.get("m") or {}  # where both raised: the callbacks they were handed (a Mock's calls)
         changed.update({k: told_mod.differing(a[k], b[k], oc.same_value, apart.shown) if k in b and told_mod.holds(a[k]) else apart.shown(a[k], b.get(k))
                         for k in a if k not in b or not oc.same_value(a[k], b[k])})
-        if not changed and (ref["k"] == "raise" or oc.same_value(ref["r"], other["r"])) and not oc.same_printed(_output(ref), _output(other)):
-            changed["out"] = _output(ref)
+        if not {*changed} - {"result"} and (ref["k"] == "raise" or oc.same_value(ref["r"], other["r"])):
+            if not oc.same_printed(_output(ref), _output(other)):
+                changed["out"] = _output(ref)
+            if otherwise := oc.files_apart(ref, other):
+                stood = other.get("stood") or ()  # one that it left alone: as it was, or not there
+                changed["files"] = {name: (ref.get("files") or {}).get(name) or [KEPT if name in stood else "gone"] for name in otherwise[:3]}
     return changed or None
 
 
@@ -1137,6 +1145,8 @@ def _describe_pair(a: dict | None, b: dict | None, params: list | None = None) -
     if before == now or a.get("k") != b.get("k"):
         shown = render.contrast({"v": _output(a) or ""}, {"v": _output(b) or ""})
         before, now = _with_output(before, a, b, shown[0]), _with_output(now, b, a, shown[1])
+    if before == now and oc.files_apart(a, b):
+        before, now = _with_files(before, now, a, b)
     if not _asks(a, b):
         return before, now
     ran = oc.ran(a, b), oc.ran(b, a)
@@ -1166,6 +1176,23 @@ def _keeps(expect: dict, other: dict) -> bool:
     have said, the programs it asked for, where the two differ in that."""
     lacking = {kind for kind, *_ in expect.get("lacks") or ()}
     return not (expect.get("unsaid") or oc.looked(expect)) and (not lacking or lacking == {oc.ANSWER} and bool(_asks(expect, other)))
+
+
+def _with_files(before: str, now: str, a: dict, b: dict) -> tuple[str, str]:
+    """Two outcomes in words, with what each left in the first file that differs: "wrote '1,2\\n' to out.csv"."""
+    name = oc.files_apart(a, b)[0]
+    then, held = (a.get("files") or {}).get(name), (b.get("files") or {}).get(name)
+    texts = render.contrast({"v": then[1] if then and then[0] == "text" else ""}, {"v": held[1] if held and held[0] == "text" else ""})
+    stood = name in (*(a.get("stood") or ()), *(b.get("stood") or ()))
+    said = []
+    for whole, outcome, mine, text in ((before, a, then, texts[0]), (now, b, held, texts[1])):
+        kind = mine[0] if mine else ""
+        did = {"text": f"wrote {text} to {name}", "gone": f"removed {name}", "folder": f"made the folder {name}",
+               "link": f"made {name} a link to {mine[-1] if mine else ''}",
+               "": f"left {name} alone" if stood else f"wrote nothing to {name}"}.get(kind, f"wrote {name}")
+        plain = outcome["k"] == "ok" and outcome["r"] == {"v": None}
+        said.append(did if plain else f"{whole}, and {did}" if outcome["k"] == "ok" else f"{whole}, after it {did}")
+    return said[0], said[1]
 
 
 def _with_output(said: str, outcome: dict, other: dict, printed: str) -> str:
@@ -2112,6 +2139,7 @@ class _Run:
         self.intended: list[tuple] = []  # (candidate, the words in the intent that name it)
         self.fixed: list[_Candidate] = []  # a crash that the change ends in each: the simplest input it was on
         self.printers: set[str] | None = None  # the functions whose output is compared, once that is known (_settle_printed)
+        self.files: dict[str, str] = {}  # and how what a function leaves in files is (_settle_files): "all" where it isn't said
         self.caught: dict[tuple[str, str], bool] = {}  # (function, error) -> whether code of yours catches it around a call
         self.base_dir: Path | None = None
         self.base_failed = False
@@ -2223,6 +2251,7 @@ class _Run:
         with self.clock("inputs"):
             self._run_base()
             self._settle_printed()
+            self._settle_files()
             self._compare()
             self._note_callers()
             with self.clock("sequences"):
@@ -2312,6 +2341,11 @@ class _Run:
         self._settle(job, out)
         if replacement is None:  # what your code asks for is known from a run with no planted bug in it
             self._mark_unset(job, out)
+        for entry in out["targets"].values() if self.touched else ():  # a file the change touched holds something else to start from
+            for outcome in entry.get("outcomes") or []:
+                files = (outcome or {}).get("files") or {}
+                for name in [name for name in files if name in self.touched]:
+                    del files[name]
         return out
 
     def _run_harness(self, job: dict, replacement: Path | None = None, file: Path | None = None,
@@ -2557,6 +2591,8 @@ class _Run:
             spec["shapes"] = target.shapes
         if self.printers is not None and target.key not in self.printers:
             spec["prints"] = False
+        if self.files.get(target.key, "all") != "all":
+            spec["files"] = self.files[target.key]
         varies = next((entry["varies"] for entry in (self.current.get(target.key), self.old.get(target.key))
                        if entry and entry.get("varies")), None)
         if varies:  # its commands do, from one like call to the next
@@ -3104,6 +3140,31 @@ class _Run:
                     f"prints `{oc.around(now, was, 60)}` where the old code printed " + (f"`{oc.around(was, now, 60)}`" if was else "nothing")
                     if now else f"no longer prints `{oc.around(was, now, 60)}`") +
                     ". That was not counted as a change" + ("" if logged or not was else ", as printing isn't all the function does"))
+
+    def _settle_files(self) -> None:
+        """How what each function leaves in files is compared: not at all where two like calls leave something else in them. Where the change
+        also writes files that the old code never did, on inputs where the old one wrote none, only those that both write or the old
+        one alone. That is said in a note, as is the first."""
+        for t in self.targets:
+            versions = [entry for entry in (self.old.get(t.key), self.current.get(t.key)) if entry]
+            held = [[(o or {}).get("files") or {} for o in entry.get("outcomes") or []] for entry in versions]
+            if any(entry.get("restless") for entry in versions):
+                self.files[t.key] = ""
+                self.note(f"{t.name}: what it writes to files differs from one call to the next with the same input (randomness, the clock, or "
+                          "shared state), so that was not compared")
+                for entry in versions:
+                    for outcome in entry.get("outcomes") or []:
+                        (outcome or {}).pop("files", None)
+            elif len(versions) == 2:
+                known = {name for files in held[0] for name in files}
+                more = {name: None for was, now in zip(*held) for name in now if name not in was and name not in known}
+                if more:
+                    self.files[t.key] = "adds"
+                    for outcome in versions[1]["outcomes"]:
+                        if outcome and outcome.get("files"):
+                            outcome["adds"] = True
+                    self.note(f"{t.name}: the change also writes {', '.join([*more][:3])}{' and others' if len(more) > 3 else ''}, which the old "
+                              "code never did on the inputs tried. That was not counted as a change")
 
     def _logs(self, t: Target) -> bool:
         """Whether a line the change wrote in a function hands something to a log."""
@@ -5722,7 +5783,9 @@ class _Run:
             if "ran" in merged and "ran" in found and len(found["ran"].get("told", ())) < len(merged["ran"].get("told", ())):
                 del found["ran"]  # it says less than the one before
             for name, state in found.items():
-                if name != "out" and "at" in state and "at" in merged.get(name, {}):  # the places of each (apart.shown), or None where one can't be shown
+                if name == "files":
+                    state = {**merged.get("files", {}), **state}
+                elif name != "out" and "at" in state and "at" in merged.get(name, {}):  # the places of each (apart.shown), or None where one can't be shown
                     places, more = merged[name]["at"], state["at"]
                     state = {"at": None if None in (places, more) else places + [place for place in more if place not in places]}
                 merged[name] = state
@@ -5971,7 +6034,7 @@ class _Run:
                     "made to happen, as the real call fails" if "places" in c.extra["fault"] else "made to happen"
                 facts.insert(1, ("when", f"{c.extra['when']} ({how})"))
                 facts.insert(4, ("otherwise", _otherwise(c.extra.get("away"), c.extra.get("asks", False))))
-            left = [state for name, state in (c.check_args or {}).items() if name not in ("ran", "out", "result")]
+            left = [state for name, state in (c.check_args or {}).items() if name not in ("ran", "out", "files", "result")]
             if left and not self._new_defaults_within(c) and not (  # its objects were others from the start, or it is said there already
                     all(map(told_mod.holds, left)) and " calling " in before + now):
                 facts.insert(3, ("arguments", "it now leaves its arguments in a different state"))
@@ -6238,6 +6301,7 @@ class _Run:
         saying = [entry for entry in written if entry[2] in checked and (self.wrote.get(entry[2]) or self.inner.get(entry[2]))]
         for c, path, rel, command in saying:  # it says which files its call changes, and where it runs: checked again as it is now
             c.extra.update(changes=sorted(self.wrote.get(rel) or ()), folder=self.inner.get(rel) or "")
+            c.meta = dict(c.meta, folder=c.extra["folder"])
             sandbox.write_own(path, self._source(c, path.stem, command))
         again = self._verify(saying)
         for _, _, rel, _ in saying:

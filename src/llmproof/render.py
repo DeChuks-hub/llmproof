@@ -368,7 +368,7 @@ def call(meta: dict, row: list, imp: Imports, as_vars=(), given=None) -> tuple[l
     given = given or {}
     setup: list[str] = []
     names: dict[int, str] = {}
-    taken = {"obj", "result", "pytest", "math", "once", "decoded", "programs", "contextlib", "asyncio", "inspect"}
+    taken = {"obj", "result", "pytest", "math", "once", "decoded", "programs", "contextlib", "asyncio", "inspect", *KEPT}
     way = meta.get("awaits", "")
     start, owner = 0, ""
     if kind in ("method", "property"):
@@ -532,10 +532,64 @@ def _printed(said: str | None) -> list[str]:
     """Lines asserting what the calls before them printed, line for line as it looks."""
     if said is None or len(said) > MOST_PRINTED:
         raise NotRenderable("what it prints fills pages")
+    return _is_text("capsys.readouterr().out", said)
+
+
+def _is_text(expr: str, said: str) -> list[str]:
+    """Lines asserting that ``expr`` gives a text, line for line as it looks."""
     lines = said.splitlines(keepends=True)
     if len(lines) < 2:
-        return [f"assert capsys.readouterr().out == {said!r}"]
-    return ["assert capsys.readouterr().out == (", *(f"    {line!r}" for line in lines), ")"]
+        return [f"assert {expr} == {said!r}"]
+    return [f"assert {expr} == (", *(f"    {line!r}" for line in lines), ")"]
+
+
+MOST_WRITTEN = 1500  # characters of a file that a test spells out
+KEPT = ("kept", "kept_2", "kept_3")  # what a test names the files as they were
+
+
+def _written(files: dict, imp: Imports, folder: str = "") -> tuple[list[str], list[str]]:
+    """Lines asserting what a call leaves in files, by their names (_files.View.contents), and the lines before it that these need: a file that
+    it is to leave alone is read first. folder: the one the test runs in, inside your project, which the names start from."""
+    first: list[str] = []
+    lines: list[str] = []
+
+    def path(name: str) -> str:
+        if folder and not name.startswith((f"{folder}/", "~/")):
+            raise NotRenderable("the test runs in a folder that doesn't hold it")
+        return f"{imp.name('pathlib', 'Path')}({name[len(folder) + 1:] if folder and name[0] != '~' else name!r})" + (
+            ".expanduser()" if name.startswith("~/") else "")
+
+    for name, held in files.items():
+        if held is None:
+            raise NotRenderable("what stands in that file can't be written down")
+        at = path(name)
+        kind, value = held[0], held[1] if len(held) > 1 else ""
+        if len(value) > MOST_WRITTEN:
+            raise NotRenderable("what it writes fills pages")
+        if kind == "as it was":
+            first.append(f"{KEPT[len(first)]} = {at}.read_bytes()")
+            lines.append(f"assert {at}.read_bytes() == {KEPT[len(first) - 1]}")
+            continue
+        read = f'{at}.read_text(encoding="utf-8")'
+        if kind == "link":
+            lines.append(f"assert {at}.resolve() == {path(value)}.resolve()")
+        elif kind == "text" and (parsed := _parsed(value)) is not None:
+            lines.append(f"assert {imp.module('json')}.loads({read}) == {parsed!r}")
+        elif kind == "text":
+            lines += _is_text(read, value)
+        else:
+            lines.append({"gone": f"assert not {at}.exists()", "folder": f"assert {at}.is_dir()", "other": f"assert {at}.exists()"}.get(kind) or
+                         f"assert {at}.read_bytes() == {bytes.fromhex(value)!r}")
+    return first, lines
+
+
+def _parsed(text: str):
+    """What a text says as JSON, where that is a list or a dict that Python writes the same way; else None."""
+    try:
+        found = json.loads(text)
+        return found if isinstance(found, (dict, list)) and ast.literal_eval(repr(found)) == found else None
+    except (ValueError, SyntaxError, RecursionError):
+        return None
 
 
 def assertion(expr: str, outcome: dict, imp: Imports) -> list[str]:
@@ -598,15 +652,20 @@ def body(meta: dict, row: list, expect: dict, imp: Imports, check_args: dict | N
 
     ``check_args`` maps argument positions to the state each should be left in,
     for functions whose behaviour is a change to their arguments, "ran" to
-    the programs it should ask for (_asked), "out" to what it should print, and "result" to what is asserted
-    of a result that can't be written whole (apart.shown).
+    the programs it should ask for (_asked), "out" to what it should print,
+    "files" to what it should leave in files, by name, and "result" to what is
+    asserted of a result that can't be written whole (apart.shown).
     """
-    if "out" in (check_args or {}):
-        lines, text = body(meta, row, expect, imp, {k: v for k, v in (check_args or {}).items() if k != "out"})
+    shown = {"out", "files"} & {*(check_args or {})}
+    if shown:
+        lines, text = body(meta, row, expect, imp, {k: v for k, v in (check_args or {}).items() if k not in shown})
         if expect["k"] == "ok" and expect["r"] == {"v": None} and lines[-1].startswith("assert ") and lines[-1].endswith(" is None"):
-            lines[-1] = lines[-1][len("assert "):-len(" is None")]  # printing is all it does
-        imp.fixtures.append("capsys")
-        return [*lines, *_printed((check_args or {})["out"])], text
+            lines[-1] = lines[-1][len("assert "):-len(" is None")]  # printing, or writing, is all it does
+        if "out" in shown:
+            imp.fixtures.append("capsys")
+            lines += _printed((check_args or {})["out"])
+        first, checks = _written((check_args or {})["files"], imp, meta.get("folder") or "") if "files" in shown else ([], [])
+        return [*first, *lines, *checks], text
     asks = (check_args or {}).get("ran")
     expect = as_shown(expect, check_args)
     positions = _positions(check_args)
@@ -635,7 +694,7 @@ def as_shown(expect: dict, check_args: dict | None) -> dict:
 
 def _positions(check_args: dict | None) -> dict[int, dict]:
     """The arguments that a test checks, by place, each with the state it should be left in."""
-    return {int(k): v for k, v in (check_args or {}).items() if k not in ("ran", "out", "result")}
+    return {int(k): v for k, v in (check_args or {}).items() if k not in ("ran", "out", "files", "result")}
 
 
 def _kept(expr: str, expect: dict, imp: Imports) -> list[str]:

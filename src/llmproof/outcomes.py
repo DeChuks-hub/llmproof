@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import collections
+import csv
 import json
 import math
 import re
@@ -158,10 +159,10 @@ def same_outcome(a: dict | None, b: dict | None, declared: bool = True) -> bool 
     if a["k"] != b["k"]:
         return False
     if a["k"] == "raise":  # the same error, and the callbacks it was handed called alike before it (its retries)
-        return a["x"] == b["x"] and _same_mutations(a.get("m"), b.get("m")) and same_printed(a.get("out", ""), b.get("out", ""))
+        return a["x"] == b["x"] and _same_mutations(a.get("m"), b.get("m")) and same_printed(a.get("out", ""), b.get("out", "")) and not files_apart(a, b)
     alike, then, now = same_value(a["r"], b["r"]), a.get("m"), b.get("m")
     if alike and _same_mutations(then, now):
-        return same_printed(a.get("out", ""), b.get("out", ""))
+        return same_printed(a.get("out", ""), b.get("out", "")) and not files_apart(a, b)
     return None if told_mod.left_out(then, now, same_value) or alike and told_mod.elsewhere(then, now, same_value) else False
 
 
@@ -191,6 +192,42 @@ def _parts_in_order(text: str) -> str:
         parts = sorted(part.strip() for part in inner[0][1:-1].split(","))
         text = f"{text[:inner.start()]}\0{', '.join(parts)}\1{text[inner.end():]}"
     return text
+
+
+_A_LOG = re.compile(r"\.log(?:\.\d+)?$", re.IGNORECASE)
+
+
+def files_apart(a: dict, b: dict) -> list[str]:
+    """The files that one of two calls left otherwise than the other did (_files.View.contents), by name. Where the second's function also
+    writes files that the first's never does ("adds"), a cache say, those take nothing away and don't count. Nor does a log."""
+    then, now = a.get("files") or {}, b.get("files") or {}
+    names = [*then, *(name for name in now if name not in then and not b.get("adds"))]
+    return [name for name in names if not _A_LOG.search(name) and not _same_file(name, then.get(name), now.get(name))]
+
+
+def _same_file(name: str, a: list | None, b: list | None) -> bool:
+    if a == b:
+        return True
+    if a is None or b is None or a[0] != "text" or b[0] != "text":
+        return a is not None and b is not None and "other" in (a[0], b[0]) and "gone" not in (a[0], b[0])
+    return _same_text(name, a[1].rstrip(), b[1].rstrip())
+
+
+def _same_text(name: str, a: str, b: str) -> bool:
+    """Whether two files say the same: JSON by its values, a table by its cells, any other text as same_printed reads it."""
+    if same_printed(a, b):
+        return True
+    if name.lower().endswith((".csv", ".tsv")):
+        try:
+            one, other = ([*csv.reader(text.splitlines(), delimiter="\t" if name.lower().endswith(".tsv") else ",")] for text in (a, b))
+            return same_printed(json.dumps(one), json.dumps(other))
+        except csv.Error:
+            return False
+    try:
+        one, other = json.loads(a), json.loads(b)
+    except ValueError:
+        return False
+    return isinstance(one, (dict, list)) and same_printed(json.dumps(one, sort_keys=True), json.dumps(other, sort_keys=True))
 
 
 ANSWER = "answer"  # the kind of lack that is what a program would have said or written: llmproof starts none (_programs.py)
@@ -481,7 +518,7 @@ def describe(outcome: dict | None, value_text) -> str:
 
 def present(described: str) -> str:
     """'returned 25.0' -> 'returns 25.0', for sentences about the code as it is now."""
-    for past, now in (("returned ", "returns "), ("raised ", "raises "), ("ran ", "runs "), ("printed ", "prints ")):
+    for past, now in (("returned ", "returns "), ("raised ", "raises "), ("ran ", "runs "), ("printed ", "prints "), ("wrote ", "writes "), ("removed ", "removes ")):
         if described.startswith(past):
             described = now + described[len(past):]
             break

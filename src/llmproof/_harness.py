@@ -3405,6 +3405,7 @@ class Target:
         self.kind, self.call, self.params, self.returns = kind, call, params, returns
         self.attr, self.is_generator = attr, is_generator
         self.prints: bool | None = None  # whether a call of it has printed so far; None where nobody asks (_call_with)
+        self.files = ""  # whether what a call leaves in files is recorded: "all", "adds" where it also writes some the old one doesn't
 
     def bind(self, values):
         call, rest, params = self.call, values, self.params
@@ -3984,7 +3985,7 @@ def call_once(target: Target, row, watchdog: Watchdog, timeout: float, trace: st
     outcome = _said(_stayed(call_with(target, values, watchdog, timeout, trace, only, fault, keep=keep), before), row, target.params)
     if unfit:
         outcome["unfit"] = True
-    return _wrote(_ran(outcome, row, target.params))
+    return _wrote(_ran(outcome, row, target.params), target.files)
 
 
 def _start_again(fault: dict | None = None) -> None:
@@ -4013,10 +4014,15 @@ def _ran(outcome: dict, row: list, params: list) -> dict:
     return outcome
 
 
-def _wrote(outcome: dict) -> dict:
-    """The outcome, with the files the call changed, made or removed (_files.View.changed), and those it needed."""
+def _wrote(outcome: dict, hold: str = "") -> dict:
+    """The outcome, with the files the call changed, made or removed (_files.View.changed), those it needed, and, where that is asked
+    for (Target.files), what it left in them (_files.View.contents), and which of these were there before ("stood")."""
     if FILES is not None and outcome["k"] in ("ok", "raise", "seq"):
-        outcome.update({name: found for name, found in (("wrote", FILES.changed()), ("needs", list(FILES.needed)[:20])) if found})
+        held = FILES.contents() if hold and not FILES.others else {}
+        outcome.update({name: found for name, found in (("wrote", FILES.changed()), ("needs", list(FILES.needed)[:20]), ("files", held),
+                                                        ("stood", FILES.stood if held else [])) if found})
+        if held and hold == "adds":
+            outcome["adds"] = True
     return outcome
 
 
@@ -4828,6 +4834,7 @@ def main(job_path: str) -> None:
         entry["outcomes"] = [None] * len(inputs)
         entry["made"] = {name: own for name, own in _classes_made(inputs, {}).items() if own}
         target.prints = False if spec.get("prints", True) else None
+        target.files = spec.get("files", "all")
         repeat = spec.get("repeat", 0)
         timeout = spec.get("call_timeout", 2.0)
         # trace: every line of the module's file each call runs (for a finding's suspect line); trace_lines:
@@ -4860,6 +4867,8 @@ def main(job_path: str) -> None:
                         entry["varies"] = "varies" if len(said) == len(then) else "others"  # there are, where that doesn't vary
                     if outcome.get("out", "") != again.get("out", ""):  # nor is what it prints (took 0.03 s), then
                         entry["unsteady"] = True
+                    if outcome.get("files") != again.get("files"):  # nor what it writes ("saved at 10:32:07")
+                        entry["restless"] = True
             if back is not None:
                 _relabel(outcome, back)
             entry["outcomes"][i] = outcome

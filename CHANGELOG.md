@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **What a function leaves in files is compared.** `save(scores)` returns nothing, and what stood in `scores.json`
+  after it llmproof never looked at. A count that is always 0, a file opened with `"w"` where it was `"a"`, two
+  columns the other way around, a cache that is no longer removed: of 13 such breaks it proved 1, and 13 now. Each
+  call has copies of its own to write to, and what it leaves in them is read after it. The test asserts it, `assert
+  json.loads(Path('scores.json').read_text(encoding="utf-8")) == {'count': 2}`, and your files end as they were. JSON
+  is compared by its values, a table by its cells, other text as it reads and a link by where it leads, so another
+  order of the keys, another indent or quotes around a cell are no change. Named in a note, and not counted, are a
+  file that only the change writes, beside what it wrote before, and what differs from one call to the next with the
+  same input, as a file does that says when it was written. A log (`.log`) is left out.
 - **TypeScript types are read where they are declared.** For `quote(order: Order)`, llmproof knew only a name: it called
   the function with numbers and texts, and every call ended at the first property, in both versions alike. An interface,
   an alias, an enum, a class's shape or a generic is read now from your files, through imports, re-exports and

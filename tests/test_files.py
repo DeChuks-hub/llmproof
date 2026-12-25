@@ -47,8 +47,9 @@ def _held(folder: Path) -> dict:
 
 
 def _ran(ws: sandbox.Workspace, how: str, work: Path, project: Path, operations: str, old: dict | None = None) -> dict:
-    """How each operation ended: {name: {"value"} or {"raises", ...}}, and through the view what it "changed", "asked" for and
-    "needs", and whether it "sought" what it goes without."""
+    """How each operation ended: {name: {"value"} or {"raises", ...}}, for real with what it "left" in files, and through the view with
+    what it "changed", what each of those "holds" and which "stood" there before, what it "asked" for and "needs", and whether it
+    "sought" what it goes without."""
     job = {"project": str(project), "work": str(work), "operations": operations, "old": old or {}}
     run = sandbox.run([sys.executable, str(ws.bin / "run.py"), how, str(ws.file("job", job))], ws.scratch(), ws.env(), 300)
     assert run.code == 0, run.output[-3000:]
@@ -65,8 +66,21 @@ def _both(ws: sandbox.Workspace, tmp_path: Path, project: Path, operations: str,
         view = pool.submit(_ran, ws, "view", ws.dir, project, operations, old)
         wanted, found = real.result(), view.result()
     assert len(wanted) > 30 and set(wanted) == set(found)
-    said = {name: {key: ended[key] for key in ended if key not in ("changed", "asked", "needs", "sought")} for name, ended in found.items()}
-    return {name: (wanted[name], said[name]) for name in wanted if wanted[name] != said[name]}
+    how = ("value", "raises", "says", "errno", "winerror", "filename", "filename2")
+    ended = {name: [{key: one[name][key] for key in how if key in one[name]} for one in (wanted, found)] for name in wanted}
+    return {**{name: (real, view) for name, (real, view) in ended.items() if real != view},
+            **{f"{name}'s files": (wanted[name]["left"], found[name]["holds"]) for name in wanted
+               if not _as_left(wanted[name]["left"], found[name]["holds"])}}
+
+
+def _as_left(left: dict, holds: dict) -> bool:
+    """Whether what llmproof says of the files a call changed (View.contents) is what the call leaves for real."""
+    def same(real: str, told: list) -> bool:
+        if told[0] == "text":
+            return bytes.fromhex(real).decode("utf-8").replace("\r\n", "\n").replace("\r", "\n") == told[1]
+        return real == {"gone": "gone", "folder": "folder", "link": f"-> {told[-1]}", "bytes": told[-1]}.get(told[0], real)
+
+    return left.keys() == holds.keys() and all(same(left[name], holds[name]) for name in left)
 
 
 # ---------------------------------------------------------------- what code does with files, for real and as llmproof runs it
@@ -83,7 +97,10 @@ def test_code_finds_and_changes_files_as_it_would_in_your_project_and_yours_stay
     os.chmod(project / "locked.txt", stat.S_IREAD)
     before = _held(project)
     try:
-        assert _both(workspace, tmp_path, project, "operations") == {}
+        apart = _both(workspace, tmp_path, project, "operations")
+        for name in ("in_a_pool", "in_a_process"):  # what another process changes in files isn't told
+            apart.pop(f"{name}'s files", None)
+        assert apart == {}
         assert _held(project) == before
     finally:
         os.chmod(project / "locked.txt", stat.S_IREAD | stat.S_IWRITE)
@@ -207,6 +224,170 @@ def call_in_the_temporary_folder():
     assert sorted(found["call_makes"]["changed"]) == sorted(["out", called, "~/llmproof-test.txt"])
     assert found["call_unmakes"]["changed"] == found["call_in_the_temporary_folder"]["changed"] == []
     assert list(outside.iterdir()) == [] and not Path("~/llmproof-test.txt").expanduser().exists()
+
+
+def test_what_a_call_leaves_in_files_is_told_by_what_they_hold(tmp_path, workspace):
+    found = _calls(workspace, tmp_path, '''
+import gzip
+import os
+import pickle
+import shutil
+
+
+def _write(name, held, mode="w", **how):
+    with open(name, mode, **how) as file:
+        file.write(held)
+
+
+def call_text():
+    _write("out.csv", "a,1\\r\\nb,2\\n", newline="")
+
+
+def call_bytes():
+    _write("a.bin", b"\\x00\\xff", "wb")
+    _write("b.bin", b"a\\x00b", "wb")
+
+
+def call_dated():
+    with gzip.open("a.gz", "wb") as file:
+        file.write(b"a")
+    _write("a.pkl", pickle.dumps([1]), "wb")
+
+
+def call_folders():
+    os.makedirs("site/empty")
+    _write("site/a.html", "<p>a</p>")
+    os.mkdir("site/inner")
+    _write("site/inner/b.html", "<p>b</p>")
+
+
+def call_removes():
+    os.remove("old.txt")
+
+
+def call_adds():
+    _write("old.txt", "two\\n", "a")
+
+
+def call_writes_the_same():
+    with open("old.txt") as file:
+        held = file.read()
+    _write("old.txt", held)
+
+
+def call_moves():
+    os.rename("old.txt", "new.txt")
+
+
+def call_writes_much():
+    _write("big.txt", "x" * 30000)
+
+
+def call_writes_secrets():
+    _write(".env.local", "KEY=1")
+
+
+def call_writes_many():
+    for n in range(20):
+        _write(f"{n}.txt", "")
+
+
+def call_writes_at_home():
+    _write(os.path.expanduser("~/llmproof-test.txt"), "a")
+
+
+def call_makes_and_removes():
+    _write("a.txt", "a")
+    os.remove("a.txt")
+
+
+def call_makes_a_folder_again():
+    shutil.rmtree("built")
+    os.makedirs("built/new")
+    _write("built/b.txt", "b")
+    _write("built/c.txt", "2")
+
+
+def call_clears_a_folder():
+    shutil.rmtree("built")
+    os.mkdir("built")
+
+
+def call_none():
+    pass
+''', {"old.txt": "one\n", "built/a.txt": "a", "built/b.txt": "b", "built/c.txt": "1", "built/deep/d.txt": "d"})
+    assert {name[5:]: sorted(one["stood"]) for name, one in found.items() if one["stood"]} == {
+        "removes": ["old.txt"], "adds": ["old.txt"], "moves": ["old.txt"], "makes_a_folder_again": ["built/a.txt", "built/c.txt", "built/deep"],
+        "clears_a_folder": ["built/a.txt", "built/b.txt", "built/c.txt", "built/deep"]}
+    holds = {name[5:]: one["holds"] for name, one in found.items()}
+    assert len(holds.pop("writes_many")) == 10
+    assert holds == {
+        "text": {"out.csv": ["text", "a,1\nb,2\n"]},
+        "bytes": {"a.bin": ["bytes", "00ff"], "b.bin": ["bytes", "610062"]},
+        "dated": {"a.gz": ["other"], "a.pkl": ["other"]},
+        "folders": {"site/a.html": ["text", "<p>a</p>"], "site/empty": ["folder"], "site/inner/b.html": ["text", "<p>b</p>"]},
+        "removes": {"old.txt": ["gone"]},
+        "adds": {"old.txt": ["text", "one\ntwo\n"]},
+        "writes_the_same": {},
+        "moves": {"new.txt": ["text", "one\n"], "old.txt": ["gone"]},
+        "writes_much": {"big.txt": ["other"]},
+        "writes_secrets": {".env.local": ["other"]},
+        "writes_at_home": {"~/llmproof-test.txt": ["text", "a"]},
+        "makes_and_removes": {},
+        "makes_a_folder_again": {"built/a.txt": ["gone"], "built/c.txt": ["text", "2"], "built/deep": ["gone"], "built/new": ["folder"]},
+        "clears_a_folder": {name: ["gone"] for name in ("built/a.txt", "built/b.txt", "built/c.txt", "built/deep")},
+        "none": {},
+    }
+
+
+def test_a_link_that_a_call_makes_is_told_by_where_it_leads(tmp_path, workspace):
+    try:
+        os.symlink("nowhere", tmp_path / "a-link")
+    except OSError:
+        pytest.skip("this system lets no ordinary user make links")
+    found = _calls(workspace, tmp_path, '''
+import os
+
+
+def call_by_name():
+    os.symlink("v2", "latest", target_is_directory=True)
+
+
+def call_in_full():
+    os.symlink(os.path.abspath("v2"), "latest", target_is_directory=True)
+
+
+def call_in_a_folder():
+    os.symlink("a.txt", "v2/b.txt")
+
+
+def call_in_place_of_a_file():
+    os.symlink("v2/a.txt", "new.txt")
+    os.replace("new.txt", "old.txt")
+
+
+def call_to_what_is_not_there():
+    os.symlink("nope", "latest")
+
+
+def call_out_of_the_project():
+    os.symlink(os.path.abspath(os.sep), "latest", target_is_directory=True)
+
+
+def call_writes_through_it():
+    os.symlink("v2", "latest", target_is_directory=True)
+    with open("latest/a.txt", "w") as file:
+        file.write("new")
+''', {"old.txt": "one", "v2/a.txt": "a"})
+    assert {name[5:]: one["holds"] for name, one in found.items()} == {
+        "by_name": {"latest": ["link", "v2"]},
+        "in_full": {"latest": ["link", "v2"]},
+        "in_a_folder": {"v2/b.txt": ["link", "v2/a.txt"]},
+        "in_place_of_a_file": {"old.txt": ["link", "v2/a.txt"]},
+        "to_what_is_not_there": {"latest": ["link", "nope"]},
+        "out_of_the_project": {"latest": ["other"]},
+        "writes_through_it": {"latest": ["link", "v2"], "v2/a.txt": ["text", "new"]},
+    }
 
 
 def test_your_files_of_secrets_are_there_for_no_code_and_those_git_keeps_are(tmp_path, workspace):

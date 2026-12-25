@@ -44,6 +44,10 @@ real: typing.Any = types.SimpleNamespace(
 
 _WRITES = os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_TRUNC
 _LARGEST = 20_000_000  # bytes: a bigger file isn't copied for the code to change, which it then can't
+MOST_FILES, MOST_HELD = 10, 20_000  # of the files a call changed, how many its record holds, and how many bytes of each (contents)
+# How a file starts that says when it was made, or how: a zip (.xlsx, .docx), gzip, a PDF, a database, a picture, a pickle
+_SEALED = (b"PK\x03\x04", b"\x1f\x8b", b"%PDF", b"SQLite format 3\x00", b"\x89PNG", b"\xff\xd8\xff", b"GIF8", b"\x80\x02", b"\x80\x03",
+           b"\x80\x04", b"\x80\x05")
 # Files of secrets stay out of the code's sight, as variables that look like secrets do (sandbox.scrub), unless git keeps them
 _PRIVATE = re.compile(r"(?:^|/)(?:\.env[^/]*|\.netrc|\.pypirc|\.npmrc|\.git-credentials|id_[a-z0-9]+|"
                       r"[^/]*\.(?:pem|key|p12|pfx|jks|keystore)|[^/]*(?:credential|secret)[^/]*|"
@@ -88,6 +92,11 @@ def _inside(path: str, folder: str) -> str | None:
     return path[len(top):].replace(os.sep, "/") if full.startswith(top) else None
 
 
+def _in_full(name: str) -> bool:
+    """Whether a path, as View._called names it, is one outside your project and your home folder."""
+    return os.path.isabs(name) or name[1:2] == ":"
+
+
 def _there(path: str) -> bool:
     try:
         real.lstat(path)
@@ -110,6 +119,19 @@ def _is_folder(path: str, itself: bool = False) -> bool:
         return stat.S_ISDIR((real.lstat if itself else real.stat)(path).st_mode)
     except (OSError, ValueError):
         return False
+
+
+def _alike(one: str, other: str | None) -> bool:
+    """Whether two files hold the same, whatever that is."""
+    if other is None or real.stat(one).st_size != real.stat(other).st_size:
+        return False
+    with real.file(one, "rb") as first, real.file(other, "rb") as second:
+        while True:
+            data = first.read(1 << 20)
+            if data != second.read(1 << 20):
+                return False
+            if not data:
+                return True
 
 
 def _copy(source: str, target: str, whole: bool = True) -> None:
@@ -363,10 +385,66 @@ class View:
     def changed(self) -> list[str]:
         """The files and folders the call changed, made or removed: from your project's folder, from ~, or in full. Not one it
         made and removed again."""
+        return [self._called(path) for path in self._altered()]
+
+    def _altered(self) -> list[str]:
+        """The same by their paths in full, and none that lies in another of them."""
         start = self._start[0]
         paths = [full for _, (place, full) in sorted(self.at.items()) if place != self.stand_in(full, start) and not self.without(full)
                  and (place is not None and _there(place) or _there(self.stand_in(full, start) or ""))]
-        return [self._called(path) for path in paths if not any(_inside(path, other) for other in paths)] if self.moved else []
+        return [path for path in paths if not any(_inside(path, other) for other in paths)] if self.moved else []
+
+    def contents(self) -> dict[str, list]:
+        """What the call left in each file that it changed, by the name changed() gives it, those in a folder it made one by one:
+        ["text", it], ["bytes", it in hex], ["gone"] for one it removed, ["folder"] for an empty one it made, ["link", name] for a link to
+        what has that name, and ["other"] for one whose contents no test compares: too big, of secrets, or of a kind that says when it was
+        made (_SEALED). Not a file that holds what it held before, nor one outside your project and your home folder. ``stood`` names
+        those that were there before the call."""
+        found: dict[str, list] = {}
+        self.stood: list[str] = []
+
+        def hold(full: str) -> None:
+            name, place, was = self._called(full), self.stand_in(full), self.stand_in(full, self._start[0])
+            if len(found) >= MOST_FILES or _in_full(name):
+                return
+            if place is not None and place not in self.links and _is_folder(place):
+                stood = was is not None and _is_folder(was)
+                inner = self.entries(full)
+                for one in {**inner, **(self.entries(full, self._start[0]) if stood else {})}:
+                    hold(os.path.join(full, one))
+                if not inner and not stood:
+                    found[name] = ["folder"]
+                return
+            now = self._leads(full, place) if place in self.links else \
+                self._held(full, place) if place is not None and _there(place) else ["gone"]
+            if was is None or not _is_plain(was) or self._held(full, was) != now or now == ["other"] and not _alike(was, place):
+                found[name] = now
+                if was is not None and _there(was):
+                    self.stood.append(name)
+
+        for path in self._altered():
+            hold(path)
+        return found
+
+    def _leads(self, full: str, place: str) -> list:
+        """Where a link that the code made leads to (contents)."""
+        name = self._called(os.path.normpath(os.path.join(os.path.dirname(full), os.fsdecode(self.links[place]))))
+        return ["other"] if _in_full(name) else ["link", name]
+
+    def _held(self, full: str, place: str) -> list:
+        """What a file holds (contents)."""
+        try:
+            with real.file(place, "rb") as file:
+                data = file.read(MOST_HELD + 1)
+        except OSError:
+            return ["other"]
+        if len(data) > MOST_HELD or data.startswith(_SEALED) or self.private(full):
+            return ["other"]
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            return ["bytes", data.hex()]
+        return ["bytes", data.hex()] if "\0" in text else ["text", text.replace("\r\n", "\n").replace("\r", "\n")]
 
     def _called(self, full: str) -> str:
         for folder, start in ((self.root, ""), (self.home, "~/")):
@@ -773,12 +851,13 @@ class View:
 
     # ---------------------------------------------------------------- folders
 
-    def entries(self, full: str) -> dict[str, _Entry]:
+    def entries(self, full: str, at: dict | None = None) -> dict[str, _Entry]:
         """{name: what is there} for each thing the code finds in a folder. Raises as listing it does."""
-        folder = self.stand_in(full)
+        at = self.at if at is None else at
+        folder = self.stand_in(full, at)
         found = {} if folder is None else {entry.name: _Entry(entry.name, "", entry.path, entry) for entry in real.scandir(folder)}
         key = _key(full)
-        ours = [(place, os.path.basename(path)) for held, (place, path) in self.at.items() if os.path.dirname(held) == key != held]
+        ours = [(place, os.path.basename(path)) for held, (place, path) in at.items() if os.path.dirname(held) == key != held]
         for place, name in ours:
             there = "" if place is None or not _there(place) else place
             for other in [other for other in found if _key(other) == _key(name)]:
