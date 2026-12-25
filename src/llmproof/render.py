@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import told
+from .outcomes import in_part
 
 MARKER = "Written by llmproof."
 
@@ -199,7 +200,7 @@ def value(recipe: dict, imp: Imports) -> str:
         return f"{imp.name('pathlib', 'Path')}({val!r})"
     if key == "io" and val[0] in ("io", "_io") and val[1] in ("StringIO", "BytesIO") and isinstance(val[2], dict):
         return f"{imp.name('io', val[1])}({value(val[2], imp)})"  # an in-memory stream, holding what it held
-    if key == "o" and val[:2] == ["types", "SimpleNamespace"] and val[2] is not None:  # equal to another with the same attributes
+    if key == "o" and val[:2] == ["types", "SimpleNamespace"] and val[2] is not None and not in_part(recipe):  # equal to another with the same attributes
         return value({"new": [*val[:2], {name["v"]: held for name, held in val[2]["d"]}]}, imp)
     return imp.other(key, val)
 
@@ -496,7 +497,7 @@ def _told_lines(expr: str, recorded: dict, imp: Imports) -> list[str]:
         waited = [f"assert {expr}.await_count == {more['awaited']}"] if "awaited" in more else []
         return (own[1:] or own) + waited + (_told_lines(f"{expr}.return_value", more["gives"], imp) if more.get("gives") else [])
     if key == "o" and val[2] is not None:
-        return [line for name, held in val[2]["d"] for line in _told_lines(f"{expr}.{_name(name['v'], dotted=False)}", held, imp)]
+        return [line for name, held in told.by_name(val[2].get("d", ())).items() for line in _told_lines(f"{expr}.{_name(name, dotted=False)}", held, imp)]
     if key == "d":
         return [line for name, held in val for line in _told_lines(f"{expr}[{value(name, imp)}]", held, imp)]
     if key in ("l", "t"):

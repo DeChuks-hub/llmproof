@@ -20,6 +20,11 @@
 - **Of an object, only what it holds is recorded.** A logger's cache of what it writes, or a thread's number, differed
   from one run to the next, and could use up what llmproof records of one value. A dataclass with a field that isn't
   set yet turned a call that returned into an error. What an object keeps in `__slots__` was missed.
+- **A value too large to record whole is compared by what was recorded of it.** Of a very large value llmproof records
+  a part, and the keys, attributes or items of a set that came after it were put in the place of others. So where one
+  version recorded a little less, the same dict read as another one. And a call that hands an object a long list by
+  name, `mailer.send(rows=rows, subject="Hi")`, ended the check in a `KeyError` of llmproof's own. What both versions
+  recorded is compared now, and nothing is said of the rest.
 - **A finding on a method says what the object was, and what became of it.** It read `input obj.rate()`, with no word
   on what `obj` was, and of a method that changes its object "left self as <Cart object>", which was said of both
   versions: only the test told more. It says `Price(amount=3).rate()` now, and "left self.items as [1, 2, 3, 3]"

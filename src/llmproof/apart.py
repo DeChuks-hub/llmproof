@@ -14,7 +14,7 @@ import json
 from typing import NamedTuple
 
 from . import render
-from .outcomes import attributes, same_value
+from .outcomes import attributes, by_key, in_part, same_value
 
 
 class Place(NamedTuple):
@@ -56,17 +56,18 @@ def _places(a: dict, b: dict, private: bool) -> list[Place]:
 
 
 def _pairs(a: dict, b: dict, private: bool) -> list[tuple[list, dict | None, dict | None]]:
-    """What two objects or containers of one kind hold, side by side; nothing where they can't be taken apart so."""
+    """What two objects or containers of one kind hold, side by side; nothing where they can't be taken apart so. What one has and the
+    other hasn't is left out where not all of the other was recorded (outcomes.in_part)."""
     (kind, val), (other, held) = *a.items(), *b.items()
     mine, theirs = attributes(a), attributes(b)
     if mine is not None and theirs is not None:
+        gone = not private and not in_part(b)
         return [(["attr", name], one, theirs.get(name)) for name, one in mine.items()
-                if name in theirs or not private and not name.startswith("_")] if val[:2] == held[:2] else []
+                if name in theirs or gone and not name.startswith("_")] if val[:2] == held[:2] else []
     if kind == other == "d":
-        others = {json.dumps(key): one for key, one in held}
-        known = {json.dumps(key) for key, _ in val}
-        return [(["item", key], one, others.get(json.dumps(key))) for key, one in val] + \
-            [(["item", key], None, one) for key, one in held if json.dumps(key) not in known]
+        known, others, gone, added = by_key(val), by_key(held), not in_part(b), not in_part(a)
+        return [(["item", json.loads(key)], one, others.get(key)) for key, one in known.items() if key in others or gone] + \
+            [(["item", json.loads(key)], None, one) for key, one in others.items() if key not in known and added]
     if kind in _IN_TURN and other in _IN_TURN and (kind == other or private or (kind, other) == ("t", "nt")):
         one, two = (items[2] if which == "nt" else items for which, items in ((kind, val), (other, held)))
         return [(["item", {"v": at}], *pair) for at, pair in enumerate(zip(one, two))] if len(one) == len(two) else []

@@ -13,6 +13,7 @@ import importlib
 import re
 import subprocess
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -23,6 +24,7 @@ from llmproof import outcomes as oc
 from llmproof.engine import Options, check
 
 V1, V2, V3 = {"v": 1}, {"v": 2}, {"v": 3}
+CUT = {"trunc": "cut"}  # past what is recorded of one value
 
 
 def obj(cls: str = "Cart", **held) -> dict:
@@ -35,6 +37,12 @@ def item(cls: str = "Item", **held) -> dict:
 
 def values(*held) -> dict:
     return {"l": [*held]}
+
+
+def in_part(**held) -> dict:
+    """An object of which one attribute was past what is recorded of a value: the sort puts it first, and nobody knows its name."""
+    (_, (module, cls, held)), = obj(**held).items()
+    return {"o": [module, cls, {"d": [[CUT, CUT], *held["d"]]}]}
 
 
 # ---------------------------------------------------------------- what counts as a change
@@ -72,7 +80,20 @@ def values(*held) -> dict:
     ({"cycle": ["shop", "Node"]}, {"cycle": ["shop", "Leaf"]}, False),
     ({"cycle": ["shop", "Node"]}, {"v": None}, False),
     ({"cycle": ["builtins", "list"]}, values(V1), True),
-    ({"trunc": "cut"}, V1, True),  # past what is recorded of one value: nothing is said of it
+    (CUT, V1, True),  # nothing is said of it
+    ({"d": [[CUT, CUT], [V1, V1]]}, {"d": [[V1, V1], [V2, V2]]}, True),  # nor of a key that one of the two recordings hasn't
+    ({"d": [[V1, V1], [V2, V2]]}, {"d": [[CUT, CUT], [V1, V1]]}, True),
+    ({"d": [[CUT, CUT], [V1, V1]]}, {"d": [[V1, V3], [V2, V2]]}, False),  # but what both have is compared
+    ({"d": [[CUT, CUT], [V1, V1]]}, {"d": [[V1, V1]]}, False),  # and how many there are
+    ({"s": [CUT, V2]}, {"s": [V1, V2]}, True),
+    ({"s": [CUT, V2]}, {"s": [V1, V2, V3]}, False),
+    (obj(_held={"s": [V1, V2]}), obj(_held={"fs": [CUT, V1]}), True),
+    (in_part(size=V1), obj(size=V1, note=V1), True),
+    (obj(size=V1, note=V1), in_part(size=V1), True),
+    (obj(size=V1, note=V1), in_part(size=V2), False),
+    ({"o": ["shop", "Cart", CUT]}, obj(size=V1), True),
+    (obj(size=V1), {"o": ["shop", "Cart", CUT]}, True),
+    (obj(size=V1), {"o": ["shop", "Basket", CUT]}, False),
 ])
 def test_an_object_is_compared_by_what_code_that_reads_it_can_tell(old, new, same):
     assert oc.same_value(old, new) is same
@@ -98,10 +119,29 @@ def test_an_object_is_compared_by_what_code_that_reads_it_can_tell(old, new, sam
     (obj(_held=values(V1), lines=values(obj(size=V1))), obj(_held=values(V2), lines=values(obj(size=V2))), [  # and a private one last
         ((["attr", "lines"], ["item", {"v": 0}], ["attr", "size"]), V1, V2), ((["attr", "_held"],), values(V1), values(V2))]),
     (obj(size=V1), obj(size=V1, note=V1), []),
+    ({"d": [[CUT, CUT], [{"v": "a"}, obj(size=V1)]]}, {"d": [[{"v": "a"}, obj(size=V2)], [{"v": "b"}, V1]]}, [
+        ((["item", {"v": "a"}], ["attr", "size"]), V1, V2)]),
+    ({"d": [[{"v": "a"}, obj(size=V1)], [{"v": "b"}, V1]]}, {"d": [[CUT, CUT], [{"v": "a"}, obj(size=V2)]]}, [
+        ((["item", {"v": "a"}], ["attr", "size"]), V1, V2)]),
+    (obj(size=V1, note=V1), in_part(size=V2), [((["attr", "size"],), V1, V2)]),
 ], ids=["no object", "attributes", "in a list", "one fewer", "in a dict", "in a named tuple", "in what a generator gives", "alone in a set", "in a set",
-        "in a dataclass", "another class", "nested", "private", "the same"])
+        "in a dataclass", "another class", "nested", "private", "the same", "a dict recorded in part", "now in part", "an object recorded in part"])
 def test_the_places_where_two_values_differ(old, new, places):
     assert [tuple(place) for place in apart.places(old, new)] == places
+
+
+def test_a_value_too_large_to_record_whole_is_compared_by_what_both_recordings_hold():
+    """The two rarely end at the same place: a class that keeps one thing more leaves a little less room for what comes after it."""
+    prices = {f"p{n}": n for n in range(3000)}
+    for held in (prices, set(range(5000)), [prices], types.SimpleNamespace(**prices), list(range(5000))):
+        whole, shorter = h.canon(held), h.canon(held, budget=[3900])
+        assert whole != shorter
+        assert oc.same_value(whole, shorter) and oc.same_value(shorter, whole)
+        assert apart.places(whole, shorter) == apart.places(shorter, whole) == []
+    other = h.canon({**prices, "p7": 0}, budget=[3900])
+    assert not oc.same_value(h.canon(prices), other)
+    one, two = (h.canon(types.SimpleNamespace(**{**prices, "p7": n}), budget=budget) for n, budget in ((7, None), (0, [3900])))
+    assert [tuple(place) for place in apart.places(one, two)] == [((["attr", "p7"],), {"v": 7}, {"v": 0})]
 
 
 def test_a_value_that_can_be_written_is_asserted_whole_and_any_other_where_the_two_differ():

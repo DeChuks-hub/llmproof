@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import collections
+import json
 import math
 import re
 import shlex
 from pathlib import Path
 
 from . import told as told_mod
+from .told import CUT
 
 # Errors that code raises by accident, not on purpose. A crash with one of these on an
 # input that matches every type hint is a bug report the developer cannot argue with.
@@ -23,7 +25,17 @@ def _close(x: float, y: float) -> bool:
     return math.isclose(x, y, rel_tol=1e-9, abs_tol=1e-12)  # an infinity is close only to itself
 
 
-_CUT = {"trunc": "cut"}  # what canon left out of a value too large or too deep to record whole: nothing can be said of it
+def by_key(pairs: list) -> dict[str, dict]:
+    """What a recorded dict holds, by the text of each key. A key left out of it (told.CUT) is none: all of them read alike, and the sort put
+    them where another has its place."""
+    return {json.dumps(key): one for key, one in pairs if key != CUT}
+
+
+def in_part(recorded: dict) -> bool:
+    """Whether a dict, or an object with its attributes, was too large to record whole. What it lacks may be among what was left out."""
+    (kind, val), = recorded.items()
+    held = val[2] if kind == "o" else recorded
+    return held == CUT or held is not None and any(key == CUT for key, _ in held.get("d", ()))
 
 
 def attributes(recorded: dict) -> dict[str, dict] | None:
@@ -31,7 +43,7 @@ def attributes(recorded: dict) -> dict[str, dict] | None:
     (kind, val), = recorded.items()
     held = val[2] if kind in ("o", "dc") else None
     if kind == "o":
-        return {str(name.get("v")): one for name, one in held["d"]} if held and "d" in held else None
+        return {str(name.get("v")): one for name, one in held["d"] if name != CUT} if held and "d" in held else None
     return held
 
 
@@ -47,18 +59,20 @@ def _sort(recorded: dict) -> str:
     return f"{val[0]}.{val[1]}" if kind in ("o", "dc", "nt", "exc") else _KEPT.get(kind, kind)
 
 
-def _same_object(a: list, b: list, mine: dict[str, dict] | None, theirs: dict[str, dict] | None, private: bool) -> bool:
+def _same_object(a: dict, b: dict, private: bool) -> bool:
     """Whether code that reads the first of two objects finds the same in the second: they are of one class, and hold the same under each
     name that the first has. One more attribute breaks nothing that was there. A private one is the class's own affair: it may go, or be
     kept in another way (_sort), and only something else in the same place counts."""
-    if a[:2] != b[:2]:
-        return False
+    (one,), (two,) = a.values(), b.values()
+    if one[:2] != two[:2] or CUT in (one[2], two[2]):
+        return one[:2] == two[:2]
+    mine, theirs, unsaid = attributes(a), attributes(b), in_part(b)
     if mine is None or theirs is None:
         return mine is theirs
     for name, value in mine.items():
         own = private or name.startswith("_")
         if name not in theirs:
-            if not own:
+            if not own and not unsaid:
                 return False
         elif not same_value(value, theirs[name], own):
             return False
@@ -71,13 +85,13 @@ def same_value(a: dict, b: dict, private: bool = False) -> bool:
     they are what a private attribute holds."""
     (ka, va), = a.items()
     (kb, vb), = b.items()
-    if _CUT in (a, b) or private and _sort(a) != _sort(b):
+    if CUT in (a, b) or private and _sort(a) != _sort(b):
         return True
     if "cycle" in (ka, kb):  # an object, or a list, that holds itself: compared where it does
         kind = kb if ka == "cycle" else ka
         return kind in ("l", "t", "d") or kind in ("o", "dc", "cycle") and va[:2] == vb[:2]
     if ka in ("o", "dc") and kb in ("o", "dc"):  # [module, class, attributes, or None when only the class is known]
-        return _same_object(va, vb, attributes(a), attributes(b), private)
+        return _same_object(a, b, private)
     if ka == "t" and kb == "nt":  # (1, 2) that is a Pair(1, 2) now
         kb, vb = "t", vb[2]
     if private:
@@ -90,8 +104,13 @@ def same_value(a: dict, b: dict, private: bool = False) -> bool:
         return False
     if ka == "f":
         return _close(float(va), float(vb))
+    if ka in ("s", "fs") and CUT in (*va, *vb):  # which of them were left out, nobody knows
+        return len(va) == len(vb)
     if ka in ("l", "t", "s", "fs", "it"):
         return len(va) == len(vb) and all(same_value(x, y, private) for x, y in zip(va, vb))
+    if ka == "d" and (in_part(a) or in_part(b)):
+        mine, theirs = by_key(va), by_key(vb)
+        return len(va) == len(vb) and all(same_value(one, theirs[key], private) for key, one in mine.items() if key in theirs)
     if ka == "d":
         return len(va) == len(vb) and all(same_value(k1, k2) and same_value(v1, v2, private)
                                           for (k1, v1), (k2, v2) in zip(va, vb))

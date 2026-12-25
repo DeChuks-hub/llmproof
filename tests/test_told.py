@@ -520,6 +520,36 @@ def test_a_record_that_says_too_little_proves_nothing():
     assert told.differing(one, longer, oc.same_value) == one  # a list of another length: all of it
 
 
+def test_a_call_too_large_to_record_whole_is_compared_by_what_was_recorded_of_both():
+    def sent(place: int, **named) -> list:
+        return h._told((place,), named)
+
+    rows = [[n, str(n)] for n in range(300)]
+    first = sent(1, rows=rows, subject="Hi")  # of what comes after the rows not even the name is recorded
+    assert [key for key, _ in first[1]["d"]] == [{"trunc": "cut"}, {"v": "rows"}]
+    for other in (sent(1, rows=rows, subject="Bye"), sent(1, subject="Hi", rows=rows), sent(1, rows=rows)):
+        assert told.same_call(first, other, oc.same_value) and told.same_call(other, first, oc.same_value)
+    for other in (sent(2, rows=rows, subject="Hi"), sent(1, rows=rows[1:], subject="Hi")):
+        assert not told.same_call(first, other, oc.same_value) and not told.same_call(other, first, oc.same_value)
+
+
+def test_an_object_too_large_to_record_whole_is_taken_apart_by_what_was_recorded_of_it():
+    many = {f"n{at}": at for at in range(3000)}
+
+    def after(word: str, **last) -> dict:
+        sink = SimpleNamespace(send=mock.Mock(), **many, **last)
+        sink.send(word)
+        return h.canon(sink)
+
+    one, two = after("a"), after("b", late=mock.Mock())
+    assert told.calls_in(one, "sink") == [("sink.send", [1, [call_of("a")]])]
+    assert not oc.same_value(one, two)
+    lines = render.assertion("sink", {"k": "ok", "r": told.differing(one, two, oc.same_value)}, render.Imports())
+    assert lines == ["assert sink.send.call_args_list == [unittest.mock.call('a')]"]
+    with pytest.raises(render.NotRenderable):
+        render.value(h.canon(SimpleNamespace(**many)), render.Imports())
+
+
 def test_an_object_made_for_the_code_can_be_built_again_from_its_recipe():
     cursor = h.build({"magic": [{"execute": {"mock": {"ret": {"v": None}}}}, {"__iter__": {"l": [{"t": [{"v": "a"}]}]}, "__enter__": {"v": 1}}]})
     cursor.execute("SELECT 1")

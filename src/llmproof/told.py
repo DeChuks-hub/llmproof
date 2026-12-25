@@ -14,9 +14,15 @@ from typing import Callable
 from . import sql
 
 Same = Callable[[dict, dict], bool]  # outcomes.same_value
+CUT = {"trunc": "cut"}  # what canon left out of a value too large or too deep to record whole: nothing can be said of it
 _NOTHING: tuple[dict, ...] = ({"l": []}, {"d": []}, {"t": []}, {"s": []}, {"v": ""}, {"v": None})
 _SAME = {"trunc": "same"}  # in what differs (differing): the other version left this the same
 _SINCE = {"trunc": "changed since"}  # an argument your code changed after the call: what it was then, the mock can't say
+
+
+def by_name(pairs: list) -> dict[str, dict]:
+    """What an object holds, by attribute, or a call was given by name: without a name that was left out (CUT), as nobody knows it."""
+    return {key["v"]: value for key, value in pairs if key != CUT}
 
 
 def same_calls(a: list, b: list, same: Same) -> bool:
@@ -54,16 +60,19 @@ def same_call(a: list, b: list, same: Same) -> bool:
     if "t" not in a[0] or "t" not in b[0] or "d" not in a[1] or "d" not in b[1]:
         return True  # recorded in part
     mine, theirs = a[0]["t"], b[0]["t"]
-    named, others = ({key["v"]: value for key, value in call[1]["d"]} for call in (a, b))
+    named, others = (by_name(call[1]["d"]) for call in (a, b))
     asked, now = sql.statement(mine, named), sql.statement(theirs, others)
     if asked is not None and now is not None:
         return sql.same(asked, now)
+    if not all(_alike(x, y, same) for x, y in zip(mine, theirs)) or not all(_alike(named[name], others[name], same) for name in named if name in others):
+        return False
+    if len(named) < len(a[1]["d"]) or len(others) < len(b[1]["d"]):
+        return True  # what else the two were given wasn't all recorded
     left = {name: value for name, value in named.items() if name not in others and value != {"v": None}}
     more = {name: value for name, value in others.items() if name not in named and value != {"v": None} and "timeout" not in name}
     both = min(len(mine), len(theirs))
     besides, instead, neither = (mine[both:], more, left) if len(mine) > both else (theirs[both:], left, more)
-    return not neither and len(besides) == len(instead) and all(any(_alike(x, y, same) for y in instead.values()) for x in besides) \
-        and all(_alike(x, y, same) for x, y in zip(mine, theirs)) and all(_alike(named[name], others[name], same) for name in named if name in others)
+    return not neither and len(besides) == len(instead) and all(any(_alike(x, y, same) for y in instead.values()) for x in besides)
 
 
 def _alike(a: dict, b: dict, same: Same) -> bool:
@@ -85,7 +94,7 @@ def calls_in(recorded: dict, name: str) -> list[tuple[str, list]]:
         gives = _gives(val)
         return [(name, val), *(calls_in(gives, f"{name}.return_value") if gives else [])]
     if kind == "o" and val[2] is not None:
-        return [one for key, held in val[2].get("d", ()) for one in calls_in(held, f"{name}.{key['v']}")]
+        return [one for key, held in by_name(val[2].get("d", ())).items() for one in calls_in(held, f"{name}.{key}")]
     if kind == "d":
         return [one for key, held in val if "v" in key for one in calls_in(held, f"{name}[{key['v']!r}]")]
     return [one for at, held in enumerate(val) for one in calls_in(held, f"{name}[{at}]")] if kind in ("l", "t") else []
@@ -104,8 +113,8 @@ def differing(a: dict, b: dict, same: Same, shown: Callable[[dict, dict], dict] 
         beside = {name: held for name, held in (va[2] if len(va) > 2 else {}).items() if name != "awaited" or held != awaited(vb)} | within
         return {"calls": [va[0], None if same_calls(va, vb, same) else va[1], *([beside] if beside else [])]}
     if ka == kb == "o" and va[:2] == vb[:2] and va[2] and vb[2] and "d" in va[2] and "d" in vb[2]:
-        others = {key["v"]: held for key, held in vb[2]["d"]}  # which may hold more
-        return {"o": [*va[:2], {"d": [[key, differing(held, others[key["v"]], same, shown) if key["v"] in others else held] for key, held in va[2]["d"]]}]}
+        mine, others = by_name(va[2]["d"]), by_name(vb[2]["d"])  # which may hold more
+        return {"o": [*va[:2], {"d": [[{"v": key}, differing(held, others[key], same, shown) if key in others else held] for key, held in mine.items()]}]}
     if ka == kb == "d" and [key for key, _ in va] == [key for key, _ in vb]:
         return {"d": [[key, differing(x, y, same, shown)] for (key, x), (_, y) in zip(va, vb)]}
     if ka == kb and ka in ("l", "t") and len(va) == len(vb):
