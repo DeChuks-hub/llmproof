@@ -436,6 +436,44 @@ def test_a_function_that_never_ends_or_always_fails_is_let_go_and_all_is_as_it_w
     assert [getattr(builtins, name) for name in names] + [json.loads, json.JSONEncoder.default] == was
 
 
+def joined(row):
+    return "-".join([row["a"]]) + "-".join([row["b"]]) + "-".join([row["c"]]) + "-".join([row["d"]]) + "-".join([row["e"]]) + "-".join([row["f"]])
+
+
+def tidied(row):
+    return {key: re.sub(r"\\s+", " ", row[key]) for key in ("a", "b", "c", "d", "e", "f")}
+
+
+def nights(row):
+    first, last = datetime.datetime.strptime(row["a"], "%Y-%m-%d"), datetime.datetime.strptime(row["b"], "%Y-%m-%d")
+    return (last - first).days * row["c"], ",".join([row["d"], row["e"]]), row["f"]
+
+
+def parted(row):
+    return [*map(re.compile(" +").split, (row["a"], row["b"]))], [*map(re.compile(",").split, (row["c"], row["d"], row["e"]))], row["f"]
+
+
+@pytest.mark.parametrize("function", [joined, tidied, nights, parted], ids=lambda one: one.__name__)
+def test_each_value_that_is_refused_in_the_same_words_is_learnt(function):
+    # A function written in C says the same of each value it doesn't take. The second one was taken for a sign that the first
+    # guess was wrong, so no input ever got past the second date of a stay, and nothing of the function was checked.
+    seen = _shapes.Seen("row")
+    assert _shapes.look([seen], lambda: function(_shapes.given(seen))) == ""
+    assert sorted(seen.keys) == [*"abcdef"]
+
+
+def listed(row):
+    return ", ".join([row["name"], row["city"], str(row["count"]), f"{row['price']:.2f}", "%d" % int(row["year"])])
+
+
+def test_what_is_refused_is_told_from_what_was_made_a_text_on_the_line():
+    # The price was the last value the code took before join refused the name, and was said to be a text for it.
+    seen = _shapes.Seen("row")
+    assert _shapes.look([seen], lambda: listed(_shapes.given(seen))) == ""
+    assert {name: one.real for name, one in seen.keys.items()} == {"name": True, "city": True, "count": False, "price": False, "year": False}
+    assert seen.keys["name"].kinds() == seen.keys["city"].kinds() == ["str"] and "str" not in seen.keys["price"].kinds()
+
+
 def test_few_calls_are_enough():  # price * qty is new each time: that alone is no news
     calls = [0]
     seen = _shapes.Seen("order")
@@ -568,6 +606,7 @@ def test_a_function_is_watched_where_a_parameter_of_its_own_or_of_its_object_say
 # --------------------------------------------------------- whole checks
 
 SHOP = '''import json
+from datetime import datetime
 
 
 class Account:
@@ -603,9 +642,15 @@ def handle(event: dict) -> dict:
 
 def tidy(user):
     return user["name"].strip()
+
+
+def nights(stay):
+    first = datetime.strptime(stay["from"], "%Y-%m-%d")
+    last = datetime.strptime(stay["to"], "%Y-%m-%d")
+    return (last - first).days
 '''
 BREAKS = {'line["price"] * line["qty"]': 'line["price"]', 'out.get(row["city"], 0) + row["amount"]': 'row["amount"]', "if over > 0": "if over > 1",
-          ":.2f": ":.1f", 'body["n"] + 1': 'body["n"]', 'user["name"].strip()': 'str(user["name"]).strip()'}
+          ":.2f": ":.1f", 'body["n"] + 1': 'body["n"]', 'user["name"].strip()': 'str(user["name"]).strip()', "(last - first).days": "(last - first).days + 1"}
 
 
 def changed(code: str, swaps: dict) -> str:
@@ -623,9 +668,9 @@ def test_a_break_in_a_function_that_says_nothing_of_what_it_takes_is_proven(make
     result = checked(make_repo({"shop.py": SHOP}, {"shop.py": changed(SHOP, BREAKS)}))
     text = report.text(result)
     shown = {f.function.partition(".")[2]: f.call for f in result.findings if f.kind == "changed"}
-    assert sorted(shown) == ["by_city", "handle", "owing", "receipt", "total"], text  # each with a test that passes on the old code
+    assert sorted(shown) == ["by_city", "handle", "nights", "owing", "receipt", "total"], text  # each with a test that passes on the old code
     assert shown["owing"].startswith("owing(Account(balance=") and shown["receipt"].startswith("receipt(SimpleNamespace(customer=SimpleNamespace(name="), text
-    assert shown["total"] == "total({'lines': [{'price': 1.5, 'qty': 1}, {'price': 2.5, 'qty': 2}]})" and result.stats.functions == 6, text
+    assert shown["total"] == "total({'lines': [{'price': 1.5, 'qty': 1}, {'price': 2.5, 'qty': 2}]})" and result.stats.functions == 7, text
 
 
 STORE = '''class Account:

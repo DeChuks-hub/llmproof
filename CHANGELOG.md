@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **A function that parses two dates is tested.** To learn what a function takes, llmproof calls it with stand-ins, and
+  gives a plain value in the place of one that a part of Python written in C refuses, such as `strptime` or
+  `", ".join`. The next refusal in the same words it took for a wrong guess. So it never got past the second date of
+  `nights(stay)`, no input it made was one that the function takes, and nothing was checked, as a note said. Of 4 breaks
+  in such functions it proved none, and all 4 now. It tells the calls apart, and which value on a line was refused: the
+  name in `", ".join([name, f"{price:.2f}"])`, and not the price.
 - **A check goes on where a cleaner removes its temporary folder.** Between two of a check's runs that folder is empty,
   and programs that make room on a full disk, as Windows' Storage Sense does, take such folders. The check then ended in
   a `FileNotFoundError` of llmproof's own. The next run makes the folder again now.

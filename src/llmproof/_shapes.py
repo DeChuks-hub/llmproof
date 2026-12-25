@@ -340,9 +340,11 @@ class Watch:
         self.denied: list[Seen] = []  # values said in this call to be none of the kinds asked about
         self.nothing: list[Seen] = []  # and those given as None
         self.parted: tuple | None = None  # the text the code took apart last, and at what: line.split("=")
-        self.tried: dict[str, list] = {}  # an error of a function written in C -> the values it may have refused, not yet tried
+        self.tried: dict[tuple, tuple] = {}  # an error of a function written in C, and where -> (the values it may have refused, those
+        # that got a plain value to no avail)
+        self.whole: set[tuple] = set()  # the errors after which all of those got one
         self.steps, self.soon, self.until = 0, 0.0, 0.0
-        self.last: Seen | None = None  # the value the code took last: what a function written in C just refused
+        self.taken: list[Seen] = []  # what the code took in this call and has made nothing plain of: one of them a function written in C refused
         self.derived: list[tuple] = []  # (what was made, how, of what), in the order made: price * qty
         self.alike: list[tuple] = []  # values compared with, or added to, one another
         self.copied: list[Seen] = []  # those a dict was made of: dict(order), {**order}, User(**row)
@@ -386,20 +388,7 @@ class Watch:
                 one.sign("dict")
                 return True
         if isinstance(error, TypeError) and not _raised_here(error):
-            kinds = next((kinds for pattern, kinds in _WANTS if pattern.search(said)), ())
-            if said not in self.tried:
-                self.tried[said] = [one for one in _refused(error, self.last) if not one.real]
-            elif self.guess is not None and self.guess[0] == said:  # it wasn't that one
-                self.guess[1].real = False
-                if kinds:
-                    self.guess[1].signs.pop(kinds, None)
-            if not self.tried[said]:
-                return False
-            one = self.tried[said].pop(0)
-            self.guess, one.real = (said, one), True
-            if kinds and not one.shape():
-                one.sign(*kinds)
-            return True
+            return self._refusal((said, _place_in(error)), _refused(error, self.taken), next((kinds for pattern, kinds in _WANTS if pattern.search(said)), ()))
         if self.parted is not None and (isinstance(error, IndexError) or "to unpack" in said):  # key, value = line.split("=")
             seen, at = self.parted
             wanted = re.search(r"expected (?:at least )?(\d+)", said)
@@ -418,6 +407,29 @@ class Watch:
                 one.form = "float"
             return bool(left)
         return False
+
+    def _refusal(self, this: tuple, now: list[Seen], kinds: tuple) -> bool:
+        """Give a plain value for one of those that a function written in C may have refused (``now``, the likeliest first), or for the next
+        one where that made no difference; for all of them where none alone did. ``this``: the error, and where."""
+        first, back = self.tried.setdefault(this, (now, []))
+        if self.guess is not None and self.guess[0] == this:
+            if any(one not in first for one in now):  # it was that one: the code went on to the next, in a loop
+                first, back = self.tried[this] = now, []
+            else:
+                self.guess[1].real = False
+                if kinds:
+                    self.guess[1].signs.pop(kinds, None)
+                back.append(self.guess[1])
+        chosen = [one for one in now if one not in back][:1]
+        if not chosen and len(back) > 1 and this not in self.whole:  # it refuses each of them: compare(row["a"], row["b"])
+            self.whole.add(this)
+            chosen = back
+        for one in chosen:
+            one.real = True
+            if kinds and not one.shape():
+                one.sign(*kinds)
+        self.guess = (this, chosen[0]) if len(chosen) == 1 else None
+        return bool(chosen)
 
     def settle(self) -> None:
         """After a call: what was seen of a value made of others is true of them too, and values compared are of one kind."""
@@ -525,15 +537,26 @@ _WRITTEN = ((re.compile(r"invalid literal for int\(\) with base \d+: '(.*)'"), "
             (re.compile(r"time data '(.*)' does not match format '(.*)'"), ""))
 
 
-def _refused(error: BaseException, last: Seen | None) -> list[Seen]:
-    """The values that a function written in C took no stand-in for: those the line that called it names, or the last one taken."""
+def _refused(error: BaseException, taken: list[Seen]) -> list[Seen]:
+    """The values that a function written in C may have taken no stand-in for: those the line that called it names, or the last ones taken."""
     frames = [frame for frame, _ in traceback.walk_tb(error.__traceback__) if frame.f_code.co_filename != __file__]
     for frame in reversed(frames[-3:]):
         named = [frame.f_locals.get(name) for name in dict.fromkeys(re.findall(r"\w+", _line(frame)))]
         found = [_seen(value) for value in named if type(value) is Stand and not _seen(value).shape()]
         if found:
             return found
-    return [last] if last is not None else []
+    return sorted(taken[:-5:-1], key=lambda one: bool(one.shape()))
+
+
+def _place_in(error: BaseException) -> tuple:
+    """Where the code that called what raised an error stands: two calls of strptime refuse what they are given in the same words."""
+    place: tuple = (None, 0)
+    at = error.__traceback__
+    while at is not None:
+        if at.tb_frame.f_code.co_filename != __file__:
+            place = at.tb_frame.f_code, at.tb_lasti
+        at = at.tb_next
+    return place
 
 
 def _line(frame: types.FrameType) -> str:
@@ -578,7 +601,8 @@ def _rounds(watch: Watch, call: typing.Callable[[], object], enough: int) -> str
     quiet, ended = 0, ""
     for _ in range(ROUNDS):
         before = watch.news, len(watch.bad)
-        watch.steps, watch.last, watch.asked = 0, None, None
+        watch.steps, watch.asked = 0, None
+        watch.taken.clear()
         watch.denied.clear()
         watch.nothing.clear()
         mended, ended = False, ""
@@ -697,8 +721,17 @@ def _kid(stand: Stand, where: str, key, seen: Seen, owner: Stand | None = None):
     kids = _kids(stand)
     if (where, key) not in kids:
         kids[(where, key)] = given(seen, owner)
-    _WATCH[0].last = seen
+    if type(kids[(where, key)]) is Stand:
+        _used(seen)
+        _WATCH[0].taken.append(seen)
     return kids[(where, key)]
+
+
+def _used(seen: Seen) -> Seen:
+    """Once the code has made a text or a number of a value, that is what a function written in C is given."""
+    taken = _WATCH[0].taken
+    taken[:] = [one for one in taken if one is not seen]
+    return seen
 
 
 def given(seen: Seen, owner: Stand | None = None):
@@ -851,12 +884,12 @@ class Stand:
 
     # -- a text
     def __str__(self) -> str:
-        return str(sample(_seen(self)))
+        return str(sample(_used(_seen(self))))
 
     __repr__ = __str__
 
     def __format__(self, spec: str) -> str:
-        seen = _seen(self)
+        seen = _used(_seen(self))
         if spec[-1:] and spec[-1:] in "eEfFgG%n,":
             seen.sign(*_NUMBER)
         elif spec[-1:] and spec[-1:] in "dxXob":
@@ -869,22 +902,20 @@ class Stand:
             return str(self)
 
     def __fspath__(self) -> str:
-        _seen(self).sign("path", "str")
+        _used(_seen(self)).sign("path", "str")
         return str(sample(_seen(self)))
 
     # -- a number
     def __int__(self) -> int:
-        seen = _seen(self)
-        seen.sign("int", "float", "str")
+        _used(_seen(self)).sign("int", "float", "str")
         return 2
 
     def __float__(self) -> float:
-        seen = _seen(self)
-        seen.sign("float", "int", "str")
+        _used(_seen(self)).sign("float", "int", "str")
         return 2.0
 
     def __index__(self) -> int:
-        _seen(self).sign("int")
+        _used(_seen(self)).sign("int")
         return 1
 
     def __hash__(self) -> int:
