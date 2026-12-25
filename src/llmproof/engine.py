@@ -5825,7 +5825,8 @@ class _Run:
                 facts.insert(1, ("when", f"{c.extra['when']} ({how})"))
                 facts.insert(4, ("otherwise", _otherwise(c.extra.get("away"), c.extra.get("asks", False))))
             left = [state for name, state in (c.check_args or {}).items() if name != "ran"]
-            if left and not (all(map(told_mod.holds, left)) and " calling " in before + now):  # said there already
+            if left and not self._new_defaults_within(c) and not (  # its objects were others from the start, or it is said there already
+                    all(map(told_mod.holds, left)) and " calling " in before + now):
                 facts.insert(3, ("arguments", "it now leaves its arguments in a different state"))
             for name, was, new in reversed(self._new_defaults(c)):
                 facts.insert(1, ("left out", f"{name}, whose default was {render.text(was)} and is {render.text(new)} now"))

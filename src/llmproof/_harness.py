@@ -1622,20 +1622,37 @@ def _name_classes(seen: dict) -> None:
 
 
 def _class_with(seen: dict) -> list | None:
-    """The class of yours whose objects have every attribute the code reads of a value: the one named as the value is, or the one with the
-    fewest others."""
+    """The class of yours whose objects have every attribute the code reads of a value, and take the calls it makes: the one named as the
+    value is, or the one with the fewest others."""
     names = {*seen["of"], *(name for name, part in (("__iter__", "item"), ("__enter__", "enters")) if seen[part])}
     called, found = "".join(filter(str.isalnum, seen["name"])).lower(), []
     for cls in _your_classes():
         if names <= _named_in(cls):
             has = _has(cls)
-            if names <= has:
+            if names <= has and all(_takes_call(cls, name, *how) for name, ways in seen["calls"].items() for how in ways):
                 found.append((cls.__name__.lower() != called, len(has - names), cls.__module__, cls.__qualname__))
     for *_, name, qualname in sorted(found)[:5]:
         spec, _ = describe(_resolve(name, qualname))
         if spec is not None and spec[0] in ("class", "made"):
             return [name, qualname]
     return None
+
+
+def _takes_call(cls: type, name: str, count: int, named: list) -> bool:
+    """Whether a method of a class can be called with so many arguments, and with these by name. The ``get`` of a dict of yours can't be
+    the one of ``client.get(url, timeout=5)``."""
+    raw = inspect.getattr_static(cls, name, None)
+    try:
+        signature = inspect.signature(getattr(cls, name))
+    except (AttributeError, TypeError, ValueError):  # set on each object, or in C with no word on what it takes
+        return True
+    if isinstance(raw, (property, functools.cached_property)):
+        return True
+    try:
+        signature.bind(*([] if isinstance(raw, (staticmethod, classmethod)) else [None]), *range(count), **dict.fromkeys(named))
+    except TypeError:
+        return False
+    return True
 
 
 _is_yours = functools.lru_cache(maxsize=None)(_own_module)

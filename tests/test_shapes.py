@@ -329,6 +329,9 @@ def said(tree: dict) -> str:
 def _beside_the_harness(monkeypatch):
     """The harness finds _shapes.py beside it as llmproof_shapes, where a check runs it."""
     monkeypatch.setitem(sys.modules, "llmproof_shapes", _shapes)
+    # the whole suite is one process: the classes of other test files, a pipe that always breaks among them, are no classes of yours
+    known = h._your_classes
+    monkeypatch.setattr(h, "_your_classes", lambda: (cls for cls in known() if cls.__module__ == __name__ or not cls.__module__.startswith("test_")))
 
 
 def texts(function) -> list:

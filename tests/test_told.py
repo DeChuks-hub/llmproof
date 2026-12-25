@@ -102,9 +102,52 @@ def measured(order, metrics):
     return order["total"] * 2
 
 
+class Config(dict):
+    """The ``client`` of ``client.get(url, timeout=5)`` for all its ``get``, before 25 December 2026: every call then raised a TypeError."""
+
+
+class Chunks:
+    def __init__(self, text: str = "") -> None:
+        self.text = text
+
+    def read(self, size):
+        return self.text[:size].encode()
+
+
+class Till:
+    def __init__(self, open: bool = True) -> None:
+        self.open = open
+
+    def ring(self, amount, *, note=""):
+        return f"{amount}{note}" if self.open else ""
+
+    @staticmethod
+    def rounded(amount):
+        return round(amount)
+
+
+def fetched(client, url):
+    return client.get(url, timeout=5).pages
+
+
+def content(stream):
+    return stream.read().decode()
+
+
+def rung(till, amount):
+    return till.ring(till.rounded(amount), note="a")
+
+
+def wrongly_rung(till, amount):
+    return till.ring(amount, 5, note="a")
+
+
 @pytest.fixture(autouse=True)
 def _beside_the_harness(monkeypatch):
     monkeypatch.setitem(sys.modules, "llmproof_shapes", _shapes)
+    # the whole suite is one process: the classes of other test files, a pipe that always breaks among them, are no classes of yours
+    known = h._your_classes
+    monkeypatch.setattr(h, "_your_classes", lambda: (cls for cls in known() if cls.__module__ == __name__ or not cls.__module__.startswith("test_")))
 
 
 def ran(function, rows: int = 1) -> list:
@@ -119,6 +162,17 @@ def ran(function, rows: int = 1) -> list:
             "params": [{"name": p.name, "kind": p.kind, "default": p.default} for p in target.params]}
     return [(row, render.call(meta, row, render.Imports())[1], h.call_once(target, row, watchdog, 5.0))
             for row in h.plan(target.params, 200, h.Gen(0, {}))[:rows]]
+
+
+@pytest.mark.parametrize("function, call", [
+    (fetched, "fetched(SimpleNamespace(get=unittest.mock.Mock(return_value=SimpleNamespace(pages='hello'))), 'hello')"),
+    (content, "content(BytesIO(initial_bytes=b'data'))"),
+    (rung, "rung(Till(open=True), 2.5)"),
+    (wrongly_rung, "wrongly_rung(SimpleNamespace(ring=unittest.mock.Mock(return_value='hello')), 2.5)"),
+], ids=lambda one: getattr(one, "__name__", ""))
+def test_a_class_of_yours_stands_for_an_object_only_if_its_methods_take_the_calls(function, call):
+    ((_, text, outcome),) = ran(function)
+    assert text == call and outcome["k"] == "ok", (text, outcome)
 
 
 def told_to(function) -> list:

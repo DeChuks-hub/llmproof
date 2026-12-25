@@ -75,6 +75,7 @@ class Seen:
         self.keys: dict[str, Seen] = {}  # what it holds by name, as a dict
         self.attrs: dict[str, Seen] = {}
         self.methods: set = set()  # which of its attributes are called
+        self.called: set = set()  # how it was, as a method: (1, ("timeout",)), one argument by place and that one by name
         self.maybe: set = set()  # keys and attributes the code can do without
         self.places: dict[int, Seen] = {}  # what it holds by place: row[0]
         self.size = 0  # how many an unpacking asks for: a, b = pair
@@ -174,6 +175,7 @@ class Seen:
             both.near += [value for value in one.near if value not in both.near]
             both.looked += one.looked
             both.methods |= one.methods
+            both.called |= one.called
             both.size, both.least, both.form = max(both.size, one.size), max(both.least, one.least), both.form or one.form
             both.tested, both.other = both.tested or one.tested, both.other or one.other
             both.apart, both.hashed = both.apart or one.apart, both.hashed or one.hashed
@@ -268,6 +270,7 @@ class Seen:
             out["maybe"] = sorted(name for name in self.maybe if name in held)
             if shape == "object":
                 out["methods"] = sorted(name for name in self.methods if name in held)
+                out["calls"] = {name: [[count, [*named]] for count, named in sorted(held[name].called)] for name in out["methods"]}
                 out["file"] = self.file()
                 # besides its attributes: ``for row in cursor``, ``with connection:``
                 out["item"] = self.item.tree(depth + 1) if self.item is not None else None
@@ -899,6 +902,7 @@ class Stand:
             _seen(owner).binary = True
         if owner is None:
             return _kid(self, "gives", None, seen.part("gives"))
+        seen.called.add((len(args), tuple(sorted(kwargs))))
         if seen.name not in _seen(owner).methods:
             _seen(owner).methods.add(seen.name)
             watch.news += 1
