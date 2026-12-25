@@ -13,6 +13,7 @@ import copy
 import datetime
 import enum
 import inspect
+import itertools
 import json
 import math
 import re
@@ -26,7 +27,7 @@ from typing import Any, Dict, List, Optional
 import pytest
 
 from llmproof import _harness as h
-from llmproof import _shapes, report, targets
+from llmproof import _shapes, engine, report, targets
 from llmproof.engine import Options, check
 
 # --------------------------------------------------------- functions that say nothing, or little, of what they take
@@ -432,7 +433,7 @@ def test_a_function_that_never_ends_or_always_fails_is_let_go_and_all_is_as_it_w
     was, began = [getattr(builtins, name) for name in names] + [json.loads, json.JSONEncoder.default], time.monotonic()
     (tree,) = read(function.__name__).values()
     assert learnt is None or said(tree) == learnt
-    assert time.monotonic() - began < _shapes.SECONDS + 3
+    assert time.monotonic() - began < _shapes.SECONDS * _shapes.SLOWER + 3  # so much where other work has the processor
     assert [getattr(builtins, name) for name in names] + [json.loads, json.JSONEncoder.default] == was
 
 
@@ -472,6 +473,24 @@ def test_what_is_refused_is_told_from_what_was_made_a_text_on_the_line():
     assert _shapes.look([seen], lambda: listed(_shapes.given(seen))) == ""
     assert {name: one.real for name, one in seen.keys.items()} == {"name": True, "city": True, "count": False, "price": False, "year": False}
     assert seen.keys["name"].kinds() == seen.keys["city"].kinds() == ["str"] and "str" not in seen.keys["price"].kinds()
+
+
+def test_a_busy_machine_learns_as_much_as_an_idle_one(monkeypatch):
+    # On 25 December 2026 a correct change was "proven" to break: db.executemany(...) in place of db.execute(...). While other work had the
+    # processor, the two seconds that llmproof watches for were over before it saw the call, so the db it made had no executemany.
+    clock = itertools.count(step=0.5)  # each look at it is half a second later
+    monkeypatch.setattr(_shapes, "time", SimpleNamespace(monotonic=lambda: float(next(clock)), process_time=time.process_time))
+    seen = _shapes.Seen("row")
+    _shapes.look([seen], lambda: joined(_shapes.given(seen)))
+    assert set("abcdef") <= set(seen.tree()["of"])
+
+
+def test_calls_that_wait_are_let_go_too(monkeypatch):
+    clock = itertools.count(step=10.0)
+    monkeypatch.setattr(_shapes, "time", SimpleNamespace(monotonic=lambda: float(next(clock)), process_time=lambda: 0.0))
+    calls = []
+    _shapes.look([_shapes.Seen("row")], lambda: calls.append(1))
+    assert len(calls) == 1
 
 
 def test_few_calls_are_enough():  # price * qty is new each time: that alone is no news
@@ -766,3 +785,44 @@ def test_a_function_no_input_got_through_is_named_and_not_counted_and_one_that_l
     notes = " ".join(result.notes)
     assert "skipped seal.opened: in the old version too, each input llmproof made ended in an error (ValueError: damaged)" in notes, report.text(result)
     assert re.search(r"seal\.settled: in the old version too, 1\d\d of the 200 inputs .+ were compared on \d only", notes), report.text(result)
+
+
+# --------------------------------------------------------- what llmproof had not seen
+
+def raised(name: str, said: str) -> dict:
+    return {"k": "raise", "x": ["builtins", name], "msg": said}
+
+
+PLAIN = {"is": "plain", "name": "x", "kinds": [], "near": [], "form": "", "apart": None, "hashed": False, "tested": False, "or": []}
+TOLD_OF = {"db": {"is": "object", "name": "db", "of": {"execute": PLAIN, "commit": PLAIN}, "maybe": [], "methods": [], "class": None, "or": []},
+           "rows": {"is": "list", "name": "rows", "least": 0, "or": [], "item":
+                    {"is": "record", "name": "row", "of": {"name": PLAIN, "price": PLAIN}, "maybe": [], "or": []}}}
+ROWS = [{"ns": {}}, {"l": [{"d": [[{"v": "name"}, {"v": "a"}], [{"v": "price"}, {"v": 3}]]}]}]
+
+
+@pytest.mark.parametrize("now, code, found", [
+    (raised("AttributeError", "'types.SimpleNamespace' object has no attribute 'executemany'"), "", ("executemany", "db", "object")),
+    (raised("KeyError", "'discount'"), "row['discount']", ("discount", "row", "record")),
+    (raised("KeyError", "'discount'"), 'row["discount"]', ("discount", "row", "record")),
+    (raised("KeyError", "'a'"), "PRICES[row['name']]", None),
+    (raised("KeyError", "'price'"), "row.pop('price'); row['price']", None),
+    (raised("AttributeError", "'dict' object has no attribute 'total'"), "row.total", None),
+    (raised("AttributeError", "'types.SimpleNamespace' object has no attribute 'commit'"), "", None),
+    (raised("TypeError", "unsupported operand type(s)"), "", None),
+], ids=["an attribute", "a key", "a key in other quotes", "a key of a table of yours", "a key the old code reads too", "of another kind", "one the old code reads",
+        "another error"])
+def test_a_name_that_llmproof_had_not_seen_the_change_read_is_known_by_the_error(now, code, found):
+    name = engine._unlearnt(TOLD_OF, now, ROWS, code)
+    assert (name and (name["name"], name["of"], name["is"])) == found
+
+
+def test_an_input_that_ends_for_want_of_such_a_name_is_not_compared(tmp_path):
+    (tmp_path / "shop.py").write_text("def add_all(db, rows):\n    db.executemany(rows)\n", encoding="utf-8")
+    t = targets.Target("shop.py", "shop", ".", "add_all", 1, 2, {2}, {})
+    t.shapes = TOLD_OF
+    run = engine._Run.__new__(engine._Run)
+    run.root, run.given = tmp_path, {}
+    ok, ended = {"k": "ok", "r": {"v": None}}, raised("AttributeError", "'types.SimpleNamespace' object has no attribute 'executemany'")
+    pairs = [(ok, ended), (ok, raised("TypeError", "no")), (ok, dict(raised("ValueError", "no rows"), deliberate=True))]
+    assert run._ended_short(t, {"inputs": [ROWS] * 3}, pairs, [0, 1, 2]) == ({0}, [])
+    assert [one["name"] for one in t.fresh] == ["executemany"]  # which a note names

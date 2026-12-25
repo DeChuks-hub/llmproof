@@ -37,7 +37,8 @@
   are made of that, `total({'lines': [{'price': 1.5, 'qty': 1}]})` or `owing(Account(balance=0.0, limit=-1))`, and all
   26 are proven. The inputs hold what the old version reads. A key or an attribute that only the new one reads is
   named in a note, so that you can check that each caller gives it, and counts as a break only where the change made
-  it up: `line['quantity']` in place of `line['qty']`, with nothing in your project that names it. A function that
+  it up: `line['quantity']` in place of `line['qty']`, with nothing in your project that names it. How much it learns
+  doesn't depend on what else your machine is doing: it counts the processor's time, not the clock's. A function that
   none of the inputs got through, in the old version either, or whose calls all ran past their time limit, is named in
   a note that says so, and no longer counted as checked.
 - **Inputs whose values know one another.** llmproof made up each argument on its own, so `name` was a key of `prices`

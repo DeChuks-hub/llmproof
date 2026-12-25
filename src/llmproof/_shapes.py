@@ -36,8 +36,9 @@ import typing
 ROUNDS = 60  # calls of one function with stand-ins, at most
 DEEP = 4  # a value this deep inside another holds nothing: what walks a tree comes to its end
 STEPS = 20_000  # things done with stand-ins in one call: past them it is stopped, as an endless loop
-SECONDS = 2.0  # for all the calls of one function
+SECONDS = 2.0  # for all the calls of one function, of the processor's time: a machine with other work learns as much as an idle one
 SOON = 0.5  # from then on two calls that show nothing new are enough
+SLOWER = 4  # times as long by the clock, for calls that wait
 
 _BUILT_IN: dict = {"str": str, "bytes": bytes, "list": list, "dict": dict, "set": set, "date": datetime.date,
                    "datetime": datetime.datetime, "timedelta": datetime.timedelta, "path": pathlib.Path}
@@ -260,6 +261,15 @@ class Seen:
         return {"is": shape or "plain", **out, "or": [*others[:3], *(["any"] if self.other else [])]}
 
 
+def within(tree: dict) -> typing.Iterator[dict]:
+    """What was seen of a value (Seen.tree), and of each that it holds."""
+    yield tree
+    of = tree.get("of") or ()
+    held = [*of.values()] if isinstance(of, dict) and "is" not in of else [of] if isinstance(of, dict) else [*of]
+    for one in [*held, *(tree[part] for part in ("item", "key", "value", "enters") if tree.get(part))]:
+        yield from within(one)
+
+
 def agreed(old: dict, new: dict, fresh: list) -> dict:
     """What the inputs for two versions of a function are made of, for one value: what the old one reads of it (Seen.tree), as that is
     what your callers give, and what the new one says where the old one leaves it open: its kind, what it is compared with. ``fresh``
@@ -343,7 +353,7 @@ class Watch:
         self.tried: dict[tuple, tuple] = {}  # an error of a function written in C, and where -> (the values it may have refused, those
         # that got a plain value to no avail)
         self.whole: set[tuple] = set()  # the errors after which all of those got one
-        self.steps, self.soon, self.until = 0, 0.0, 0.0
+        self.steps, self.began = 0, (time.process_time(), time.monotonic())
         self.taken: list[Seen] = []  # what the code took in this call and has made nothing plain of: one of them a function written in C refused
         self.derived: list[tuple] = []  # (what was made, how, of what), in the order made: price * qty
         self.alike: list[tuple] = []  # values compared with, or added to, one another
@@ -356,9 +366,14 @@ class Watch:
         """Whether it is the project's code that asks there."""
         return frame.f_code.co_filename != __file__ and self.own(frame.f_globals.get("__name__", ""))
 
+    def spent(self) -> float:
+        """How much of its time it has used, in seconds."""
+        used, began = self.began
+        return max(time.process_time() - used, (time.monotonic() - began) / SLOWER)
+
     def step(self) -> None:
         self.steps += 1
-        if self.steps > STEPS or self.steps % 256 == 0 and time.monotonic() > self.until:
+        if self.steps > STEPS or self.steps % 256 == 0 and self.spent() > SECONDS:
             raise Enough
 
     def answer(self, first: bool = True) -> bool:
@@ -585,8 +600,6 @@ def look(roots: list[Seen], call: typing.Callable[[], object], named: typing.Ite
     new of the values at ``roots``. ``named``: the keys its code names, of which some may be read from a copy the watch can't
     follow. Gives how the last call ended: "" where it returned."""
     watch = _WATCH[0] = Watch(own)
-    now = time.monotonic()
-    watch.soon, watch.until = now + SOON, now + SECONDS
     ended = _rounds(watch, call, quiet)
     known = {name for root in roots for one in _walk(root) for name in one.keys}
     unread = [name for name in dict.fromkeys(named) if name not in known] if watch.copied else []
@@ -628,7 +641,7 @@ def _rounds(watch: Watch, call: typing.Callable[[], object], enough: int) -> str
                 watch.bad.add(watch.asked)
         watch.settle()
         quiet = 0 if mended or before != (watch.news, len(watch.bad)) else quiet + 1
-        if quiet == enough or time.monotonic() > (watch.soon if quiet > 1 else watch.until):
+        if quiet == enough or watch.spent() > (SOON if quiet > 1 else SECONDS):
             break
     return ended
 

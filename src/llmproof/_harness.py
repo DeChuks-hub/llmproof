@@ -1540,12 +1540,11 @@ def watch_reads(target: Target, watchdog: Watchdog, timeout: float, named: list)
 
 def _name_classes(seen: dict) -> None:
     """Say, beside what was seen of a value and of what it holds, which class of yours has all that the code reads of it."""
-    if seen["is"] == "object" and "class" not in seen:
-        seen["class"] = _class_with(seen)
-    of = seen.get("of", ())
-    held = [*of.values()] if isinstance(of, dict) and "is" not in of else [of] if isinstance(of, dict) else [*of]
-    for one in [*held, *(seen[part] for part in ("item", "key", "value") if part in seen)]:
-        _name_classes(one)
+    import llmproof_shapes as shapes  # as in watch_reads
+
+    for one in shapes.within(seen):
+        if one["is"] == "object" and "class" not in one:
+            one["class"] = _class_with(one)
 
 
 def _class_with(seen: dict) -> list | None:

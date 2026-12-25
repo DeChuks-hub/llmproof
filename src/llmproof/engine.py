@@ -1907,6 +1907,23 @@ def _name_wanted(fresh: list[dict], outcome: dict) -> dict | None:
     return None
 
 
+_NOT_MADE = re.compile(r"(?:'types\.SimpleNamespace'|Mock) object has no attribute '(\w+)'")
+
+
+def _unlearnt(shapes: dict[str, dict], outcome: dict, row: list, code: str) -> dict | None:
+    """The name for want of which a call ended (as in Target.fresh), where llmproof made what lacks it, of what it saw the code read, and had
+    not seen it read that: watching it took too long, or the calls that did went another way. ``code``: the function's."""
+    error, said = outcome["x"][1], outcome.get("msg") or ""
+    lacks = _NOT_MADE.search(said) if error == "AttributeError" else None
+    name = lacks.group(1) if lacks else said[1:-1] if _invented_key(outcome, row) and re.search(rf"(['\"]){re.escape(said[1:-1])}\1", code) else ""
+    shape = "object" if lacks else "record"
+    holders = [one for tree in shapes.values() for one in _shapes.within(tree) if one["is"] == shape and name not in one["of"]] if name else []
+    if not holders:
+        return None
+    holder = next((one for one in holders if one.get("class")), holders[0])
+    return {"name": name, "of": holder["name"], "is": shape, "needed": True, "gone": [*holder["of"]], "class": holder.get("class")}
+
+
 def _as_read(name: dict) -> str:
     """How code reads such a name: `line['discount']`, `request.query`, `row[2]`."""
     whole = f"{name['of']}.{name['name']}" if name["is"] == "object" else f"{name['of']}[{name['name']!r}]"
@@ -3114,13 +3131,17 @@ class _Run:
         reads, and your callers may give more by now: ``line["discount"]``, which the same change adds to each line. Unless the change made
         the name up, as far as your project shows (_made_up): then that is what it breaks. And the names it made up."""
         yours, found, made_up = set(cur.get("yours", ())), set(), []
-        for i in diffs if t.fresh else ():
+        learnt, code = bool(t.fresh), self._code_of(t) if diffs and t.shapes else ""
+        for i in diffs if t.shapes else ():
             before, now = pairs[i]
             if before["k"] == "ok" and now["k"] == "raise" and i not in yours:
                 name = _name_wanted(t.fresh, now)
+                if name is None:
+                    name = _unlearnt(t.shapes, now, cur["inputs"][i], code)
+                    t.fresh += [name] if name is not None else []
                 if name is not None and self._made_up(t, name):
                     made_up.append(name)
-                elif name is not None or now.get("deliberate"):
+                elif name is not None or learnt and now.get("deliberate"):
                     found.add(i)
         return found, made_up
 
