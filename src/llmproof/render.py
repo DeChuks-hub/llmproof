@@ -705,8 +705,9 @@ def sequence(self_recipe, steps: list, expect: dict, imp: Imports, asks: dict | 
     lines = [f"obj = {value(self_recipe, imp)}"]
     exprs = []
     for n, (meta, args) in enumerate(steps):
-        _, expr, _ = call(dict(meta, kind="method"), [self_recipe, *args], imp)
-        exprs.append(_text(dict(meta, kind="method"), [self_recipe, *args], expr))
+        meta = dict(meta, kind="property" if meta.get("kind") == "property" else "method")
+        _, expr, _ = call(meta, [self_recipe, *args], imp)
+        exprs.append(_text(meta, [self_recipe, *args], expr))
         lines += [expr] if n < len(steps) - 1 else _asking(expr, expect, imp, asks) if asks else assertion(expr, expect, imp)
     return lines, "; ".join([lines[0], *exprs])
 

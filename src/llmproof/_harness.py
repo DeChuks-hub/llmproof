@@ -4211,20 +4211,31 @@ def _relabel(outcome: dict, back: dict) -> None:
 _METHODS: dict = {}  # (class, method) -> its Target, for sequences
 
 
-def run_sequence(module, cls_name: str, sequence: dict, watchdog: Watchdog, timeout: float, defaults: dict | None = None) -> dict:
+def run_sequence(module, cls_name: str, sequence: dict, watchdog: Watchdog, timeout: float, defaults: dict | None = None,
+                 trace: str | None = None, only=None, left: bool = False) -> dict:
     """One object, then its methods called on it in turn: {"k": "seq", "steps": [each step's outcome, as
-    call_once records it]}. A step that can't be made ends the sequence there. The programs a step asked for are its own and
-    those of the steps before it. ``defaults`` are those each method has in the version the steps were planned for (at_defaults)."""
+    call_once records it]}. A step that can't be made ends the sequence there; one named ".size" reads that attribute. The programs a step
+    asked for are its own and those of the steps before it. ``defaults`` are those each method has in the version the steps were planned
+    for (at_defaults). With ``left``, "left" is what the object holds in the end. With ``trace``, "lines" are the lines of that file
+    (``only`` of these) that ran, as the object was made and in each step."""
     _start_again()
+    tracer = LineTrace(trace, only) if trace else None
     try:
+        if tracer is not None:
+            tracer.start()
         obj = build(sequence["self"])
     except BaseException as exc:  # the class's constructor rejected the input
         return {"k": "skip", "why": f"could not build the object: {type(exc).__name__}: {_safe_str(exc)}"}
-    steps = []
+    finally:
+        if tracer is not None:
+            tracer.stop()
+    steps: list[dict] = []
+    lines: set[int] = set(tracer.seen) if tracer is not None else set()
     for name, row in sequence["steps"]:
         try:
             if (cls_name, name) not in _METHODS:
-                _METHODS[cls_name, name] = resolve_target(module, f"{cls_name}.{name}")
+                _METHODS[cls_name, name] = resolve_target(module, f"{cls_name}.{name}") if name[0] != "." else Target(
+                    "property", None, [Param("self", "SELF", ("any",), True, None, cls_name)], inspect.Parameter.empty, attr=name[1:])
             row, = at_defaults([row], (defaults or {}).get(name) or {}, _METHODS[cls_name, name].params[1:])
             values = [build(r) for r in row]
         except BaseException as exc:
@@ -4234,10 +4245,32 @@ def run_sequence(module, cls_name: str, sequence: dict, watchdog: Watchdog, time
         # it (an iterator it holds, read to its end), so the next step would find what no caller leaves.
         method = _METHODS[cls_name, name]
         given = [sequence["self"], *row]
-        outcome = _ran(_said(call_with(method, [obj, *values], watchdog, timeout, state=False), given, method.params), given, method.params)
+        outcome = _ran(_said(call_with(method, [obj, *values], watchdog, timeout, trace, only, state=False), given, method.params), given,
+                       method.params)
         outcome.pop("c", None)
+        lines.update(outcome.pop("lines", ()))
         steps.append(outcome)
-    return _wrote({"k": "seq", "steps": steps})
+    told: dict = {"k": "seq", "steps": steps}
+    if trace:
+        told["lines"] = sorted(lines)
+    if left and all(step["k"] in ("ok", "raise") for step in steps):
+        try:
+            told["left"] = canon(obj, budget=[LEFT])
+        except Exception:
+            pass  # it can't be read (_state)
+    return _wrote(told)
+
+
+LEFT = 300  # of the values an object holds, how many a run of calls says it left there: enough for what a few calls put into it
+
+
+def _fills(calls: list, outcomes: list) -> bool:
+    """Whether one of these calls of a method, each on an object of its own, left it another one than it was."""
+    for row, outcome in zip(calls, outcomes):
+        now = ((outcome or {}).get("m") or {}).get("0")
+        if now is not None and _sort_key(now) != _sort_key(_state(build(row[0]))):
+            return True
+    return False
 
 
 # ------------------------------------------------------------------ laws
@@ -4682,8 +4715,9 @@ def main(job_path: str) -> None:
                 state["target"], state["index"] = name, i
                 position.set(number, i)
                 watchdog.ready(spec.get("call_timeout", 2.0))
-                entry["outcomes"][i] = run_sequence(module, spec["qualname"], inputs[i], watchdog,
-                                                    spec.get("call_timeout", 2.0), spec.get("defaults"))
+                entry["outcomes"][i] = run_sequence(
+                    module, spec["qualname"], inputs[i], watchdog, spec.get("call_timeout", 2.0), spec.get("defaults"),
+                    getattr(module, "__file__", None) if spec.get("trace_lines") else None, spec.get("trace_lines"), bool(spec.get("left")))
             state["target"] = None
             watchdog.rest()
             save()
@@ -4775,6 +4809,8 @@ def main(job_path: str) -> None:
                 verdicts = check_laws(target, calls[i], kept, laws, watchdog, timeout, state)
                 if verdicts:
                     outcome.setdefault("law", {}).update(verdicts)
+        if spec.get("fills") and target.kind in ("method", "property"):  # to be called before others, on one object (engine._steps)
+            entry["fills"] = _fills(calls, entry["outcomes"])
         varies = {entry.get("varies"), spec.get("varies")} - {None}
         for outcome in entry["outcomes"] if varies else ():
             if outcome is not None and "ran" in outcome:

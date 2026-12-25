@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **A class is tried in use.** Most objects are filled by calls, and `pop` on a new stack gives nothing, whatever a
+  change did to it. llmproof made 40 runs of calls for a class, drawn by lot, and mostly gave each call the same
+  value. So a stack whose `pop` takes its first item, a cache that forgets the newest entry or an account whose
+  `deposit` replaces the balance was "held": of 27 plain breaks in classes that only their own methods fill it proved
+  14, and all 27 now. It makes about a thousand runs, the shortest first, each with other values and with ones that
+  come back, and reads properties, attributes, `len()` and `in` as well. A run that shows a difference is cut down to
+  the calls it takes, `obj = Stack(); obj.push(3); obj.push(0); obj.pop()`, and the finding is of the changed method
+  that ran in it.
 - **A special method reads as code calls it.** A finding on `__len__` said `Cart(items=[1]).__len__()`, and its test
   asserted `obj.__contains__(3) is True`, which nobody writes. They say `len(Cart(items=[1]))` and `(3 in obj) is
   True` now. llmproof calls them so as well, and compares what Python makes of the answer: `False` in place of
