@@ -3325,6 +3325,49 @@ def search(target, entry: dict, gen, goals: list, body: list, only, run) -> dict
 
 # ------------------------------------------------------------------ calling
 
+
+class Printed(io.BytesIO):
+    """What the code under test prints: its sys.stdout writes here while a call is made (_call_with). Kept up to a limit, as a call may
+    print without end, and only from the thread that makes the call, as another's lines come when they come."""
+
+    LIMIT = 10_000  # bytes: some 200 lines
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.kept, self.more, self.thread = bytearray(), False, 0
+
+    def start(self) -> io.TextIOWrapper:
+        """A call starts: what stands in for its sys.stdout. Another each time, as the code may close it or take it apart."""
+        self.kept.clear()
+        self.more, self.thread = False, threading.get_ident()
+        return io.TextIOWrapper(self, encoding="utf-8", newline="", write_through=True)
+
+    def write(self, data) -> int:
+        said = bytes(data)
+        if threading.get_ident() != self.thread or len(self.kept) + len(said) > self.LIMIT:
+            self.more = True
+        else:
+            self.kept += said
+        return len(said)
+
+    def fileno(self) -> int:
+        """The real one's: what the code hands it to (subprocess.run(stdout=sys.stdout)) writes where it wrote before."""
+        real = sys.__stdout__
+        return super().fileno() if real is None else real.fileno()
+
+    def close(self) -> None:
+        """The code may close its sys.stdout, as Python does when nothing holds it any longer: what it printed until then is kept."""
+
+    def text(self) -> str | None:
+        """What the call printed. None for what no two calls can be expected to print alike: where an object lies in memory, the lines
+        of several threads, and more than is kept."""
+        said = self.kept.decode("utf-8", "replace")
+        return None if self.more or _ADDRESS.search(said) else said
+
+
+OUTPUT = Printed()
+_ADDRESS = re.compile(r"\b0x[0-9A-Fa-f]{6,16}\b")  # <shop.Cart object at 0x000001F2A3B4C5D6>
+
 class _Skip(Exception):
     """This function cannot be called by the harness; the message says why."""
 
@@ -3361,6 +3404,7 @@ class Target:
     def __init__(self, kind, call, params, returns, attr=None, is_generator=False):
         self.kind, self.call, self.params, self.returns = kind, call, params, returns
         self.attr, self.is_generator = attr, is_generator
+        self.prints: bool | None = None  # whether a call of it has printed so far; None where nobody asks (_call_with)
 
     def bind(self, values):
         call, rest, params = self.call, values, self.params
@@ -4039,12 +4083,17 @@ def _call_with(target: Target, values: list, watchdog: Watchdog, timeout: float,
         return {"k": "skip", "why": f"the input doesn't fit its parameters: {type(exc).__name__}: {_safe_str(exc)}"}
     # The arguments a caller passes in, as they were before the call: the law that it leaves them alone (see _pure)
     found = {i: _snapshot(values[i]) for i in _passed_in(target, values)} if keep is not None and state else {}
+    # And, once it is known to print, everything it could change, its own object too: is printing all it does?
+    held = {i: _snapshot(v) for i, v in enumerate(values) if _mutable(v) and i not in _loose(target)} if target.prints and state else {}
     tracer, tick = LineTrace(trace, only) if trace else None, Lacks.tick
     way: list[str] = []  # how what the call gave was waited for (_wait_for)
+    heard, real = target.prints is not None and state, sys.stdout
     watchdog.ready(timeout)
     watchdog.deadline = time.monotonic() + timeout
     if tracer is not None:
         tracer.start()
+    if heard:
+        sys.stdout = OUTPUT.start()
     try:
         result = call(*args, **kwargs)
         if inspect.isawaitable(result) or _streams(result):
@@ -4065,6 +4114,7 @@ def _call_with(target: Target, values: list, watchdog: Watchdog, timeout: float,
             out["lacks"] = lacks
         Lacks.blank.update({name: True for name in Lacks.elsewhere if name in out["msg"]})  # "set OPENAI_API_KEY", say
     finally:
+        sys.stdout = real
         if tracer is not None:
             tracer.stop()
         watchdog.deadline = None
@@ -4085,6 +4135,11 @@ def _call_with(target: Target, values: list, watchdog: Watchdog, timeout: float,
         spies = {i: _only_calls(state) for i, state in states.items() if _holds_calls(state)}
         if spies:
             out["m"] = spies
+    if heard and (said := OUTPUT.text()) != "":
+        out["out"] = said
+        if out["k"] == "ok" and _pure(held, out.get("m") or {}) == "broke":
+            out["side"] = True  # it does more than print
+        target.prints = True
     return out
 
 
@@ -4772,6 +4827,7 @@ def main(job_path: str) -> None:
         entry["inputs"] = inputs
         entry["outcomes"] = [None] * len(inputs)
         entry["made"] = {name: own for name, own in _classes_made(inputs, {}).items() if own}
+        target.prints = False if spec.get("prints", True) else None
         repeat = spec.get("repeat", 0)
         timeout = spec.get("call_timeout", 2.0)
         # trace: every line of the module's file each call runs (for a finding's suspect line); trace_lines:
@@ -4802,6 +4858,8 @@ def main(job_path: str) -> None:
                     said, then = (one.get("ran", {}).get("told") or [] for one in (outcome, again))
                     if said != then:  # only its commands (docker tag app 5f3a9c): its result is compared all the same, and how many
                         entry["varies"] = "varies" if len(said) == len(then) else "others"  # there are, where that doesn't vary
+                    if outcome.get("out", "") != again.get("out", ""):  # nor is what it prints (took 0.03 s), then
+                        entry["unsteady"] = True
             if back is not None:
                 _relabel(outcome, back)
             entry["outcomes"][i] = outcome

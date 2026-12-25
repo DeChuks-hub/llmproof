@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **What a function prints is compared, where printing is what it does.** A report that prints its lines, or a
+  program's `main`, returns nothing of them. So a total rounded otherwise, or a line that is no longer printed, showed
+  nowhere, and the report said "held". llmproof records what each call writes to `sys.stdout`, and the test asserts
+  it: `assert capsys.readouterr().out == 'Total: 1.00\n'`. Blanks at the end of a line, the order of a set's items and
+  the last digits of a number written out in full make no difference. What a function prints on its way to something
+  else is for whoever watches it run: a debug line that the change adds or drops is named in a note, and not counted.
+  So is a line that goes to a log now.
 - **A class is tried in use.** Most objects are filled by calls, and `pop` on a new stack gives nothing, whatever a
   change did to it. llmproof made 40 runs of calls for a class, drawn by lot, and mostly gave each call the same
   value. So a stack whose `pop` takes its first item, a cache that forgets the newest entry or an account whose

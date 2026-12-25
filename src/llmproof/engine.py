@@ -21,6 +21,7 @@ import contextlib
 import dataclasses
 import functools
 import hashlib
+import itertools
 import json
 import os
 import posixpath
@@ -542,8 +543,8 @@ def _places(params: list) -> dict:
 
 def _arg_changes(ref: dict, other: dict | None) -> dict | None:
     """What a test of ``ref`` checks besides its result, where ``other`` did otherwise: each argument it left in a different
-    state, by its place (functions that change their inputs), and the programs it asked for ("ran", _asks). Of a result that can't be
-    written whole, what is asserted in its place ("result", apart.shown)."""
+    state, by its place (functions that change their inputs), the programs it asked for ("ran", _asks), and, where only that
+    differs, what it printed ("out"). Of a result that can't be written whole, what is asserted in its place ("result", apart.shown)."""
     if other is None or not {ref["k"], other["k"]} <= {"ok", "raise"}:
         return None
     asks = _asks(ref, other)
@@ -555,7 +556,30 @@ def _arg_changes(ref: dict, other: dict | None) -> dict | None:
         a, b = ref.get("m") or {}, other.get("m") or {}  # where both raised: the callbacks they were handed (a Mock's calls)
         changed.update({k: told_mod.differing(a[k], b[k], oc.same_value, apart.shown) if k in b and told_mod.holds(a[k]) else apart.shown(a[k], b.get(k))
                         for k in a if k not in b or not oc.same_value(a[k], b[k])})
+        if not changed and (ref["k"] == "raise" or oc.same_value(ref["r"], other["r"])) and not oc.same_printed(_output(ref), _output(other)):
+            changed["out"] = _output(ref)
     return changed or None
+
+
+def _prints_only(entry: dict) -> bool:
+    """Whether printing is all that shows of what a function does: it gives back nothing but None, one and the same yes or no, or a
+    program's exit code, leaves alone what it is handed, writes no file and asks for no program."""
+    ended = [o for o in entry.get("outcomes") or [] if o and o["k"] in ("ok", "raise")]
+    if not any(o.get("out") for o in ended) or any(o.get(more) for o in ended for more in ("side", "ran", "wrote")):
+        return False
+    given = [one for one in (o["r"].get("v", "") for o in ended if o["k"] == "ok") if one is not None]
+    return all(isinstance(one, bool) and one is given[0] for one in given) or all(type(one) is int and 0 <= one <= 2 for one in given)
+
+
+def _lines_gone(was: str, now: str) -> bool:
+    """Whether a call prints what it printed before, but for some of the lines."""
+    left = iter(was.splitlines())
+    return all(any(oc.same_printed(line, one) for one in left) for line in now.splitlines())
+
+
+def _output(outcome: dict) -> str | None:
+    """What a call printed: "" for nothing, None for what no two calls print alike (_harness.Printed)."""
+    return outcome.get("out", "")
 
 
 def _asks(ref: dict, other: dict) -> dict | None:
@@ -752,6 +776,7 @@ _ENVIRONMENT = re.compile(r"\bos\.name\b|\bsys\.platform\b|\bplatform\.\w+|\bos\
                           r"\bos\.sep\b|\bos\.pathsep\b|\bos\.linesep\b")
 # Which operating system this is. Code that asks gives a different, correct answer on each system, so
 # a test that pins its answer here must run only here: on Linux, False can be right where Windows says True.
+_TO_A_LOG = re.compile(r"\w*log\w*\.(?:debug|info|success|warn|warning|error|exception|critical|log)\s*\(", re.I)  # logger.info("...")
 _PLATFORM = re.compile(r"\bos\.name\b|\bsys\.platform\b|\bplatform\.system\s*\(")
 SYSTEM = {"win32": "Windows", "cygwin": "Windows", "darwin": "macOS", "linux": "Linux"}.get(sys.platform, sys.platform)
 
@@ -1109,6 +1134,9 @@ def _describe_pair(a: dict | None, b: dict | None, params: list | None = None) -
         return before, now
     if before == now:
         before, now = map("".join, zip((before, now), _left(a, b, params)))
+    if before == now or a.get("k") != b.get("k"):
+        shown = render.contrast({"v": _output(a) or ""}, {"v": _output(b) or ""})
+        before, now = _with_output(before, a, b, shown[0]), _with_output(now, b, a, shown[1])
     if not _asks(a, b):
         return before, now
     ran = oc.ran(a, b), oc.ran(b, a)
@@ -1138,6 +1166,16 @@ def _keeps(expect: dict, other: dict) -> bool:
     have said, the programs it asked for, where the two differ in that."""
     lacking = {kind for kind, *_ in expect.get("lacks") or ()}
     return not (expect.get("unsaid") or oc.looked(expect)) and (not lacking or lacking == {oc.ANSWER} and bool(_asks(expect, other)))
+
+
+def _with_output(said: str, outcome: dict, other: dict, printed: str) -> str:
+    """An outcome in words, ``said``, with what the call printed where that is what it did, or where the other call printed something
+    else: "printed 'Total: 3.50\\n'", "returned 0 and printed nothing"."""
+    otherwise = not oc.same_printed(_output(outcome), _output(other)) and outcome["k"] == other["k"]
+    printed = printed if _output(outcome) else "nothing"
+    if outcome["k"] == "ok" and outcome["r"] == {"v": None} and (_output(outcome) or otherwise):
+        return f"printed {printed}"
+    return said if not otherwise else f"{said} and printed {printed}" if outcome["k"] == "ok" else f"{said}, after printing {printed}"
 
 
 def _left(a: dict, b: dict, params: list | None) -> tuple[str, str]:
@@ -2073,6 +2111,7 @@ class _Run:
         self.candidates: list[_Candidate] = []
         self.intended: list[tuple] = []  # (candidate, the words in the intent that name it)
         self.fixed: list[_Candidate] = []  # a crash that the change ends in each: the simplest input it was on
+        self.printers: set[str] | None = None  # the functions whose output is compared, once that is known (_settle_printed)
         self.caught: dict[tuple[str, str], bool] = {}  # (function, error) -> whether code of yours catches it around a call
         self.base_dir: Path | None = None
         self.base_failed = False
@@ -2183,6 +2222,7 @@ class _Run:
         self._note_reach()
         with self.clock("inputs"):
             self._run_base()
+            self._settle_printed()
             self._compare()
             self._note_callers()
             with self.clock("sequences"):
@@ -2515,6 +2555,8 @@ class _Run:
             spec["used_as"] = target.used_as
         if target.shapes:
             spec["shapes"] = target.shapes
+        if self.printers is not None and target.key not in self.printers:
+            spec["prints"] = False
         varies = next((entry["varies"] for entry in (self.current.get(target.key), self.old.get(target.key))
                        if entry and entry.get("varies")), None)
         if varies:  # its commands do, from one like call to the next
@@ -3030,6 +3072,46 @@ class _Run:
                 entry = out["targets"].get(t.qualname)
                 if entry and entry["status"] == "ran" and not entry.get("nondeterministic"):
                     self.old[t.key] = entry
+
+    def _settle_printed(self) -> None:
+        """Whether what each function prints is compared: where printing is all it does (_prints_only), as a report's is, or a program's
+        main. A line that one prints on its way to something else is for whoever watches it run: what the change prints otherwise is
+        said in a note, and no more. So is a line that goes to a log now."""
+        self.printers = set()
+        for t in self.targets:
+            cur, old = self.current.get(t.key), self.old.get(t.key)
+            if cur is None:
+                continue
+            pairs = [(a, b) for a, b in zip((old or {}).get("outcomes") or (), cur["outcomes"]) if a and b and
+                     (a["k"], a.get("x")) == (b["k"], b.get("x")) and a["k"] in ("ok", "raise")]
+            parted = [(_output(a) or "", _output(b) or "") for a, b in pairs if not oc.same_printed(_output(a), _output(b))]
+            unsteady = bool(cur.get("unsteady") or (old or {}).get("unsteady"))
+            logged = bool(parted) and all(_lines_gone(was, now) for was, now in parted) and self._logs(t)
+            if _prints_only(old or cur) and not unsteady and not logged:
+                self.printers.add(t.key)
+                continue
+            for entry in (cur, old or {}):
+                for outcome in entry.get("outcomes") or []:
+                    (outcome or {}).pop("out", None)
+            if unsteady and _prints_only(dict(old or cur, outcomes=[dict(o, out=" ") for o in (old or cur)["outcomes"] if o])):
+                self.note(f"{t.name}: what it prints differs from one call to the next with the same input (randomness, the clock, or shared "
+                          "state), so that was not compared")
+            elif parted and not unsteady:
+                was, now = min(parted, key=lambda pair: len(pair[0]) + len(pair[1]))
+                was, now = next(((x, y) for x, y in itertools.zip_longest(was.splitlines(), now.splitlines(), fillvalue="") if x != y), ("", ""))
+                self.note(f"{t.name}: the change " + (
+                    f"logs where the old code printed `{oc.around(was, now, 60)}`" if logged else
+                    f"prints `{oc.around(now, was, 60)}` where the old code printed " + (f"`{oc.around(was, now, 60)}`" if was else "nothing")
+                    if now else f"no longer prints `{oc.around(was, now, 60)}`") +
+                    ". That was not counted as a change" + ("" if logged or not was else ", as printing isn't all the function does"))
+
+    def _logs(self, t: Target) -> bool:
+        """Whether a line the change wrote in a function hands something to a log."""
+        try:
+            lines = (self.root / t.rel).read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeDecodeError):
+            return False
+        return any(_TO_A_LOG.search(lines[number - 1]) for number in t.changed if number <= len(lines))
 
     # ---------------------------------------------------------------- findings from behaviour
 
@@ -3974,6 +4056,8 @@ class _Run:
                     if outcome["k"] != "skip":
                         self.result.stats.inputs += 1
                         added += i < len(rows)  # the rest, the search found from them
+                if entry.get("unsteady"):
+                    cur["unsteady"] = True
                 self._count_search(entry.get("searched"), "search" in spec, again=True)
                 self._index_reach(t, cur, traced.get(t.key), start)
         self.result.stats.captured += added
@@ -5638,7 +5722,7 @@ class _Run:
             if "ran" in merged and "ran" in found and len(found["ran"].get("told", ())) < len(merged["ran"].get("told", ())):
                 del found["ran"]  # it says less than the one before
             for name, state in found.items():
-                if "at" in state and "at" in merged.get(name, {}):  # the places of each (apart.shown), or None where one can't be shown
+                if name != "out" and "at" in state and "at" in merged.get(name, {}):  # the places of each (apart.shown), or None where one can't be shown
                     places, more = merged[name]["at"], state["at"]
                     state = {"at": None if None in (places, more) else places + [place for place in more if place not in places]}
                 merged[name] = state
@@ -5887,7 +5971,7 @@ class _Run:
                     "made to happen, as the real call fails" if "places" in c.extra["fault"] else "made to happen"
                 facts.insert(1, ("when", f"{c.extra['when']} ({how})"))
                 facts.insert(4, ("otherwise", _otherwise(c.extra.get("away"), c.extra.get("asks", False))))
-            left = [state for name, state in (c.check_args or {}).items() if name not in ("ran", "result")]
+            left = [state for name, state in (c.check_args or {}).items() if name not in ("ran", "out", "result")]
             if left and not self._new_defaults_within(c) and not (  # its objects were others from the start, or it is said there already
                     all(map(told_mod.holds, left)) and " calling " in before + now):
                 facts.insert(3, ("arguments", "it now leaves its arguments in a different state"))

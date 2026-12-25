@@ -67,6 +67,7 @@ class Imports:
         self._names: set[tuple[str, str]] = set()
         self._modules: set[str] = set()
         self.helpers: dict[str, str] = {}  # name -> its source, written after the imports
+        self.fixtures: list[str] = []  # what pytest hands the test, by name
 
     def name(self, module: str, qualname: str) -> str:
         if module == "builtins":
@@ -524,6 +525,19 @@ def _has_nan(recipe) -> bool:
     return False
 
 
+MOST_PRINTED = 1500  # characters a test spells out of what a call prints
+
+
+def _printed(said: str | None) -> list[str]:
+    """Lines asserting what the calls before them printed, line for line as it looks."""
+    if said is None or len(said) > MOST_PRINTED:
+        raise NotRenderable("what it prints fills pages")
+    lines = said.splitlines(keepends=True)
+    if len(lines) < 2:
+        return [f"assert capsys.readouterr().out == {said!r}"]
+    return ["assert capsys.readouterr().out == (", *(f"    {line!r}" for line in lines), ")"]
+
+
 def assertion(expr: str, outcome: dict, imp: Imports) -> list[str]:
     """Lines asserting that ``expr`` behaves as ``outcome`` recorded."""
     if outcome["k"] == "raise":
@@ -584,9 +598,15 @@ def body(meta: dict, row: list, expect: dict, imp: Imports, check_args: dict | N
 
     ``check_args`` maps argument positions to the state each should be left in,
     for functions whose behaviour is a change to their arguments, "ran" to
-    the programs it should ask for (_asked), and "result" to what is asserted
+    the programs it should ask for (_asked), "out" to what it should print, and "result" to what is asserted
     of a result that can't be written whole (apart.shown).
     """
+    if "out" in (check_args or {}):
+        lines, text = body(meta, row, expect, imp, {k: v for k, v in (check_args or {}).items() if k != "out"})
+        if expect["k"] == "ok" and expect["r"] == {"v": None} and lines[-1].startswith("assert ") and lines[-1].endswith(" is None"):
+            lines[-1] = lines[-1][len("assert "):-len(" is None")]  # printing is all it does
+        imp.fixtures.append("capsys")
+        return [*lines, *_printed((check_args or {})["out"])], text
     asks = (check_args or {}).get("ran")
     expect = as_shown(expect, check_args)
     positions = _positions(check_args)
@@ -615,7 +635,7 @@ def as_shown(expect: dict, check_args: dict | None) -> dict:
 
 def _positions(check_args: dict | None) -> dict[int, dict]:
     """The arguments that a test checks, by place, each with the state it should be left in."""
-    return {int(k): v for k, v in (check_args or {}).items() if k not in ("ran", "result")}
+    return {int(k): v for k, v in (check_args or {}).items() if k not in ("ran", "out", "result")}
 
 
 def _kept(expr: str, expect: dict, imp: Imports) -> list[str]:
@@ -718,8 +738,10 @@ def module_text(doc: list[str], name: str, lines: list[str], imp: Imports,
     """A complete test file. changes: the files its call changes; folder: the one it runs in, inside your project; gone: what it
     runs without; ends: how each program its call asks for ends (_constants). programs: whether it asks for any, none of which is
     to start (_PROGRAMS). Raises NotRenderable if the result would not be valid Python."""
-    if programs and imp.binds("programs"):
-        raise NotRenderable("something of yours is called programs, as what conftest.py hands the test is")
+    handed = list(dict.fromkeys([*(["programs"] if programs else []), *imp.fixtures]))
+    for fixture in handed:
+        if imp.binds(fixture):
+            raise NotRenderable(f"something of yours is called {fixture}, as what the test is handed is")
     for helper in imp.helpers:
         if imp.binds(helper):
             raise NotRenderable(f"something of yours is called {helper}, as a function the test defines is")
@@ -733,7 +755,7 @@ def module_text(doc: list[str], name: str, lines: list[str], imp: Imports,
         parts[-1 if imports else len(parts):] = [*said, "", ""]
     for helper in imp.helpers.values():
         parts += [helper, "", ""]
-    parts += [*decorators, f"def {name}({'programs' if programs else ''}):"] + [("    " + line) if line else "" for line in lines]
+    parts += [*decorators, f"def {name}({', '.join(handed)}):"] + [("    " + line) if line else "" for line in lines]
     source = "\n".join(parts) + "\n"
     try:
         ast.parse(source)

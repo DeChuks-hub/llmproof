@@ -158,11 +158,39 @@ def same_outcome(a: dict | None, b: dict | None, declared: bool = True) -> bool 
     if a["k"] != b["k"]:
         return False
     if a["k"] == "raise":  # the same error, and the callbacks it was handed called alike before it (its retries)
-        return a["x"] == b["x"] and _same_mutations(a.get("m"), b.get("m"))
+        return a["x"] == b["x"] and _same_mutations(a.get("m"), b.get("m")) and same_printed(a.get("out", ""), b.get("out", ""))
     alike, then, now = same_value(a["r"], b["r"]), a.get("m"), b.get("m")
     if alike and _same_mutations(then, now):
-        return True
+        return same_printed(a.get("out", ""), b.get("out", ""))
     return None if told_mod.left_out(then, now, same_value) or alike and told_mod.elsewhere(then, now, same_value) else False
+
+
+_NUMBER = re.compile(r"(?<![\w.])-?\d+\.\d+(?:e[-+]?\d+)?(?![\w.])")
+_BRACES = re.compile(r"\{[^{}]*\}")
+
+
+def same_printed(a: str | None, b: str | None) -> bool:
+    """Whether two calls printed the same (_harness.Printed): None, what no two calls print alike, says nothing. A number written out in
+    full may differ in its last digits, as sums made in another order do, a set or a dict in the order of its parts, and a line in
+    the blanks at its end, which nobody sees."""
+    if a is None or b is None or a == b:
+        return True
+    a, b = (re.sub(r"[ \t]+(?=\n|$)", "", text) for text in (a, b))
+    if a == b:
+        return True
+    if "{" in a and "{" in b:
+        a, b = _parts_in_order(a), _parts_in_order(b)
+    if _NUMBER.sub("0", a) != _NUMBER.sub("0", b):
+        return False
+    return all(x == y or max(len(x), len(y)) >= 14 and _close(float(x), float(y)) for x, y in zip(_NUMBER.findall(a), _NUMBER.findall(b)))
+
+
+def _parts_in_order(text: str) -> str:
+    """A text with the parts of each {...} in it in the order of the alphabet."""
+    while (inner := _BRACES.search(text)) is not None:
+        parts = sorted(part.strip() for part in inner[0][1:-1].split(","))
+        text = f"{text[:inner.start()]}\0{', '.join(parts)}\1{text[inner.end():]}"
+    return text
 
 
 ANSWER = "answer"  # the kind of lack that is what a program would have said or written: llmproof starts none (_programs.py)
@@ -453,7 +481,7 @@ def describe(outcome: dict | None, value_text) -> str:
 
 def present(described: str) -> str:
     """'returned 25.0' -> 'returns 25.0', for sentences about the code as it is now."""
-    for past, now in (("returned ", "returns "), ("raised ", "raises "), ("ran ", "runs ")):
+    for past, now in (("returned ", "returns "), ("raised ", "raises "), ("ran ", "runs "), ("printed ", "prints ")):
         if described.startswith(past):
             described = now + described[len(past):]
             break
