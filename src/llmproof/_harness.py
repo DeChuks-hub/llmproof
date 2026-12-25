@@ -2906,12 +2906,12 @@ def nudge(recipe, spec, gen, depth: int = 0):
             pairs = []
         return {"d": _dedupe_keys(pairs)}
     if kind == "class" and key == "new":
-        fields = {name: field_spec for name, field_spec, _ in spec[2]}
-        names = [name for name in val[2] if name in fields]
+        fields = {name: (field_spec, val[2].get(name, default)) for name, field_spec, default in spec[2]}
+        names = [name for name, (_, held) in fields.items() if held is not None]  # what it is made without is at its default
         if not names:
             return None
         name = rng.choice(names)
-        changed = nudge(val[2][name], fields[name], gen, depth + 1)
+        changed = nudge(fields[name][1], fields[name][0], gen, depth + 1)
         return None if changed is None else {"new": [val[0], val[1], {**val[2], name: changed}]}
     if key in ("newp", "new"):  # made as your tests or factories make it: what its arguments must be isn't known
         return _nudge_plain(recipe, gen, depth)
@@ -3007,7 +3007,7 @@ def search(target, entry: dict, gen, goals: list, body: list, only, run) -> dict
         done["tries"] += 1
         recent = gen.rng.random() < 0.5
         parent = corpus[-1 - gen.rng.randrange(min(len(corpus), 4))] if recent else gen.rng.choice(corpus)
-        child = nudge_row(parent, target.params, gen)
+        child = left_out(nudge_row(parent, target.params, gen))
         if child is None or _sort_key(child) in seen:
             continue
         seen.add(_sort_key(child))
@@ -3070,7 +3070,7 @@ class Param:
 
     def meta(self) -> dict:
         return {"name": self.name, "kind": self.kind, "declared": self.declared, "inferred": self.inferred,
-                "default": self.default, "annotation": self.annotation}
+                "default": self.default, "annotation": self.annotation, "moment": of_the_moment(self.default)}
 
 
 class Target:
@@ -3817,6 +3817,99 @@ def fit_rows(rows: list, names, params: list) -> tuple[list, dict | None]:
     return laid, {i: at[p.name] for i, p in enumerate(params) if p.name in at}
 
 
+_MADE_UP_ID = re.compile(r"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}|(?<![0-9a-zA-Z])[0-9a-fA-F]{16,}(?![0-9a-zA-Z])")
+_DAY_FORMS = ("%Y-%m-%d", "%Y%m%d", "%Y/%m/%d", "%Y_%m_%d", "%d/%m/%Y", "%m/%d/%Y", "%d.%m.%Y", "%d-%m-%Y", "%m-%d-%Y", "%b %d", "%d %b", "%B %d", "%d %B")
+
+
+def of_the_moment(recipe) -> bool:
+    """Whether a default is one of the moment it was made at: a time or a day near now, a number or a text that says it (``time.time()``),
+    or a made-up id. The next run has another one, so a call passes the one it was seen with: left out of a test, it fails on every
+    version."""
+    if isinstance(recipe, list):
+        return any(of_the_moment(one) for one in recipe)
+    if not isinstance(recipe, dict):
+        return False
+    now = datetime.datetime.now()
+    for kind, value in recipe.items():
+        if isinstance(value, (list, dict)):
+            near = of_the_moment(value)
+        elif kind in ("date", "dt"):
+            try:
+                near = abs((datetime.datetime.fromisoformat(value).replace(tzinfo=None) - now).total_seconds()) < 172800
+            except (TypeError, ValueError, OverflowError):
+                near = False
+        elif kind == "f" or kind == "v" and type(value) is int:
+            try:
+                near = any(abs(float(value) / scale - time.time()) < 172800 for scale in (1, 1e3, 1e6, 1e9))
+            except (ValueError, OverflowError):
+                near = False
+        elif kind in ("v", "path") and isinstance(value, str) and len(value) >= 5:
+            days = [now + datetime.timedelta(days=away) for away in (-1, 0, 1)]
+            made_up = _MADE_UP_ID.search(value) is not None and "/" not in value and "\\" not in value  # and no folder's name
+            near = made_up or any(day.strftime(form) in value for day in days for form in _DAY_FORMS)
+        else:
+            near = False
+        if near:
+            return True
+    return False
+
+
+@functools.lru_cache(maxsize=None)
+def _own_defaults(module: str, qualname: str) -> dict:
+    """What a class gives each argument that a call leaves out, by name, as text to compare a recipe with. Not one of the moment."""
+    try:
+        spec = describe(_resolve(module, qualname))[0]
+    except Exception:
+        return {}
+    given = spec[2] if spec is not None and spec[0] == "class" else []
+    return {name: _sort_key(default) for name, _, default in given if default is not None and not of_the_moment(default)}
+
+
+def left_out(recipe):
+    """A recipe that makes each object of your classes without what is at its default: ``Offer(price=3)``, and no ``seats=2``. The other
+    version then gives it its own default, as it does where your code leaves it out; and it can be made there at all where the
+    change adds ``seats``."""
+    if isinstance(recipe, list):
+        return [left_out(one) for one in recipe]
+    if not isinstance(recipe, dict):
+        return recipe
+    if len(recipe) == 1 and isinstance(recipe.get("new"), list):
+        module, name, given = recipe["new"]
+        own = _own_defaults(module, name)
+        return {"new": [module, name, {arg: left_out(one) for arg, one in given.items() if own.get(arg) != _sort_key(one)}]}
+    return {key: left_out(one) for key, one in recipe.items()}
+
+
+def _classes_made(recipe, found: dict) -> dict:
+    """The defaults of each class of yours that recipes make objects of (_own_defaults), by module and name."""
+    if isinstance(recipe, list):
+        for one in recipe:
+            _classes_made(one, found)
+    elif isinstance(recipe, dict):
+        if len(recipe) == 1 and isinstance(recipe.get("new"), list) and f"{recipe['new'][0]}:{recipe['new'][1]}" not in found:
+            found[f"{recipe['new'][0]}:{recipe['new'][1]}"] = _own_defaults(*recipe["new"][:2])
+        for one in recipe.values():
+            _classes_made(one, found)
+    return found
+
+
+def at_defaults(rows: list, theirs: dict, params: list) -> list:
+    """Rows for a version with these parameters. An argument that is at its default in the version they were planned for (``theirs``, by
+    name) is one that a call leaves out: it is at the default it has here. Of ``total(prices, off=0)`` turned into ``off=1`` no input
+    showed anything, as both versions were handed the 1. A default of the moment stays the one planned with."""
+    moved = [(i, _sort_key(theirs[p.name]), p.default) for i, p in enumerate(params) if p.default is not None
+             and theirs.get(p.name) is not None and _sort_key(theirs[p.name]) != _sort_key(p.default)
+             and not (of_the_moment(theirs[p.name]) and of_the_moment(p.default))]
+    if not moved:
+        return rows
+    laid = [list(row) if isinstance(row, list) else row for row in rows]
+    for row in laid:
+        for i, default, own in moved:
+            if isinstance(row, list) and i < len(row) and _sort_key(row[i]) == default:
+                row[i] = own
+    return laid
+
+
 def _relabel(outcome: dict, back: dict) -> None:
     """What a call left in its arguments, keyed by where each sits in the rows the engine planned (fit_rows)."""
     if "m" in outcome:
@@ -3830,10 +3923,10 @@ def _relabel(outcome: dict, back: dict) -> None:
 _METHODS: dict = {}  # (class, method) -> its Target, for sequences
 
 
-def run_sequence(module, cls_name: str, sequence: dict, watchdog: Watchdog, timeout: float) -> dict:
+def run_sequence(module, cls_name: str, sequence: dict, watchdog: Watchdog, timeout: float, defaults: dict | None = None) -> dict:
     """One object, then its methods called on it in turn: {"k": "seq", "steps": [each step's outcome, as
     call_once records it]}. A step that can't be made ends the sequence there. The programs a step asked for are its own and
-    those of the steps before it."""
+    those of the steps before it. ``defaults`` are those each method has in the version the steps were planned for (at_defaults)."""
     _start_again()
     try:
         obj = build(sequence["self"])
@@ -3844,6 +3937,7 @@ def run_sequence(module, cls_name: str, sequence: dict, watchdog: Watchdog, time
         try:
             if (cls_name, name) not in _METHODS:
                 _METHODS[cls_name, name] = resolve_target(module, f"{cls_name}.{name}")
+            row, = at_defaults([row], (defaults or {}).get(name) or {}, _METHODS[cls_name, name].params[1:])
             values = [build(r) for r in row]
         except BaseException as exc:
             steps.append({"k": "skip", "why": f"{type(exc).__name__}: {_safe_str(exc)}"})
@@ -4287,7 +4381,7 @@ def main(job_path: str) -> None:
                 position.set(number, i)
                 watchdog.ready(spec.get("call_timeout", 2.0))
                 entry["outcomes"][i] = run_sequence(module, spec["qualname"], inputs[i], watchdog,
-                                                    spec.get("call_timeout", 2.0))
+                                                    spec.get("call_timeout", 2.0), spec.get("defaults"))
             state["target"] = None
             watchdog.rest()
             save()
@@ -4333,11 +4427,15 @@ def main(job_path: str) -> None:
             if target.kind == "method" and target.attr in _COMPARISONS and len(target.params) >= 2 \
                     and target.params[1].spec == target.params[0].spec:
                 inputs = twin_rows(inputs)
-            calls = inputs
+            calls = inputs = _dedupe([left_out(row) for row in inputs])
         else:
+            if spec.get("search_given"):  # the calls your tests make: what these pass is what the class gives, too
+                inputs = [left_out(row) for row in inputs]
             calls, back = fit_rows(inputs, spec.get("names"), target.params)
+            calls = at_defaults(calls, spec.get("defaults") or {}, target.params)
         entry["inputs"] = inputs
         entry["outcomes"] = [None] * len(inputs)
+        entry["made"] = {name: own for name, own in _classes_made(inputs, {}).items() if own}
         repeat = spec.get("repeat", 0)
         timeout = spec.get("call_timeout", 2.0)
         # trace: every line of the module's file each call runs (for a finding's suspect line); trace_lines:

@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- **A changed default is proven.** A call that leaves an argument out gets the function's default, but llmproof handed
+  the old version the new one's, as if each call passed it. So `off=0` turned into `off=1`, or `reverse=False` into
+  `True`, showed on no input: of 8 such changes it proved none, and all 8 now. Each version uses its own default:
+  `total([1, 2, 3])` returned 6 and returns 5, and the report says that `off` was 0 by default and is 1 now. A default
+  moved into the code, `items=[]` turned into `items=None` with `items = [] if items is None else items`, is no
+  change, and the calls that leave it out are compared now. Where the change gives a default to an argument that had
+  none, the test passes it, as the old version needs it. The same goes for what your classes give an object: a field
+  of a dataclass or a NamedTuple, an argument of `__init__`. `retries: int = 3` turned into `5` is proven on
+  `Settings()`. And where the change adds a field with a default, the old version can still make each object: it was
+  handed the new field, refused it, and not one call was compared. A default of the moment it was made at,
+  `at=time.time()` or a made-up id, is passed by the test: left out of it, the next run found another one, the test
+  failed on both versions, and a break beside such a default was left out.
 - **Changes to `async` functions are proven.** llmproof awaited each call it made, but the test it wrote as proof
   didn't: `assert total([5, 2], 1) == 6` compared a coroutine, failed on the old version too, and was left out. So no
   change to an `async def` was ever a finding, in any version. The test waits now, `assert asyncio.run(total([5, 2],

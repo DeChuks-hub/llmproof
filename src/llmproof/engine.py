@@ -565,6 +565,11 @@ def _asks(ref: dict, other: dict) -> dict | None:
     return {"told": mine[:upto], "upto": upto, "sorted": "thread" in how, "looked": "" if mine else (oc.looked(ref) or [""])[0]}
 
 
+def _defaults(params: list[dict]) -> dict[str, dict]:
+    """The default of each parameter that has one, and not one of the moment it was made at (_harness.of_the_moment)."""
+    return {p["name"]: p["default"] for p in params if p.get("default") is not None and not p.get("moment")}
+
+
 def _awaits(*versions: dict | None) -> str:
     """How a test waits for what a function gives (render._waiting), as the calls of each version were waited for (_harness._wait_for):
     "run" where each gave a coroutine, "items" an async generator, "wait" something else to await; "either" where they differ, as they
@@ -1751,28 +1756,30 @@ def _invented_key(outcome: dict, row: list) -> bool:
 _NO_ATTRIBUTE = re.compile(r"'(\w+)' object has no attribute '\w+'")
 
 
-def _empty_objects(recipe) -> set:
-    """The class names of the objects an input builds with no arguments at all."""
+def _empty_objects(recipe, made: dict) -> set:
+    """The class names of the objects an input builds with no arguments at all, and not because each is at its default (``made``: the
+    classes that have some, _harness.left_out)."""
     found = set()
     if isinstance(recipe, list):
         for item in recipe:
-            found |= _empty_objects(item)
+            found |= _empty_objects(item, made)
     elif isinstance(recipe, dict):
-        if len(recipe) == 1 and "new" in recipe and isinstance(recipe["new"], list) and not recipe["new"][2]:
+        if len(recipe) == 1 and "new" in recipe and isinstance(recipe["new"], list) and not recipe["new"][2] \
+                and ":".join(map(str, recipe["new"][:2])) not in made:
             found.add(str(recipe["new"][1]).rsplit(".", 1)[-1])
         for value in recipe.values():
-            found |= _empty_objects(value)
+            found |= _empty_objects(value, made)
     return found
 
 
-def _invented_attribute(outcome: dict, row: list) -> bool:
+def _invented_attribute(outcome: dict, row: list, made: dict) -> bool:
     """An AttributeError on an object llmproof built empty, such as argparse.Namespace(): its constructor
     takes anything, so nothing says which attributes the function reads. Found on a real repository,
     where command handlers "crashed" on Namespace(), which argparse never passes them."""
     if tuple(outcome.get("x") or ()) != ("builtins", "AttributeError"):
         return False
     match = _NO_ATTRIBUTE.search(outcome.get("msg") or "")
-    return match is not None and match.group(1) in _empty_objects(row)
+    return match is not None and match.group(1) in _empty_objects(row, made)
 
 
 _ON_NONE = re.compile(r"'NoneType' object has no attribute '(\w+)'")
@@ -1881,10 +1888,10 @@ def _waiting_for_setup(path: str, stamp: tuple, qualname: str) -> frozenset:
                      and node.value.attr in unset)
 
 
-def _invented(outcome: dict, row: list) -> bool:
+def _invented(outcome: dict, row: list, entry: dict | None) -> bool:
     """A crash on something llmproof made up, not on a valid input: a dict's missing key, or an empty
-    object's missing attribute."""
-    return _invented_key(outcome, row) or _invented_attribute(outcome, row)
+    object's missing attribute. ``entry``: what the harness said of the function."""
+    return _invented_key(outcome, row) or _invented_attribute(outcome, row, (entry or {}).get("made") or {})
 
 
 def _name_wanted(fresh: list[dict], outcome: dict) -> dict | None:
@@ -2097,7 +2104,7 @@ class _Run:
             with self.clock("shrinking"):
                 self._shrink()
         # A crash whose shrunk input no longer holds the missing key anywhere was about a dict or an object llmproof made up.
-        self.candidates = [c for c in self.candidates if not (c.kind == "crash" and _invented(c.expect, c.row))]
+        self.candidates = [c for c in self.candidates if not (c.kind == "crash" and _invented(c.expect, c.row, self.current.get(c.target.key)))]
         with self.clock("checks"):
             self._locate()
             self._finish()
@@ -2421,6 +2428,7 @@ class _Run:
             known = self.current.get(target.key)
             if known and known.get("params"):  # the version run may name them otherwise: each value goes by its name
                 spec["names"] = [p["name"] for p in known["params"]]
+                spec["defaults"] = _defaults(known["params"])  # and one that a call leaves out is at that version's default
         return spec
 
     @staticmethod
@@ -2928,8 +2936,41 @@ class _Run:
     # ---------------------------------------------------------------- findings from behaviour
 
     def _meta(self, t: Target, entry: dict) -> dict:
-        return {"module": t.module, "qualname": t.qualname, "kind": entry["kind"], "params": entry["params"],
-                "awaits": _awaits(entry, self.old.get(t.key))}
+        """What render.call needs of a function, for a call that both versions take: an argument is left out of it only where the old
+        version has a default for it too, and where that is no default of the moment, which the next run would find another."""
+        old = self.old.get(t.key)
+        olds = {p["name"]: p for p in (old or {}).get("params") or ()}
+        params = [dict(p, default=None) if (olds.get(p["name"], p).get("default") is None or p.get("moment"))
+                  and (old is None or p["name"] in olds) else p for p in entry["params"]]
+        return {"module": t.module, "qualname": t.qualname, "kind": entry["kind"], "params": params, "awaits": _awaits(entry, old)}
+
+    def _new_defaults(self, c: _Candidate) -> list[tuple[str, dict, dict]]:
+        """The parameters a finding's call leaves out whose default the change altered: (name, what it was, what it is)."""
+        was = _defaults((self.old.get(c.target.key) or {}).get("params") or [])
+        return [(p["name"], was[p["name"]], recipe) for p, recipe in zip(c.meta.get("params") or (), c.row)
+                if p.get("default") is not None and json.dumps(recipe, sort_keys=True) == json.dumps(p["default"], sort_keys=True)
+                and p["name"] in was and json.dumps(was[p["name"]], sort_keys=True) != json.dumps(recipe, sort_keys=True)]
+
+    def _new_defaults_within(self, c: _Candidate) -> list[tuple[str, dict, dict]]:
+        """The same of the objects in it: what each of your classes gives an argument that the call leaves out (_harness.left_out)."""
+        then, now = ((version.get(c.target.key) or {}).get("made") or {} for version in (self.old, self.current))
+        found: dict[str, tuple[str, dict, dict]] = {}
+
+        def look(recipe) -> None:
+            if isinstance(recipe, list):
+                for one in recipe:
+                    look(one)
+            elif isinstance(recipe, dict):
+                if len(recipe) == 1 and isinstance(recipe.get("new"), list):
+                    module, name, given = recipe["new"]
+                    was, own = (version.get(f"{module}:{name}") or {} for version in (then, now))
+                    found.update({f"{name}.{arg}": (f"{arg} of {name}", json.loads(was[arg]), json.loads(own[arg])) for arg in own
+                                  if arg not in given and was.get(arg, own[arg]) != own[arg]})
+                for one in recipe.values():
+                    look(one)
+
+        look(c.row)
+        return list(found.values())
 
     @staticmethod
     def _pick(rows: list, indices, render_one, prefer: Callable | None = None) -> int | None:
@@ -3273,7 +3314,7 @@ class _Run:
             # They may call changed code, so their inputs too must behave the same in both versions alone.
             base_module, base_root = self._base_module(changed[0])
             old = self._harness(self._job(base_module, self._paths(self.root, base_root),
-                                          [{"qualname": f"{cls}.{m}", "inputs": entry["inputs"], "repeat": 0,
+                                          [{"qualname": f"{cls}.{m}", "inputs": entry["inputs"], "repeat": 0, "defaults": _defaults(entry["params"]),
                                             "call_timeout": self.o.call_timeout, "budget": self.o.function_budget}
                                            for m, entry in made.items()], old=True)) if made else {}
             for m, entry in made.items():
@@ -3310,6 +3351,7 @@ class _Run:
                 seen.add(text)
                 sequences.append(sequence)
         spec = {"qualname": cls, "key": f"q/{cls}", "sequence": True, "inputs": sequences,
+                "defaults": {m: _defaults(meta["params"]) for m, (meta, _, _) in pool.items()},
                 "call_timeout": self.o.call_timeout, "budget": self.o.function_budget * 2}
         base_module, base_root = self._base_module(changed[0])
         now = self._harness(self._job(module, self._paths(self.root, import_root), [spec]))
@@ -3526,7 +3568,7 @@ class _Run:
         # empty, so the callee complaining about its arguments proves nothing.
         forwards = cur.get("forwards", False)
         valid = [i for i in range(len(outcomes)) if self._declared(cur, i)]
-        crashes = [i for i, o in enumerate(outcomes) if i in valid and oc.is_crash(o, self.root) and not _invented(o, rows[i])
+        crashes = [i for i, o in enumerate(outcomes) if i in valid and oc.is_crash(o, self.root) and not _invented(o, rows[i], cur)
                    and not _set_up_later(t, o, self.root)
                    and not (forwards and o["x"][1] == "TypeError" and _ARGUMENT_ERROR.search(o.get("msg") or ""))]
         for i in list(crashes):  # an error somebody wrote that it raises is no crash
@@ -3786,6 +3828,8 @@ class _Run:
                 start = len(cur["inputs"])
                 for i, (row, outcome) in enumerate(zip(entry["inputs"], entry["outcomes"])):
                     if outcome is None or row in cur["inputs"]:
+                        if i < len(rows) and row in cur["inputs"] and cur["inputs"].index(row) not in cur["yours"]:
+                            cur["yours"].append(cur["inputs"].index(row))  # as llmproof planned it, with nothing at its default
                         continue
                     if outcome.pop("unfit", False):
                         cur.setdefault("unfit", []).append(len(cur["inputs"]))
@@ -5390,7 +5434,7 @@ class _Run:
             # object before its setup step). A deliberate raise is behaviour, and stays. And so are inputs on which what
             # your code did says nothing lasting of it (_keeps).
             stable = {i: pair for i, pair in pairs.items() if i not in changed and _keeps(*pair)
-                      and not oc.is_crash(pair[0], self.root) and not _invented(pair[0], rows[i])}
+                      and not oc.is_crash(pair[0], self.root) and not _invented(pair[0], rows[i], self.current[t.key])}
             if stable:
                 return _Survivor(m, "untested" if status == "untested" else "weak-tests", covering, t, stable)
             if in_change is None and any(i in changed for i in pairs):
@@ -5694,7 +5738,7 @@ class _Run:
                     ("differs on", f"{c.extra['differs']} of {plural(c.extra['compared'], 'input')} that ran that line")]
         if c.kind == "changed":
             before, now = _describe_pair(c.expect, c.other, c.meta.get("params"))
-            unit = c.extra.get("unit", "input")
+            unit, within = c.extra.get("unit", "input"), self._new_defaults_within(c)  # its objects were others from the start
             facts = [("input", call), ("before", before), ("now", now),
                      ("differs on", f"{c.extra['differs']} of {plural(c.extra['compared'], unit)} tried")]
             if c.extra.get("sequence"):
@@ -5705,8 +5749,10 @@ class _Run:
                     "made to happen, as the real call fails" if "places" in c.extra["fault"] else "made to happen"
                 facts.insert(1, ("when", f"{c.extra['when']} ({how})"))
                 facts.insert(4, ("otherwise", _otherwise(c.extra.get("away"), c.extra.get("asks", False))))
-            if {*(c.check_args or ())} - {"ran"}:
+            if {*(c.check_args or ())} - {"ran"} and not within:
                 facts.insert(3, ("arguments", "it now leaves its arguments in a different state"))
+            for name, was, new in reversed([*self._new_defaults(c), *within]):
+                facts.insert(1, ("left out", f"{name}, whose default was {render.text(was)} and is {render.text(new)} now"))
             if c.extra.get("crash"):
                 facts.insert(3, ("crash", f"it now raises by accident where it returned, on {c.extra['crash']} of "
                                           f"the inputs tried" + (f"; the task asks for a change here "
