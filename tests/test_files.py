@@ -908,6 +908,52 @@ def test_a_proof_puts_back_whatever_its_call_did_to_your_files(tmp_path):
     assert after[1] == before[1] and after[0]["kept.txt"] == before[0]["kept.txt"]
 
 
+def _links(folder: Path, **links: str) -> None:
+    """Makes links in a folder: {name: what it leads to}. Skips the test where the system lets no ordinary user make any."""
+    for name, leads in links.items():
+        try:
+            os.symlink(leads, folder / name, target_is_directory=(folder / leads).is_dir())
+        except OSError:
+            pytest.skip("this system lets no ordinary user make links")
+
+
+def test_a_proof_puts_a_link_back_and_leaves_alone_what_it_leads_to(tmp_path):
+    """A call that points "latest" at another run: its test, run by hand, put the files of the one into the folder of the other."""
+    repo = _put(tmp_path / "repo", {"v1/a.txt": "one", "v2/a.txt": "two", "v2/b.txt": "b", "v2/deep/c.txt": "c", "shared.txt": "shared",
+                                    "folder/a.txt": "a"})
+    links = {"latest": "v1", "note.txt": "shared.txt", "dead": "nowhere", "other": "v2", "gone.txt": "shared.txt"}
+    _links(repo, **links)
+    source = render.module_text(["A proof."], "test_it", [
+        "Path('latest/a.txt').write_text('more')", "os.remove('latest')", "os.symlink('v2', 'latest', target_is_directory=True)",
+        "Path('latest/a.txt').write_text('changed')", "Path('note.txt').write_text('changed')", "Path('dead').write_text('made')",
+        "os.symlink('v1', 'made', target_is_directory=True)", "os.remove('gone.txt')", "Path('gone.txt').mkdir()",
+        "shutil.rmtree('folder')", "os.symlink('v2', 'folder', target_is_directory=True)"],
+        _imports(("pathlib", "Path"), modules=("os", "shutil")),
+        changes=["dead", "folder", "gone.txt", "latest", "latest/a.txt", "made", "note.txt", "v2/a.txt"])
+    _put(repo / ".llmproof" / "findings", {"conftest.py": render.conftest("../..", ["."]), "test_it.py": source})
+    before = _said(_yours(repo))
+    ran = _by_hand(repo, ".llmproof/findings/test_it.py")
+    assert ran.returncode == 0, ran.stdout[-3000:]
+    assert _said(_yours(repo)) == before
+    assert {path.name: os.readlink(path) for path in repo.iterdir() if path.is_symlink()} == links
+
+
+def test_what_a_call_changes_through_a_link_it_then_removes_is_told_too(tmp_path, workspace):
+    """The test of such a call puts back the link, and what is in the folder it led to."""
+    project = _put(tmp_path / "project", {"v1/a.txt": "one", "v2/a.txt": "two"})
+    _links(project, latest="v1")
+    found = _calls(workspace, tmp_path, '''
+import os
+
+
+def call_through_it():
+    with open("latest/a.txt", "w") as file:
+        file.write("new")
+    os.remove("latest")
+''')
+    assert found["call_through_it"]["changed"] == ["latest", "latest/a.txt"]
+
+
 def _imports(*names: tuple[str, str], modules=()) -> render.Imports:
     imp = render.Imports()
     for module, name in names:

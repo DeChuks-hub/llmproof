@@ -856,6 +856,7 @@ def _your_files(request, monkeypatch, tmp_path_factory):
     monkeypatch.chdir(ROOT / getattr(request.module, "FOLDER", "."))
     gone = {path: _move_aside(path) for path in (ROOT / name for name in getattr(request.module, "GONE", ()))}
     changed = [Path(os.path.abspath(ROOT / os.path.expanduser(name))) for name in getattr(request.module, "CHANGES", ())]
+    changed += [Path(os.path.realpath(path)) for path in changed if path.is_symlink() and not path.is_dir()]  # changed through it
     kept = [tmp_path_factory.mktemp("kept") / path.name for path in changed]
     for path, copy in zip(changed, kept):
         _copy(path, copy)
@@ -885,7 +886,10 @@ def _move_aside(path):
 
 
 def _copy(path, copy):
-    if path.is_dir():
+    if path.is_symlink():  # the link, and not what it leads to. Windows has another kind for a folder
+        copy.parent.mkdir(parents=True, exist_ok=True)
+        os.symlink(os.readlink(path), copy, bool(getattr(path.lstat(), "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_DIRECTORY))
+    elif path.is_dir():
         shutil.copytree(path, copy, symlinks=True)
     elif path.exists():
         copy.parent.mkdir(parents=True, exist_ok=True)
@@ -894,7 +898,11 @@ def _copy(path, copy):
 
 def _put_back(path, copy):
     """Leave there what the copy holds, or nothing where there is no copy. What is as it was isn't touched."""
-    if path.is_dir() and copy.is_dir():
+    if path.is_symlink() or copy.is_symlink():
+        if not (path.is_symlink() and copy.is_symlink() and os.readlink(path) == os.readlink(copy)):
+            _remove(path)
+            _copy(copy, path)
+    elif path.is_dir() and copy.is_dir():
         for name in {entry.name for entry in (*path.iterdir(), *copy.iterdir())}:
             _put_back(path / name, copy / name)
     elif not (path.is_file() and copy.is_file() and path.stat().st_mode == copy.stat().st_mode
@@ -977,6 +985,7 @@ def conftest(relative_root: str, import_roots: list[str], preload: tuple[str, ..
         "import gc",
         "import os",
         "import shutil",
+        "import stat",
         "import sys",
         "import warnings",
         "from pathlib import Path",

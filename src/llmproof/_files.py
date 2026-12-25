@@ -105,6 +105,13 @@ def _there(path: str) -> bool:
     return True
 
 
+def _is_link(path: str | None) -> bool:
+    try:
+        return path is not None and stat.S_ISLNK(real.lstat(path).st_mode)
+    except (OSError, ValueError):
+        return False
+
+
 def _is_plain(path: str) -> bool:
     """Whether a file with something to copy is there: no folder, no pipe, no link that leads nowhere."""
     try:
@@ -292,6 +299,7 @@ class View:
         self.cwd = self.root
         self.at: dict[str, tuple[str | None, str]] = {}  # path -> where what the code finds there is (None: nothing), the path
         self.made: set[str] = set()  # the paths the code itself changed something at
+        self.through: list[str] = []  # what this call changed through a link of yours that it then removed
         self.links: dict[str, str | bytes] = {}  # where a link the code made is kept -> what it leads to, as the code gave it
         self.descriptors: dict[int, str] = {}  # an open folder -> its path
         self.empty: set[str] = set()  # databases that were not there, and that asking for them made
@@ -331,6 +339,7 @@ class View:
         self.first, self.new = next(self.numbers), []
         self.said.clear()
         self.needed.clear()
+        self.through.clear()
         self.inner, self.taken, self.sought = "", [], False
 
     def take(self, rel: str) -> None:
@@ -385,14 +394,18 @@ class View:
     def changed(self) -> list[str]:
         """The files and folders the call changed, made or removed: from your project's folder, from ~, or in full. Not one it
         made and removed again."""
-        return [self._called(path) for path in self._altered()]
+        return [self._called(path) for path in sorted({*self._altered(), *self.through})]
 
     def _altered(self) -> list[str]:
-        """The same by their paths in full, and none that lies in another of them."""
+        """The same by their paths in full, and none that lies in another of them, unless that was a link: the folder it led to is still
+        there."""
+        if not self.moved:
+            return []
         start = self._start[0]
         paths = [full for _, (place, full) in sorted(self.at.items()) if place != self.stand_in(full, start) and not self.without(full)
                  and (place is not None and _there(place) or _there(self.stand_in(full, start) or ""))]
-        return [path for path in paths if not any(_inside(path, other) for other in paths)] if self.moved else []
+        folders = [path for path in paths if not _is_link(self.stand_in(path, start))]
+        return [path for path in paths if not any(_inside(path, folder) for folder in folders)]
 
     def contents(self) -> dict[str, list]:
         """What the call left in each file that it changed, by the name changed() gives it, those in a folder it made one by one:
@@ -745,6 +758,8 @@ class View:
         """Forget what stood in this folder, giving it back: {its path in the folder: where it was}."""
         top = _key(full) + os.sep
         found = [self.at.pop(key) for key in [key for key in self.at if key.startswith(top)]]
+        if found and _is_link(self.stand_in(full, self._start[0])):
+            self.through += [path for _, path in found]
         return {path[len(top):]: place for place, path in found}
 
     def own(self, full: str, keep: bool = True, beside: tuple = (), fresh: bool = False) -> str:

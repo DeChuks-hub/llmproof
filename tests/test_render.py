@@ -771,6 +771,7 @@ def test_the_findings_conftest_is_written_word_for_word():
         "import gc",
         "import os",
         "import shutil",
+        "import stat",
         "import sys",
         "import warnings",
         "from pathlib import Path",
