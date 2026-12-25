@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import ast
+
 import pytest
 
-from llmproof import gitdiff
+from llmproof import gitdiff, targets
 from llmproof.targets import changed_tests, find_targets, module_name
 
 DIFF = """diff --git a/shop/pricing.py b/shop/pricing.py
@@ -115,6 +117,24 @@ def test_an_edited_comment_does_not_hide_that_the_function_uses_what_changed(mak
     base = gitdiff.resolve_base(repo)
     found, _ = find_targets(repo, gitdiff.changed_files(repo, base.sha), base.sha)
     assert [(t.qualname, t.reason) for t in found] == [("capped", "uses LIMIT, which changed")]
+
+
+@pytest.mark.parametrize("old, new, kept", [
+    ("class A:\n    def __init__(self):\n        self.size = 1\n        self._own = 2\n", "class A:\n    size = 1\n",
+     {"A": {"names": ["size"], "fields": True}}),
+    ("class A:\n    def f(self):\n        return 1\n", "class A:\n    def f(self):\n        self.count, other.name = 1, 2\n        self.of.what = 3\n        self.n += 1\n",
+     {"A": {"names": ["count", "n", "name"], "fields": True}}),
+    ("class A:\n    def f(self):\n        return 1\n", "class A:\n    def f(self):\n        object.__setattr__(self, 'size', 1)\n        setattr(self, 'n', 2)\n",
+     {"A": {"names": ["n", "size"], "fields": True}}),
+    ("@dataclass\nclass A:\n    x: int\n    y: int = 2\n    LIMIT: ClassVar[int] = 3\n", "@dataclass\nclass A:\n    x: int\n",
+     {"A": {"names": ["x", "y"], "fields": False}}),
+    ("class A(BaseModel):\n    x: int = 1\n", "class A(BaseModel):\n    x: int = 2\n", {"A": {"names": ["x"], "fields": True}}),
+    ("class A:\n    size: int\n    LIMIT: int = 3\n", "class A:\n    size: int\n    LIMIT: int = 4\n", {"A": {"names": ["size"], "fields": True}}),  # its own, for all of them
+    ("class A:\n    x = 1\n\n\nclass B:\n    y = 1\n", "class A:\n    x = 1\n\n\nclass C:\n    y = 1\n", {}),
+    (None, "class A:\n    x = 1\n", {}),
+])
+def test_what_either_version_keeps_on_the_objects_of_a_class_the_change_touched(old, new, kept):
+    assert targets.kept_on_objects(ast.parse(old) if old else None, ast.parse(new)) == kept
 
 
 def test_test_files_and_files_that_do_not_parse_are_not_targets(make_repo):

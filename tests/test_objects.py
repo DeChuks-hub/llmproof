@@ -462,7 +462,219 @@ def test_a_call_that_gives_an_object_more_or_works_out_what_it_keeps_changed_not
         assert h._pure(was, now) == law, now
 
 
+# ---------------------------------------------------------------- an attribute that the other version works out, or has as the class's own
+
+READ = '''import functools
+from dataclasses import dataclass
+
+
+class Cart:
+    currency = "eur"
+
+    def __init__(self, price, count):
+        self.price, self.count = price, count
+
+    @property
+    def total(self):
+        return self.price * self.count
+
+    @property
+    def broken(self):
+        raise RuntimeError("no such thing")
+
+    def size(self):
+        return self.count
+
+
+class Offer(Cart):
+    pass
+
+
+@dataclass
+class Line:
+    price: int
+
+    @functools.cached_property
+    def total(self):
+        return self.price * 2
+
+
+@dataclass
+class Kept:
+    price: int
+'''
+
+
+def test_what_the_other_version_keeps_on_an_object_is_read_wherever_this_one_has_it(tmp_path, monkeypatch):
+    names = {"names": ["broken", "currency", "price", "size", "total", "vanished"], "fields": True}
+    monkeypatch.setitem(h.READS, "goods", {"Cart": names, "Line": {"names": ["price", "total"], "fields": False}, "Kept": {"names": ["price"], "fields": True}})
+    cart = {"price": {"v": 3}, "count": V2, "currency": {"v": "eur"}, "total": {"v": 6}}  # no method, and nothing that can't be read
+    with loaded(tmp_path / "read", READ) as goods:
+        assert held(h.canon(goods.Cart(3, 2))) == cart and held(h.canon(goods.Offer(3, 2))) == cart
+        assert held(h.canon(goods.Line(3))) == {"price": {"v": 3}, "total": {"v": 6}}  # its fields aren't those it had: never written as Line(price=3)
+        assert h.canon(goods.Kept(3)) == {"dc": ["goods", "Kept", {"price": {"v": 3}}]}
+
+
+def test_each_version_is_told_what_to_read_by_the_names_its_own_modules_have(tmp_path):
+    """A file that moved into a package is another module there, and one whose package your code names in full is known by both names."""
+    for name in ("new/shop/__init__.py", "new/shop/carts.py", "base/carts.py"):
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_bytes(b"")
+    found = {"Cart": {"names": ["total"], "fields": True}}
+    run = types.SimpleNamespace(root=tmp_path / "new", ws=types.SimpleNamespace(base=tmp_path / "base"), lifts={("carts", ""): ("old.carts", "")}, kept_in={},
+                                kept=[(types.SimpleNamespace(path="shop/carts.py", old_path="carts.py"), found),
+                                      (types.SimpleNamespace(path="shop/plain.py", old_path="plain.py"), {})])
+    assert engine._Run._reads(run, False) == {"shop.carts": found}
+    assert engine._Run._reads(run, True) == {"carts": found, "old.carts": found}
+
+
 # ---------------------------------------------------------------- the whole way
+
+LEDGER = '''from dataclasses import dataclass
+
+
+class Cart:
+    def __init__(self, price: int, count: int):
+        self.price = price
+        self.count = count
+        self.total = price * count
+
+
+class Account:
+    def __init__(self, balance: int):
+        self.balance = balance
+
+
+class Shop:
+    def __init__(self, name: str):
+        self.name = name
+        self.currency = "eur"
+
+
+@dataclass
+class Line:
+    price: int
+    count: int
+    total: int
+
+
+class Page:
+    def __init__(self, rows: int):
+        self.rows = rows
+
+    @property
+    def last(self) -> int:
+        return self.rows // 10
+
+
+def cart(price: int, count: int) -> Cart:
+    return Cart(price, count)
+
+
+def account(balance: int) -> Account:
+    return Account(balance)
+
+
+def shop(name: str) -> Shop:
+    return Shop(name)
+
+
+def line(price: int, count: int) -> Line:
+    return Line(price, count, price * count)
+
+
+def page(rows: int) -> Page:
+    return Page(rows)
+'''
+OTHERWISE = '''from dataclasses import dataclass
+
+
+class Cart:
+    def __init__(self, price: int, count: int):
+        self.price = price
+        self.count = count
+
+    @property
+    def total(self) -> int:
+        return self.price * self.count
+
+
+class Account:
+    def __init__(self, balance: int):
+        self.balance = balance
+
+    @property
+    def balance(self) -> int:
+        return self._balance
+
+    @balance.setter
+    def balance(self, value: int) -> None:
+        self._balance = value
+
+
+class Shop:
+    currency = "eur"
+
+    def __init__(self, name: str):
+        self.name = name
+
+
+@dataclass
+class Line:
+    price: int
+    count: int
+
+    @property
+    def total(self) -> int:
+        return self.price * self.count
+
+
+class Page:
+    def __init__(self, rows: int):
+        self.rows = rows
+        self.last = rows // 10
+
+
+def cart(price: int, count: int) -> Cart:
+    return Cart(price=price, count=count)
+
+
+def account(balance: int) -> Account:
+    return Account(balance=balance)
+
+
+def shop(name: str) -> Shop:
+    return Shop(name=name)
+
+
+def line(price: int, count: int) -> Line:
+    return Line(price=price, count=count)
+
+
+def page(rows: int) -> Page:
+    return Page(rows=rows)
+'''
+
+
+def test_an_attribute_that_became_a_property_or_the_classs_own_reads_as_it_did(make_repo):
+    repo = make_repo({"ledger.py": LEDGER}, {"ledger.py": OTHERWISE})
+    result = check(Options(path=str(repo), python=sys.executable, jobs=2, mutants=False))
+    assert not result.findings, report.text(result)
+    assert not [note for note in result.notes if "left out a difference" in note or "can't write" in note], result.notes
+
+
+def test_what_changed_beside_it_and_a_property_that_gives_something_else_are_proven(make_repo):
+    new = OTHERWISE.replace("Cart(price=price, count=count)", "Cart(price=price, count=min(count, 1))").replace("return self._balance", "return self._balance + 1").replace(
+        'currency = "eur"', 'currency = "usd"').replace("Line(price=price, count=count)", "Line(price=price, count=abs(count))").replace("self.last = rows // 10", "self.last = rows // 9")
+    repo = make_repo({"ledger.py": LEDGER}, {"ledger.py": new})
+    result = check(Options(path=str(repo), python=sys.executable, jobs=2, mutants=False))
+    tests = {finding.function.partition(".")[2]: finding.test_source for finding in result.findings}
+    assert {"cart", "account", "shop", "line", "page"} <= set(tests), report.text(result)
+    asserted = {name: re.findall(r"    assert (.+)\n", tests[name]) for name in ("cart", "account", "shop", "line", "page")}
+    for name, attribute in (("cart", "count"), ("account", "balance"), ("shop", "currency"), ("line", "count"), ("page", "last")):
+        assert any(re.search(rf"\.{attribute} == ", one) for one in asserted[name]), (name, asserted[name])
+    assert "Line(" not in "".join(asserted["line"]), asserted["line"]  # which takes no total now
+
 
 SHOP = '''import logging
 

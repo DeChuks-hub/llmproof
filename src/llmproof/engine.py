@@ -49,7 +49,7 @@ from . import _shapes, absent, apart, beside, inuse, lacks, meant, simpler
 from . import callers as callers_mod
 from . import uses as uses_mod
 from .targets import (ADDED, BESIDE, DELETED, UNPARSED, Target, changed_tests, changes_loose_code, code_targets, find_targets,
-                      is_test_file, module_name, top_level_names)
+                      is_test_file, kept_on_objects, module_name, top_level_names)
 
 
 def plural(n: int, word: str, many: str | None = None) -> str:
@@ -2172,6 +2172,8 @@ class _Run:
         self.body_starts: dict[str, dict] = {}  # file -> {function: the first line of its body}
         self.left_out: set[str] = set()  # what the old commit has and its copy doesn't (gitdiff.export_tree)
         self.shared: list | None = None  # the files git keeps whose names say that they hold secrets (_home)
+        self.kept: list | None = None  # (change, what objects of the classes it touched hold in either version), for _reads
+        self.kept_in: dict[bool, list] = {}  # the same by module, in the new version and in the old
         self.replays: dict[str, list] = {}  # function -> inputs that broke it on earlier runs, tried first
         self.turn: TurnCache | None = None  # what the last check found that still holds (made with the baseline)
         self.reused: set[str] = set()  # the tests whose baseline results came from it
@@ -2437,7 +2439,19 @@ class _Run:
     def _job(self, module: str, paths: list[str], specs: list[dict], old: bool = False) -> dict:
         """What the harness is to run. old: the old version."""
         return {"module": module, "paths": paths, "seed": self.o.seed, "targets": specs, "memory_mb": self.o.memory_mb,
-                "makers": self.makers, "home": self._home(old, os.path.relpath(paths[0], paths[-1]))}
+                "makers": self.makers, "reads": self._reads(old), "home": self._home(old, os.path.relpath(paths[0], paths[-1]))}
+
+    def _reads(self, old: bool) -> dict:
+        """What the objects of each class the change touched hold in one version or the other (targets.kept_on_objects), by the
+        name its module has in this one: each run reads that, however this version comes by it."""
+        if self.kept is None:
+            self.kept = [(change, kept_on_objects(callers_mod._old_tree(self.root, self.base.sha, change.old_path),
+                                                  callers_mod._tree(self.root / change.path)))
+                         for change in self.changes if change.path.endswith(".py") and change.old_path]
+        if old not in self.kept_in:  # the old version's once it is there to look at: _export_base comes before its first run
+            self.kept_in[old] = [(module_name(self.ws.base, change.old_path) if old else module_name(self.root, change.path), found)
+                                 for change, found in self.kept if found]
+        return {name: found for module, found in self.kept_in[old] for name in (module[0], self.lifts.get(module, module)[0])}
 
     def _home(self, old: bool, *inner: str) -> dict:
         """Where the code that runs finds your files (_files.install): in your project's folder, where its imports start from

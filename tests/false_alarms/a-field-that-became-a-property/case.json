@@ -1,0 +1,8 @@
+{
+  "found": "correct changes tried on 25 Dec 2026, before a release: a dataclass's field that a property of the same name replaced",
+  "alarm": "'Behaviour changed', by a test that wrote the old object out, Line(price=3, count=0, total=0), which the new class doesn't take, though total reads as it did; and where an attribute of another class became a property, the difference was seen, no test could show it, and it hid any real one",
+  "only": [],
+  "options": {
+    "mutants": false
+  }
+}

@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **An attribute that became a property reads as before.** `self.total = price * count` that gives way to a property
+  `total` is a common rewrite, and nobody who reads `cart.total` can tell. llmproof saw only what an object stores, so
+  `total` was gone from every cart: a dataclass whose field became a property was "Behaviour changed", and in any
+  other class the difference was dropped, as no test could show it, and what else had changed in the function went
+  with it. It reads in each version now what either keeps on an object, whether a property gives it, a setter stores
+  it under another name, or it is the class's own. A property that gives something else is proven: `assert cart(3,
+  3).total == 9`.
 - **A function counts as changed by its code, not by where the new lines stand.** Where `self.total = price * 2`, the
   last line of an `__init__`, gives way to `def total(self)`, the diff holds no new line inside `__init__`: they all
   stand after it. So llmproof took it for unchanged and never said that it no longer sets `total`. It compares each

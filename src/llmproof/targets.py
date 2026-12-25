@@ -280,6 +280,35 @@ def _changed_class_attributes(old: ast.Module | None, new: ast.Module) -> dict[s
     return changed
 
 
+_RECORDS = {"dataclass", "define", "mutable", "frozen", "attrs", "s", "BaseModel", "SQLModel", "Struct"}  # what makes a class of its fields
+
+
+def kept_on_objects(old: ast.Module | None, new: ast.Module | None) -> dict[str, dict]:
+    """What the objects of each class that both versions define hold in one of them, where the change touched the class: {class: {"names":
+    the public names its methods set (``self.total = 0``) and its fields, "fields": whether these are the same in both}}. What one version
+    keeps, the other may work out in a property, or have as the class's own, and code that reads it finds it there."""
+    before, after = ({node.name: node for node in (tree.body if tree is not None else []) if isinstance(node, ast.ClassDef)} for tree in (old, new))
+    found = {}
+    for cls in sorted(before.keys() & after.keys()):
+        if ast.dump(before[cls]) != ast.dump(after[cls]):
+            (was, fields), (now, its) = _keeps(before[cls]), _keeps(after[cls])
+            found[cls] = {"names": sorted(name for name in was | now | fields | its if not name.startswith("_")), "fields": fields == its}
+    return {cls: one for cls, one in found.items() if one["names"]}
+
+
+def _keeps(cls: ast.ClassDef) -> tuple[set[str], set[str]]:
+    """The names a class's methods set on an object, and its fields: what a class that isn't made of them gives a value is its own."""
+    record = any(_decorator_name(part) in _RECORDS for part in [*cls.decorator_list, *cls.bases])
+    given = {n.attr for n in ast.walk(cls) if isinstance(n, ast.Attribute) and isinstance(n.ctx, ast.Store) and isinstance(n.value, ast.Name)}
+    for n in ast.walk(cls):
+        if isinstance(n, ast.Call) and len(n.args) == 3 and _decorator_name(n.func) in ("setattr", "__setattr__"):
+            name = n.args[1]
+            if isinstance(name, ast.Constant) and isinstance(name.value, str):
+                given.add(name.value)
+    return given, {item.target.id for item in cls.body if isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name)
+                   and (record or item.value is None) and "ClassVar" not in ast.dump(item.annotation)}
+
+
 def _readers(tree: ast.Module, cls: str, names: set[str]) -> list[tuple[str, str, ast.FunctionDef | ast.AsyncFunctionDef]]:
     """(cls.method, the class that defines it, its code) for each method that reads one of ``names`` through an object
     (self.not_in_args, cls.not_in_args): the class's own, and those it inherits from classes the module defines."""

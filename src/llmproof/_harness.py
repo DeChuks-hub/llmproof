@@ -2031,8 +2031,20 @@ def _has_attributes(x) -> bool:
     return hasattr(x, "__dict__") or bool(_slots(cls))
 
 
+READS: dict = {}  # {module: {class: what targets.kept_on_objects says of it}}, for the classes the change touched
+
+
+@functools.lru_cache(maxsize=None)
+def _touched(cls: typing.Any) -> tuple[tuple, bool]:
+    """Of the objects of a class the change touched, or of one that extends it: the names they hold in either version, and whether their
+    fields are the same in both."""
+    found = [READS[base.__module__][base.__qualname__] for base in cls.__mro__ if base.__qualname__ in READS.get(base.__module__, {})]
+    return tuple(sorted({name for one in found for name in one["names"]})), all(one["fields"] for one in found)
+
+
 def _held_by(x) -> dict:
-    """What an object holds, by attribute: in its ``__dict__`` and in its slots."""
+    """What an object holds, by attribute: in its ``__dict__`` and in its slots. And what it holds in the other version, where it can be
+    read here too: from a property, say, or from its class."""
     cls: typing.Any = type(x)
     held: dict = {}
     for name in _slots(cls):
@@ -2041,7 +2053,14 @@ def _held_by(x) -> dict:
     if cls is functools.partial:
         held.update(func=x.func, args=x.args, keywords=x.keywords)
     more = _not_its_own(cls)
-    return {**held, **{name: one for name, one in (vars(x) if hasattr(x, "__dict__") else {}).items() if name not in more}}
+    held.update({name: one for name, one in (vars(x) if hasattr(x, "__dict__") else {}).items() if name not in more})
+    for name in _touched(cls)[0]:
+        if name not in held:
+            with contextlib.suppress(Exception):
+                one = getattr(x, name)
+                if not isinstance(one, types.MethodType):  # nobody who read a value there finds it
+                    held[name] = one
+    return held
 
 
 def _object(x, depth: int, budget: list, within: tuple) -> dict:
@@ -2127,7 +2146,7 @@ def canon(x, depth: int = 0, budget=None, within: tuple = ()):
         more = {**({"used": True} if "used" in how else {}), **({"gives": gives} if _holds_calls(gives) else {}),
                 **({"awaited": x.await_count} if "awaited" in how else {}), **({"new": True} if "new" in how else {})}
         return {"calls": [len(calls), kept, *([more] if more else [])]}
-    if dataclasses.is_dataclass(x) and not isinstance(x, type) and _by_its_fields(type(x)):
+    if dataclasses.is_dataclass(x) and not isinstance(x, type) and _by_its_fields(type(x)) and _touched(type(x))[1]:
         return {"dc": [type(x).__module__, type(x).__qualname__, {f.name: canon(getattr(x, f.name), sub, budget, within) for f in dataclasses.fields(x)}]}
     if isinstance(x, tuple) and hasattr(x, "_fields"):
         named = type(x)
@@ -4701,6 +4720,7 @@ def main(job_path: str) -> None:
     limit_processes()
     sys.dont_write_bytecode = True
     MAKERS.update(job.get("makers") or {})
+    READS.update(job.get("reads") or {})
     go_to(job["sandbox"])
     for path in reversed(job["paths"]):
         sys.path.insert(0, path)
