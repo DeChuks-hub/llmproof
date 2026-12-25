@@ -166,6 +166,47 @@ def test_where_two_outcomes_read_alike_what_differs_in_the_arguments_is_said():
     assert engine._describe_pair(kept, {"k": "ok", "r": {"v": 2}}, params) == ("returned None", "returned 2")
 
 
+def _object(**held) -> dict:
+    return {"o": ["shop", "Cart", {"d": [[{"v": name}, value] for name, value in held.items()]}]}
+
+
+NUMBERS = {"l": [{"v": n} for n in range(100, 140)]}
+
+
+@pytest.mark.parametrize("mine, theirs, before, now", [
+    (_object(items={"l": [{"v": 1}]}, owner={"v": "ann"}), _object(items={"l": []}, owner={"v": "ann"}), "self.items as [1]", "self.items as []"),
+    (_object(size={"v": 2}, total={"v": 3}), _object(size={"v": 2}), "self.total as 3", "no self.total"),
+    (_object(cart=_object(size={"v": 2})), _object(cart=_object(size={"v": 3})), "self.cart.size as 2", "self.cart.size as 3"),
+    ({"dc": ["shop", "Cart", {"size": {"v": 2}, "off": {"v": 0}}]}, {"dc": ["shop", "Cart", {"size": {"v": 2}, "off": {"v": 1}}]},
+     "self.off as 0", "self.off as 1"),
+    (_object(a={"v": 1}, b={"v": 1}, c={"v": 1}, d={"v": 1}), _object(a={"v": 2}, b={"v": 2}, c={"v": 2}, d={"v": 2}),
+     "self.a as 1 and self.b as 1 (2 more differ)", "self.a as 2 and self.b as 2 (2 more differ)"),
+    (_object(size={"v": 2}), {"o": ["shop", "Basket", {"d": []}]}, "self as <Cart object>", "self as <Basket object>"),
+    ({"l": [{"v": 1}]}, {"o": ["shop", "Cart", {"trunc": "dict"}]}, "self as [1]", "self as <Cart object>"),
+    (NUMBERS, {"l": [*NUMBERS["l"][:-1], {"v": 0}]}, "self as ...", "self as ..."),
+], ids=["an attribute", "one that only one version sets", "one of an object it holds", "a dataclass", "more than two", "another class",
+        "one known in part", "far into a list"])
+def test_of_an_argument_left_otherwise_what_differs_is_said(mine, theirs, before, now):
+    # "left self as <Cart object>" stood there for both versions, and of a long list its first items, which were the same
+    from llmproof import engine
+
+    was, became = engine._describe_pair(*({"k": "ok", "r": {"v": None}, "m": {"0": state}} for state in (mine, theirs)), [{"name": "self"}])
+    assert was != became and was.startswith(f"returned None and left {before}") and became.startswith(f"returned None and left {now}"), (was, became)
+    assert before.endswith("...") or was == f"returned None and left {before}"
+
+
+def test_a_finding_on_a_method_says_what_the_object_was_and_what_became_of_it(make_repo):
+    base = ("class Cart:\n    def __init__(self, items: list[int]) -> None:\n        self.items, self.adds = list(items), 0\n\n"
+            "    def add(self, item: int) -> None:\n        self.items.append(item)\n        self.adds += 1\n")
+    repo = make_repo({"cart.py": base}, {"cart.py": base.replace("append(item)", "insert(0, item)")})
+    result = check(Options(path=str(repo), python=sys.executable, examples=40, jobs=1, mutants=False))
+    found, = result.findings
+    facts = dict(found.facts)
+    assert re.fullmatch(r"Cart\(items=\[.*\]\)\.add\(.+\)", found.call) and facts["input"] == found.call, found.call
+    assert re.fullmatch(r"returned None and left self\.items as \[.+\]", facts["before"]) and facts["before"] != facts["now"], facts
+    assert (found.expected, found.actual) == (facts["before"], facts["now"])
+
+
 def test_a_new_parameter_before_kwargs_is_compared_too(make_repo):
     # **kwargs is a parameter llmproof fills now (from your tests' calls): one added before it is no longer at the
     # end, yet each value reaches the old version by its name, so the versions are still compared
@@ -2328,7 +2369,7 @@ def test_a_sequence_never_blames_a_method_for_another_that_changed_alone(make_re
                                                                        "        self.base = self.base + n\n")
     repo = make_repo({"price.py": base}, {"price.py": new})
     result = check(Options(path=str(repo), python=sys.executable, examples=20, jobs=1, mutants=False))
-    assert [(f.kind, f.function, f.call) for f in result.findings] == [("changed", "price.Price.rate", "obj.rate()")]
+    assert [(f.kind, f.function, f.call) for f in result.findings] == [("changed", "price.Price.rate", "Price().rate()")]
 
 
 RETRIES = ("import json\n\nDEFAULTS = '{\"retries\": 3}'\n\n\n"

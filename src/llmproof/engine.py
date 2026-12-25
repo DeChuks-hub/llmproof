@@ -1122,8 +1122,40 @@ def _left(outcome: dict, other: dict, params: list | None) -> str:
             said.append(f" after calling {name} " + ("once" if count == 1 else "twice" if count == 2 else
                                                      plural(count, "time")))
         elif state is not None:
-            said.append(f" and left {name} as {render.text(state)}")
+            said.append(" and left " + _became(name, state, theirs[key]) if key in theirs else f" and left {name} as {render.text(state)}")
     return "".join(said)
+
+
+def _became(name: str, state: dict, other: dict) -> str:
+    """What an argument was left as, where the other version left it otherwise: of an object of yours the attributes that differ, at most
+    two, as they are all that tells the two apart: "self.items as [1, 3]"."""
+    places = _apart(name, state, other)
+    more = len(places) - 2
+    return " and ".join(f"{place} as {text}" if text else f"no {place}" for place, text in places[:2]) + \
+        (f" ({more} more differ{'s' * (more == 1)})" if more > 0 else "")
+
+
+def _attributes(recorded: dict) -> dict[str, dict] | None:
+    """What a recorded object of yours holds, by attribute; None for any other value, or where no more than its class is known."""
+    (kind, val), = recorded.items()
+    held = val[2] if kind in ("o", "dc") else None
+    if kind == "o":
+        return {str(name.get("v")): one for name, one in held["d"]} if held and "d" in held else None
+    return held
+
+
+def _apart(name: str, state: dict, other: dict) -> list[tuple[str, str]]:
+    """The places in a value that another version left otherwise, each as text, "" for one that it alone has: [("self.items", "[1, 3]")]."""
+    mine, others = _attributes(state), _attributes(other)
+    if mine is None or others is None or [*state.values()][0][:2] != [*other.values()][0][:2]:  # another class, or no object
+        return [(name, render.contrast(state, other)[0])]
+    found: list[tuple[str, str]] = []
+    for key in dict.fromkeys([*mine, *others]):
+        if key not in mine or key not in others:
+            found.append((f"{name}.{key}", render.text(mine[key]) if key in mine else ""))
+        elif not oc.same_value(mine[key], others[key]):
+            found += _apart(f"{name}.{key}", mine[key], others[key])
+    return found
 
 
 def _method(path: str, params: list) -> str:
@@ -1149,7 +1181,7 @@ def _said_to(name: str, state: dict, other: dict) -> str:
         times = "once" if calls[0] == 1 else "twice" if calls[0] == 2 else plural(calls[0], "time")
         said.append(f" without calling {called}" if not calls[0] else f" after calling {render.told_as(called, only[0], (instead or [None])[0])}" if only else
                     f" after calling {called} {times}")
-    return " and".join(said[:2]) if said else f" and left {name} as {render.text(state)}"
+    return " and".join(said[:2]) if said else f" and left {_became(name, state, other)}"
 
 
 def _scalars(recipe):
@@ -5784,7 +5816,7 @@ class _Run:
             return render.law_lines(c.meta, c.row, c.extra["law"], c.extra["info"], render.Imports(), c.check_args)[1]
         if c.extra.get("script"):
             return f"python -m py_compile {c.target.rel}"
-        return f"import {c.extra['import']}" if c.extra.get("import") else render.call(render.said(c.meta), c.row, render.Imports())[1]
+        return f"import {c.extra['import']}" if c.extra.get("import") else render.spoken(c.meta, c.row)
 
     def _kind_facts(self, c: _Candidate) -> list:
         if c.extra.get("import"):
@@ -5904,7 +5936,7 @@ class _Run:
         if c.kind == "law":
             raised = _law(c.other, c.extra["law"]) == "raised"
             return _law_formula(c), "broken: a call the law makes raises" if raised else "broken on this input"
-        return _describe_pair(c.expect, c.other)
+        return _describe_pair(c.expect, c.other, c.meta.get("params"))
 
     def _source(self, c: _Candidate, name: str, command: str) -> str:
         imp = render.Imports()

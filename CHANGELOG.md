@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **A finding on a method says what the object was, and what became of it.** It read `input obj.rate()`, with no word
+  on what `obj` was, and of a method that changes its object "left self as <Cart object>", which was said of both
+  versions: only the test told more. It says `Price(amount=3).rate()` now, and "left self.items as [1, 2, 3, 3]"
+  against "[3, 1, 2, 3]": of an object the attributes that differ, one that only one version sets among them, and of a
+  long list the place where the two part.
 - **What a function tells the objects it is handed is compared.** `mailer.send(user.email, subject=...)`,
   `db.execute(sql, values)`, `db.commit()` and `out.write(line)` are often all a function does, and nothing of them is
   in what it returns. So a mail with another subject, a query without its condition or a dropped `commit()` showed

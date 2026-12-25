@@ -269,6 +269,12 @@ def said(meta: dict) -> dict:
     return dict(meta, awaits={"run": "await", "wait": "await", "items": "each"}.get(meta.get("awaits", ""), ""))
 
 
+def spoken(meta: dict, row: list) -> str:
+    """A call as a report says it, with the object that a method is called on written out: ``Price(amount=3).rate(2)``."""
+    imp = Imports()
+    return call(said(meta), row, imp, given={0: value(row[0], imp)} if meta["kind"] in ("method", "property") else None)[1]
+
+
 def _text(meta: dict, row: list, expr: str, as_vars=()) -> str:
     """The call as text: ``expr``, as the test makes it, or as you would await it."""
     return call(said(meta), row, Imports(), as_vars)[1] if meta.get("awaits") else expr

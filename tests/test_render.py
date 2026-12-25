@@ -126,6 +126,18 @@ def test_methods_build_their_object_first():
     assert setup == ["obj = Cart(owner='ann')"] and expr == "obj.add(2)"
 
 
+def test_a_call_as_a_report_says_it_has_the_object_in_it():
+    # Until 25 December 2026 a finding on a method said "input obj.rate()": only its test said what obj was
+    this, off = {"name": "self", "kind": "SELF", "default": None}, {"name": "off", "kind": "POSITIONAL_OR_KEYWORD", "default": {"v": 0}}
+    meta = {"module": "shop", "qualname": "Price.rate", "kind": "method", "params": [this, off]}
+    price = {"new": ["shop", "Price", {"amount": {"v": 3}}]}
+    assert render.spoken(meta, [price, {"v": 2}]) == "Price(amount=3).rate(2)"
+    assert render.spoken(meta, [price, {"v": 0}]) == "Price(amount=3).rate()"
+    assert render.spoken(dict(meta, awaits="run"), [price, {"v": 2}]) == "await Price(amount=3).rate(2)"
+    assert render.spoken(dict(meta, kind="property", params=[this]), [price]) == "Price(amount=3).rate"
+    assert render.spoken({"module": "shop", "qualname": "total", "kind": "function", "params": [off]}, [{"v": 2}]) == "total(2)"
+
+
 def test_values_are_written_as_plain_python():
     imp = render.Imports()
     assert render.value({"l": [{"f": "nan"}, {"t": [{"v": 1}]}, {"s": []}]}, imp) == '[float("nan"), (1,), set()]'

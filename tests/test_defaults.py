@@ -219,8 +219,8 @@ CHANGES = [  # what changes, the call the finding shows, and what it says of it
     ("width: int = 10", "width: int = 3", "label(", "width, whose default was 10 and is 3 now"),
     ("each=2", "each=3", "fee(", "each, whose default was 2 and is 3 now"),
     ("size: int = 3", "size: int = 5", "Cart()", "size, whose default was 3 and is 5 now"),
-    ("spare: int = 0", "spare: int = 1", "obj.room()", "spare, whose default was 0 and is 1 now"),
-    ("times: int = 1", "times: int = 2", "obj.add(", "times, whose default was 1 and is 2 now"),
+    ("spare: int = 0", "spare: int = 1", "Cart().room()", "spare, whose default was 0 and is 1 now"),
+    ("times: int = 1", "times: int = 2", "Cart().add(", "times, whose default was 1 and is 2 now"),
     ("size: int = 4", "size: int = 6", "Cart.of()", "size, whose default was 4 and is 6 now"),
 ]
 
