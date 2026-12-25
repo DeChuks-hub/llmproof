@@ -22,6 +22,7 @@ from pathlib import Path
 import pytest
 
 from llmproof import _harness as h
+from llmproof import outcomes, render
 
 
 class Tier(enum.Enum):
@@ -1099,6 +1100,48 @@ def test_an_argument_that_cannot_be_read_after_the_call_never_ends_the_run():
     target = h.resolve_target(sys.modules[__name__], "_keep")
     outcome = h.call_with(target, [_Unreadable()], h.Watchdog(lambda: None), 2.0)
     assert outcome == {"k": "ok", "r": {"v": 1}, "m": {"0": {"trunc": "_Unreadable"}}}
+
+
+class _Shelf:
+    def __init__(self, held: int = 2):
+        self.held = held
+
+    def __len__(self) -> int:
+        return self.held
+
+    def __contains__(self, one: int) -> bool:
+        return one  # any true value will do for `in`
+
+    def __eq__(self, other: object):
+        return self.held == other.held if isinstance(other, _Shelf) else NotImplemented
+
+    def __lt__(self, other: object):
+        return self.held < other.held if isinstance(other, _Shelf) else NotImplemented
+
+    def __getitem__(self, at: int) -> int:
+        return at * self.held
+
+
+@pytest.mark.parametrize("name, args, came", [
+    ("__len__", [], {"v": 2}), ("__contains__", [{"v": 3}], {"v": True}), ("__getitem__", [{"v": 3}], {"v": 6}),
+    ("__eq__", [{"new": [__name__, "_Shelf", {}]}], {"v": True}), ("__eq__", [{"v": 3}], {"v": False}),
+    ("__lt__", [{"new": [__name__, "_Shelf", {"held": {"v": 5}}]}], {"v": True})])
+def test_a_special_method_is_called_as_code_calls_it(name, args, came):
+    target = h.resolve_target(sys.modules[__name__], f"_Shelf.{name}")
+    outcome = h.call_once(target, [{"new": [__name__, "_Shelf", {}]}, *args], h.Watchdog(lambda: None), 2.0)
+    assert (outcome["k"], outcome.get("r")) == ("ok", came), outcome
+
+
+def test_a_value_that_an_operator_does_not_take_is_no_crash_of_the_method():
+    target = h.resolve_target(sys.modules[__name__], "_Shelf.__lt__")
+    outcome = h.call_once(target, [{"new": [__name__, "_Shelf", {}]}, {"v": 3}], h.Watchdog(lambda: None), 2.0)
+    assert outcome["x"] == ["builtins", "TypeError"] and not outcomes.is_crash(outcome, Path(__file__).parent)
+
+
+def test_the_harness_calls_each_special_method_as_a_test_writes_it():
+    assert h.SPOKEN.keys() == render.SPOKEN.keys()
+    for name, (_, takes) in h.SPOKEN.items():
+        assert ("{1}" in render.SPOKEN[name]) == (takes == 1), name
 
 
 class _Feed:

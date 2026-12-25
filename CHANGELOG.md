@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **A special method reads as code calls it.** A finding on `__len__` said `Cart(items=[1]).__len__()`, and its test
+  asserted `obj.__contains__(3) is True`, which nobody writes. They say `len(Cart(items=[1]))` and `(3 in obj) is
+  True` now. llmproof calls them so as well, and compares what Python makes of the answer: `False` in place of
+  `NotImplemented` from an `__eq__` is no change.
 - **A change inside objects of your own is proven, wherever they sit.** Python's `==` finds two objects equal only
   where their class says so, and no code rebuilds one from what it holds. So a function that gives a list of orders,
   an order that holds another, or any object beside a lock or a logger could break without a word: llmproof had no way

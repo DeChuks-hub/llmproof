@@ -877,3 +877,44 @@ def test_a_test_file_is_its_doc_then_its_imports_then_its_helpers_then_the_test(
         "@pytest.mark.slow", "def test_it():", "    assert _restored(Cart, {})", "", "    done = 1"]) + "\n"
     with pytest.raises(render.NotRenderable, match=r"^the generated test would not parse: "):
         render.module_text(["doc"], "test_broken", ["assert f(1 2)"], render.Imports())
+
+
+# ----------------------------------------------- special methods, as code calls them
+
+def _special(name, *args, kind="POSITIONAL_OR_KEYWORD"):
+    params = [{"name": "self", "kind": "SELF", "default": None}, *({"name": f"arg{i}", "kind": kind, "default": None} for i in range(len(args)))]
+    return {"module": "shop", "qualname": f"Cart.{name}", "kind": "method", "params": params}, [_made("Cart", size=2), *args]
+
+
+CART = "Cart(size=2)"
+
+
+@pytest.mark.parametrize("name, args, line, text", [
+    ("__len__", [], "assert len(obj) == 2", f"len({CART})"),
+    ("__str__", [], "assert str(obj) == 2", f"str({CART})"),
+    ("__neg__", [], "assert (-obj) == 2", f"-{CART}"),
+    ("__getitem__", [{"v": "a"}], "assert obj['a'] == 2", f"{CART}['a']"),
+    ("__contains__", [{"v": 3}], "assert (3 in obj) == 2", f"3 in {CART}"),
+    ("__eq__", [_made("Cart")], "assert (obj == Cart()) == 2", f"{CART} == Cart()"),
+    ("__lt__", [{"v": -1}], "assert (obj < -1) == 2", f"{CART} < -1"),
+    ("__add__", [{"lam": ["ret", {"v": 1}]}], "assert (obj + (lambda *args, **kwargs: 1)) == 2", f"{CART} + (lambda *args, **kwargs: 1)"),
+    ("__call__", [{"v": 3}], "assert obj(3) == 2", f"{CART}(3)"),
+    ("__enter__", [], "assert obj.__enter__() == 2", f"{CART}.__enter__()"),  # `with` does more than that
+    ("__len__", [{"v": 3}], "assert obj.__len__(3) == 2", f"{CART}.__len__(3)")])  # no len() takes it
+def test_a_special_method_is_written_as_code_calls_it(name, args, line, text):
+    meta, row = _special(name, *args)
+    lines, _ = render.body(meta, row, {"k": "ok", "r": {"v": 2}}, render.Imports())
+    assert (lines, render.spoken(meta, row)) == ([f"obj = {CART}", line], text)
+
+
+def test_what_a_special_method_gives_is_told_as_code_uses_it():
+    meta, row = _special("__iter__")
+    lines, _ = render.body(meta, row, {"k": "ok", "r": {"it": [{"v": 1}, {"v": 2}]}}, render.Imports())
+    assert lines == ["obj = Cart(size=2)", "assert list(obj) == [1, 2]"]
+    meta, row = _special("__contains__", {"v": 3})
+    lines, _ = render.body(meta, row, {"k": "ok", "r": {"v": True}}, render.Imports())
+    assert lines == ["obj = Cart(size=2)", "assert (3 in obj) is True"]
+    assert render.sequence(row[0], [(meta, [{"v": 3}]), (_special("__len__")[0], [])], {"k": "ok", "r": {"v": 1}}, render.Imports()) == (
+        ["obj = Cart(size=2)", "(3 in obj)", "assert len(obj) == 1"], "obj = Cart(size=2); 3 in obj; len(obj)")
+    meta, row = _special("__getitem__", {"v": 3}, kind="KEYWORD_ONLY")
+    assert render.spoken(meta, row) == f"{CART}.__getitem__(arg0=3)"  # brackets can't name it

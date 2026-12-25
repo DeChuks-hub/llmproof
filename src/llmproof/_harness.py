@@ -45,6 +45,7 @@ import locale
 import logging
 import mmap
 import numbers
+import operator
 import os
 import pathlib
 import pkgutil
@@ -3345,6 +3346,17 @@ class Param:
                 "default": self.default, "annotation": self.annotation, "moment": of_the_moment(self.default)}
 
 
+# Special methods that code calls by what they are for, len(cart) and never cart.__len__(), with how many arguments each takes: what the
+# object says there is what Python makes of it, False of two objects that don't know how to compare. render.SPOKEN writes them so.
+SPOKEN = {
+    "__len__": (len, 0), "__str__": (str, 0), "__repr__": (repr, 0), "__bool__": (bool, 0), "__int__": (int, 0), "__float__": (float, 0),
+    "__iter__": (iter, 0), "__next__": (next, 0), "__reversed__": (reversed, 0), "__hash__": (hash, 0), "__abs__": (abs, 0),
+    "__neg__": (operator.neg, 0), "__getitem__": (operator.getitem, 1), "__contains__": (operator.contains, 1), "__eq__": (operator.eq, 1),
+    "__ne__": (operator.ne, 1), "__lt__": (operator.lt, 1), "__le__": (operator.le, 1), "__gt__": (operator.gt, 1), "__ge__": (operator.ge, 1),
+    "__add__": (operator.add, 1), "__sub__": (operator.sub, 1), "__mul__": (operator.mul, 1), "__truediv__": (operator.truediv, 1),
+    "__floordiv__": (operator.floordiv, 1), "__mod__": (operator.mod, 1), "__and__": (operator.and_, 1), "__or__": (operator.or_, 1)}
+
+
 class Target:
     def __init__(self, kind, call, params, returns, attr=None, is_generator=False):
         self.kind, self.call, self.params, self.returns = kind, call, params, returns
@@ -3356,8 +3368,11 @@ class Target:
             owner, attr = values[0], self.attr
             return (lambda: getattr(owner, attr)), [], {}
         if self.kind == "method":
-            call = getattr(values[0], self.attr)
             rest, params = values[1:], params[1:]
+            asked, takes = SPOKEN.get(self.attr, (None, -1))
+            if takes == len(params) and all(p.kind in ("POSITIONAL_ONLY", "POSITIONAL_OR_KEYWORD") for p in params):
+                return asked, [values[0], *rest], {}
+            call = getattr(values[0], self.attr)
         args, kwargs = [], {}
         for p, v in zip(params, rest):
             if p.kind == "KEYWORD_ONLY":

@@ -322,12 +322,40 @@ def said(meta: dict) -> dict:
 def spoken(meta: dict, row: list) -> str:
     """A call as a report says it, with the object that a method is called on written out: ``Price(amount=3).rate(2)``."""
     imp = Imports()
-    return call(said(meta), row, imp, given={0: value(row[0], imp)} if meta["kind"] in ("method", "property") else None)[1]
+    return _bare(call(said(meta), row, imp, given={0: value(row[0], imp)} if meta["kind"] in ("method", "property") else None)[1])
 
 
 def _text(meta: dict, row: list, expr: str, as_vars=()) -> str:
     """The call as text: ``expr``, as the test makes it, or as you would await it."""
-    return call(said(meta), row, Imports(), as_vars)[1] if meta.get("awaits") else expr
+    return call(said(meta), row, Imports(), as_vars)[1] if meta.get("awaits") else _bare(expr)
+
+
+# How code calls special methods: {0} is the object, {1} what it is handed. The harness calls them so (_harness.SPOKEN).
+SPOKEN = {
+    "__len__": "len({0})", "__str__": "str({0})", "__repr__": "repr({0})", "__bool__": "bool({0})", "__int__": "int({0})",
+    "__float__": "float({0})", "__iter__": "iter({0})", "__next__": "next({0})", "__reversed__": "reversed({0})", "__hash__": "hash({0})",
+    "__abs__": "abs({0})", "__neg__": "(-{0})", "__getitem__": "{0}[{1}]", "__contains__": "({1} in {0})", "__eq__": "({0} == {1})",
+    "__ne__": "({0} != {1})", "__lt__": "({0} < {1})", "__le__": "({0} <= {1})", "__gt__": "({0} > {1})", "__ge__": "({0} >= {1})",
+    "__add__": "({0} + {1})", "__sub__": "({0} - {1})", "__mul__": "({0} * {1})", "__truediv__": "({0} / {1})", "__floordiv__": "({0} // {1})",
+    "__mod__": "({0} % {1})", "__and__": "({0} & {1})", "__or__": "({0} | {1})"}
+
+
+def _spoken(meta: dict, owner: str, args: list[str]) -> str | None:
+    """A call of a special method as code writes it, or None where it has no such form: ``with cart:`` does more than call __enter__."""
+    written = SPOKEN.get(meta["qualname"].rpartition(".")[2], "")
+    if not written or len(args) != ("{1}" in written) or any(p["kind"] not in ("POSITIONAL_ONLY", "POSITIONAL_OR_KEYWORD") for p in meta["params"][1:]):
+        return None
+    if written[0] == "(":  # an operator binds what is beside it
+        args = [arg if isinstance(ast.parse(arg, mode="eval").body, _WHOLE) else f"({arg})" for arg in args]
+    return written.format(owner, *args)
+
+
+_WHOLE = (ast.Constant, ast.Name, ast.Attribute, ast.Call, ast.Subscript, ast.List, ast.Dict, ast.Set, ast.Tuple, ast.UnaryOp)
+
+
+def _bare(text: str) -> str:
+    """A call as text, without the parentheses that a line of a test needs around it."""
+    return text[1:-1] if text[:1] == "(" else text
 
 
 def call(meta: dict, row: list, imp: Imports, as_vars=(), given=None) -> tuple[list[str], str, dict[int, str]]:
@@ -340,14 +368,15 @@ def call(meta: dict, row: list, imp: Imports, as_vars=(), given=None) -> tuple[l
     names: dict[int, str] = {}
     taken = {"obj", "result", "pytest", "math", "once", "decoded", "programs", "contextlib", "asyncio", "inspect"}
     way = meta.get("awaits", "")
-    start = 0
+    start, owner = 0, ""
     if kind in ("method", "property"):
         cls, method = qualname.split(".")  # one name each: the harness skips the functions of nested classes
         if 0 in given:  # called on a value the test worked out, not on a new object
-            callee, start = f"{given[0]}.{_name(method)}", 1
+            owner = given[0]
         else:
             setup.append(f"obj = {value(row[0], imp)}")
-            names[0], callee, start = "obj", f"obj.{_name(method)}", 1
+            names[0] = owner = "obj"
+        callee, start = owner if method == "__call__" and kind == "method" else f"{owner}.{_name(method)}", 1
         imp.name(module, cls)
         if kind == "property":  # read, not called
             return setup, _waiting(way, callee, imp), names
@@ -388,7 +417,8 @@ def call(meta: dict, row: list, imp: Imports, as_vars=(), given=None) -> tuple[l
             args.append(f"{_name(param['name'], dotted=False)}={source}")
         else:
             args.append(source)
-    return setup, _waiting(way, f"{callee}({', '.join(args)})", imp), names
+    made = _spoken(meta, owner, args) if kind == "method" else None
+    return setup, _waiting(way, made or f"{callee}({', '.join(args)})", imp), names
 
 
 def _spread(kind: str, recipe: dict, imp: Imports) -> list[str]:
@@ -523,7 +553,7 @@ def assertion(expr: str, outcome: dict, imp: Imports) -> list[str]:
     if key == "r":
         return [f"assert repr({expr}) == {val!r}"]
     if key == "it":
-        return [f"assert list({expr}) == {value({'l': val}, imp)}"]
+        return [f"assert list({expr[5:-1] if expr.startswith('iter(') else expr}) == {value({'l': val}, imp)}"]
     if key == "o":
         if val[2] is None:
             raise NotRenderable("an object without readable attributes")
