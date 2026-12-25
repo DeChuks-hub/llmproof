@@ -350,6 +350,7 @@ class Watch:
         self.denied: list[Seen] = []  # values said in this call to be none of the kinds asked about
         self.nothing: list[Seen] = []  # and those given as None
         self.parted: tuple | None = None  # the text the code took apart last, and at what: line.split("=")
+        self.looped: tuple | None = None  # what the code looped over last, and the line: up to Python 3.10 it may be a, b, c = row
         self.tried: dict[tuple, tuple] = {}  # an error of a function written in C, and where -> (the values it may have refused, those
         # that got a plain value to no avail)
         self.whole: set[tuple] = set()  # the errors after which all of those got one
@@ -404,6 +405,10 @@ class Watch:
                 return True
         if isinstance(error, TypeError) and not _raised_here(error):
             return self._refusal((said, _place_in(error)), _refused(error, self.taken), next((kinds for pattern, kinds in _WANTS if pattern.search(said)), ()))
+        parts = re.search(r"values to unpack \(expected (\d+)", said)
+        if parts and self.looped is not None and self.looped[1:] == _line_of(error) and self.looped[0].size != int(parts[1]):
+            self.looped[0].size = int(parts[1])
+            return True
         if self.parted is not None and (isinstance(error, IndexError) or "to unpack" in said):  # key, value = line.split("=")
             seen, at = self.parted
             wanted = re.search(r"expected (?:at least )?(\d+)", said)
@@ -572,6 +577,12 @@ def _place_in(error: BaseException) -> tuple:
             place = at.tb_frame.f_code, at.tb_lasti
         at = at.tb_next
     return place
+
+
+def _line_of(error: BaseException) -> tuple:
+    """The code and the line that an error came of."""
+    frame, line = [*traceback.walk_tb(error.__traceback__)][-1]
+    return frame.f_code, line
 
 
 def _line(frame: types.FrameType) -> str:
@@ -864,7 +875,12 @@ class Stand:
     def __iter__(self):
         watch, seen = _WATCH[0], _seen(self)
         watch.step()
-        how, count = _unpacks(_asker())
+        frame = _asker()
+        how, count = _unpacks(frame)
+        if not how and seen.size:
+            how, count = "all", seen.size
+        if not how and frame is not None:
+            watch.looped = seen, frame.f_code, frame.f_lineno
         if how == "all":
             seen.size = max(seen.size, count)
             return iter([_kid(self, "places", at, seen.held("places", at, f"{seen.name}")) for at in range(count)])

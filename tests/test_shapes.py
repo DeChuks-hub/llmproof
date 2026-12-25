@@ -229,6 +229,17 @@ def evens(numbers):
             yield number
 
 
+def volume(boxes):  # up to Python 3.10, on Windows, a loop goes on to the unpacking without a note of where it is
+    total = 0
+    for width, height, depth in boxes:
+        total += width * height * depth
+    return total
+
+
+def all_names(rows):
+    return [name for (name,) in rows]
+
+
 class Size(enum.Enum):
     S = 1
     M = 2
@@ -288,6 +299,8 @@ LEARNT = {
     area: "shape: {type: str~circle,box, r: number, w: number, h: number}",
     debug: "settings: {debug?: bool}",
     evens: "numbers: [number]",
+    volume: "boxes: [(number, number, number)]",
+    all_names: "rows: [(?)]",
     shipped: "order: {days: ?, points: number, total: ?, weight: ?, note: ?}; note: ?",
 }
 WORDS = {("int", "float"): "number", ("str", "bytes"): "text", ("list", "str", "dict", "set"): "sized", _shapes._ORDERED: "ordered", (): "?"}
