@@ -1807,6 +1807,7 @@ FAULTS: dict[str, dict[str, tuple[str, str, list]]] = {
            for verb in ("get", "post", "put", "patch", "delete", "request")}},
 }
 HARNESS_RESTARTS = 4  # times the harness restarts after calls that hang, for one module, before it stops
+ENDED_FIRST = "the harness ended before the module had imported"  # out of memory, say, or as the module ends the process itself
 SHRINK_FOR = 10.0  # seconds after which no more rounds of simpler inputs start, past the first two
 HANG_FACTOR, HANG_FLOOR = 10, 5.0  # with a planted bug in place, a test that runs this much longer has hung
 # A shared session tries a planted bug for this share of its tests' time (and at least this long) before leaving
@@ -2124,7 +2125,8 @@ class _Run:
         elif lost.lacks:
             then = f" It needs {self._without([lost.lacks])}."
         elif lost.elsewhere:
-            then = " The error was raised outside your code, so llmproof can't tell whether the change or this machine is why."
+            then = (" The error was raised outside your code, so llmproof" if not error.startswith(ENDED_FIRST) else " llmproof") + \
+                " can't tell whether the change or this machine is why."
         else:
             then = " The error comes from your code, not from a missing package."
         return f"could not import the changed code: {module}: {error}{_raised_at(lost.detail, self.root)}.{then}", absent
@@ -2222,8 +2224,7 @@ class _Run:
                     if merged["targets"]:  # a run before this one imported the module: what it found stands, and
                         merged["ended"] = why  # the rest goes unfinished, as when the restarts run out (real-repos #20)
                         break
-                    merged["error"] = {"kind": "crash", "detail": f"{run.output}\nthe harness ended before the module "
-                                                                  f"had imported: {why}"}
+                    merged["error"] = {"kind": "crash", "detail": f"{run.output}\n{ENDED_FIRST}: {why}", "lacks": [], "elsewhere": True, "own": False}
                     return merged
                 number, index = stop
                 spec = pending[number]

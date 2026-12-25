@@ -207,3 +207,13 @@ def test_a_gitignore_llmproof_cannot_write_stops_the_check_and_says_why(make_rep
     monkeypatch.setattr(sandbox, "write_own", refused)
     result = check(Options(path=str(repo), python=sys.executable, examples=20, jobs=1, mutants=False))
     assert result.stopped and "Access is denied" in result.stopped and not result.findings
+
+
+@pytest.mark.parametrize("before", ["import os\n\nos._exit(3)\n\n\n", ""], ids=["in both versions", "since the change"])
+def test_a_module_that_ends_the_process_as_it_loads_stops_the_check_with_why(make_repo, before):
+    """The run ends with nothing said, as one that runs out of memory does: that came out as a KeyError of llmproof's own."""
+    total = "def total(n: int) -> int:\n    return n + {}\n"
+    repo = make_repo({"shop.py": before + total.format(1)}, {"shop.py": "import os\n\nos._exit(3)\n\n\n" + total.format(2)})
+    result = check(Options(path=str(repo), python=sys.executable, jobs=2, mutants=False))
+    assert result.stopped == ("could not import the changed code: shop: the harness ended before the module had imported: it ended with exit code 3."
+                              " llmproof can't tell whether the change or this machine is why.") and not result.findings
