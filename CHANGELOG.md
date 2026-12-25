@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **A check goes on where a cleaner removes its temporary folder.** Between two of a check's runs that folder is empty,
+  and programs that make room on a full disk, as Windows' Storage Sense does, take such folders. The check then ended in
+  a `FileNotFoundError` of llmproof's own. The next run makes the folder again now.
 - **A changed default is proven.** A call that leaves an argument out gets the function's default, but llmproof handed
   the old version the new one's, as if each call passed it. So `off=0` turned into `off=1`, or `reverse=False` into
   `True`, showed on no input: of 8 such changes it proved none, and all 8 now. Each version uses its own default:

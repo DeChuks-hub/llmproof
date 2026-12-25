@@ -64,6 +64,20 @@ def test_a_runs_temporary_files_go_as_soon_as_it_ends():
         assert ws.cleanup() == []
 
 
+def test_a_run_goes_on_where_a_cleaner_removed_the_empty_temporary_folder():
+    # On 25 December 2026 a check on a laptop short of disk space ended in a FileNotFoundError: between two of its runs
+    # something had removed the workspace's tmp folder. Programs that clean the temporary folder take empty ones.
+    ws = sandbox.Workspace()
+    try:
+        script = ws.dir / "where.py"
+        script.write_text("import tempfile\nprint(tempfile.gettempdir())\n", encoding="utf-8")
+        ws.tmp.rmdir()
+        run = sandbox.run([sys.executable, str(script)], ws.dir, ws.env(), 60)
+        assert run.code == 0 and _inside(run.output.strip(), ws.tmp), run.output
+    finally:
+        assert ws.cleanup() == []
+
+
 def test_cleanup_removes_paths_longer_than_windows_allows():
     # llmshift has a test that makes paths past 260 characters. With each run's own temporary folder, 17
     # characters deeper, its files were left behind: only the top folder got Windows' long-path form.

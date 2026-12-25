@@ -105,7 +105,7 @@ def run(cmd: list[str], cwd: Path, env: dict, timeout: float, stalled: Callable[
     scratch = None
     if env.get("LLMPROOF_TMP"):  # a workspace's run: its temporary files go as soon as it ends, not at the end
         scratch = Path(env["LLMPROOF_TMP"]) / token
-        scratch.mkdir()
+        scratch.mkdir(parents=True)  # between two runs its folder is empty, and Windows' Storage Sense removes such
         env.update(TEMP=str(scratch), TMP=str(scratch), TMPDIR=str(scratch))
     memory = int(env.get("LLMPROOF_MEMORY_MB") or 0)
     if box is not None and sys.platform == "win32":  # an AppContainer, in its job object before it runs a thing
