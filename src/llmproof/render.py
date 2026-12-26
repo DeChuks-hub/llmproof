@@ -356,8 +356,14 @@ _WHOLE = (ast.Constant, ast.Name, ast.Attribute, ast.Call, ast.Subscript, ast.Li
 
 
 def _bare(text: str) -> str:
-    """A call as text, without the parentheses that a line of a test needs around it."""
-    return text[1:-1] if text[:1] == "(" else text
+    """A call as text, without the parentheses that a line of a test needs around it: not those of ``(await price(3)).tax()``."""
+    if text[:1] != "(":
+        return text
+    try:
+        ast.parse(text[1:-1], mode="eval")
+    except SyntaxError:
+        return text
+    return text[1:-1]
 
 
 def call(meta: dict, row: list, imp: Imports, as_vars=(), given=None) -> tuple[list[str], str, dict[int, str]]:
@@ -378,8 +384,8 @@ def call(meta: dict, row: list, imp: Imports, as_vars=(), given=None) -> tuple[l
         else:
             setup.append(f"obj = {value(row[0], imp)}")
             names[0] = owner = "obj"
+            imp.name(module, cls)
         callee, start = owner if method == "__call__" and kind == "method" else f"{owner}.{_name(method)}", 1
-        imp.name(module, cls)
         if kind == "property":  # read, not called
             return setup, _waiting(way, callee, imp), names
     elif kind == "init":
@@ -787,18 +793,36 @@ def earlier(meta: dict, rows: list, imp: Imports) -> list[str]:
     return lines
 
 
+def _object(recipe: dict, imp: Imports, saying=dict) -> tuple[list[str], str]:
+    """The lines before an object that a call of your code makes, or changes (_harness._made_by), and the object as source: ``price(3)``, or
+    ``cart`` after ``cart = Cart()`` and ``add(cart, 3)``. Any other is a value. ``saying``: what the call is made of (said)."""
+    if "made" not in recipe:
+        return [], value(recipe, imp)
+    how = recipe["made"]
+    meta, row, at = saying(how["call"]), how["row"], how["at"]
+    if at is None:
+        lines, expr, _ = call(meta, row, imp, given={0: value(row[0], imp)} if meta["kind"] in ("method", "property") else None)
+        expr = f"({expr})" if expr.startswith("await ") else expr
+    else:
+        lines, made, names = call(meta, row, imp, as_vars={at})
+        lines, expr = [*lines, made], names[at]
+    return lines, _reached(expr, how["way"], imp)
+
+
 def sequence(self_recipe, steps: list, expect: dict, imp: Imports, asks: dict | None = None) -> tuple[list[str], str]:
     """A test body that builds one object, calls its methods in turn, and asserts what the last call
     gives: ``steps`` are (meta, arguments) for each call. ``asks``: the programs all of them ask for (_asked). Also the calls
     as one line of text."""
-    lines = [f"obj = {value(self_recipe, imp)}"]
-    exprs = []
+    (lines, owner), (shown, named) = _object(self_recipe, imp), _object(self_recipe, Imports(), said)
+    if "made" not in self_recipe or len(steps) > 1 and not owner.isidentifier():
+        lines, shown = [*lines, f"obj = {owner}"], [*shown, f"obj = {_bare(named)}"]
+        owner = named = "obj"
     for n, (meta, args) in enumerate(steps):
-        meta = dict(meta, kind="property" if meta.get("kind") == "property" else "method")
-        _, expr, _ = call(meta, [self_recipe, *args], imp)
-        exprs.append(_text(meta, [self_recipe, *args], expr))
+        meta, row = dict(meta, kind="property" if meta.get("kind") == "property" else "method"), [self_recipe, *args]
+        expr = call(meta, row, imp, given={0: owner})[1]
+        shown.append(_bare(call(said(meta), row, Imports(), given={0: named})[1]))
         lines += [expr] if n < len(steps) - 1 else _asking(expr, expect, imp, asks) if asks else assertion(expr, expect, imp)
-    return lines, "; ".join([lines[0], *exprs])
+    return lines, "; ".join(shown)
 
 
 def module_text(doc: list[str], name: str, lines: list[str], imp: Imports,

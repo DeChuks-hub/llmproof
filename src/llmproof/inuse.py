@@ -74,6 +74,22 @@ def runs(methods: dict[str, Method], objects: list, rng: random.Random) -> list[
     return [*found.values()]
 
 
+def asked(methods: dict[str, Method], made: list, rng: random.Random) -> list[dict]:
+    """The runs of calls on objects that changed code made, or changed (``made``: how, the plainest first), which look as they did and may
+    hold something else: each is asked everything first, then filled and asked, and then used as it comes."""
+    found: dict[str, dict] = {}
+    gives = [(name, one.rows) for name, one in methods.items() if one.gives]
+    every = {name: one._replace(changed=True) for name, one in methods.items()}
+    alone = ((how, [[name, rows[turn]]]) for turn in range(TURNS) for how in made for name, rows in gives if turn < min(len(rows), ROWS))
+    filled = ((how, steps) for turn in range(TURNS) for how in made[:OBJECTS] for names in _shapes(methods, _AFTER)
+              for steps in _values(names, methods, turn))
+    for most, runs in ((NEAR, alone), (FAR, filled), (FAR, itertools.islice(_drawn(every, made, rng), FAR * 2) if made else ())):
+        for how, steps in itertools.islice(runs, most):
+            run = {"self": how, "steps": steps}
+            found.setdefault(_key(run), run)
+    return [*found.values()]
+
+
 def shorter(run: dict, most: int = 800) -> Iterator[dict]:
     """A run without some of the calls before its last one, the shortest first."""
     *before, last = run["steps"]
@@ -108,6 +124,7 @@ _CACHE = re.compile(r"(?i)cache|memoi[sz]")
 # Which methods follow which: c one that changed, x one that fills the object, o one that gives something
 _NEAR = ("o", "co", "xc", "cco", "xxc", "oco")
 _FAR = ("xco", "xyc", "xxco", "cxo", "xxcc", "xcxo", "xxxc", "ccco")
+_AFTER = ("xo", "xxo", "xyo")  # on an object that changed code made
 
 
 def _shapes(methods: dict[str, Method], patterns: Sequence[str]) -> list[tuple[str, ...]]:
@@ -120,7 +137,7 @@ def _shapes(methods: dict[str, Method], patterns: Sequence[str]) -> list[tuple[s
     for pattern in patterns:
         free = sorted({*pattern} - {"c"})
         each = [[tuple({**dict(zip(free, names)), "c": c}[letter] for letter in pattern) for names in itertools.product(*(kinds[k] for k in free))]
-                for c in (changed if "c" in pattern else changed[:1])]
+                for c in (changed if "c" in pattern else [""])]
         found.update(dict.fromkeys(names for turn in itertools.zip_longest(*each) for names in turn if names))
     return [*found]
 

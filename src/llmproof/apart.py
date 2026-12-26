@@ -11,9 +11,10 @@ Found on 25 December 2026: of 24 small breaks inside such objects, llmproof had 
 from __future__ import annotations
 
 import json
-from typing import NamedTuple
+from typing import Callable, NamedTuple
 
 from . import render
+from .inuse import its_own
 from .outcomes import attributes, by_key, in_part, same_value
 
 
@@ -30,13 +31,50 @@ _IN_TURN = ("l", "t", "nt")
 
 
 def places(a: dict, b: dict, private: bool = False) -> list[Place]:
-    """Where the second of two values isn't what the first was, as outcomes.same_value compares them: the nearest first, and those that a
-    private attribute leads to last. A value that holds no object is one place, whole. ``private``: a private attribute holds them."""
-    return sorted(_places(a, b, private), key=lambda one: (any(map(_is_private, one.way)), len(one.way)))
+    """Where the second of two values isn't what the first was, as outcomes.same_value compares them, the nearest first: those that others see,
+    and where there are none those that an object keeps to itself (inuse.its_own). A value that holds no object is one place, whole.
+    ``private``: a private attribute holds them."""
+    found = sorted(_places(a, b, private), key=lambda one: len(one.way))
+    return [one for one in found if not any(step[0] == "attr" and its_own(step[1]) for step in one.way)] or found
 
 
 def _is_private(step: list) -> bool:
     return step[0] == "attr" and step[1].startswith("_")
+
+
+def keepers(a: dict, b: dict, yours: Callable[[str], bool]) -> list[tuple[list, str, str]]:
+    """The objects of your classes that keep something else to themselves (inuse.its_own) in the second of two values, each with the way
+    to it, its module and its class: the one that code has in its hands first, an order, and then the one that holds what differs, its price."""
+    found: list[tuple[list, str, str]] = []
+    for place in places(a, b):
+        steps = [*place.way]
+        upto = next((n for n, step in enumerate(steps) if step[0] == "attr" and its_own(step[1])), None)
+        if upto is None:
+            continue
+        held: list[tuple[list, str, str]] = []
+        value: dict | None = a
+        for n in range(upto + 1):
+            (kind, val), = (value or {"v": None}).items()
+            if kind in ("o", "dc", "nt") and yours(val[0]):
+                held.append((steps[:n], val[0], val[1]))
+            value = _step(value, steps[n]) if value else None
+        for one in [*held[:1], *held[-1:]]:
+            found += [one] if one not in found else []
+    return found
+
+
+def _step(value: dict, step: list) -> dict | None:
+    """What is one step further in a recorded value (Place.way)."""
+    (kind, val), = value.items()
+    if step[0] == "attr":
+        return (attributes(value) or {}).get(step[1])
+    if step[0] == "list":
+        return {"l": val}
+    if kind == "d":
+        return next((one for key, one in val if key == step[1]), None)
+    held = val[2] if kind == "nt" else val
+    at = step[1].get("v")
+    return held[at] if isinstance(held, list) and isinstance(at, int) and at < len(held) else None
 
 
 def _places(a: dict, b: dict, private: bool) -> list[Place]:

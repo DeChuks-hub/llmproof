@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **What an object keeps to itself counts by what its methods then say.** A balance kept in cents, or a rate kept as
+  20 where it was 0.2, is the same account to all who use it, and it was "Behaviour changed", because `_balance` held
+  another number. Only the class's own methods read an attribute whose name starts with `_`, or says that it is a
+  cache, so llmproof asks them: it calls the methods of the very objects that the changed code makes or changes,
+  `price(3).tax()`, some hundred runs of calls on both versions. Where one of them does otherwise, that call is the
+  finding, and the report says what the object holds now and held before. Where none does, a note says so, and nothing
+  is counted. Of 6 correct rewrites of a class 2 were called broken, and none is now, and all 27 breaks beside them
+  are proven as before.
 - **What one call leaves for the next is compared.** llmproof calls a function with the same input twice, and skipped
   one that did something else the second time: "it gives different results for the same input". Often that is the very
   bug. `def added(item, items=[])` where it was `items=None`, a cache whose key leaves out an argument that the result
@@ -84,7 +92,7 @@
   on every method, and so was a private attribute by another name, or a dict in the place of a list: of 8 correct
   changes to a class 6 were called broken, and none now. What counts is what code that reads the old object finds in
   the new one: the same class, and the same under each name it had. One attribute more takes nothing from it. One
-  whose name starts with `_` is the class's own affair, and may go or hold another sort of thing.
+  whose name starts with `_` is the class's own affair.
 - **Of an object, only what it holds is recorded.** A logger's cache of what it writes, or a thread's number, differed
   from one run to the next, and could use up what llmproof records of one value. A dataclass with a field that isn't
   set yet turned a call that returned into an error. What an object keeps in `__slots__` was missed.

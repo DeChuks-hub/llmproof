@@ -9,8 +9,10 @@ import math
 import re
 import shlex
 from pathlib import Path
+from typing import Callable
 
 from . import told as told_mod
+from .inuse import its_own
 from .told import CUT
 
 # Errors that code raises by accident, not on purpose. A crash with one of these on an
@@ -46,6 +48,38 @@ def attributes(recorded: dict) -> dict[str, dict] | None:
     if kind == "o":
         return {str(name.get("v")): one for name, one in held["d"] if name != CUT} if held and "d" in held else None
     return held
+
+
+def outside(recorded, yours: Callable[[str], bool]):
+    """A recording without what objects of your classes keep to themselves (its_own): what code outside the class goes by. ``yours``: whether
+    a module, by its name, is one of yours. The private attributes of a library's object stay: its code is the same in both versions, so it
+    was handed something else."""
+    if isinstance(recorded, list):
+        return [outside(one, yours) for one in recorded]
+    if not isinstance(recorded, dict):
+        return recorded
+    (kind, val), *more = recorded.items() or [("", None)]
+    if more or not isinstance(val, list):
+        return {name: outside(one, yours) for name, one in recorded.items()}
+    if kind in ("o", "dc") and yours(val[0]):
+        held = val[2]
+        if kind == "dc":
+            val = [*val[:2], {name: one for name, one in held.items() if not its_own(name)}]
+        elif held and "d" in held:
+            val = [*val[:2], {"d": [[name, one] for name, one in held["d"] if name == CUT or not its_own(str(name.get("v")))]}]
+    val = [outside(one, yours) for one in val]
+    return {kind: sorted(val, key=_text_of) if kind in ("s", "fs", "d") else val}  # as they are recorded, in order
+
+
+def _text_of(recorded) -> str:
+    return json.dumps(recorded, sort_keys=True)
+
+
+def only_inside(a: dict, b: dict, declared: bool, yours: Callable[[str], bool]) -> bool:
+    """Whether two outcomes that differ (same_outcome) do so only in what objects keep to themselves (outside). What that comes to, calls
+    of their classes tell (inuse.asked)."""
+    before, after = ({**one, **{name: outside(one[name], yours) for name in ("r", "m") if name in one}} for one in (a, b))
+    return same_outcome(before, after, declared) is not False
 
 
 _KEPT = {"t": "l", "fs": "s"}  # in a private attribute, a tuple does for a list

@@ -643,6 +643,12 @@ def _steady(calls: list, once: dict, again: dict) -> list:
     return calls[:len(pairs)] if all(a == b for a, b in said) and not any(DICE in o.get("keeps", ()) for pair in pairs for o in pair) else []
 
 
+def _and_so(names: list[str], most: int = 3) -> str:
+    """Names in a sentence: "a", "a and b", "a, b, c and 2 more"."""
+    named = [*names[:most], *([f"{len(names) - most} more"] if len(names) > most else [])]
+    return " and ".join([*([", ".join(named[:-1])] if len(named) > 1 else []), named[-1]])
+
+
 def _kept(what: list[str]) -> str:
     """What a call left for the one after it (_harness._keeps), in words."""
     named = [f"the default of `{name[len('the default of '):]}`" if name.startswith("the default of ") else f"`{name}`" for name in what[:2]]
@@ -2151,6 +2157,9 @@ class _Run:
         self.current: dict[str, dict] = {}  # function -> what your code did on each input
         self.old: dict[str, dict] = {}  # function -> what the base version did on the same inputs
         self.changed_inputs: dict[str, set] = {}  # function -> inputs whose behaviour changed
+        self.inside: dict[str, list] = {}  # function -> inputs where only what an object keeps to itself did (outcomes.only_inside)
+        self.runs_after: dict[str, tuple] = {}  # function -> of the runs of calls that would show that: (how many showed something, all)
+        self.own_files: dict[str, str | None] = {}  # a module's name -> its file, where it is one of your project's
         self.unlike: dict[str, dict] = {}  # function -> its run, where it or its old version gives something else for the same input a second time
         self.in_order: dict[str, dict] = {}  # those of them compared call by call (_compare_in_order) -> what the old version did
         self.compared: dict[str, int] = {}  # function -> how many inputs its two versions could be compared on
@@ -3362,7 +3371,7 @@ class _Run:
             rows = [rows[i] for i in usable]
             cur, old = self._in_fresh_runs((t, rows, False), (t, rows, True))
         pairs = list(zip(old.get("outcomes") or [], cur.get("outcomes") or []))
-        verdicts = [oc.same_outcome(a, b, self._declared(cur, i)) for i, (a, b) in enumerate(pairs)]
+        verdicts = [self._same(a, b, self._declared(cur, i)) for i, (a, b) in enumerate(pairs)]
         compared = sum(1 for verdict in verdicts if verdict is not None)
         if not compared:
             return False
@@ -3392,7 +3401,7 @@ class _Run:
             for calls, was, now in zip(lists, runs[::2], runs[1::2]):
                 olds, news = was.get("outcomes") or [None], now.get("outcomes") or [None]
                 if len(olds) != len(news) or not all(o and o["k"] == "ok" for o in (*olds[:-1], *news[:-1])) or any(
-                        DICE in o.get("keeps", ()) for o in (*olds, *news) if o) or oc.same_outcome(olds[-1], news[-1], declared) is not False:
+                        DICE in o.get("keeps", ()) for o in (*olds, *news) if o) or self._same(olds[-1], news[-1], declared) is not False:
                     continue
                 try:
                     imp = render.Imports()
@@ -3473,6 +3482,22 @@ class _Run:
                 if all(json.dumps(row[j], sort_keys=True) == json.dumps(p["default"], sort_keys=True)
                        for j, p in extra)]
 
+    def _own_file(self, module: str) -> str | None:
+        """The file of a module of yours, by the name your changed code imports it by. None for one of a library's."""
+        if module not in self.own_files:
+            roots = dict.fromkeys([*(t.import_root for t in self.targets), ""])
+            names = ("/".join([*filter(None, [root]), *module.split(".")]) + end for root in roots for end in (".py", "/__init__.py"))
+            self.own_files[module] = next((rel for rel in names if (self.root / rel).is_file()), None)
+        return self.own_files[module]
+
+    def _yours(self, module: str) -> bool:
+        return self._own_file(module) is not None
+
+    def _same(self, was: dict | None, now: dict | None, declared: bool) -> bool | None:
+        """outcomes.same_outcome, where what only an object itself can see is no difference (outcomes.only_inside)."""
+        same = oc.same_outcome(was, now, declared)
+        return True if same is False and was and now and oc.only_inside(was, now, declared, self._yours) else same
+
     @staticmethod
     def _laid_alike(old: dict, cur: dict) -> bool:
         """Whether the old version's parameters are the new version's first ones: an input for the new version, cut
@@ -3505,6 +3530,9 @@ class _Run:
         verdicts = [oc.same_outcome(a, b, self._declared(cur, i)) if i in allowed else None for i, (a, b) in enumerate(pairs)]
         ended, made_up = self._ended_short(t, cur, pairs, [i for i, v in enumerate(verdicts) if v is False])
         verdicts = [None if i in ended else v for i, v in enumerate(verdicts)]
+        # What only an object itself can see is no change yet: the calls on it after this one tell (_compare_sequences)
+        self.inside[t.key] = inside = [i for i, v in enumerate(verdicts) if v is False and oc.only_inside(*pairs[i], self._declared(cur, i), self._yours)]
+        verdicts = [True if i in inside else v for i, v in enumerate(verdicts)]
         self._note_fresh(t, cur, ended, made_up, self._note_elsewhere(t, cur, pairs, verdicts))
         usable = [i for i in usable if i not in ended]
         diffs = [i for i, v in enumerate(verdicts) if v is False]
@@ -3666,7 +3694,7 @@ class _Run:
         meta, rows, declared = self._meta(t, cur), cur["inputs"], cur.get("declared", False)
         pairs = list(zip(old["outcomes"], cur["outcomes"]))
         diffs = [i for i, (then, now) in enumerate(pairs) if i in reached and (then or {}).get("k") == "ok"
-                 and oc.same_outcome(then, now, declared) is False and _signed(t, now)]
+                 and self._same(then, now, declared) is False and _signed(t, now)]
         pick = self._pick(rows, diffs, lambda i, imp: render.body(meta, rows[i], pairs[i][0], imp, _arg_changes(*pairs[i])))
         if pick is None:
             return
@@ -3732,53 +3760,82 @@ class _Run:
                 line=t.lineno, extra={"law": law, "info": info, "broken": len(broken), "kept": len(kept)}))
 
     def _compare_sequences(self) -> None:
-        """What a changed method does to an object that other calls filled, and what it leaves there for the calls after it: runs of calls
-        on one object (inuse.py), old version against new."""
-        classes: dict[tuple, list] = {}
+        """What a changed method does to an object that other calls filled, what it leaves there for the calls after it, and what the calls on an
+        object do that changed code made or changed, where only the object itself can see how: runs of calls on one object (inuse.py), old
+        version against new."""
+        classes: dict[tuple, tuple[list, list]] = {}  # (module, import root, the class's module, its name) -> (changed methods, ways to make one)
         for t in self.targets:
             cur, old = self.current.get(t.key), self.old.get(t.key)
-            if cur and old and not t.uses and cur.get("kind") in ("method", "property") \
-                    and self._comparable(old, cur) is not None and self._laid_alike(old, cur):
-                classes.setdefault((t.module, t.import_root, t.qualname.split(".")[0]), []).append(t)
-        for (module, import_root, cls), changed in classes.items():
-            pool = self._steps(module, import_root, cls, changed)
-            if any(step.method.changed for step in pool.values()):
-                self._class_in_use(cls, changed[0], pool)
+            if not cur or not old or t.uses or self._comparable(old, cur) is None or not self._laid_alike(old, cur):
+                continue
+            if cur.get("kind") in ("method", "property"):
+                classes.setdefault((t.module, t.import_root, t.module, t.qualname.split(".")[0]), ([], []))[0].append(t)
+            for owner, cls, how in self._made(t, cur, old):
+                classes.setdefault((t.module, t.import_root, owner, cls), ([], []))[1].append((t, how))
+        for (module, _, owner, cls), (changed, made) in classes.items():
+            t = changed[0] if changed else made[0][0]
+            pool = self._steps(t, owner, cls)
+            if made and pool or any(step.method.changed for step in pool.values()):
+                self._class_in_use(cls, t, pool, owner, made, bool(changed))
+        self._note_inside()
 
-    def _steps(self, module: str, import_root: str, cls: str, changed: list) -> dict[str, _Step]:
-        """What runs of calls on an object of the class can call: its changed methods, on the inputs where a call of its own does what it
-        did, and its other public ones, which fill the object and say what it holds."""
+    def _made(self, t: Target, cur: dict, old: dict) -> list[tuple[str, str, dict]]:
+        """How to make the objects that a changed function gives, or changes, and that keep something else to themselves since: each with the
+        module and the name of its class. A method's own object is not among them: the runs of its class begin with that call."""
+        rows, meta, found = cur["inputs"], self._meta(t, cur), []
+        plain = {json.dumps(rows[i], sort_keys=True): i for i in sorted(self.inside.get(t.key, ()), key=lambda i: simpler.weight(rows[i], rows[0]))}
+        for row in inuse.varied([rows[i] for i in plain.values()]):
+            i = plain[json.dumps(row, sort_keys=True)]
+            was, now = old["outcomes"][i], cur["outcomes"][i]
+            sides = [(None, was.get("r"), now.get("r")), *((int(at), state, (now.get("m") or {}).get(at)) for at, state in (was.get("m") or {}).items())]
+            for at, before, after in sides:
+                for way, module, cls in apart.keepers(before, after, self._yours) if before and after else ():
+                    if "." not in cls and (way or at != 0 or cur.get("kind") != "method"):
+                        found.append((module, cls, {"made": {"call": meta, "row": row, "at": at, "way": way}}))
+        return found
+
+    def _steps(self, t: Target, owner: str, cls: str) -> dict[str, _Step]:
+        """What runs of calls on an object of a class can call: its changed methods, on the inputs where a call of its own does what it
+        did, and its other public ones, which fill the object and say what it holds. ``owner``: the module that has the class. ``t``: a changed
+        function whose runs they are."""
         found: dict[str, _Step | None] = {}
-        for t in changed:
-            cur, old = self.current[t.key], self.old[t.key]
-            alike = set(self._comparable(old, cur) or ()) - self.changed_inputs.get(t.key, set())
-            found[t.qualname.split(".")[1]] = _step(self._meta(t, cur), cur, sorted(alike), changed=True)
-        targeted = {t.qualname for t in self.targets}
-        others = [m for m in self._public_methods(changed[0].rel, cls) if f"{cls}.{m}" not in targeted]
-        if others and any(found.values()):
+        rel = self._own_file(owner) or t.rel
+        targeted = {one.qualname: one for one in self.targets if one.rel == rel and one.qualname.split(".")[0] == cls}
+        for one in targeted.values():
+            cur, old = self.current.get(one.key), self.old.get(one.key)
+            if cur and old and not one.uses and cur.get("kind") in ("method", "property") and self._laid_alike(old, cur):
+                alike = set(self._comparable(old, cur) or ()) - self.changed_inputs.get(one.key, set())
+                found[one.qualname.split(".")[1]] = _step(self._meta(one, cur), cur, sorted(alike), changed=True)
+        others = [m for m in self._public_methods(rel, cls) if f"{cls}.{m}" not in targeted]
+        if others:
             specs = [{"qualname": f"{cls}.{m}", "call_timeout": self.o.call_timeout, "budget": self.o.function_budget,
-                      "examples": SIBLING_INPUTS, "consts": changed[0].consts, "repeat": 5, "fills": True} for m in others]
-            entries = self._harness(self._job(module, self._paths(self.root, import_root), specs)).get("targets") or {}
+                      "examples": SIBLING_INPUTS, "consts": t.consts, "repeat": 5, "fills": True} for m in others]
+            entries = self._harness(self._job(owner, self._paths(self.root, t.import_root), specs)).get("targets") or {}
             for m in others:
                 entry = entries.get(f"{cls}.{m}") or {}
                 if entry.get("status") == "ran" and entry.get("kind") in ("method", "property") and not entry.get("nondeterministic"):
-                    meta = {"module": module, "qualname": f"{cls}.{m}", "kind": entry["kind"], "params": entry["params"], "awaits": _awaits(entry)}
+                    meta = {"module": owner, "qualname": f"{cls}.{m}", "kind": entry["kind"], "params": entry["params"], "awaits": _awaits(entry)}
                     found[m] = _step(meta, entry, range(len(entry["inputs"])))
         return {name: step for name, step in found.items() if step is not None}
 
-    def _class_in_use(self, cls: str, t: Target, pool: dict[str, _Step]) -> None:
+    def _class_in_use(self, cls: str, t: Target, pool: dict[str, _Step], owner: str, given: list, own: bool) -> None:
         """Runs of calls on objects of one class. Where the versions part, the run is cut to the calls that matter, and the finding is of
-        the changed function that did it, as far as the lines that ran tell. ``t``: one of its changed methods."""
-        first = next(step.objects[0] for step in pool.values() if step.method.changed)
-        made = {json.dumps(how, sort_keys=True): how for step in pool.values() for how in step.objects}
-        objects = sorted(made.values(), key=lambda how: simpler.weight([how], [first]))
-        runs = inuse.runs({name: step.method for name, step in pool.items()}, objects, random.Random(f"{self.o.seed}/{t.module}.{cls}"))
+        the changed function that did it, as far as the lines that ran tell. ``t``: one of these. ``owner``: the module that has the class.
+        ``given``: changed functions with how each makes such an object (_made). ``own``: whether methods of the class changed too."""
+        methods, seed = {name: step.method for name, step in pool.items()}, f"{self.o.seed}/{t.module}.{cls}"
+        made = {json.dumps(how, sort_keys=True): how for turn in itertools.zip_longest(*(
+            [how for cause, how in given if cause.key == key] for key in dict.fromkeys(cause.key for cause, _ in given))) for how in turn if how}
+        runs = inuse.asked(methods, [*made.values()], random.Random(seed))
+        if own and any(one.changed for one in methods.values()):
+            first = next(step.objects[0] for step in pool.values() if step.method.changed)
+            ways = {json.dumps(how, sort_keys=True): how for step in pool.values() for how in step.objects}
+            runs += inuse.runs(methods, sorted(ways.values(), key=lambda how: simpler.weight([how], [first])), random.Random(seed))
         defaults = {name: _defaults(step.meta["params"]) for name, step in pool.items()}
 
         def ran(inputs: list, old: bool, **more) -> list:
             """What each of these runs came to in the old version or in the new."""
             spec = {"qualname": cls, "key": f"q/{cls}", "sequence": True, "inputs": inputs, "defaults": defaults,
-                    "call_timeout": self.o.call_timeout, "budget": self.o.function_budget, **more}
+                    "call_timeout": self.o.call_timeout, "budget": self.o.function_budget, "owner": owner if owner != t.module else "", **more}
             module, root = self._base_module(t) if old else (t.module, t.import_root)
             out = self._harness(self._job(module, self._paths(self.root, root), [spec], old=old))
             entry = None if out.get("error") else (out.get("targets") or {}).get(spec["key"])
@@ -3791,11 +3848,12 @@ class _Run:
                 return None
             for k, (x, y) in enumerate(zip(was["steps"], now["steps"])):
                 name = run["steps"][k][0]
-                same = oc.same_outcome(x, y, pool[name].declared if name in pool else True)
+                same = self._same(x, y, pool[name].declared if name in pool else True)
                 if not same:
                     return None if same is None or self._ends_a_crash(t, x, y) else dict(run, steps=run["steps"][:k + 1])
             ways = [place.way for place in apart.places(was["left"], now["left"])] if "left" in was and "left" in now else []
-            differs = next((way[0][1] for way in ways if way and way[0][0] == "attr" and not inuse.its_own(way[0][1])), None)
+            differs = next((way[0][1] for way in ways if way and way[0][0] == "attr"
+                            and not any(step[0] == "attr" and inuse.its_own(step[1]) for step in way)), None)
             return None if differs is None else dict(run, steps=[*run["steps"], [f".{differs}", []]])
 
         def plainest(run: dict) -> tuple:  # what a method answers says more than what an attribute holds
@@ -3803,6 +3861,9 @@ class _Run:
 
         both = [*zip(runs, ran(runs, True, left=True), ran(runs, False, left=True))]
         shown = sorted(filter(None, (part(*one) for one in both)), key=plainest)
+        for cause in {one.key for one, _ in given} | {one.key for one in self.targets if own and one.module == owner and one.qualname.split(".")[0] == cls}:
+            before = self.runs_after.get(cause, (0, 0))
+            self.runs_after[cause] = before[0] + len(shown), before[1] + sum(1 for _, was, now in both if was and now and was["k"] == now["k"] == "seq")
         if not shown:
             return
         # Each is run again, twice, beside the shorter ones that the simplest of them hold, and the last call of each alone
@@ -3827,9 +3888,9 @@ class _Run:
         known = {c.target.qualname for c in self.candidates if c.kind == "changed" and c.target.rel == t.rel}
         blamed = inuse.blame([([f"{cls}.{name}" for name, _ in run["steps"]], ran) for run, _, _, ran in parted], known)
         for cause in here:
-            self._add_run(cls, cause, pool, [parted[i][:3] for i in blamed.get(cause.qualname, ())], len(shown), len(both))
+            self._add_run(cls, owner, cause, pool, [parted[i][:3] for i in blamed.get(cause.qualname, ())], len(shown), len(both))
 
-    def _add_run(self, cls: str, cause: Target, pool: dict[str, _Step], parted: list, differs: int, compared: int) -> None:
+    def _add_run(self, cls: str, owner: str, cause: Target, pool: dict[str, _Step], parted: list, differs: int, compared: int) -> None:
         """The finding on a changed function that runs of calls show to do something else: the simplest of them that a test can make, one
         that now crashes first."""
         crashes = [oc.crashes_where_it_returned(was, now, self.root) for _, was, now in parted]
@@ -3837,7 +3898,7 @@ class _Run:
             run, was, now = parted[i]
             checks = _arg_changes(was, now)
             steps = [(pool[name].meta if name in pool else {
-                "module": cause.module, "qualname": f"{cls}{name}", "kind": "property", "awaits": "",
+                "module": owner, "qualname": f"{cls}{name}", "kind": "property", "awaits": "",
                 "params": [{"name": "self", "kind": "SELF", "default": None}]}, args) for name, args in run["steps"]]
             try:
                 _, text = render.sequence(run["self"], steps, render.as_shown(was, checks), render.Imports(), (checks or {}).get("ran"))
@@ -3847,8 +3908,55 @@ class _Run:
             self.candidates.append(_Candidate(
                 "changed", cause, meta, [run["self"], *args], was, now, checks, line=cause.lineno,
                 extra={"sequence": {"self": run["self"], "steps": steps}, "text": text, "differs": differs, "compared": compared,
-                       "unit": "call sequence", "crash": sum(crashes) if crashes[i] else 0}))
+                       "unit": "call sequence", "crash": sum(crashes) if crashes[i] else 0, "inside": self._kept_inside(cause)}))
             return
+
+    def _kept_inside(self, t: Target) -> str:
+        """What an object that a changed function gives, or changes, keeps to itself now, where nothing else of what it does differs, in
+        words: "" where that is as it was."""
+        cur, old = self.current.get(t.key), self.old.get(t.key)
+        if not cur or not old or not self.inside.get(t.key):
+            return ""
+        i = min(self.inside[t.key], key=lambda i: simpler.weight(cur["inputs"][i], cur["inputs"][0]))
+        was, now = old["outcomes"][i], cur["outcomes"][i]
+        if was["k"] == "ok" and (found := apart.places(was["r"], now["r"])):
+            before, after = apart.where(found)
+            return f"it gives an object with {after} now, where that had {before}"
+        for at, state in (was.get("m") or {}).items():
+            if found := apart.places(state, (now.get("m") or {}).get(at) or state):
+                before, after = apart.where(found, cur["params"][int(at)]["name"])
+                return f"it leaves {after} now, where it left {before}"
+        return ""
+
+    def _note_inside(self) -> None:
+        """Say where only what objects of a class keep to themselves is another now, and no call on them did anything else: that isn't
+        counted. One note for a class, whichever changed functions it shows after."""
+        proven = {c.target.key for c in self.candidates}
+        classes: dict[tuple, list[Target]] = {}
+        for t in self.targets:
+            for cls in self._keepers(t):
+                classes.setdefault(cls, []).append(t)
+        for (_, name), group in classes.items():
+            if proven & {t.key for t in group}:
+                continue  # its finding says what comes of it
+            showed, tried = max(self.runs_after.get(t.key, (0, 0)) for t in group)
+            also = f" (and so with {_and_so([t.name for t in group[1:]])})" if len(group) > 1 else ""
+            self.note(f"{group[0].name}: {self._kept_inside(group[0])}{also}. That is for {name} itself to know, and " + (
+                f"{showed} of the {tried} runs of calls made after it did something else, but llmproof can't write one as a test" if showed else
+                f"none of the {tried} runs of calls made after it did anything else, so it is not counted" if tried else
+                "llmproof found no call that would show it, so it is not counted"))
+
+    def _keepers(self, t: Target) -> set[tuple[str, str]]:
+        """The classes, each with its module, whose objects keep something else to themselves after calls of a changed function."""
+        cur, old = self.current.get(t.key), self.old.get(t.key)
+        found: set[tuple[str, str]] = set()
+        if not cur or not old or self.changed_inputs.get(t.key):
+            return found
+        for i in self.inside.get(t.key, ()):
+            was, now = old["outcomes"][i], cur["outcomes"][i]
+            for before, after in ((was.get("r"), now.get("r")), *((state, (now.get("m") or {}).get(at)) for at, state in (was.get("m") or {}).items())):
+                found |= {(module, cls) for _, module, cls in apart.keepers(before, after, self._yours)[-1:]} if before and after else set()
+        return found
 
     @staticmethod
     def _fault_points(tree: ast.Module, qualname: str) -> dict[tuple[str, str], str]:
@@ -3943,7 +4051,7 @@ class _Run:
                         for ran in (o["ran"] for o in (x, y) if o and "ran" in o):
                             ran["how"] = [*ran.get("how", ()), "others"]
                 # A shell that finds no program says so by a number, and without one Python raises: that change is what it is
-                verdicts = [oc.same_outcome(x, y, declared) if x and y and x.get("met") and y.get("met")
+                verdicts = [self._same(x, y, declared) if x and y and x.get("met") and y.get("met")
                             and "unfound" not in oc.how(x) ^ oc.how(y) else None for x, y in zip(a["outcomes"], b["outcomes"])]
                 for j, (x, y) in enumerate(zip(a["outcomes"], b["outcomes"])):
                     if verdicts[j] is False and "checked" in oc.how(y) - oc.how(x):  # a check the change adds is no net it drops
@@ -5886,7 +5994,7 @@ class _Run:
         """The inputs where the surviving bug changes behaviour, from its replay."""
         in_change = None
         for t, pairs in replay.values():
-            changed = self.changed_inputs.get(t.key, set())
+            changed = self.changed_inputs.get(t.key, set()) | {*self.inside.get(t.key, ())}
             rows = self.current[t.key]["inputs"]
             # Inputs whose behaviour the change itself altered are left out: a test there would
             # pin the new behaviour, which is the human's call (see the behaviour-change finding).
@@ -6013,7 +6121,7 @@ class _Run:
             return None  # is never shown on what was asked for
         imp = render.Imports()
         try:
-            if c.kind in ("caller", "changed") and ref is not None and oc.same_outcome(ref, cur, declared) is False \
+            if c.kind in ("caller", "changed") and ref is not None and self._same(ref, cur, declared) is False \
                     and (c.kind == "changed" or (ref["k"] == "ok" and _signed(c.target, cur) and (cur["k"], cur.get("x")) == (
                         (c.other or {}).get("k"), (c.other or {}).get("x")))):  # a caller: still broken in the same way
                 render.body(c.meta, row, ref, imp, _arg_changes(ref, cur))
@@ -6217,6 +6325,8 @@ class _Run:
                                           "through what the earlier calls left in it"))
             if c.extra.get("earlier"):
                 facts.insert(3, ("alone", f"it does as before: {_kept(c.extra['kept'])}"))
+            if c.extra.get("inside"):
+                facts.insert(3, ("because", c.extra["inside"]))
             if c.extra.get("fault"):
                 how = "the test moves it aside" if "gone" in c.extra["fault"] else \
                     "made to happen, as the real call fails" if "places" in c.extra["fault"] else "made to happen"

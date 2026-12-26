@@ -4297,19 +4297,45 @@ def _relabel(outcome: dict, back: dict) -> None:
 _METHODS: dict = {}  # (class, method) -> its Target, for sequences
 
 
+def _made_by(how: dict, watchdog: Watchdog, timeout: float):
+    """An object that a call of your code makes, or changes: {"call": the function, as the engine knows it, "row": what it is handed, "at":
+    which of these the object is in, or None for what the call gives, "way": the steps from there to it (apart.Place)}."""
+    key = ("made", how["call"]["module"], how["call"]["qualname"])
+    if key not in _METHODS:
+        _METHODS[key] = resolve_target(importlib.import_module(key[1]), key[2])
+    target, planned = _METHODS[key], {p["name"]: p["default"] for p in how["call"]["params"] if p.get("default") and not p.get("moment")}
+    row, = at_defaults([how["row"]], planned, target.params)
+    values = [build(one) for one in row]
+    call, args, kwargs = target.bind(values)
+    watchdog.ready(timeout)
+    watchdog.deadline = time.monotonic() + timeout
+    try:
+        found = call(*args, **kwargs)
+        if inspect.isawaitable(found) or _streams(found):
+            found = asyncio.run(_wait_for(found, []))
+        found = found if how["at"] is None else values[how["at"]]
+        for step, *more in how["way"]:
+            found = getattr(found, more[0]) if step == "attr" else found[build(more[0])] if step == "item" else list(found)
+    finally:
+        watchdog.deadline = None
+    return found
+
+
 def run_sequence(module, cls_name: str, sequence: dict, watchdog: Watchdog, timeout: float, defaults: dict | None = None,
-                 trace: str | None = None, only=None, left: bool = False) -> dict:
+                 trace: str | None = None, only=None, left: bool = False, owner: str = "") -> dict:
     """One object, then its methods called on it in turn: {"k": "seq", "steps": [each step's outcome, as
     call_once records it]}. A step that can't be made ends the sequence there; one named ".size" reads that attribute. The programs a step
     asked for are its own and those of the steps before it. ``defaults`` are those each method has in the version the steps were planned
     for (at_defaults). With ``left``, "left" is what the object holds in the end. With ``trace``, "lines" are the lines of that file
-    (``only`` of these) that ran, as the object was made and in each step."""
+    (``only`` of these) that ran, as the object was made and in each step. ``owner`` is the module that has the class, where another has
+    the code that makes the object (_made_by)."""
     _start_again()
     tracer = LineTrace(trace, only) if trace else None
     try:
         if tracer is not None:
             tracer.start()
-        obj = build(sequence["self"])
+        obj = _made_by(sequence["self"]["made"], watchdog, timeout) if "made" in sequence["self"] else build(sequence["self"])
+        module = importlib.import_module(owner) if owner else module
     except BaseException as exc:  # the class's constructor rejected the input
         return {"k": "skip", "why": f"could not build the object: {type(exc).__name__}: {_safe_str(exc)}"}
     finally:
@@ -4843,7 +4869,8 @@ def main(job_path: str) -> None:
                 watchdog.ready(spec.get("call_timeout", 2.0))
                 entry["outcomes"][i] = run_sequence(
                     module, spec["qualname"], inputs[i], watchdog, spec.get("call_timeout", 2.0), spec.get("defaults"),
-                    getattr(module, "__file__", None) if spec.get("trace_lines") else None, spec.get("trace_lines"), bool(spec.get("left")))
+                    getattr(module, "__file__", None) if spec.get("trace_lines") else None, spec.get("trace_lines"), bool(spec.get("left")),
+                    spec.get("owner", ""))
             state["target"] = None
             watchdog.rest()
             save()

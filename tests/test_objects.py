@@ -116,8 +116,9 @@ def test_an_object_is_compared_by_what_code_that_reads_it_can_tell(old, new, sam
     (obj(size=V1), obj("Basket", size=V1), [((), obj(size=V1), obj("Basket", size=V1))]),
     (obj(a=obj(b=obj(size=V1)), size=V1), obj(a=obj(b=obj(size=V2)), size=V2), [  # the nearest first
         ((["attr", "size"],), V1, V2), ((["attr", "a"], ["attr", "b"], ["attr", "size"]), V1, V2)]),
-    (obj(_held=values(V1), lines=values(obj(size=V1))), obj(_held=values(V2), lines=values(obj(size=V2))), [  # and a private one last
-        ((["attr", "lines"], ["item", {"v": 0}], ["attr", "size"]), V1, V2), ((["attr", "_held"],), values(V1), values(V2))]),
+    (obj(_held=values(V1), size=V1), obj(_held=values(V2), size=V1), [((["attr", "_held"],), values(V1), values(V2))]),
+    (obj(_held=values(V1), lines=values(obj(size=V1))), obj(_held=values(V2), lines=values(obj(size=V2))), [  # only what others see too
+        ((["attr", "lines"], ["item", {"v": 0}], ["attr", "size"]), V1, V2)]),
     (obj(size=V1), obj(size=V1, note=V1), []),
     ({"d": [[CUT, CUT], [{"v": "a"}, obj(size=V1)]]}, {"d": [[{"v": "a"}, obj(size=V2)], [{"v": "b"}, V1]]}, [
         ((["item", {"v": "a"}], ["attr", "size"]), V1, V2)]),
@@ -125,7 +126,7 @@ def test_an_object_is_compared_by_what_code_that_reads_it_can_tell(old, new, sam
         ((["item", {"v": "a"}], ["attr", "size"]), V1, V2)]),
     (obj(size=V1, note=V1), in_part(size=V2), [((["attr", "size"],), V1, V2)]),
 ], ids=["no object", "attributes", "in a list", "one fewer", "in a dict", "in a named tuple", "in what a generator gives", "alone in a set", "in a set",
-        "in a dataclass", "another class", "nested", "private", "the same", "a dict recorded in part", "now in part", "an object recorded in part"])
+        "in a dataclass", "another class", "nested", "private", "private and not", "the same", "a dict recorded in part", "now in part", "an object recorded in part"])
 def test_the_places_where_two_values_differ(old, new, places):
     assert [tuple(place) for place in apart.places(old, new)] == places
 
