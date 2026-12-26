@@ -765,6 +765,11 @@ def _yours(repo: Path) -> dict:
             and "__pycache__" not in name}
 
 
+def _rights(repo: Path) -> dict:
+    """What each file, folder and link of your project lets be done with it."""
+    return {path.relative_to(repo).as_posix(): path.lstat().st_mode for path in repo.rglob("*") if ".llmproof" not in path.parts}
+
+
 def _said(held: dict) -> dict:
     """What each file holds, whenever it was last changed."""
     return {name: found and found[1] for name, found in held.items()}
@@ -983,20 +988,23 @@ def _links(folder: Path, **links: str) -> None:
 def test_a_proof_puts_a_link_back_and_leaves_alone_what_it_leads_to(tmp_path):
     """A call that points "latest" at another run: its test, run by hand, put the files of the one into the folder of the other."""
     repo = _put(tmp_path / "repo", {"v1/a.txt": "one", "v2/a.txt": "two", "v2/b.txt": "b", "v2/deep/c.txt": "c", "shared.txt": "shared",
-                                    "folder/a.txt": "a"})
-    links = {"latest": "v1", "note.txt": "shared.txt", "dead": "nowhere", "other": "v2", "gone.txt": "shared.txt"}
+                                    "folder/a.txt": "a", "locked.txt": "locked"})
+    links = {"latest": "v1", "note.txt": "shared.txt", "dead": "nowhere", "other": "v2", "gone.txt": "shared.txt", "turned": "shared.txt"}
     _links(repo, **links)
+    (repo / "locked.txt").chmod(0o444)
     source = render.module_text(["A proof."], "test_it", [
         "Path('latest/a.txt').write_text('more')", "os.remove('latest')", "os.symlink('v2', 'latest', target_is_directory=True)",
         "Path('latest/a.txt').write_text('changed')", "Path('note.txt').write_text('changed')", "Path('dead').write_text('made')",
         "os.symlink('v1', 'made', target_is_directory=True)", "os.remove('gone.txt')", "Path('gone.txt').mkdir()",
-        "shutil.rmtree('folder')", "os.symlink('v2', 'folder', target_is_directory=True)"],
+        "shutil.rmtree('folder')", "os.symlink('v2', 'folder', target_is_directory=True)",
+        "os.remove('turned')", "os.symlink('locked.txt', 'turned')"],
         _imports(("pathlib", "Path"), modules=("os", "shutil")),
-        changes=["dead", "folder", "gone.txt", "latest", "latest/a.txt", "made", "note.txt", "v2/a.txt"])
+        changes=["dead", "folder", "gone.txt", "latest", "latest/a.txt", "made", "note.txt", "turned", "v2/a.txt"])
     _put(repo / ".llmproof" / "findings", {"conftest.py": render.conftest("../..", ["."]), "test_it.py": source})
-    before = _said(_yours(repo))
+    before, rights = _said(_yours(repo)), _rights(repo)
     ran = _by_hand(repo, ".llmproof/findings/test_it.py")
     assert ran.returncode == 0, ran.stdout[-3000:]
+    assert _rights(repo) == rights  # what a link leads to keeps its own: a folder nobody may enter hides its files
     assert _said(_yours(repo)) == before
     assert {path.name: os.readlink(path) for path in repo.iterdir() if path.is_symlink()} == links
 

@@ -915,7 +915,7 @@ def _remove(path):
     if path.is_dir() and not path.is_symlink():
         shutil.rmtree(path)
     elif os.path.lexists(path):
-        if path.exists():
+        if not path.is_symlink():  # whose rights are those of what it leads to
             path.chmod(0o600)
         path.unlink()
 '''
