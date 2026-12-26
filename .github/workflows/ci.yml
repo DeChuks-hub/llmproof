@@ -48,7 +48,8 @@ jobs:
   test:
     runs-on: ${{ matrix.os }}
     # A test that hangs would otherwise run for GitHub's six hours: 720 billed minutes on Windows, 3,600 on macOS.
-    # The slowest job takes about 30 minutes. All the tests took 45 on Windows, in December 2026, so it runs them in parts.
+    # All the tests take 27 to 50 minutes on Linux and Windows (26 December 2026), so every system runs them in parts, at
+    # once (--part, tests/conftest.py): the slowest job should take about 15.
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -56,12 +57,11 @@ jobs:
         # Pushes and pull requests: Linux, with the oldest, a middle and the newest supported Python (3.9 on
         # ubuntu-24.04: setup-python has none for Ubuntu 26.04, ubuntu-latest since November 2026). A run started by
         # hand, for a release commit or a change to code that runs on one system only, adds Windows and macOS with
-        # the newest, each in parts (--part, tests/conftest.py). While the repository is private its minutes are paid for ($0.006 a minute on Linux, $0.010 on
-        # Windows, $0.062 on macOS): a push costs about 45 Linux minutes' worth, a run started by hand about 170 with
-        # the first-minute job (a push was 148 in November 2026).
+        # the newest. The repository is public, so its standard runners are free, 20 of them at once (5 on macOS).
         os: [ubuntu-latest]
         python-version: ["3.11", "3.13"]
-        include: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '[{"os":"ubuntu-24.04","python-version":"3.9"},{"os":"windows-latest","python-version":"3.13","part":"1/3"},{"os":"windows-latest","python-version":"3.13","part":"2/3"},{"os":"windows-latest","python-version":"3.13","part":"3/3"},{"os":"macos-latest","python-version":"3.13","part":"1/2"},{"os":"macos-latest","python-version":"3.13","part":"2/2"}]' || '[{"os":"ubuntu-24.04","python-version":"3.9"}]') }}
+        part: ["1/4", "2/4", "3/4", "4/4"]
+        include: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '[{"os":"ubuntu-24.04","python-version":"3.9","part":"1/4"},{"os":"ubuntu-24.04","python-version":"3.9","part":"2/4"},{"os":"ubuntu-24.04","python-version":"3.9","part":"3/4"},{"os":"ubuntu-24.04","python-version":"3.9","part":"4/4"},{"os":"windows-latest","python-version":"3.13","part":"1/4"},{"os":"windows-latest","python-version":"3.13","part":"2/4"},{"os":"windows-latest","python-version":"3.13","part":"3/4"},{"os":"windows-latest","python-version":"3.13","part":"4/4"},{"os":"macos-latest","python-version":"3.13","part":"1/3"},{"os":"macos-latest","python-version":"3.13","part":"2/3"},{"os":"macos-latest","python-version":"3.13","part":"3/3"}]' || '[{"os":"ubuntu-24.04","python-version":"3.9","part":"1/4"},{"os":"ubuntu-24.04","python-version":"3.9","part":"2/4"},{"os":"ubuntu-24.04","python-version":"3.9","part":"3/4"},{"os":"ubuntu-24.04","python-version":"3.9","part":"4/4"}]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -90,7 +90,7 @@ jobs:
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
             bwrap --unshare-all --ro-bind / / true
           fi
-      - name: Run the tests (with coverage on Linux and the newest Python)
+      - name: Run this part of the tests (with coverage on Linux and the newest Python)
         shell: bash  # runs with -eo pipefail: the step fails when pytest does
         env:
           COVERAGE: ${{ matrix.os == 'ubuntu-latest' && matrix.python-version == '3.13' }}
@@ -102,25 +102,22 @@ jobs:
         run: |
           extra=()
           if [ "$COVERAGE" = "true" ]; then
-            # the settings named, so the processes the tests start get them too; reported, and the floor checked, below
+            # the settings named, so the processes the tests start get them too; judged with the other parts' (the coverage job)
             extra=(--cov --cov-config=pyproject.toml --cov-report= --cov-fail-under=0)
           fi
-          if [ -n "$PART" ]; then
-            extra+=(--part "$PART")
-          fi
-          python -m pytest -q -rfE "${extra[@]}" 2>&1 | tee pytest.log
-      - name: Coverage, with the harness and the plugin counted where they run (each check's workspace)
+          python -m pytest -q -rfE --part "$PART" "${extra[@]}" 2>&1 | tee pytest.log
+      - name: What this part measured, with the harness and the plugin counted where they run (each check's workspace)
         if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.13'
-        env:
-          COVERAGE_ELSEWHERE: windows|macos
         run: |
           python tests/coverage_copies.py
-          python -m coverage report --skip-covered --show-missing
-      - name: "Every line is tested of the code that keeps llmproof safe: redaction, escaping, the proofs it writes, reading your repository, running your tests"
+          mv .coverage coverage-data
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.13'
-        env:
-          COVERAGE_ELSEWHERE: windows|macos
-        run: python -m coverage report --include="*/llmproof/redact.py,*/llmproof/report.py,*/llmproof/render.py,*/llmproof/gitdiff.py,*/llmproof/sandbox.py" --fail-under=100 --show-missing
+        with:
+          name: coverage-${{ strategy.job-index }}
+          path: coverage-data
+          if-no-files-found: error
+          retention-days: 3
       - name: Name the failing tests in annotations (readable without signing in)
         if: failure()
         shell: bash
@@ -131,6 +128,33 @@ jobs:
           code=0
           llmproof demo || code=$?
           test "$code" -eq 1
+
+  coverage:
+    # Each part of the tests measured what it ran, on Linux with the newest Python: put together, a line is tested where any
+    # of them ran it.
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      COVERAGE_ELSEWHERE: windows|macos  # only Linux measures: lines that run only there are left out (pyproject.toml)
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.13"
+      - run: python -m pip install -e ".[dev]"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          pattern: coverage-*
+          path: parts  # each in a folder of its own name
+      - name: Coverage of the whole suite
+        run: |
+          python -m coverage combine parts/*/coverage-data
+          python -m coverage report --skip-covered --show-missing
+      - name: "Every line is tested of the code that keeps llmproof safe: redaction, escaping, the proofs it writes, reading your repository, running your tests"
+        run: python -m coverage report --include="*/llmproof/redact.py,*/llmproof/report.py,*/llmproof/render.py,*/llmproof/gitdiff.py,*/llmproof/sandbox.py" --fail-under=100 --show-missing
 
   lint:
     runs-on: ubuntu-latest

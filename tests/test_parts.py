@@ -25,18 +25,35 @@ def test_a_part_that_is_none_is_refused_and_never_run_as_fewer_tests(part):
         part_of([1, 2, 3], part)
 
 
-def test_ci_runs_every_part_on_each_system_it_splits():
-    # Run 51492594064 (24 December) ended Windows at its 45 minutes, with 99% of the tests passed
-    workflow = ROOT / ".github" / "workflows" / "ci.yml"
-    if not workflow.is_file():
+def _workflow(name: str) -> str:
+    path = ROOT / ".github" / "workflows" / name
+    if not path.is_file():
         pytest.skip("the source archive has no workflows")
-    text = workflow.read_text(encoding="utf-8")
-    by_hand, = re.findall(r"include: .*'workflow_dispatch' && '(\[.*?\])'", text)
-    jobs = json.loads(by_hand)
-    parts: dict = {}
-    for job in jobs:
-        parts.setdefault((job["os"], job["python-version"]), []).append(job.get("part"))
-    assert {job["os"] for job in jobs} == {"ubuntu-24.04", "windows-latest", "macos-latest"}
-    for system, found in parts.items():
-        assert found == [None] or found == [f"{at}/{len(found)}" for at in range(1, len(found) + 1)], system
+    return path.read_text(encoding="utf-8")
+
+
+def _all_of(parts: list) -> bool:
+    return parts == [f"{at}/{len(parts)}" for at in range(1, len(parts) + 1)]
+
+
+def test_ci_runs_every_part_on_each_system_it_splits():
+    # Run 51492594064 (24 December) ended Windows at its 45 minutes, with 99% of the tests passed. Run 51869716529 (26 December) ended
+    # Linux's job with coverage there: from then on every system runs the tests in parts.
+    text = _workflow("ci.yml")
+    by_hand, on_a_push = re.findall(r"include: .*'workflow_dispatch' && '(\[.*?\])' \|\| '(\[.*?\])'", text)[0]
+    for jobs, systems in ((json.loads(by_hand), {"ubuntu-24.04", "windows-latest", "macos-latest"}), (json.loads(on_a_push), {"ubuntu-24.04"})):
+        parts: dict = {}
+        for job in jobs:
+            parts.setdefault((job["os"], job["python-version"]), []).append(job["part"])
+        assert {job["os"] for job in jobs} == systems
+        assert all(map(_all_of, parts.values())), parts
+    listed, = re.findall(r"^        part: (\[.*\])$", text, re.M)  # of each pair of the lists beside it: Linux with the newer Pythons
+    assert _all_of(json.loads(listed)) and len(json.loads(listed)) > 1
     assert "PART: ${{ matrix.part }}" in text and '--part "$PART"' in text
+
+
+def test_the_source_archives_tests_run_in_parts_too():
+    job = _workflow("security.yml").split("\n  release-files:\n")[1].split("\n  go:\n")[0]  # 32 minutes on 26 December, 18 the week before
+    listed, = re.findall(r"^        part: (\[.*\])$", job, re.M)
+    assert _all_of(json.loads(listed)) and len(json.loads(listed)) > 1
+    assert "PART: ${{ matrix.part }}" in job and 'pytest -q -p no:cacheprovider --part "$PART"' in job

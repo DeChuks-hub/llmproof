@@ -543,7 +543,7 @@ def _matrix(workflow: str, job: str, event: str = "push") -> set:
     text = (ROOT / ".github" / "workflows" / workflow).read_text(encoding="utf-8")
     block = re.search(r"^      matrix:\n((?:        .*\n)+)", _jobs(text)[job], re.M)
     assert block and "exclude:" not in block.group(1), (workflow, job)  # not read here: list what runs instead
-    lists = {key: [item.strip().strip('"') for item in items.split(",")]
+    lists = {key: [item.strip().strip('"') for item in items.split(",")]  # each in every part there is (test_parts.py)
              for key, items in re.findall(r"^        (os|python-version): \[(.*)\]", block.group(1), re.M)}
     pairs = {(system, python) for system in lists.get("os", []) for python in lists.get("python-version", [])}
     pairs |= set(re.findall(r'^          - os: (\S+).*\n            python-version: "([^"]+)"', block.group(1), re.M))
