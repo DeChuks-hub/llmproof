@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **In JavaScript and TypeScript, what a call changes, tells and makes counts, not only what it returns.**
+  `addItem(cart, item, price)` returns nothing, and that was all llmproof looked at: an item added at the wrong end, a
+  sort that now sorts the caller's own list, a callback that is told something else or never called, none of it
+  showed, and no note said so. Nor did what stands inside an object of a class, a `URL`, an error or a generator, as
+  no test could write one whole. Of 19 such breaks it proved none, and 18 now, while 10 correct changes beside them
+  are held. The report says what became of what, "returned undefined and left cart.total = 1" or "and never called
+  onDone", and the test reads just that: `assert.deepStrictEqual(cart.total, 3)`, `assert.deepStrictEqual(told,
+  [["nobody"]])`. An object of a class may hold more than it did, `_names` are its own affair, and a callback may be
+  handed more. What differs from one call to the next with the same input, such as a time that is written into an
+  order, is left out, and a note says so.
 - **What an object keeps to itself counts by what its methods then say.** A balance kept in cents, or a rate kept as
   20 where it was 0.2, is the same account to all who use it, and it was "Behaviour changed", because `_balance` held
   another number. Only the class's own methods read an attribute whose name starts with `_`, or says that it is a

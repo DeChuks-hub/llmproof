@@ -26,7 +26,6 @@ from __future__ import annotations
 
 import functools
 import json
-import math
 import os
 import posixpath
 import random
@@ -40,7 +39,10 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import gitdiff, jstypes, jsuses, lacks, outcomes, sandbox
+from . import gitdiff, jsapart, jstypes, jsuses, lacks, outcomes, sandbox
+from .jsapart import NAME, NotRenderable, js_text, js_value
+from .jsapart import canon as _canon
+from .jsapart import same_value as _same_value
 from .jstypes import NUMBERS, STRINGS
 
 JS_SUFFIXES = (".js", ".mjs", ".cjs", ".ts", ".mts", ".cts")
@@ -209,12 +211,6 @@ def skip_built(root: Path, changes: list, result, machine_made=machine_made) -> 
 def is_test(path: str) -> bool:
     return path.endswith(JS_SUFFIXES) and bool(_TESTS.search(path)) and not _GENERATED.search(path)
 
-
-class NotRenderable(Exception):
-    """A value (a function, a class instance, a cycle) that can't be written as JavaScript."""
-
-
-# ------------------------------------------------------------------ parameters and their types
 
 @dataclass
 class Param:
@@ -473,59 +469,9 @@ def call_args(text: str, at: int) -> list[dict] | None:
 
 # ------------------------------------------------------------------ writing values as JavaScript
 
-def js_value(recipe: dict) -> str:
-    (key, val), = recipe.items()
-    if key == "v":
-        if val is None:
-            return "null"
-        if isinstance(val, bool):
-            return "true" if val else "false"
-        if isinstance(val, (int, float)):
-            return repr(val)
-        return json.dumps(val)
-    if key == "u":
-        return "undefined"
-    if key == "n":  # the code under test shares the harness's process: its text is written only if it is a number's
-        if val not in ("NaN", "Infinity", "-Infinity", "-0"):
-            raise NotRenderable(f"{val!r} is not a number")
-        return val
-    if key == "bi":
-        if not (isinstance(val, str) and re.fullmatch(r"-?\d+", val)):
-            raise NotRenderable(f"{val!r} is not a BigInt")
-        return f"{val}n"
-    if key == "a":
-        return "[" + ", ".join(js_value(v) for v in val) + "]"
-    if key == "o":
-        return "{" + ", ".join(f"{json.dumps(k)}: {js_value(v)}" for k, v in val) + "}"
-    if key == "d":
-        return "new Date(NaN)" if val == "Invalid Date" else f"new Date({json.dumps(val)})"
-    if key == "m":
-        return "new Map([" + ", ".join(f"[{js_value(k)}, {js_value(v)}]" for k, v in val) + "])"
-    if key == "s":
-        return "new Set([" + ", ".join(js_value(v) for v in val) + "])"
-    if key == "f":
-        returned = js_value(val)
-        return f"() => ({returned})" if returned.startswith("{") else f"() => {returned}"
-    if key == "p":
-        return f"Promise.resolve({js_value(val)})"
-    if key == "new" and val[0] in jstypes.MADE:
-        return f"new {val[0]}({', '.join(js_value(v) for v in val[1])})"
-    raise NotRenderable(key)
-
-
-def js_text(recipe: dict, limit: int = 80) -> str:
-    try:
-        out = js_value(recipe)
-    except NotRenderable:
-        (key, val), = recipe.items()
-        out = {"fn": lambda: f"<function {val}>", "inst": lambda: f"<{val[0]} object>",
-               "err": lambda: f"<{val[0]}: {val[1]}>"}.get(key, lambda: f"<{key}>")()
-    return out if len(out) <= limit else out[: limit - 3] + "..."
-
-
 def present(described: str) -> str:
     """'returned 81' -> 'returns 81', for sentences about the code as it is now."""
-    for past, now in (("returned ", "returns "), ("threw ", "throws "), ("ended ", "ends ")):
+    for past, now in (("returned ", "returns "), ("gave ", "gives "), ("threw ", "throws "), ("ended ", "ends ")):
         if described.startswith(past):
             return now + described[len(past):]
     return described
@@ -535,7 +481,7 @@ def describe(outcome: dict | None) -> str:
     if outcome is None:
         return "was not run"
     if outcome["k"] == "ok":
-        return f"returned {js_text(outcome['r'])}"
+        return f"{'gave' if outcome.get('drawn') else 'returned'} {js_text(outcome['r'])}"
     if outcome["k"] in ("raise", "uncaught"):
         message = " ".join(str(outcome.get("msg") or "").split())
         said = f"{outcome['x'][0]}" + (f": {message[:90]}" if message else "")
@@ -583,37 +529,6 @@ def host_use(outcome: dict) -> str:
     return f"used {module}, which only the program that runs this code provides (the project has {held})"
 
 
-def _canon(recipe):
-    """A recipe with the order JavaScript's deepStrictEqual ignores (object keys, Set and Map
-    entries) sorted away."""
-    if isinstance(recipe, dict) and len(recipe) == 1:
-        (key, val), = recipe.items()
-        if key == "o":
-            return {"o": sorted(([k, _canon(v)] for k, v in val), key=lambda kv: kv[0])}
-        if key == "inst":
-            return {"inst": [val[0], sorted(([k, _canon(v)] for k, v in val[1]), key=lambda kv: kv[0])]}
-        if key == "a":
-            return {"a": [_canon(v) for v in val]}
-        if key == "s":
-            return {"s": sorted((_canon(v) for v in val), key=lambda v: json.dumps(v, sort_keys=True))}
-        if key == "m":
-            return {"m": sorted(([_canon(k), _canon(v)] for k, v in val), key=lambda kv: json.dumps(kv, sort_keys=True))}
-    return recipe
-
-
-def _same_value(a, b) -> bool:
-    if isinstance(a, dict) and isinstance(b, dict):
-        if a.keys() != b.keys():
-            return False
-        if "v" in a and isinstance(a["v"], (int, float)) and isinstance(b["v"], (int, float)) \
-                and not isinstance(a["v"], bool) and not isinstance(b["v"], bool):
-            return math.isclose(a["v"], b["v"], rel_tol=1e-9, abs_tol=1e-12)
-        return all(_same_value(a[k], b[k]) for k in a)
-    if isinstance(a, list) and isinstance(b, list):
-        return len(a) == len(b) and all(_same_value(x, y) for x, y in zip(a, b))
-    return a == b and isinstance(a, bool) == isinstance(b, bool)  # JavaScript's true is not 1, nor false 0
-
-
 def same_outcome(a: dict | None, b: dict | None, declared: bool = True) -> bool | None:
     """Whether two calls did the same; None where they can't be compared: one wasn't run, or didn't end in its time, one used what
     only the program that runs the code provides, or one went without something this machine lacks, or llmproof keeps from your code, that the other
@@ -626,10 +541,17 @@ def same_outcome(a: dict | None, b: dict | None, declared: bool = True) -> bool 
     if a["k"] != b["k"]:
         return False
     if a["k"] == "ok":
-        return _same_value(_canon(a["r"]), _canon(b["r"]))
+        return a.get("drawn") == b.get("drawn") and _same_value(_canon(a["r"]), _canon(b["r"])) and not left_apart(a, b)
     if a["k"] in ("raise", "uncaught"):
         return a["x"] == b["x"]
     return a.get("code") == b.get("code")  # the code each ended the process with
+
+
+def left_apart(a: dict, b: dict) -> list[str]:
+    """The arguments that two calls left otherwise, by their places ("this" for the object whose method was called), and the callbacks they
+    told something else."""
+    mine, theirs = a.get("m") or {}, b.get("m") or {}
+    return [at for at in mine if at in theirs and not _same_value(_canon(mine[at]), _canon(theirs[at]))]
 
 
 def _safest_first(inputs: list[dict], outcomes: list, left: list[int]) -> list[int]:
@@ -740,9 +662,6 @@ def _best_first(inputs: list[dict], found: list[int]) -> list[int]:
     return sorted(found, key=lambda i: len(json.dumps(inputs[i])))
 
 
-_NAME = re.compile(r"[A-Za-z_$][\w$]*")
-
-
 @dataclass
 class Target:
     rel: str
@@ -798,6 +717,12 @@ class _Candidate:
     valid: bool = True  # whether the function's types let a caller send its input
 
 
+# What a test of llmproof's names already, and the words that JavaScript keeps for itself
+_RESERVED = frozenset("""
+    subject exported assert test result item left told told2 told3 args exitCode subjectDefault await break case catch class const continue debugger default
+    delete do else enum export extends false finally for function if implements import in instanceof interface let new null package private
+    protected public return static super switch this throw true try typeof undefined var void while with yield arguments eval async of
+""".split())
 _CONSTANT = r"""(?:(?<![\w.$])(-?\d+(?:\.\d+)?)(?![\w.])|'([^'\\\n]{1,40})'|"([^"\\\n]{1,40})")"""
 _COMPARED = re.compile(rf"([\w$]+)\s*(?:[<>]=?|[=!]==?)\s*{_CONSTANT}")  # order.status === 'paid', quantity > 10
 _COMPARES = re.compile(rf"{_CONSTANT}\s*(?:[<>]=?|[=!]==?)\s*(?:[\w$]+\??\.)*([\w$]+)")
@@ -1137,6 +1062,7 @@ class _JsRun:
                     if ended:
                         logged["outcomes"][record["i"]] = runtime_use(record["outcome"])
                         logged["nondeterministic"] = logged["nondeterministic"] or record.get("nondeterministic", False)
+                        logged["unsteady"] = logged.get("unsteady") or record.get("unsteady", False)
                 through = (data or {}).get("targets", {})  # what it got through
                 results.update({key: entry for key, entry in through.items() if entry.get("status") == "skipped"})
                 if at is None or (data and data["done"]):
@@ -1181,12 +1107,15 @@ class _JsRun:
             return None
         for i in _best_first(inputs, diffs):
             try:
-                self._assertion(t, inputs[i], old[i])
+                self._assertion(t, inputs[i], old[i], cur[i])
             except NotRenderable:
                 continue
             return _Candidate("changed", t, inputs[i], old[i], cur[i],
                               {"differs": len(diffs), "compared": sum(v is not None for v in verdicts.values()),
                                "diffs": diffs}, valid=t.takes(inputs[i]))
+        i = _best_first(inputs, diffs)[0]
+        self.note(f"{t.label}: on {len(diffs)} of {sum(v is not None for v in verdicts.values())} inputs it does something else now, in what llmproof "
+                  f"can't write a test of: it {' where it '.join(self._words(t, inputs[i], cur[i], old[i])[:2])}")
         return None
 
     def _accident(self, outcome: dict | None) -> bool:
@@ -1333,35 +1262,88 @@ class _JsRun:
             shown = (row, was, now)
         try:
             self._call(c.target, row)
-            if was and c.kind == "changed":
-                self._assertion(c.target, row, was)
+            if was and now and c.kind == "changed":
+                self._assertion(c.target, row, was, now)
         except NotRenderable:
             return None
         return shown
 
-    def _call(self, t: Target, row: dict) -> str:
-        args = ", ".join(js_value(a) for a in row["args"])
-        binding, member = self._binding(t), f".{t.member}" if _NAME.fullmatch(t.member) else f"[{json.dumps(t.member)}]"
+    def _call(self, t: Target, row: dict, names: dict[str, str] | None = None, told: dict[int, str] | None = None) -> str:
+        """The call of an input. names: the variables that hold some of its arguments, by place, or its object ("this"); told: _told."""
+        names = names or {}
+        args = ", ".join(names.get(str(i)) or js_value(a, told) for i, a in enumerate(row["args"]))
+        binding, member = self._binding(t), f".{t.member}" if NAME.fullmatch(t.member) else f"[{json.dumps(t.member)}]"
         if t.kind == "function":
             return f"{binding}({args})"
         if t.kind == "class":
             return f"new {binding}({args})"
         if t.kind == "static":
             return f"{binding}{member}({args})"
-        ctor = ", ".join(js_value(a) for a in row.get("self", []))
-        return f"new {binding}({ctor}){member}({args})"
+        return f"{names.get('this') or self._made(t, row)}{member}({args})"
+
+    def _made(self, t: Target, row: dict) -> str:
+        return f"new {self._binding(t)}({', '.join(js_value(a) for a in row.get('self', []))})"
 
     @staticmethod
     def _binding(t: Target) -> str:
-        return t.owner if _NAME.fullmatch(t.owner) and t.owner != "default" else "subjectDefault"
+        return t.owner if NAME.fullmatch(t.owner) and t.owner != "default" else "subjectDefault"
 
-    def _assertion(self, t: Target, row: dict, expect: dict, later: bool = False) -> list[str]:
-        """later: one of the two versions gives a promise, and what a call did is what that came to."""
-        call = self._call(t, row)
-        later = later or t.is_async or bool(expect.get("later"))
-        awaited = f"await {call}" if later else call
+    def _name(self, t: Target, at: str) -> str:
+        """What a test and a report call an argument, by its place, or the object whose method is called."""
+        if at == "this":
+            name = t.owner[:1].lower() + t.owner[1:]
+        else:
+            name = next((p.name for i, p in enumerate(t.params) if i == int(at) and p.name and not p.rest), "")
+        plain = NAME.fullmatch(name) and name not in _RESERVED and name != self._binding(t)
+        return name if plain else "object" if at == "this" else f"argument{int(at) + 1}"
+
+    def _assertion(self, t: Target, row: dict, expect: dict, other: dict | None = None, later: bool = False) -> list[str]:
+        """What a test checks of a call: what it did (``expect``) in which the other version, that did ``other``, differs. later: one of the
+        two gives a promise, and what a call did is what that came to."""
+        apart = left_apart(expect, other) if other and expect["k"] == other["k"] == "ok" else []
+        names: dict[str, str] = {}  # the arguments that a variable holds, by place
+        told: dict[int, str] = {}  # and the callbacks that note what they are told, by their recipe's id
+        setup, checks = [], []
+        for at in apart:
+            given = None if at == "this" else row["args"][int(at)]
+            name, places = self._name(t, at), jsapart.places(expect["m"][at], (other or {})["m"][at], inside=True)
+            calls = [(place, jsapart.found(given, place.way)) for place in places if "calls" in place.mine or "calls" in place.theirs] if given else []
+            for place, callback in calls:
+                if callback is not None and len(told) < jsapart.MOST:
+                    told[id(callback)] = said = f"told{len(told) + 1 if told else ''}"
+                    setup.append(f"const {said} = [];")
+                    checks.append(jsapart.told(said, place.mine, place.theirs))
+            written = [place for place in places if jsapart.written(place.mine)][: jsapart.MOST]
+            if written:
+                names[at] = name
+                checks += [f"assert.deepStrictEqual({place.read(name)}, {js_value(place.mine)});" for place in written]
+        if apart and not checks:
+            raise NotRenderable("what it leaves")
+        setup += [f"const {name} = {self._made(t, row) if at == 'this' else js_value(row['args'][int(at)], told)};" for at, name in names.items()]
+        call = self._call(t, row, names, told)
+        drawn, later = expect.get("drawn"), later or t.is_async or bool(expect.get("later"))
+        each = f"for{' await' if drawn == 'async' else ''} (const item of {'await ' if later else ''}{call})"
+        ever = bool(drawn) and (jsapart.goes_on(expect) or jsapart.goes_on(other))  # one that goes on and on would fill an array for ever
+        if ever and expect["k"] == "ok" and other and other["k"] == "ok":
+            return [*setup, *self._first_of(each, expect["r"]["a"], other["r"].get("a", [])), *checks]
+        if drawn:
+            given = f"(await {call})" if later else call
+            call, later = (f"[...{given}]", False) if drawn == "sync" else (f"Array.fromAsync({given})", True)
+        if ever:
+            call = f"{{ let left = {jsapart.READ}; {each} if (!--left) break; }}"
+        awaited = f"await {call}" if later and not ever else call
         if expect["k"] == "ok":
-            return [f"assert.deepStrictEqual({awaited}, {js_value(expect['r'])});"]
+            if other and other["k"] == "ok" and other.get("drawn") == drawn and _same_value(_canon(expect["r"]), _canon(other["r"])):
+                return [*setup, f"{awaited};", *checks]
+            if jsapart.written(expect["r"]):
+                return [*setup, f"assert.deepStrictEqual({awaited}, {js_value(expect['r'])});", *checks]
+            if other and other["k"] != "ok":
+                return [f"{awaited};"]  # which is all it takes, where the other ends in an error
+            places = jsapart.shown(expect["r"], other["r"]) if other else []
+            if not places:
+                raise NotRenderable("what it gives")
+            return [*setup, f"const result = {awaited};",
+                    *(f"assert.deepStrictEqual({place.read('result')}, {js_value(place.mine)});" for place in places), *checks]
         if expect["k"] == "raise":
             name = expect["x"][0]
             shape = f", {{ name: {json.dumps(name)} }}" if re.fullmatch(r"\w*Error|\w*Exception", name) else ""
@@ -1372,16 +1354,52 @@ class _JsRun:
             return [f"assert.equal(await exitCode(() => {call}), {expect['code']});"]
         raise NotRenderable(expect["k"])
 
+    @staticmethod
+    def _first_of(each: str, mine: list, theirs: list) -> list[str]:
+        """What a test checks of two generators one of which goes on and on: it takes as many as show the difference. each: the head of the
+        loop that reads them."""
+        count = jsapart.taken(mine, theirs)
+        lines, first, last = ["const result = [];", f"{each} if (result.push(item) === {count}) break;"], {"a": mine[:count]}, {"a": theirs[:count]}
+        if _same_value(_canon(first), _canon(last)):
+            return lines
+        if jsapart.written(first) and count <= 10:
+            return [*lines, f"assert.deepStrictEqual(result, {js_value(first)});"]
+        if count > len(mine) or count > len(theirs):
+            return [*lines, f"assert.equal(result.length, {len(mine[:count])});"]
+        places = jsapart.shown(mine[count - 1], theirs[count - 1]) or [jsapart.Place((), mine[count - 1], theirs[count - 1])]
+        if not jsapart.written(places[0].mine):
+            raise NotRenderable("what it gives")
+        return [*lines, *(f"assert.deepStrictEqual({place.read(f'result[{count - 1}]')}, {js_value(place.mine)});" for place in places)]
+
+    def _words(self, t: Target, row: dict, a: dict, b: dict | None) -> tuple[str, str]:
+        """What each of two versions did, as a report says it: what it returned, how it left its arguments, what it told its callbacks, where
+        that differs."""
+        before, now = describe(a), describe(b)
+        if not b or not a["k"] == b["k"] == "ok":
+            return before, now
+        if not _same_value(_canon(a["r"]), _canon(b["r"])):
+            ever = jsapart.goes_on(a) or jsapart.goes_on(b)
+            texts = jsapart.begins(a["r"].get("a", []), b["r"].get("a", [])) if ever else jsapart.said(a["r"], b["r"])
+            before, now = (f"{'gave' if one.get('drawn') else 'returned'} {text}" for one, text in zip((a, b), texts))
+        for at in left_apart(a, b):
+            name = self._name(t, at)
+            for place in jsapart.places(a["m"][at], b["m"][at], inside=True)[:2]:
+                before += jsapart.left(place.read(name), place.mine)
+                now += jsapart.left(place.read(name), place.theirs)
+        return before, now
+
     def _source(self, c: _Candidate, stem: str, command: str) -> str:
         t, short = c.target, self.base.sha[:7]
         call = self._call(t, c.row)
         waits = t.is_async or any((o or {}).get("later") for o in (c.expect, c.other))
         if c.kind == "changed":
-            body = self._assertion(t, c.row, c.expect, waits)
+            body = self._assertion(t, c.row, c.expect, c.other, waits)
             ends = "code" in c.expect
-            title = f"{call} still {present(describe(c.expect))}"
+            before, now = self._words(t, c.row, c.expect, c.other)
+            waits = waits or any((o or {}).get("drawn") == "async" for o in (c.expect, c.other))
+            title = f"{call} still {present(before)}"
             doc = [f"llmproof: behaviour changed in {t.label}" + (f", which uses {t.uses}" if t.uses else ""), "",
-                   f"Before this change ({short}), {call} {describe(c.expect)}.", f"Now it {present(describe(c.other))}.",
+                   f"Before this change ({short}), {call} {before}.", f"Now it {present(now)}.",
                    "", f"This test pins the old behaviour, so it fails on your code and passes on {short}.",
                    "If you meant to change this, delete the test. If not, it shows the regression."]
         else:
@@ -1475,10 +1493,10 @@ class _JsRun:
             except (OSError, IndexError, ValueError):
                 suspect = None
             if c.kind == "changed":
+                expected, actual = self._words(t, c.row, c.expect, c.other)
                 facts = [*([("uses", f"{t.uses}, which the change altered")] if t.uses else []),
-                         ("input", call), ("before", describe(c.expect)), ("now", describe(c.other)),
+                         ("input", call), ("before", expected), ("now", actual),
                          ("differs on", f"{c.extra['differs']} of {c.extra['compared']} inputs tried")]
-                expected, actual = describe(c.expect), describe(c.other)
             else:
                 facts = [("input", call), ("now", describe(c.expect)), ("where", f"{suspect_rel}, line {line}"),
                          ("why it counts", "every argument matches the function's declared types"),
@@ -1516,11 +1534,21 @@ class _JsRun:
         olds = [t for t in ran if t.in_base]
         unrun = {t.key: [i for i, o in enumerate(current[t.key]["outcomes"]) if not o or o["k"] == "timeout"] for t in olds}
         some = [(t, plans[t.key]) for t in olds if len(unrun[t.key]) < len(plans[t.key])]
-        old = self.run(some, repeat=0, rel_of=lambda t: self.old_paths[t.rel], old=True, skip=unrun) if some and self.base_dir else {}
+        old = self.run(some, repeat=10, rel_of=lambda t: self.old_paths[t.rel], old=True, skip=unrun) if some and self.base_dir else {}
         candidates, intended = [], []
         for t in ran:
             cur, then = current[t.key]["outcomes"], old.get(t.key, {})
             found = None
+            if then.get("nondeterministic"):
+                self.note(f"skipped {t.label}: its old version gives different results for the same input (randomness, the clock, or shared "
+                          "state), so what the two versions do was not compared")
+                continue
+            if current[t.key].get("unsteady") or then.get("unsteady"):
+                for one in [*cur, *(then.get("outcomes") or [])]:
+                    if one:
+                        one.pop("m", None)
+                self.note(f"{t.label}: what it leaves in its arguments differs from one call to the next with the same input (randomness, the "
+                          "clock, or shared state), so that was not compared")
             if t.in_base and then.get("status") == "ran":
                 found = self.compare(t, plans[t.key], cur, then["outcomes"])
                 if _waits(cur) and _waits(then["outcomes"]) is False:
@@ -1547,8 +1575,8 @@ class _JsRun:
             candidates.remove(c)
         self._shrink([*self.fixed, *(c for c, _ in intended), *candidates[: self.o.max_findings]])
         for c, why in [*((c, c.extra) for c in self.fixed), *((c, {"matched": phrase}) for c, phrase in intended)]:
-            self.result.intended.append({"function": c.target.label, "call": self._call(c.target, c.row),
-                                         "before": describe(c.expect), "now": describe(c.other), **why})
+            before, now = self._words(c.target, c.row, c.expect, c.other)
+            self.result.intended.append({"function": c.target.label, "call": self._call(c.target, c.row), "before": before, "now": now, **why})
         self.finish(candidates)
 
     def _why(self, left: list[dict], needs: str) -> str:

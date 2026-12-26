@@ -25,7 +25,9 @@ const now = performance.now.bind(performance);
 const deflate = zlib.deflateRawSync;
 const TIMEOUT = Symbol('timeout');
 const ENDED = Symbol('ended');
-const LIMIT = 200; // items kept from a long array, map, set or object
+const LIMIT = 200; // items kept from a long array, map, set or object, and read of a generator (jsapart.READ is one more)
+const TOLD = new WeakMap(); // each callback that llmproof made: how often it was called, and with what the first times
+let telling = 0; // whether what a callback is told is being written down: what that holds of other callbacks says nothing more
 // What JavaScript itself says of a line of yours that misuses a value, from its start: Cannot read properties of null, say
 const MISUSE = /^(?:Cannot (?:read|set) propert(?:y|ies) |Cannot (?:add|assign to read only|define|delete|redefine) property |Cannot (?:read|write) private member |Cannot (?:destructure |mix BigInt |use 'in' operator |create proxy )|Cannot convert (?:undefined or null|object|a BigInt value|a Symbol value) to |Assignment to constant variable|Class constructor .{0,200} cannot be invoked without 'new'|Right-hand side of 'instanceof' |Spread syntax requires |BigInts have no |Found non-callable @@iterator)|^.{1,400} is not (?:a function|a constructor|iterable|async iterable)(?:$| or its return value is not iterable$| \()/;
 const [TYPE, REFERENCE, RANGE] = [TypeError.prototype, ReferenceError.prototype, RangeError.prototype];
@@ -57,8 +59,15 @@ function build(recipe) {
       return value.map(build);
     case 'o':
       return Object.fromEntries(value.map(([name, item]) => [name, build(item)]));
-    case 'f':
-      return () => build(value);
+    case 'f': {
+      const told = [0, []];
+      const [callback] = [(...args) => {
+        hear(told, args);
+        return build(value);
+      }];
+      TOLD.set(callback, told);
+      return callback;
+    }
     case 'p':
       return Promise.resolve(build(value));
     case 'new': // of one of Node's own classes (jstypes.MADE)
@@ -74,6 +83,18 @@ function build(recipe) {
   }
 }
 
+// Notes what a callback is told, at once: the code may change it afterwards
+function hear(told, args) {
+  told[0] += 1;
+  if (told[1].length >= 20) return;
+  telling += 1;
+  try {
+    told[1].push(args.slice(0, 10).map((arg) => recipe(arg)));
+  } finally {
+    telling -= 1;
+  }
+}
+
 function recipe(value, depth = 0, seen = new Set()) {
   if (value === undefined) return { u: 1 };
   if (value === null || typeof value === 'boolean') return { v: value };
@@ -85,18 +106,22 @@ function recipe(value, depth = 0, seen = new Set()) {
   }
   if (typeof value === 'bigint') return { bi: value.toString() };
   if (typeof value === 'symbol') return { sym: value.description ?? '' };
-  if (typeof value === 'function') return { fn: value.name || 'anonymous' };
+  if (typeof value === 'function') {
+    const told = telling ? undefined : TOLD.get(value);
+    return told?.[0] ? { calls: [told[0], [...told[1]]] } : { fn: value.name || 'anonymous' };
+  }
   if (seen.has(value)) return { cyc: 1 };
   if (depth > 6) return { deep: 1 };
   seen.add(value);
   try {
     const inner = (item) => recipe(item, depth + 1, seen);
-    if (Array.isArray(value)) return { a: value.slice(0, LIMIT).map(inner) };
+    const some = (items, how = inner) => [...items.slice(0, LIMIT).map(how), ...(items.length > LIMIT ? [{ cut: items.length }] : [])];
+    if (Array.isArray(value)) return { a: some(value) };
     if (value instanceof Date) return { d: Number.isNaN(value.getTime()) ? 'Invalid Date' : value.toISOString() };
-    if (value instanceof Map) return { m: [...value].slice(0, LIMIT).map(([name, item]) => [inner(name), inner(item)]) };
-    if (value instanceof Set) return { s: [...value].slice(0, LIMIT).map(inner) };
+    if (value instanceof Map) return { m: some([...value], ([name, item]) => [inner(name), inner(item)]) };
+    if (value instanceof Set) return { s: some([...value]) };
     if (value instanceof Error) return { err: [value.name, String(value.message)] };
-    if (ArrayBuffer.isView(value)) return { ta: [value.constructor.name, Array.from(value).slice(0, LIMIT).map(Number)] };
+    if (ArrayBuffer.isView(value)) return { ta: [value.constructor.name, some(value.length === undefined ? [] : Array.from(value), Number)] };
     const entries = Object.keys(value).slice(0, LIMIT).map((name) => {
       try {
         return [name, inner(value[name])];
@@ -106,10 +131,33 @@ function recipe(value, depth = 0, seen = new Set()) {
     });
     const proto = Object.getPrototypeOf(value);
     if (proto === Object.prototype || proto === null) return { o: entries };
-    return { inst: [proto?.constructor?.name ?? 'Object', entries] };
+    const name = proto.constructor?.name ?? 'Object';
+    if (READ_IN_TURN.has(name) && globalThis[name] === proto.constructor) return { it: [name, some([...value])] };
+    const read = name === 'URL' && proto === URL.prototype ? [['href', { v: value.href }]] : getters(value, proto, inner);
+    return { inst: [name, entries, ...(read.length ? [read] : [])] };
   } finally {
     seen.delete(value);
   }
+}
+
+const READ_IN_TURN = new Set(['URLSearchParams', 'Headers', 'FormData']); // of Node's own: what they hold shows when they are read in turn
+
+function getters(value, proto, inner) {
+  // What the getters of a class of yours say of an object: code that reads `till.euros` can't tell one from a field.
+  const found = new Map();
+  for (let at = proto; at && at !== Object.prototype; at = Object.getPrototypeOf(at)) {
+    const name = Object.getOwnPropertyDescriptor(at, 'constructor')?.value?.name;
+    if (name && Object.getOwnPropertyDescriptor(globalThis, name) && globalThis[name]?.prototype === at) break; // one of Node's own
+    for (const [key, { get }] of Object.entries(Object.getOwnPropertyDescriptors(at))) {
+      if (!get || key.startsWith('_') || found.has(key) || Object.hasOwn(value, key)) continue;
+      try {
+        found.set(key, inner(value[key]));
+      } catch {
+        // one that can't be read says nothing
+      }
+    }
+  }
+  return [...found];
 }
 
 function byLanguage(error, message, first) {
@@ -659,15 +707,42 @@ function discover(mod, source, view, file) {
 // ------------------------------------------------------------------ calling
 
 function resolveTarget(mod, name, kind) {
+  // A function that makes the call of an input ready: what it is handed, by its place ("this" for a method's object), and how it runs.
   const exports = exported(mod);
   const [owner] = name.split('.', 1);
   const top = exports[owner];
   if (typeof top !== 'function') throw new Error(`${owner} is not an exported function`);
-  if (kind === 'function') return (row) => top(...row.args.map(build));
-  if (kind === 'class') return (row) => new top(...row.args.map(build));
-  const member = memberOf(name, kind);
-  if (kind === 'static') return (row) => top[member](...row.args.map(build));
-  return (row) => new top(...(row.self ?? []).map(build))[member](...row.args.map(build));
+  const member = kind === 'function' || kind === 'class' ? '' : memberOf(name, kind);
+  return (row) => {
+    const object = kind === 'method' ? new top(...(row.self ?? []).map(build)) : undefined;
+    const args = row.args.map(build);
+    const run = kind === 'function' ? () => top(...args) : kind === 'class' ? () => new top(...args)
+      : kind === 'static' ? () => top[member](...args) : () => object[member](...args);
+    return { given: { ...args, ...(object === undefined ? {} : { this: object }) }, run };
+  };
+}
+
+function left(given) {
+  // How a call left each object it was handed, and what it told each callback.
+  const found = Object.entries(given).filter(([, value]) => typeof value === 'function' || (typeof value === 'object' && value !== null));
+  return found.length ? { m: Object.fromEntries(found.map(([at, value]) => [at, recipe(value)])) } : {};
+}
+
+function inTurn(value) {
+  // Whether a value is read in turn, as a generator's is, and how: what it gives is what its function does.
+  if (value === null || typeof value !== 'object' || typeof value.next !== 'function') return undefined;
+  return typeof value[Symbol.asyncIterator] === 'function' ? 'async' : typeof value[Symbol.iterator] === 'function' ? 'sync' : undefined;
+}
+
+async function readInTurn(items, how) {
+  const read = [];
+  while (read.length <= LIMIT) {
+    const { done, value } = how === 'async' ? await items.next() : items.next();
+    if (done) return { a: read };
+    read.push(recipe(value)); // as it is now: the next may be the same object, changed
+  }
+  await items.return?.();
+  return { a: [...read.slice(0, LIMIT), { cut: null }] };
 }
 
 function withTimeout(promise, ms) {
@@ -695,15 +770,19 @@ process.on('uncaughtException', (error) => { // a rejected promise that nothing 
 
 async function attempt(call, row, ms) {
   const ended = new Promise((resolve) => { CALL.ended = () => resolve(ENDED); }); // process.exit(), or an error that nothing caught
-  const how = {}; // later: it gave a promise, and what it did is what that came to
+  const how = {}; // later: it gave a promise, and what it did is what that came to; drawn: what it gave was read in turn
   try {
-    let value = call(row);
+    const { given, run } = call(row);
+    let value = run();
     if (value && typeof value.then === 'function') {
       how.later = true;
       value = await withTimeout(Promise.race([value, ended]), ms);
       if (value === TIMEOUT) return { k: 'timeout' };
     }
-    return { k: 'ok', r: recipe(value), ...how };
+    how.drawn = inTurn(value);
+    const read = how.drawn && await withTimeout(Promise.race([readInTurn(value, how.drawn), ended]), ms);
+    if (read === TIMEOUT) return { k: 'timeout' };
+    return { k: 'ok', r: read && read !== ENDED ? read : recipe(value), ...how, ...left(given) };
   } catch (error) {
     return { ...raised(error), ...how };
   }
@@ -813,6 +892,7 @@ async function main(jobPath) {
       continue;
     }
     let nondeterministic = false;
+    let unsteady = false; // what it leaves in its arguments, where what it gives is the same each time
     const stopAt = Date.now() + (spec.budget ?? 15) * 1000;
     for (const i of spec.todo) {
       if (Date.now() > stopAt) break; // the rest stay unrun, not failed
@@ -822,9 +902,11 @@ async function main(jobPath) {
       const outcome = await callOnce(call, spec.inputs[i], (spec.call_timeout ?? 2) * 1000);
       if (i < (spec.repeat ?? 0) && !nondeterministic) {
         const again = await callOnce(call, spec.inputs[i], (spec.call_timeout ?? 2) * 1000);
-        if (JSON.stringify(again) !== JSON.stringify(outcome)) nondeterministic = true;
+        const [once, twice] = [outcome, again].map(({ m, ...rest }) => [JSON.stringify(rest), JSON.stringify(m)]);
+        nondeterministic = once[0] !== twice[0];
+        unsteady ||= once[1] !== twice[1];
       }
-      write(job.progress, { key: spec.key, i, outcome, nondeterministic }, 'a');
+      write(job.progress, { key: spec.key, i, outcome, nondeterministic, unsteady }, 'a');
     }
     save();
   }
