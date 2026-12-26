@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- **What one call leaves for the next is compared.** llmproof calls a function with the same input twice, and skipped
+  one that did something else the second time: "it gives different results for the same input". Often that is the very
+  bug. `def added(item, items=[])` where it was `items=None`, a cache whose key leaves out an argument that the result
+  depends on, a `seen` set moved out of the function: of 13 such breaks it proved none, and 12 now. The two versions
+  make the same calls in the same order, each twice and in processes of their own. Where the two runs of a version
+  come to the same, neither chance nor the clock is why its results differ, and the first call that does otherwise on
+  the change is shown with the calls it takes: `added(3)` a second time returned `[3]` and returns `[3, 3]`, as the
+  call before it changes the default of `items`, which every call shares. A correct cache, a counter or a store that
+  both versions keep are held, 10 of 10 tried. Where only the old version's results differed from call to call,
+  llmproof dropped them without a word and counted the function as checked: it is compared the same way now, or a note
+  says that it wasn't.
 - **A function whose old version is too slow for some inputs no longer ends the check.** `fib(30)`, a recursion that
   the change gives a cache, ran out of time in the old version, and the inputs after it have no result there. The
   comparison of what both versions do when something goes wrong took them for inputs on which the two agree, and

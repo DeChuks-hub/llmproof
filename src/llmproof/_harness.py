@@ -3402,6 +3402,7 @@ class Param:
         self.inferred = inferred  # no type given: read from what its code does with it (used_as)
         self.seed_only = seed_only  # *args or **kwargs with no type: only what your tests pass there, else nothing
         self.seen = False  # its spec holds what the code reads of it, where its type says little (refine)
+        self.own: object = _NO_DEFAULT  # its default itself, where a call can change it: each call that leaves it out shares it
 
     def meta(self) -> dict:
         return {"name": self.name, "kind": self.kind, "declared": self.declared, "inferred": self.inferred,
@@ -3503,6 +3504,8 @@ def _params_of(func, skip_first: bool):
             place = "KEYWORD_ONLY"  # by name, so it isn't given in the place of the one left out
         params.append(Param(p.name, place, spec, declared, default, _annotation_text(ann), ann,
                             inferred=used is not None))
+        if default is not None and _mutable(p.default):
+            params[-1].own = p.default
     return params, hints.get("return", inspect.Parameter.empty)
 
 
@@ -3998,6 +4001,9 @@ def call_once(target: Target, row, watchdog: Watchdog, timeout: float, trace: st
     _start_again(fault)
     try:
         values = [build(r) for r in row]
+        for i, param in enumerate(target.params[:len(row)]):
+            if param.own is not _NO_DEFAULT and _sort_key(row[i]) == _sort_key(param.default):
+                values[i] = param.own  # left out by the caller: ``def add(item, items=[])`` shares it with every call
     except BaseException as exc:  # a constructor in the project rejected the input
         return _stayed({"k": "skip", "why": f"could not build the input: {type(exc).__name__}: {_safe_str(exc)}"}, before)
     unfit = yours and not all(_accepts(*given) for given in zip(values, row, target.params))
@@ -4109,7 +4115,7 @@ def _call_with(target: Target, values: list, watchdog: Watchdog, timeout: float,
     # The arguments a caller passes in, as they were before the call: the law that it leaves them alone (see _pure)
     found = {i: _snapshot(values[i]) for i in _passed_in(target, values)} if keep is not None and state else {}
     # And, once it is known to print, everything it could change, its own object too: is printing all it does?
-    held = {i: _snapshot(v) for i, v in enumerate(values) if _mutable(v) and i not in _loose(target)} if target.prints and state else {}
+    held = {i: _snapshot(v) for i, v in enumerate(values) if _mutable(v) and i not in _loose(target, values)} if target.prints and state else {}
     tracer, tick = LineTrace(trace, only) if trace else None, Lacks.tick
     way: list[str] = []  # how what the call gave was waited for (_wait_for)
     heard, real = target.prints is not None and state, sys.stdout
@@ -4148,7 +4154,7 @@ def _call_with(target: Target, values: list, watchdog: Watchdog, timeout: float,
     if tracer is not None:
         out["lines"] = sorted(tracer.seen)[:500]
     if out["k"] == "ok" and state:
-        loose = _loose(target)
+        loose = _loose(target, values)
         changed = {str(i): _state(v) for i, v in enumerate(values) if _mutable(v) and i not in loose}
         if changed:
             out["m"] = changed
@@ -4371,13 +4377,52 @@ class _NotApplicable(Exception):
 def _passed_in(target: Target, values: list) -> list[int]:
     """The arguments a caller hands the function that it could change: mutable ones, never a method's own object."""
     first = 1 if target.kind in ("method", "property") else 0
-    loose = _loose(target)
+    loose = _loose(target, values)
     return [i for i in range(first, len(values)) if _mutable(values[i]) and i not in loose and not _is_spy(values[i])]
 
 
-def _loose(target: Target) -> set[int]:
-    """Where *args and **kwargs sit: the function gets a tuple and a dict of its own, never the ones the call built."""
-    return {i for i, p in enumerate(target.params) if p.kind in _VARIADIC}
+def _loose(target: Target, values: list) -> set[int]:
+    """Where *args and **kwargs sit: the function gets a tuple and a dict of its own, never the ones the call built. And each argument the
+    call leaves out, whose default is the function's own."""
+    return {i for i, (p, value) in enumerate(zip(target.params, values)) if p.kind in _VARIADIC or p.own is value}
+
+
+def _keeps(module, qualname: str, target: Target) -> dict[str, str]:
+    """What a function can leave for its next call, each as text, by what to call it: ``the default of items``, a name of its module or
+    of the function around it that its code uses, or one that its class holds for every object. And under DICE, what chance is drawn from."""
+    cls, _, name = qualname.rpartition(".")
+    owner = getattr(module, cls, None) if cls else module
+    raw = inspect.getattr_static(owner, name, None)
+    func = inspect.unwrap(next((f for f in (getattr(raw, part, None) for part in ("fget", "func", "__func__")) if f is not None), raw))
+    code = getattr(func, "__code__", None)
+    names, codes = set(), [code]
+    while codes:  # its own code, and that of the functions in it
+        one = codes.pop()
+        if isinstance(one, types.CodeType):
+            names |= {*one.co_names}
+            codes += one.co_consts
+    held: dict[str, typing.Any] = {f"the default of {p.name}": p.own for p in target.params if p.own is not _NO_DEFAULT}
+    held.update((n, value) for n, value in getattr(func, "__globals__", {}).items() if n in names)
+    for n, cell in zip(getattr(code, "co_freevars", ()), getattr(func, "__closure__", None) or ()):
+        with contextlib.suppress(ValueError):  # not filled yet
+            held[n] = cell.cell_contents
+    held.update((f"{cls}.{n}", value) for n, value in (vars(owner).items() if cls and owner is not None else ()) if n in names)
+    dice = [_dice(value) for value in (*held.values(), random._inst, getattr(sys.modules.get("numpy.random.mtrand"), "_rand", None))]
+    return {DICE: "".join(filter(None, dice)), **{
+        what: _sort_key(_snapshot(value)) for what, value in held.items()
+        if not (callable(value) or isinstance(value, types.ModuleType)) and _dice(value) is None}}
+
+
+DICE = "the dice"
+
+
+def _dice(value) -> str | None:
+    """The state of what draws at random (a random.Random, a NumPy generator) as text, or None for anything else."""
+    if isinstance(value, random.Random):
+        return repr(value.getstate())
+    bits = None if _is_spy(value) else getattr(value, "bit_generator", None) or getattr(value, "_bit_generator", None)
+    state = getattr(bits, "state", None)
+    return None if state is None else repr(state)
 
 
 def _pure(before: dict, after: dict) -> str | None:
@@ -4875,8 +4920,11 @@ def main(job_path: str) -> None:
             position.set(number, i)
             watchdog.ready(timeout)
             kept: dict | None = {} if laws and i < LAW_INPUTS and time.monotonic() < laws_until else None
+            was = _keeps(module, spec["qualname"], target) if spec.get("keeps") else None
             outcome = call_once(target, calls[i], watchdog, timeout, trace, only, spec.get("fault"), keep=kept,
                                 yours=bool(spec.get("search_given") or spec.get("fit")))
+            if was is not None:  # what this call changed of what the next one finds
+                outcome["keeps"] = [what for what, text in _keeps(module, spec["qualname"], target).items() if text != was.get(what)]
             if i < repeat and not entry.get("nondeterministic"):
                 again = call_once(target, calls[i], watchdog, timeout)
                 if not same(outcome, again):

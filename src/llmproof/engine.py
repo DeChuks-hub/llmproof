@@ -632,6 +632,23 @@ def _defaults(params: list[dict]) -> dict[str, dict]:
     return {p["name"]: p["default"] for p in params if p.get("default") is not None and not p.get("moment")}
 
 
+DICE = "the dice"  # what a call draws from at random, among what it changes for the next (_harness._keeps)
+
+
+def _steady(calls: list, once: dict, again: dict) -> list:
+    """The calls that did the same in two runs of them, up to the first that took too long. None of them where one did not, or drew at random."""
+    pairs = list(zip(once.get("outcomes") or [], again.get("outcomes") or []))
+    pairs = pairs[:next((i for i, pair in enumerate(pairs) if not all(pair) or "timeout" in [o["k"] for o in pair]), len(pairs))]
+    said = [[json.dumps([o.get(name) for name in ("k", "x", "r", "m", "out")], sort_keys=True) for o in pair] for pair in pairs]
+    return calls[:len(pairs)] if all(a == b for a, b in said) and not any(DICE in o.get("keeps", ()) for pair in pairs for o in pair) else []
+
+
+def _kept(what: list[str]) -> str:
+    """What a call left for the one after it (_harness._keeps), in words."""
+    named = [f"the default of `{name[len('the default of '):]}`" if name.startswith("the default of ") else f"`{name}`" for name in what[:2]]
+    return f"the call before it changes {' and '.join(named)}, which every call shares" if named else "the call before it leaves something for it"
+
+
 def _repeats(once: dict | None, again: dict | None) -> bool:
     """Whether a run of calls came to the same twice (_harness.run_sequence)."""
     steps, more = ((one or {}).get("steps") or [] for one in (once, again))
@@ -1943,6 +1960,8 @@ FAULTS: dict[str, dict[str, tuple[str, str, list]]] = {
 HARNESS_RESTARTS = 4  # times the harness restarts after calls that hang, for one module, before it stops
 ENDED_FIRST = "the harness ended before the module had imported"  # out of memory, say, or as the module ends the process itself
 SHRINK_FOR = 10.0  # seconds after which no more rounds of simpler inputs start, past the first two
+IN_ORDER = 30  # of a function whose results depend on the calls before, the inputs both versions are called with in turn, each twice
+UNSTEADY = 12  # and the functions of that kind compared so in one check
 HANG_FACTOR, HANG_FLOOR = 10, 5.0  # with a planted bug in place, a test that runs this much longer has hung
 # A shared session tries a planted bug for this share of its tests' time (and at least this long) before leaving
 # it to a run of its own. It only catches early: a bug it misses runs all its tests again on its own anyway.
@@ -2132,6 +2151,8 @@ class _Run:
         self.current: dict[str, dict] = {}  # function -> what your code did on each input
         self.old: dict[str, dict] = {}  # function -> what the base version did on the same inputs
         self.changed_inputs: dict[str, set] = {}  # function -> inputs whose behaviour changed
+        self.unlike: dict[str, dict] = {}  # function -> its run, where it or its old version gives something else for the same input a second time
+        self.in_order: dict[str, dict] = {}  # those of them compared call by call (_compare_in_order) -> what the old version did
         self.compared: dict[str, int] = {}  # function -> how many inputs its two versions could be compared on
         self.given: dict[str, bool] = {}  # a name that only the new code reads -> whether anything of yours gives it (_gives)
         self.uncovered: dict[str, list] = {}  # function -> survivors whose effect is the change itself
@@ -2255,6 +2276,7 @@ class _Run:
             self._settle_printed()
             self._settle_files()
             self._compare()
+            self._compare_in_order()
             self._note_callers()
             with self.clock("sequences"):
                 self._compare_sequences()
@@ -2615,7 +2637,7 @@ class _Run:
             spec.update(examples=self.o.examples, consts=target.consts)
         else:
             spec["inputs"] = inputs
-            known = self.current.get(target.key)
+            known = self.current.get(target.key) or self.unlike.get(target.key)
             if known and known.get("params"):  # the version run may name them otherwise: each value goes by its name
                 spec["names"] = [p["name"] for p in known["params"]]
                 spec["defaults"] = _defaults(known["params"])  # and one that a call leaves out is at that version's default
@@ -2719,8 +2741,7 @@ class _Run:
                 elif entry["status"] != "ran":
                     self.note(f"skipped {t.name}: {entry.get('reason')}")
                 elif entry.get("nondeterministic"):
-                    self.note(f"skipped {t.name}: it gives different results for the same input "
-                              "(randomness, the clock, or shared state)")
+                    self.unlike[t.key] = entry  # compared call by call, where that says something (_compare_in_order)
                 else:
                     self.current[t.key] = entry
                     self._count_search(entry.get("searched"), bool(searches.get(t.key)))
@@ -2791,7 +2812,9 @@ class _Run:
         machine isn't (_harness.Away), nor one that went without something this machine lacks (lacks.py), unless what it
         does without it is proven to have changed."""
         proven = {c.target.key for c in self.candidates}
-        self.result.stats.functions = sum(1 for key in self.current if key in proven or not self._all_out(key) and self.compared.get(key) != 0)
+        self.result.stats.functions = len(self.in_order) + sum(
+            1 for key in self.current if key not in self.in_order
+            and (key in proven or not self._all_out(key) and self.compared.get(key) != 0))
 
     @staticmethod
     def _ran(entry: dict | None) -> list[tuple[int, dict]]:
@@ -3120,8 +3143,14 @@ class _Run:
                 continue
             for t in group:
                 entry = out["targets"].get(t.qualname)
-                if entry and entry["status"] == "ran" and not entry.get("nondeterministic"):
+                if not entry or entry["status"] != "ran":
+                    continue
+                if not entry.get("nondeterministic"):
                     self.old[t.key] = entry
+                elif t.uses:
+                    self.skipped[t.key] = "in the old version it gives different results for the same input"
+                else:
+                    self.unlike[t.key] = self.current[t.key]  # compared call by call, where that says something (_compare_in_order)
 
     def _settle_printed(self) -> None:
         """Whether what each function prints is compared: where printing is all it does (_prints_only), as a report's is, or a program's
@@ -3193,15 +3222,20 @@ class _Run:
     def _meta(self, t: Target, entry: dict) -> dict:
         """What render.call needs of a function, for a call that both versions take: an argument is left out of it only where the old
         version has a default for it too, and where that is no default of the moment, which the next run would find another."""
-        old = self.old.get(t.key)
+        old = self._versions(t.key)[0] or None
         olds = {p["name"]: p for p in (old or {}).get("params") or ()}
         params = [dict(p, default=None) if (olds.get(p["name"], p).get("default") is None or p.get("moment"))
                   and (old is None or p["name"] in olds) else p for p in entry["params"]]
-        return {"module": t.module, "qualname": t.qualname, "kind": entry["kind"], "params": params, "awaits": _awaits(entry, old)}
+        return {"module": t.module, "qualname": t.qualname, "kind": entry["kind"], "params": params, "awaits": _awaits(entry, old),
+                "streams": any(o and o["k"] == "ok" and "it" in o["r"] for o in entry["outcomes"])}
+
+    def _versions(self, key: str) -> tuple[dict, dict]:
+        """What each version of a function did, the old one and the new one, also of one that was compared call by call (_compare_in_order)."""
+        return self.old.get(key) or self.in_order.get(key) or {}, self.current.get(key) or self.unlike.get(key) or {}
 
     def _new_defaults(self, c: _Candidate) -> list[tuple[str, dict, dict]]:
         """The parameters a finding's call leaves out whose default the change altered: (name, what it was, what it is)."""
-        was = _defaults((self.old.get(c.target.key) or {}).get("params") or [])
+        was = _defaults(self._versions(c.target.key)[0].get("params") or [])
         return [(p["name"], was[p["name"]], recipe) for p, recipe in zip(c.meta.get("params") or (), c.row)
                 if p.get("default") is not None and json.dumps(recipe, sort_keys=True) == json.dumps(p["default"], sort_keys=True)
                 and p["name"] in was and json.dumps(was[p["name"]], sort_keys=True) != json.dumps(recipe, sort_keys=True)] \
@@ -3209,7 +3243,7 @@ class _Run:
 
     def _new_defaults_within(self, c: _Candidate) -> list[tuple[str, dict, dict]]:
         """The same of the objects in it: what each of your classes gives an argument that the call leaves out (_harness.left_out)."""
-        then, now = ((version.get(c.target.key) or {}).get("made") or {} for version in (self.old, self.current))
+        then, now = (version.get("made") or {} for version in self._versions(c.target.key))
         found: dict[str, tuple[str, dict, dict]] = {}
 
         def look(recipe) -> None:
@@ -3276,6 +3310,141 @@ class _Run:
         if raiser and raiser != (t.rel, t.qualname):
             said = self.meant.why(*raiser, error, of=raiser[1])
         return said
+
+    def _in_fresh_runs(self, *runs: tuple[Target, list, bool]) -> list[dict]:
+        """What the harness says of each of these runs, (function, inputs, whether on its old version): the calls in turn, each run in a
+        process of its own, where nothing that another call left is found. {} for a run that came to nothing."""
+        wanted = []
+        for t, rows, old in runs:
+            module, import_root = self._base_module(t) if old else (t.module, t.import_root)
+            place = module, tuple(self._paths(self.root, import_root)), OLD if old else None, None
+            wanted.append({place: [self._spec(t, inputs=rows, keeps=True)]})
+        entries = [out.get(t.qualname) or {} for out, (t, _, _) in zip(self._replay(*wanted), runs)]
+        return [entry if entry.get("status") == "ran" else {} for entry in entries]
+
+    def _compare_in_order(self) -> None:
+        """Compare the changed functions that give something else for the same input a second time (self.unlike), in either version: no input
+        alone says anything of them. Each version makes the same calls in the same order twice, each time in a process of its own. Where the
+        two runs come to the same, neither chance nor the clock is why its results differ, but what one call leaves for the next. The first
+        call that does otherwise on the change is shown, after the calls that it takes (_earlier): a list that every call shares now, a set
+        that is no longer emptied, a store that takes the same name twice."""
+        unlike = [t for t in self.targets if t.key in self.unlike]
+        mine = [t for t in unlike if t.in_base][:UNSTEADY]
+        done: set = set()
+        if mine and not self._out_of_time() and self._export_base():
+            now = self._steady_runs([(t, [row for row in self.unlike[t.key]["inputs"][:IN_ORDER] for _ in "ab"]) for t in mine], old=False)
+            before = self._steady_runs([(t, rows) for t, rows, _ in now], old=True)
+            done = {t.key for t, rows, old in before for one, _, cur in now if one is t and self._call_by_call(t, rows, cur, old)}
+        for t in unlike:
+            if t.key in done:
+                continue
+            why = "gives different results for the same input (randomness, the clock, or shared state)"
+            if t.key in self.current:  # the new version does the same each time
+                self.compared[t.key] = 0
+                self.note(f"{t.name}: its old version {why}, so what the two versions do was not compared")
+            else:
+                self.note(f"skipped {t.name}: it {why}")
+
+    def _steady_runs(self, calls: list[tuple[Target, list]], old: bool) -> list[tuple[Target, list, dict]]:
+        """What each of these functions does when it is called with these inputs in turn, where a second run of the same calls, in a process of
+        its own, comes to the same: (function, the inputs that say something, its run)."""
+        runs = self._in_fresh_runs(*((t, rows, old) for t, rows in calls for _ in "ab"))
+        steady = [(t, _steady(rows, once, again), once) for (t, rows), once, again in zip(calls, runs[::2], runs[1::2])]
+        return [(t, rows, once) for t, rows, once in steady if rows]
+
+    def _call_by_call(self, t: Target, rows: list, cur: dict, old: dict) -> bool:
+        """Compare what the two versions did of the calls ``rows``, made in this order. False where that says nothing."""
+        usable = self._comparable(old, dict(cur, inputs=rows))
+        if usable is None:
+            self.note(f"{t.name}: its parameters changed, so old and new behaviour were not compared")
+            return True
+        if len(usable) < len(rows):  # the others are no calls that both versions take: they are to leave nothing behind either
+            rows = [rows[i] for i in usable]
+            cur, old = self._in_fresh_runs((t, rows, False), (t, rows, True))
+        pairs = list(zip(old.get("outcomes") or [], cur.get("outcomes") or []))
+        verdicts = [oc.same_outcome(a, b, self._declared(cur, i)) for i, (a, b) in enumerate(pairs)]
+        compared = sum(1 for verdict in verdicts if verdict is not None)
+        if not compared:
+            return False
+        self.compared[t.key], self.in_order[t.key] = compared, old
+        self.result.stats.inputs += len(rows)
+        meta = self._meta(t, cur)
+        diffs = self._without_crashes(t, meta, rows, pairs, [i for i, verdict in enumerate(verdicts) if verdict is False], compared)
+        said = f"{t.name}: its results depend on the calls before, so llmproof made the same {plural(len(rows), 'call')} in the same order on both versions"
+        if not diffs:
+            self.note(f"{said}, which did the same. It planted no bugs in it")
+            return True
+        found = self._earlier(t, meta, rows[:diffs[0]], rows[diffs[0]], self._declared(cur, diffs[0]))
+        if found is None:
+            self.note(f"{said}. Call {diffs[0] + 1} did otherwise on the change, but llmproof found no short run of calls that shows it")
+            return True
+        before, now, earlier, kept = found
+        self.candidates.append(_Candidate("changed", t, meta, rows[diffs[0]], before, now, _arg_changes(before, now), line=t.lineno, extra={
+            "differs": len(diffs), "compared": compared, "unit": "call", "earlier": earlier, "kept": kept}))
+        return True
+
+    def _earlier(self, t: Target, meta: dict, rows: list, last: list, declared: bool) -> tuple[dict, dict, list, list] | None:
+        """The fewest calls after which ``last`` does otherwise than on the old version, of those made before it (``rows``): (what it did,
+        what it does, those calls, what the last of them changed for it). Each try is a run of its own on both versions: first the call
+        alone, then after itself, then after each of the calls that have the most arguments in common with it, then after halves of them all."""
+        def tried(*lists: list) -> tuple | None:
+            runs = self._in_fresh_runs(*((t, [*calls, last], old) for calls in lists for old in (True, False)))
+            for calls, was, now in zip(lists, runs[::2], runs[1::2]):
+                olds, news = was.get("outcomes") or [None], now.get("outcomes") or [None]
+                if len(olds) != len(news) or not all(o and o["k"] == "ok" for o in (*olds[:-1], *news[:-1])) or any(
+                        DICE in o.get("keeps", ()) for o in (*olds, *news) if o) or oc.same_outcome(olds[-1], news[-1], declared) is not False:
+                    continue
+                try:
+                    imp = render.Imports()
+                    render.earlier(meta, calls, imp)
+                    render.body(meta, last, olds[-1], imp, _arg_changes(olds[-1], news[-1]))
+                except render.NotRenderable:
+                    continue
+                return olds[-1], news[-1], calls, news[-2].get("keeps") or [] if calls else []
+            return None
+
+        others = [json.loads(text) for text in dict.fromkeys(map(json.dumps, rows)) if text != json.dumps(last)]
+        near = sorted(others, key=lambda row: (-sum(a == b for a, b in zip(row, last)), simpler.weight(row, others[0])))
+        tries = [[], [last], *([row] for row in near[:10])]
+        for n in range(0, len(tries), 4):
+            found = tried(*tries[n:n + 4])
+            if found or self._out_of_time():
+                return found
+        some = rows
+        while len(some) > 1 and not self._out_of_time():
+            found = tried(some[len(some) // 2:], some[:len(some) // 2])
+            if found is None or len(found[2]) <= 3:
+                return found
+            some = found[2]
+        return None
+
+    def _came_of_earlier(self, c: _Candidate, rel: str) -> bool:
+        """Whether a difference that a finding's test doesn't show, as it passes on your code, came of the calls llmproof made before it (a
+        cache that knows half its key). Then the finding, and its test, make those first."""
+        return c.kind == "changed" and self.why_dropped.get(rel, "").startswith("passed on your code") and self._after_earlier(c)
+
+    def _alone(self, asked: list[_Candidate]) -> None:
+        """A change the task asked for gets no test, so nothing has shown yet that its call does what is said of it when it is the only one.
+        Each is made in a process of its own, on both versions. Where that shows no change, one that takes other calls is told with them."""
+        asked = [c for c in asked if c.extra.get("diffs") and c.target.key in self.current][:UNSTEADY]
+        runs = self._in_fresh_runs(*((c.target, [c.row], old) for c in asked for old in (True, False))) if asked else []
+        for c, was, now in zip(asked, runs[::2], runs[1::2]):
+            old, new = (run.get("outcomes") or [None] for run in (was, now))
+            if old[0] and new[0] and oc.same_outcome(old[0], new[0], True) is True:
+                self._after_earlier(c)
+
+    def _after_earlier(self, c: _Candidate) -> bool:
+        """Show a change by the calls it takes: False where llmproof finds none that show it."""
+        if not c.extra.get("diffs") or self._out_of_time():
+            return False
+        cur, first = self.current[c.target.key], min(c.extra["diffs"])
+        found = self._earlier(c.target, c.meta, cur["inputs"][:first], cur["inputs"][first], self._declared(cur, first))
+        if found is None:
+            return False
+        c.row, (c.expect, c.other, c.extra["earlier"], c.extra["kept"]) = cur["inputs"][first], found
+        c.check_args = _arg_changes(c.expect, c.other)
+        c.extra.pop("crash", None)
+        return True
 
     @staticmethod
     def _comparable(old: dict, cur: dict) -> list | None:
@@ -4597,7 +4766,7 @@ class _Run:
                 c.extra.setdefault("weak_new_tests" if c.kind == "changed" else "tests", []).append(test_id)
                 return
         asked = next(((c, phrase) for c, phrase in self.intended if c.target.key == t.key), None)
-        if asked is None:
+        if asked is None or t.key not in self.current or t.key not in self.old:
             return  # no behaviour change found here, so a test that passes on both versions may be right
         changed, phrase = asked
         cur, old = self.current[t.key], self.old[t.key]
@@ -5885,7 +6054,7 @@ class _Run:
             return any(cur["inputs"][i] == c.row for i in cur.get("yours", ())) and len(self._call_text(c)) <= 60
 
         todo = [c for c in self.candidates if not c.also and not c.extra.get("import") and not c.extra.get("sequence")
-                and not c.extra.get("fault") and (heavy(c, c.row)[0] > 1 or heavy(c, c.row)[1] > 40) and not yours(c)]
+                and "earlier" not in c.extra and not c.extra.get("fault") and (heavy(c, c.row)[0] > 1 or heavy(c, c.row)[1] > 40) and not yours(c)]
         held: dict[int, tuple] = {}  # of the round before: the input, and each change to it that still showed the finding
         until = min(time.monotonic() + SHRINK_FOR, self.deadline - min(10.0, 0.2 * self.o.budget) if self.deadline else float("inf"))
         for n in range(rounds):
@@ -5950,14 +6119,14 @@ class _Run:
             else:
                 t = c.target
                 traced.setdefault((t.module, tuple(self._paths(self.root, t.import_root)), None, None), []).append(
-                    self._spec(t, inputs=[c.row], key=f"l{n}", trace=True))
+                    self._spec(t, inputs=[*(c.extra.get("earlier") or []), c.row], key=f"l{n}", trace=True))
         if not traced:
             return
         found, = self._replay(traced)
         for n, c in enumerate(self.candidates):
             entry = found.get(f"l{n}")
-            if entry and entry.get("status") == "ran" and entry["outcomes"][0]:
-                ran = set(entry["outcomes"][0].get("lines", []))
+            if entry and entry.get("status") == "ran" and entry["outcomes"][-1]:
+                ran = set(entry["outcomes"][-1].get("lines", []))
                 hit = sorted(ran & c.target.changed)
                 if hit:
                     c.suspect = self._line(c.target.rel, hit[0])
@@ -6008,7 +6177,10 @@ class _Run:
             return render.law_lines(c.meta, c.row, c.extra["law"], c.extra["info"], render.Imports(), c.check_args)[1]
         if c.extra.get("script"):
             return f"python -m py_compile {c.target.rel}"
-        return f"import {c.extra['import']}" if c.extra.get("import") else render.spoken(c.meta, c.row)
+        if c.extra.get("import"):
+            return f"import {c.extra['import']}"
+        call, *before = [render.spoken(c.meta, row) for row in [c.row, *(c.extra.get("earlier") or [])]]
+        return call if not before else f"{call} a second time" if before == [call] else f"{call} right after {' and '.join(before)}"
 
     def _kind_facts(self, c: _Candidate) -> list:
         if c.extra.get("import"):
@@ -6043,6 +6215,8 @@ class _Run:
             if len((c.extra.get("sequence") or {}).get("steps", ())) > 1:
                 facts.insert(3, ("alone", "each call behaves as before on a fresh object: the change shows only "
                                           "through what the earlier calls left in it"))
+            if c.extra.get("earlier"):
+                facts.insert(3, ("alone", f"it does as before: {_kept(c.extra['kept'])}"))
             if c.extra.get("fault"):
                 how = "the test moves it aside" if "gone" in c.extra["fault"] else \
                     "made to happen, as the real call fails" if "places" in c.extra["fault"] else "made to happen"
@@ -6204,13 +6378,15 @@ class _Run:
                    f"This test pins the old behaviour, so it fails on your code and passes on {short}.",
                    "If you meant to change this, delete the test. If not, it shows the regression."]
         elif c.kind == "changed":
+            first = render.earlier(c.meta, c.extra.get("earlier") or [], imp)
             lines, call_text = render.body(c.meta, c.row, c.expect, imp, c.check_args)
             before, now = _describe_pair(c.expect, c.other, c.meta.get("params"))
             doc = [f"llmproof: behaviour changed in {t.name}", "",
-                   f"Before this change ({short}), {call_text} {_ended(before)}",
-                   f"Now it {_ended(_present(now))}", "",
+                   f"Before this change ({short}), {self._call_text(c) if first else call_text} {_ended(before)}",
+                   f"Now it {_ended(_present(now))}", *([f"Alone, it does as before: {_kept(c.extra['kept'])}."] if first else []), "",
                    f"This test pins the old behaviour, so it fails on your code and passes on {short}.",
                    "If you meant to change this, delete the test. If not, it shows the regression."]
+            lines = [*first, *lines]
             if c.extra.get("crash"):  # not from a raise statement: Python or a call stopped it, where it returned
                 doc[-1] = ("It raises by accident, where it used to return: a change rarely means that, even one "
                            "the task asked for. If yours did, delete the test.")
@@ -6274,6 +6450,7 @@ class _Run:
                                   [fault["gone"]] if "gone" in fault else None, programs=_runs_programs(c), ends=fault.get("programs", 0))
 
     def _finish(self) -> None:
+        self._alone([c for c, _ in self.intended])
         for c, phrase in self.intended:
             before, now = _describe_pair(c.expect, c.other)
             self.result.intended.append({"function": c.target.name, "call": self._call_text(c), "before": before,
@@ -6312,6 +6489,10 @@ class _Run:
         if written:
             self.say(f"Checking each of the {plural(len(written), 'finding')} by running its test twice")
         checked = self._verify(written)
+        late = [entry for entry in written if entry[2] not in checked and self._came_of_earlier(entry[0], entry[2])]
+        for c, path, rel, command in late:
+            sandbox.write_own(path, self._source(c, path.stem, command))
+        checked.update(self._verify(late))
         saying = [entry for entry in written if entry[2] in checked and (self.wrote.get(entry[2]) or self.inner.get(entry[2]))]
         for c, path, rel, command in saying:  # it says which files its call changes, and where it runs: checked again as it is now
             c.extra.update(changes=sorted(self.wrote.get(rel) or ()), folder=self.inner.get(rel) or "")
@@ -6348,7 +6529,7 @@ class _Run:
                 c.kind, function, file, c.line, TITLES[c.kind], self._call_text(c), self._facts(c), expected, actual,
                 c.suspect, rel, path.stem, path.read_text(encoding="utf-8"), command, checked[rel],
                 None if m is None else {"line": m.line, "before": m.before, "after": m.after, "kind": m.op,
-                                        "origin": m.origin}, None if c.extra.get("sequence") or c.extra.get("fault") else c.row))
+                                        "origin": m.origin}, None if {"sequence", "fault", "earlier"} & {*c.extra} else c.row))
         if any(render.asks(f.test_source) for f in self.result.findings):
             sandbox.write_own(self.findings_dir / render.PROGRAMS, render.programs())
         if not self.result.findings:

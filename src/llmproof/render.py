@@ -777,6 +777,16 @@ def _partner(meta: dict, row: list, info: dict, imp: Imports) -> Callable[[str],
     return lambda inner: _waiting(way, f"{callee}({inner})", imp)
 
 
+def earlier(meta: dict, rows: list, imp: Imports) -> list[str]:
+    """The calls a test makes before the one it is about, for what they leave behind (engine._earlier). What a generator gives is read
+    through: none of its code runs before."""
+    lines = []
+    for row in rows:
+        setup, expr, _ = call(meta, row, imp)
+        lines += [*setup, f"list({expr})" if meta.get("streams") else expr]
+    return lines
+
+
 def sequence(self_recipe, steps: list, expect: dict, imp: Imports, asks: dict | None = None) -> tuple[list[str], str]:
     """A test body that builds one object, calls its methods in turn, and asserts what the last call
     gives: ``steps`` are (meta, arguments) for each call. ``asks``: the programs all of them ask for (_asked). Also the calls
