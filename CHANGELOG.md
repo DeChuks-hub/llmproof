@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **A list that says nothing of what it holds is a plain one.** Of `def joined(lst, sep)`, which leaves out what is
+  empty and joins the rest, llmproof knew no more than that name, and took each item for a list too. It called
+  `joined([[], None, [3]], 'hello')`, on which joining the items in capitals changes nothing, and held it. It calls
+  `joined(['a', '', 'b'], 'hello')` now, and proves it. And the first item of a `list[int | None]` is one that is
+  there: `[1, None, 2]`, where it was `[0, None, 1]`.
 - **What changes around a function's body is a change of the function.** Of a removed `@retry`, another base class, an
   enum's new values or another argument in a `functools.partial`, llmproof said "no Python functions changed", and of
   the function inside a decorator that no input ran it. It calls what does something else since: the function that is

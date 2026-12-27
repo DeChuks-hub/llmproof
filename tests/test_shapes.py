@@ -382,6 +382,34 @@ def test_a_function_returns_on_the_inputs_made_of_what_it_reads(function):
     assert before < 30 or function in (evens, flatten, chunk, debug)  # these took what a parameter's name suggests all along
 
 
+def truthy(lst):
+    return "-".join(str(x) for x in lst if x)
+
+
+def shouted(data):
+    return [str(one) + "!" for one in data if one]
+
+
+def reached(users):
+    return [user["email"] for user in users if user["email"]]
+
+
+@pytest.mark.parametrize("function, typical", [
+    (truthy, ["a", "", "b"]),  # its name has no word for one of them, and says of the list alone that it is one
+    (shouted, ["a", "", "b"]),
+    (reached, [{"email": "a"}, {"email": None}]),
+])
+def test_a_typical_list_holds_plain_things_and_one_that_counts_as_nothing(function, typical):
+    (tree,) = read(function.__name__).values()
+    for spec in (h.refine(("any",), tree, True), h.refine(("list", ("any",)), tree)):  # with no hint, and with ``list``
+        assert h.build(h.Gen(0, {}).typical(spec)) == typical
+
+
+@pytest.mark.parametrize("hint, typical", [(List[Optional[int]], [1, None, 2]), (List[Optional[str]], ["a", None, "b"]), (List[Optional[bool]], [False, None, True])])
+def test_a_typical_list_of_what_may_be_missing_starts_with_one_that_isnt(hint, typical):
+    assert h.build(h.Gen(0, {}).typical(h.describe(hint)[0])) == typical
+
+
 def test_what_a_method_reads_of_its_object_and_of_what_that_holds_is_learnt():
     trees = read("Cart.total")
     assert {name: said(tree) for name, tree in trees.items()} == {"self": "<items: [{price: number, qty: number}]>", "off": "number"}

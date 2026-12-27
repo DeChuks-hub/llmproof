@@ -1349,9 +1349,9 @@ def refine(spec, seen: dict, guess: bool = False):
         return seen_spec(dict(seen, **{"or": []}))
     if kind == "dict" and shape == "table":
         key = _key_spec(seen_spec(seen["key"]))
-        return ("dict", key if spec[1] == _ANYKEY and _hashable(key) else spec[1], refine(spec[2], seen["value"]))
+        return ("dict", key if spec[1] == _ANYKEY and _hashable(key) else spec[1], refine(spec[2], _unnamed(seen["value"], seen)))
     if kind in ("list", "iter", "tuplevar") and shape == "list":
-        return (kind, refine(spec[1], seen["item"]), seen["least"])
+        return (kind, refine(spec[1], _unnamed(seen["item"], seen)), seen["least"])
     if kind in ("list", "tuplevar") and shape == "tuple":
         return ("row" if kind == "list" else "tuple", [refine(spec[1], one) for one in seen["of"]])
     if kind == "class" and shape == "object":
@@ -1382,11 +1382,11 @@ def seen_spec(seen: dict):
         spec = (shape, fields + does)
     elif shape == "table":
         key = _key_spec(seen_spec(seen["key"]))
-        spec = ("dict", key if _hashable(key) else _ANYKEY, seen_spec(seen["value"]))
+        spec = ("dict", key if _hashable(key) else _ANYKEY, seen_spec(_unnamed(seen["value"], seen)))
     elif shape == "tuple":
         spec = ("tuple", [seen_spec(one) for one in seen["of"]])
     elif shape == "list":
-        spec = ("list", seen_spec(seen["item"]), seen["least"])
+        spec = ("list", seen_spec(_unnamed(seen["item"], seen)), seen["least"])
     elif shape in ("json", "context"):
         spec = (shape, seen_spec(seen["of"]))
     elif shape == "call":
@@ -1395,6 +1395,12 @@ def seen_spec(seen: dict):
         spec = _plain_spec(seen)
     others = [_SEEN_AS[kind] for kind in seen["or"] if kind in _SEEN_AS and _SEEN_AS[kind] != spec]
     return ("union", [spec, *others]) if others else spec
+
+
+def _unnamed(one: dict, whole: dict) -> dict:
+    """What a list or a dict holds (``one``), as seen_spec wants it. Where a name has no word for one of them, as ``data`` and ``lst`` have
+    none, it goes by the name of the whole (_shapes.Seen.part): that tells what a ``price`` is, but makes no list of lists."""
+    return dict(one, name="") if one["name"] == whole["name"] and _spec_from_name(one["name"])[0] in ("list", "dict") else one
 
 
 def _called(seen: dict):
@@ -2514,6 +2520,11 @@ class Gen:
             return [self.typical(spec, depth)]
         if kind == "near":
             return _dedupe([*spec[2], *self.samples(spec[1], count, depth)])[:count]
+        if kind == "union" and [one in (("none",), ("bool",)) for one in spec[1]] in ([True, False], [False, True]):
+            # what may be missing, or is asked whether it is anything: first one that is, then one that isn't (["a", "", "b"], [1, None, 2])
+            missing, some = sorted(spec[1], key=lambda one: one not in (("none",), ("bool",)))
+            first, *rest = self.samples(some, count, depth + 1)
+            return [first, {"v": None if missing == ("none",) else "" if some == _UNKNOWN else False}, *rest][:count]
         edges = self.edges(spec, depth)
         return (edges[:count] or [self.typical(spec, depth)])
 
