@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import told as told_mod
+from . import varying
 from .inuse import its_own
 from .told import CUT
 
@@ -131,6 +132,8 @@ def same_value(a: dict, b: dict, private: bool = False) -> bool:
         kb, vb = "t", vb[2]
     if private:
         ka, kb = _KEPT.get(ka, ka), _KEPT.get(kb, kb)
+    if varying.VARIES in (ka, kb):  # it differs from call to call in one of the versions, or in both
+        return varying.same(varying.stays(a), varying.stays(b))
     if ka != kb:
         if {ka, kb} == {"v", "f"}:  # 2 == 2.0
             number = va if ka == "v" else vb

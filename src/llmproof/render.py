@@ -10,7 +10,7 @@ import re
 from pathlib import Path
 from typing import Callable
 
-from . import told
+from . import told, varying
 from .outcomes import in_part
 
 MARKER = "Written by llmproof."
@@ -85,6 +85,10 @@ class Imports:
         """What stands for a recorded value that no code can rebuild: nothing, in a test."""
         raise NotRenderable(f"a recorded {kind!r} value cannot be written as code")
 
+    def aside(self, held: dict) -> str:
+        """What stands for a part that differs from call to call (varying.py): something that equals any other value."""
+        return f"{self.module('unittest.mock')}.ANY"
+
     def binds(self, name: str) -> bool:
         """Whether one of these imports gives the test something by this name."""
         return any(name == bound for _, bound in self._names)
@@ -113,6 +117,27 @@ class _Words(Imports):
         if kind == "ndh":
             return f"<{held[0]} array of shape {tuple(held[1])}>"
         return held if kind == "r" else "<value>"
+
+    def aside(self, held: dict) -> str:
+        """By what the change made otherwise of it ("say", varying.told_apart), or as "…"."""
+        what = held.get("say")
+        if what is None:
+            return "…"
+        kind = held.get("type")
+        named = f"a {kind[2]}" if isinstance(kind, list) else _A_KIND.get(kind or "", "a value")
+        if what == "type":
+            return f"<{named}>"
+        if what == "len":
+            unit = "character" if kind == "str" else "item"
+            looks = next((held[look] for look in varying.LOOKS if look in held), "") if held["len"] <= 40 else ""
+            return f"<{named} of {held['len']} {unit}{'' if held['len'] == 1 else 's'}{f', like {looks!r}' if looks else ''}>"
+        if what == "items":
+            return f"<{', '.join(value(json.loads(item), self) for item in held['items'])} in any order>"
+        return f"<{named} like {held[what]!r}>"
+
+
+_A_KIND = {"str": "a text", "int": "an int", "bool": "a bool", "NoneType": "None", "f": "a float", "l": "a list", "t": "a tuple", "d": "a dict", "s": "a set",
+           "fs": "a frozenset", "b": "bytes", "dt": "a datetime", "date": "a date", "td": "a timedelta", "dec": "a Decimal", "path": "a Path"}
 
 
 def value(recipe: dict, imp: Imports) -> str:
@@ -199,6 +224,8 @@ def value(recipe: dict, imp: Imports) -> str:
         return f"{imp.name('datetime', 'timedelta')}(seconds={val!r})"
     if key == "path":
         return f"{imp.name('pathlib', 'Path')}({val!r})"
+    if key == varying.VARIES:
+        return imp.aside(val)
     if key == "io" and val[0] in ("io", "_io") and val[1] in ("StringIO", "BytesIO") and isinstance(val[2], dict):
         return f"{imp.name('io', val[1])}({value(val[2], imp)})"  # an in-memory stream, holding what it held
     if key == "o" and val[:2] == ["types", "SimpleNamespace"] and val[2] is not None and not in_part(recipe):  # equal to another with the same attributes
@@ -264,6 +291,8 @@ def _reached(expr: str, way: list, imp: Imports) -> str:
             expr = f"{expr}.{_name(more[0], dotted=False)}"
         elif step == "item":
             expr = f"{expr}[{value(more[0], imp)}]"
+        elif step == "sub":  # what a text looks like (varying.LOOKS)
+            expr = f"{imp.module('re')}.sub({more[0]!r}, {more[1]!r}, {expr})"
         else:
             expr = f"type({expr}).{more[0]}" if step == "type" else f"{step}({expr})"
     return expr

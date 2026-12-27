@@ -13,7 +13,7 @@ from __future__ import annotations
 import json
 from typing import Callable, NamedTuple
 
-from . import render
+from . import render, varying
 from .inuse import its_own
 from .outcomes import attributes, by_key, in_part, same_value
 
@@ -27,6 +27,8 @@ class Place(NamedTuple):
 
 
 _KINDS = {"l": "list", "t": "tuple", "d": "dict", "s": "set", "fs": "frozenset"}
+_TYPES = {**_KINDS, **{name: name for name in ("str", "int", "bool", "NoneType", "date")}, "f": "float", "b": "bytes", "dt": "datetime", "td": "timedelta",
+          "dec": "Decimal", "frac": "Fraction"}
 _IN_TURN = ("l", "t", "nt")
 
 
@@ -114,6 +116,8 @@ def _pairs(a: dict, b: dict, private: bool) -> list[tuple[list, dict | None, dic
 
 def _holds_objects(recorded: dict) -> bool:
     """Whether there is an object in a value, or anything else that no code can rebuild."""
+    if varying.holds(recorded):
+        return True
     try:
         render.value(recorded, render.Imports())
     except render.NotRenderable:
@@ -130,7 +134,7 @@ def shown(a: dict, b: dict | None) -> dict:
     """What a test asserts of a value, where the other version gave ``b``, or raised (None): the value itself, where it can be written, or
     where the two differ: {"at": [[the way, what is there], ...]}. A way can end in a step that says something of what can't be written
     either (_place). No place where nothing differs, and None in place of the list where nothing of it can be written."""
-    if _can_be_asserted(a):
+    if _can_be_asserted(a) and (b is None or not varying.holds(a)):
         return a
     found = [] if b is None else places(a, b)
     known = [one for one in map(_place, found) if one]
@@ -139,6 +143,8 @@ def shown(a: dict, b: dict | None) -> dict:
 
 def _can_be_asserted(recorded: dict) -> bool:
     """Whether a test can assert a value whole. Of an object of yours it asserts what differs, and nothing of what else it holds."""
+    if varying.holds(recorded) and (varying.VARIES in recorded or '{"dc": [' in json.dumps(recorded)):
+        return False  # nothing of it is the same on each call, or it is in an object that may refuse to be made of a stand-in
     try:
         if "o" in recorded:
             render.value(recorded, render.Imports())
@@ -161,11 +167,31 @@ def _place(place: Place) -> list | None:
 
 def _said_of(mine: dict, theirs: dict) -> tuple[list, dict] | None:
     (kind, val), (other, held) = *mine.items(), *theirs.items()
+    if kind == other == varying.VARIES:
+        return _said_of_each(val, held)
     if kind in _KINDS:
         return (["type", "__name__"], {"v": _KINDS[kind]}) if kind != other else (["len"], {"v": len(val)}) if len(val) != len(held) else None
     names, others = _names(mine), _names(theirs)
     differs = next((which for which, name in names.items() if name != others[which]), "")
     return (["type", differs], {"v": names[differs]}) if differs else (["str"], {"v": val[2]}) if kind == "exc" else None
+
+
+def _said_of_each(mine: dict, theirs: dict) -> tuple[list, dict] | None:
+    """What a test asserts of a value that differs from call to call: what each has alike, and each of the other version otherwise."""
+    what = varying.otherwise(mine, theirs)
+    if what == "type":
+        named, other = mine[what], theirs[what]  # ["o", module, class], or "str"
+        if isinstance(named, list) and isinstance(other, list):
+            return _said_of({named[0]: [*named[1:], None]}, {other[0]: [*other[1:], None]})
+        name = named[2].rpartition(".")[2] if isinstance(named, list) else _TYPES.get(named)
+        return (["type", "__name__"], {"v": name}) if name else None
+    if what == "len":
+        return ["len"], {"v": mine[what]}
+    if what == "items":
+        items = [json.loads(item) for item in mine[what]]
+        sorts = {type(item.get("v")) for item in items}
+        return (["sorted"], {"l": sorted(items, key=lambda item: item["v"])}) if len(sorts) == 1 and sorts <= {int, str} else None
+    return (["sub", *varying.LOOKS[what]], {"v": mine[what]}) if what else None
 
 
 def _names(recorded: dict) -> dict[str, str]:
@@ -180,7 +206,7 @@ def _names(recorded: dict) -> dict[str, str]:
 def said(a: dict, b: dict) -> tuple[str, str]:
     """What each of two versions gave, as short text. Two that read alike, as two objects of a class do, with where they differ: "<Line
     object> with price as 6"."""
-    one, other = render.contrast(a, b)
+    one, other = render.contrast(*varying.told_apart(a, b))
     found = [place for place in places(a, b) if place.way] if one == other else []
     if not found:
         return one, other
@@ -195,7 +221,7 @@ def where(found: list[Place], name: str = "") -> tuple[str, str]:
     theirs: list[str] = []
     for place in found[:2]:
         path = (name + "".join(f".{step[1]}" if step[0] == "attr" else f"[{render.text(step[1])}]" for step in place.way if len(step) > 1)).removeprefix(".")
-        pair = render.contrast(place.mine or {"v": None}, place.theirs or {"v": None})
+        pair = render.contrast(*varying.told_apart(place.mine or {"v": None}, place.theirs or {"v": None}))
         for words, held, text in ((mine, place.mine, pair[0]), (theirs, place.theirs, pair[1])):
             words.append(f"no {path}" if held is None else f"{path} as {text}")
     more = len(found) - 2

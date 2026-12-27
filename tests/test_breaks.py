@@ -24,23 +24,23 @@ def _broken(result) -> list:
     return [(f.call, f.function) for f in result.findings if f.kind == "breaks"]
 
 
-TOKEN = """import random
+DELAY = """import random
 
 
-def token(n: int) -> str:
-    return "".join(random.choice("abc") for _ in range(min(n, 9)))
+def delay(attempt: int) -> float:
+    return 10 + random.random() * min(attempt, 9)
 """
-TOKEN_TEST = "from tokens_ import token\n\n\ndef test_length():\n    assert len(token(5)) == 5\n"
+DELAY_TEST = "from delays import delay\n\n\ndef test_least():\n    assert delay(5) >= 10\n"
 
 
 def test_your_tests_run_when_llmproof_can_run_none_of_the_changed_functions(make_repo):
-    # Its results are random, so llmproof can compare none of them; your test can tell that they are too short.
-    files = {"tokens_.py": TOKEN, "test_tokens.py": TOKEN_TEST}
-    result = _check(make_repo(files, {"tokens_.py": TOKEN.replace("min(n, 9)", "min(n, 9) - 1")}))
-    assert _broken(result) == [("test_tokens.py::test_length", "tokens_.token")], result.notes
-    assert any(n.startswith("skipped tokens_.token: it gives different results") for n in result.notes), result.notes
+    # Its results are numbers drawn at random, with nothing alike to compare; your test can tell that they are too low.
+    files = {"delays.py": DELAY, "test_delays.py": DELAY_TEST}
+    result = _check(make_repo(files, {"delays.py": DELAY.replace("10 +", "1 +")}))
+    assert _broken(result) == [("test_delays.py::test_least", "delays.delay")], result.notes
+    assert any(n.startswith("skipped delays.delay: it gives different results") for n in result.notes), result.notes
     # and a change your tests find nothing wrong with is no finding: the summary says what ran, and what didn't
-    held = _check(make_repo(files, {"tokens_.py": TOKEN.replace('"abc"', '"abcd"')}, "held"))
+    held = _check(make_repo(files, {"delays.py": DELAY.replace("9)", "8)")}, "held"))
     assert held.verdict == "held" and (held.stats.functions, held.stats.tests, held.stats.covering) == (0, 1, 1)
     assert report.summary(held) == ("HELD: llmproof could not run the changed function itself; the notes say why. Your 1 "
                                     "test ran, 1 of them through it, and none shows that the change broke it.")

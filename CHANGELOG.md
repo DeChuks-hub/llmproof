@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **A function that makes up an id, reads the clock or draws at random is compared, but for that.** llmproof skipped
+  it: "it gives different results for the same input". So an order whose `count` was lost beside its new `id` went
+  unseen, and so did a time in another format or a code one letter short. It calls each version again with the same
+  inputs now, puts aside the places at which like calls differ, and compares the rest. Of such a place itself it
+  compares what every call has alike: its type, its length and what it looks like. The test asserts just that, `assert
+  order('hello', 3)['count'] == 3` or `assert len(code(6)) == 6`, and a note names the places. Of 10 such breaks 0.2.0
+  proved 1, and 9 are proven now, while the 6 correct rewrites beside them are held. A function that gives nothing but
+  chance is still skipped.
 - **A list that says nothing of what it holds is a plain one.** Of `def joined(lst, sep)`, which leaves out what is
   empty and joins the rest, llmproof knew no more than that name, and took each item for a list too. It called
   `joined([[], None, [3]], 'hello')`, on which joining the items in capitals changes nothing, and held it. It calls

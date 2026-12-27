@@ -269,14 +269,21 @@ def test_a_function_that_keeps_what_it_was_given_is_compared_call_by_call(make_r
 @pytest.mark.parametrize("before, after", [
     ("import random\n\n\ndef pick(low: int, high: int) -> float:\n    return low + random.random() * high\n", ("random.random() * high", "high * random.random()")),
     ("import time\n\n\ndef stamp(name: str) -> str:\n    return name + str(time.perf_counter())\n", ("name + str(time.perf_counter())", 'f"{name}{time.perf_counter()}"')),
-    ("import random\n\nrandom.seed(3)\n\n\ndef pick(low: int, high: int) -> list:\n    a = random.random() * low\n    b = random.random() * high\n    return [a, b]\n",
-     ("    a = random.random() * low\n    b = random.random() * high\n", "    b = random.random() * high\n    a = random.random() * low\n")),
-], ids=["chance", "the clock", "chance from a seed"])
+], ids=["chance", "the clock"])
 def test_what_chance_or_the_clock_gives_is_left_out_as_before(make_repo, before, after):
     assert before.count(after[0]) == 1
     result = _check(make_repo, before, before.replace(*after))
     assert result.verdict == "held" and result.stats.functions == 0, report.text(result)
     assert any("it gives different results for the same input (randomness, the clock, or shared state)" in note for note in result.notes), result.notes
+
+
+def test_what_a_seed_draws_is_chance_too_and_only_its_shape_is_compared(make_repo):
+    """Two draws in another order give each the other's number. What stays is that there are two, and a note says that no more was compared."""
+    before = "import random\n\nrandom.seed(3)\n\n\ndef pick(low: int, high: int) -> list:\n    a = random.random() * low\n    b = random.random() * high\n    return [a, b]\n"
+    lines = ["    a = random.random() * low\n", "    b = random.random() * high\n"]
+    result = _check(make_repo, before, before.replace("".join(lines), "".join(lines[::-1])))
+    assert result.verdict == "held" and result.findings == [], report.text(result)
+    assert any("`result[...]` differs from one call to the next" in note and "only what stays the same of it was compared" in note for note in result.notes), result.notes
 
 
 def test_a_change_that_the_task_asked_for_is_none_of_these(make_repo):
