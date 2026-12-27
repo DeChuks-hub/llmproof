@@ -46,8 +46,8 @@ def masked(outcome: dict, alike: dict[tuple, set]) -> dict:
     for way, kept in alike.items():
         whole = _replaced(whole, way, kept)
     parts = whole["dc"][2]
-    left = {name[1:]: one for name, one in parts.items() if name != "r"}
-    return {**outcome, **({"r": parts["r"]} if "r" in parts else {}), **({"m": left} if left else {})}
+    left = {name[1:]: one for name, one in parts.items() if name not in ("r", "e")}
+    return {**outcome, **{name: parts[name] for name in ("r", "e") if name in parts}, **({"m": left} if left else {})}
 
 
 def same(a: dict, b: dict) -> bool:
@@ -87,9 +87,9 @@ def says(outcome: dict) -> bool:
 
 
 def said(way: tuple, names: list[str]) -> str:
-    """The way to a place as code would write it: result['id'], result[...].at. names: those of the arguments."""
+    """The way to a place as code would write it: result['id'], result[...].at, error.id. names: those of the arguments."""
     first, *steps = way
-    text, attribute = "result" if first == "r" else names[int(first[1:])], False
+    text, attribute = {"r": "result", "e": "error"}.get(first) or names[int(first[1:])], False
     for step in steps:
         if step != "vars" and step.startswith("{"):
             key = next(iter(json.loads(step).values()))
@@ -101,8 +101,8 @@ def said(way: tuple, names: list[str]) -> str:
 
 
 def _as_one(outcome: dict) -> dict:
-    """What a call gave back, and how it left what it was handed, as one recorded value."""
-    given = {"r": outcome["r"]} if "r" in outcome else {}
+    """What a call gave back, or what the error it raised holds, and how it left what it was handed, as one recorded value."""
+    given = {name: outcome[name] for name in ("r", "e") if name in outcome}
     return {"dc": ["", "", {**given, **{f"m{at}": one for at, one in (outcome.get("m") or {}).items()}}]}
 
 

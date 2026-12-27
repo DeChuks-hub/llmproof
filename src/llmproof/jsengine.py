@@ -484,7 +484,7 @@ def describe(outcome: dict | None) -> str:
         return f"{'gave' if outcome.get('drawn') else 'returned'} {js_text(outcome['r'])}"
     if outcome["k"] in ("raise", "uncaught"):
         message = " ".join(str(outcome.get("msg") or "").split())
-        said = f"{outcome['x'][0]}" + (f": {message[:90]}" if message else "")
+        said = "an object" if message == "[object Object]" else f"{outcome['x'][0]}" + (f": {message[:90]}" if message else "")
         return f"threw {said}" if outcome["k"] == "raise" else f"ended the process by an error nothing caught, {said}"
     if outcome["k"] == "host":
         return host_use(outcome)
@@ -543,7 +543,7 @@ def same_outcome(a: dict | None, b: dict | None, declared: bool = True) -> bool 
     if a["k"] == "ok":
         return a.get("drawn") == b.get("drawn") and _same_value(_canon(a["r"]), _canon(b["r"])) and not left_apart(a, b)
     if a["k"] in ("raise", "uncaught"):
-        return a["x"] == b["x"]
+        return a["x"] == b["x"] and not jsapart.errors_apart(a, b)
     return a.get("code") == b.get("code")  # the code each ended the process with
 
 
@@ -1063,6 +1063,7 @@ class _JsRun:
                         logged["outcomes"][record["i"]] = runtime_use(record["outcome"])
                         logged["nondeterministic"] = logged["nondeterministic"] or record.get("nondeterministic", False)
                         logged["unsteady"] = logged.get("unsteady") or record.get("unsteady", False)
+                        logged["varies"] = {*logged.get("varies", ()), *record.get("varies", ())}
                 through = (data or {}).get("targets", {})  # what it got through
                 results.update({key: entry for key, entry in through.items() if entry.get("status") == "skipped"})
                 if at is None or (data and data["done"]):
@@ -1345,8 +1346,7 @@ class _JsRun:
             return [*setup, f"const result = {awaited};",
                     *(f"assert.deepStrictEqual({place.read('result')}, {js_value(place.mine)});" for place in places), *checks]
         if expect["k"] == "raise":
-            name = expect["x"][0]
-            shape = f", {{ name: {json.dumps(name)} }}" if re.fullmatch(r"\w*Error|\w*Exception", name) else ""
+            shape = jsapart.thrown(expect["x"][0], jsapart.errors_apart(expect, other))
             if later:
                 return [f"await assert.rejects(async () => {call}{shape});"]
             return [f"assert.throws(() => {call}{shape});"]
@@ -1376,7 +1376,8 @@ class _JsRun:
         that differs."""
         before, now = describe(a), describe(b)
         if not b or not a["k"] == b["k"] == "ok":
-            return before, now
+            mine, theirs = jsapart.holding(jsapart.errors_apart(a, b))
+            return before + mine, now + theirs
         if not _same_value(_canon(a["r"]), _canon(b["r"])):
             ever = jsapart.goes_on(a) or jsapart.goes_on(b)
             texts = jsapart.begins(a["r"].get("a", []), b["r"].get("a", [])) if ever else jsapart.said(a["r"], b["r"])
@@ -1543,6 +1544,11 @@ class _JsRun:
                 self.note(f"skipped {t.label}: its old version gives different results for the same input (randomness, the clock, or shared "
                           "state), so what the two versions do was not compared")
                 continue
+            varies = {*current[t.key].get("varies", ()), *then.get("varies", ())}  # an id that an error makes up says nothing of the rest of it
+            for one in [*cur, *(then.get("outcomes") or [])] if varies else []:
+                if one and "inst" in (one.get("e") or {}):
+                    cls, *parts = one["e"]["inst"]
+                    one["e"] = {"inst": [cls, *([[name, held] for name, held in part if name not in varies] for part in parts)]}
             if current[t.key].get("unsteady") or then.get("unsteady"):
                 for one in [*cur, *(then.get("outcomes") or [])]:
                     if one:

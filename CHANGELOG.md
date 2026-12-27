@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **An error counts by what it holds, too.** llmproof went by an error's class alone, so `raise ApiError(404, "no such
+  item")` that became `ApiError(400, ...)` was held, in Python and in JavaScript. It reads what the code that catches
+  an error finds in it: its `status`, its `code`, the name of a field, a list of what was wrong. The test asserts what
+  changed, `assert caught.value.status == 404`, or in JavaScript expects `{ name: "ApiError", status: 404 }`. An
+  error's words are for people, so another message is still no change, and neither is one attribute more. Of 9 such
+  breaks in Python 0.2.0 proved 4, and of 5 in JavaScript none. All 14 are proven now, while the 9 correct changes
+  beside them are held.
 - **A function that makes up an id, reads the clock or draws at random is compared, but for that.** llmproof skipped
   it: "it gives different results for the same input". So an order whose `count` was lost beside its new `id` went
   unseen, and so did a time in another format or a code one letter short. It calls each version again with the same

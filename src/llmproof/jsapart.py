@@ -6,9 +6,11 @@ objects it is handed, and what it tells the callbacks in them.
 
 The recipes: {"v": null, a boolean, a number or a text}, {"u": 1} undefined, {"n": a number JSON has no text for}, {"bi": digits}, {"a": items},
 {"o": [[name, value]]} a plain object, {"inst": [class, [[name, value]], [[getter, value]]]} an object of a class, {"d": ISO time}, {"m": pairs}
-a Map, {"s": items} a Set, {"it": [class, items]} another of Node's own that is read in turn, {"err": [name, message]}, {"ta": [class, numbers]},
+a Map, {"s": items} a Set, {"it": [class, items]} another of Node's own that is read in turn, {"err": [name, message, and an "inst" of what more
+it holds]}, {"ta": [class, numbers]},
 {"calls": [how often, the arguments of the first calls]} a callback of llmproof's that was told something, {"cut": how many items there are} in
-the place of those left out, and {"fn": name}, {"sym": text}, {"cyc": 1}, {"deep": 1}, of which no more is known.
+the place of those left out, {"said": 1} a text for a reader in what an error holds, and {"fn": name}, {"sym": text}, {"cyc": 1}, {"deep": 1}, of
+which no more is known.
 """
 
 from __future__ import annotations
@@ -88,7 +90,7 @@ def js_text(recipe: dict, limit: int = 80) -> str:
         out = js_value(recipe)
     except NotRenderable:
         (key, val), = recipe.items()
-        out = {"fn": lambda: f"<function {val}>", "inst": lambda: f"<{val[0]} object>", "err": lambda: f"<{val[0]}: {val[1]}>",
+        out = {"fn": lambda: f"<function {val}>", "inst": lambda: f"<{val[0]} object>", "err": lambda: f"<{val[0]}: {val[1]}>" if val[1] else f"<{val[0]}>", "said": lambda: "a text",
                "a": lambda: f"[{', '.join([*(js_text(one, 20) for one in val[:3]), *(['...'] if len(val) > 3 else [])])}]"}.get(key, lambda: f"<{key}>")()
     return out if len(out) <= limit else out[: limit - 3] + "..."
 
@@ -121,6 +123,8 @@ def canon(recipe):
         return {"m": sorted(([canon(k), canon(v)] for k, v in val), key=lambda kv: json.dumps(kv, sort_keys=True))}
     if key == "it":
         return {"it": [val[0], [canon(v) for v in val[1]]]}
+    if key == "err":
+        return {"err": [*val[:2], *map(canon, val[2:])]}
     if key == "calls":
         return {"calls": [val[0], [[canon(v) for v in args] for args in val[1]]]}
     return recipe
@@ -136,6 +140,8 @@ def same_value(a, b) -> bool:
     """Whether the second of two values (canon) is what the first was. An object of a class may hold more than it did, and a callback be told
     more."""
     if isinstance(a, dict) and isinstance(b, dict):
+        if "said" in a or "said" in b:  # words in one of the two versions, or in both
+            return all("said" in one or isinstance(one.get("v"), str) for one in (a, b))
         if a.keys() != b.keys():
             return False
         if "v" in a and isinstance(a["v"], (int, float)) and isinstance(b["v"], (int, float)) \
@@ -144,6 +150,9 @@ def same_value(a, b) -> bool:
         if len(a) == 1 and "inst" in a and isinstance(a["inst"][1], dict):
             (cls, held), (other, theirs) = a["inst"], b["inst"]
             return cls == other and all(name in theirs and same_value(value, theirs[name]) for name, value in held.items())
+        if len(a) == 1 and "err" in a:
+            (*first, more), (*other, less) = ((*one["err"], None)[:3] for one in (a, b))
+            return first == other and (more is None or less is not None and same_value(more, less))
         if len(a) == 1 and "calls" in a:
             (count, calls), (many, others) = a["calls"], b["calls"]
             return count == many and all(_told_as(at, one, other) for at, (one, other) in enumerate(zip(calls, others)))
@@ -221,7 +230,8 @@ def _pairs(a: dict, b: dict) -> list[tuple[tuple, dict, dict]]:
     if kind in ("inst", "it") and val[0] != held[0]:
         return [(("ask", ".constructor.name"), {"v": val[0]}, {"v": held[0]})]
     if kind == "err":
-        return [(("ask", ".name"), {"v": val[0]}, {"v": held[0]})] if val[0] != held[0] else [(("ask", ".message"), {"v": val[1]}, {"v": held[1]})]
+        apart = [(("name", name), {"v": val[at]}, {"v": held[at]}) for at, name in enumerate(("name", "message")) if val[at] != held[at]]
+        return apart[:1] or _pairs(val[2], held[2] if len(held) > 2 else {"inst": [val[2]["inst"][0], []]})
     if kind == "inst" or kind == "o":
         mine, theirs = (_held(one) if kind == "inst" else dict(one["o"]) for one in (a, b))
         return [(("name", name), value, theirs.get(name, NOTHING)) for name, value in mine.items()] + (
@@ -290,7 +300,35 @@ def told(name: str, mine: dict, theirs: dict) -> str:
     return f"assert.deepStrictEqual({name}{f'.slice(0, {len(calls)})' if count > len(calls) else ''}, {js_value({'a': [{'a': args} for args in calls]})});"
 
 
+def errors_apart(a: dict | None, b: dict | None) -> list[Place]:
+    """Where what two errors of a class hold differs (_jsharness.mjs, carried); nothing where one of them says nothing of that."""
+    held = [(one or {}).get("e") if (one or {}).get("k") == "raise" else None for one in (a, b)]
+    return places(held[0], held[1]) if held[0] and held[1] and (a or {})["x"] == (b or {})["x"] else []
+
+
+def thrown(name: str, found: list[Place]) -> str:
+    """What a test expects of an error besides that it is thrown: its name, and what it holds where the other version's holds something else."""
+    named = bool(re.fullmatch(r"\w*Error|\w*Exception", name))
+    held = [place for place in found if written(place.mine)][:MOST]
+    if found and not held:
+        raise NotRenderable("what its error holds")
+    if all(len(place.way) == 1 and place.way[0][0] == "name" for place in held):
+        shape = [f"name: {json.dumps(name)}"] * named + [
+            f"{field if NAME.fullmatch(field) else json.dumps(field)}: {js_value(place.mine)}" for place in held for _, field in place.way]
+        return f", {{ {', '.join(shape)} }}" if shape else ""
+    checks = [f"assert.equal(error.name, {json.dumps(name)});"] * named + [
+        f"assert.deepStrictEqual({place.read('error')}, {js_value(place.mine)});" for place in held]
+    return f", (error) => {{ {' '.join(checks)} return true; }}"
+
+
 # ---------------------------------------------------------------- in a report
+
+def holding(found: list[Place]) -> tuple[str, str]:
+    """What two errors hold where they differ, in words: ", with status 404" and ", with status 400"."""
+    words = [(place.read("").lstrip("."), place.mine, place.theirs) for place in found if place.way][:2]
+    mine, theirs = (" and ".join(f"{way} {js_text(held[side])}" for way, *held in words) for side in (0, 1))
+    return (f", with {mine}", f", with {theirs}") if words else ("", "")
+
 
 def left(name: str, value: dict) -> str:
     """What a call left at one place of what it was handed: " and left cart.total = 3"; or what it told a callback there."""

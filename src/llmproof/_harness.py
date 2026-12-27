@@ -2168,8 +2168,9 @@ def canon(x, depth: int = 0, budget=None, within: tuple = ()):
         items = sorted(([canon(k, sub, budget, within), canon(v, sub, budget, within)] for k, v in x.items()),
                        key=lambda kv: _sort_key(kv[0]))
         return {"d": items}
-    if isinstance(x, BaseException):
-        return {"exc": [type(x).__module__, type(x).__qualname__, _safe_str(x)]}
+    if isinstance(x, BaseException):  # by its text, and one of yours by what it holds too
+        return {"exc": [type(x).__module__, type(x).__qualname__, _safe_str(x),
+                        *([canon(_held_by(x), sub, budget, within)] if _is_yours(type(x).__module__) else [])]}
     if isinstance(x, io.IOBase):  # a file or stream: an iterator, but one never read here (see _stream)
         return {"io": [type(x).__module__, type(x).__qualname__, _stream(x, sub, budget)]}
     if isinstance(x, (types.GeneratorType, cabc.Iterator)):
@@ -3686,8 +3687,53 @@ def _raised(exc: BaseException) -> dict:
     meant = line == "raise" or line.startswith("raise ")
     if not meant and last is not None and len(frames) == inner and (isinstance(exc, AssertionError) or _RAISES.search(line)):
         meant = _on_purpose(last.filename, last.lineno or 0, tuple(cls.__name__ for cls in type(exc).__mro__))
-    return {"k": "raise", "x": [type(exc).__module__, type(exc).__qualname__], "msg": said,
-            "deliberate": meant and not refused, "at": [last.filename, last.lineno] if last else None}
+    held = _carried(exc)
+    return {"k": "raise", "x": [type(exc).__module__, type(exc).__qualname__], "msg": said, "deliberate": meant and not refused,
+            "at": [last.filename, last.lineno] if last else None, **({} if held is None else {"e": held})}
+
+
+def _carried(exc: BaseException) -> dict | None:
+    """What an error holds for the code that catches it: an HTTP status, a code, the name of a field. That of one of your classes, or that
+    your code raises: what a library puts in an error of its own (json, where the text goes wrong) is the library's affair, and None."""
+    trace, cls = exc.__traceback__, type(exc)
+    while trace is not None and trace.tb_next is not None:
+        trace = trace.tb_next
+    yours = _is_yours(cls.__module__)
+    if not yours and (trace is None or not _is_yours(str(trace.tb_frame.f_globals.get("__name__")))):
+        return None
+    try:
+        held = {name: one for name, one in _held_by(exc).items() if not name.startswith("_") and not isinstance(one, types.MethodType)}
+        if isinstance(exc, OSError):
+            held["errno"] = exc.errno
+        if yours and not held:  # class Refused(Exception): pass, and raise Refused(404, "no such item")
+            held["args"] = exc.args
+        return {"o": [cls.__module__, cls.__qualname__, _but_for_words(canon(held))]}
+    except Exception:
+        return None  # an attribute that can't be read
+
+
+_IN_WORDS = {"args", "message", "msg", "detail", "description", "strerror"}  # what an error holds under these is for a reader, one word too
+
+
+def _but_for_words(recorded, name: str = ""):
+    """A recorded value with a mark (varying.py) in the place of each text that is worded for a reader, as its name or the blanks in it
+    say: no code goes by that. ``name``: what the value is called."""
+    if isinstance(recorded, list):
+        return [_but_for_words(one, name) for one in recorded]
+    if not isinstance(recorded, dict) or len(recorded) != 1:
+        return recorded
+    (kind, val), = recorded.items()
+    if kind == "v":
+        return {"~": {"type": "str"}} if isinstance(val, str) and (name in _IN_WORDS or re.search(r"\s", val)) else recorded
+    if kind == "exc":  # the error it came of: by its class, and by what it holds
+        return {kind: [*val[:2], "", *(_but_for_words(one) for one in val[3:])]}
+    if kind == "d":
+        return {kind: [[key, _but_for_words(one, str(key.get("v", name)))] for key, one in val]}
+    if kind in ("l", "t", "it", "s", "fs"):
+        return {kind: _but_for_words(val, name)}
+    if kind in ("o", "nt"):
+        return {kind: [*val[:2], _but_for_words(val[2], name)]}
+    return {kind: [*val[:2], {field: _but_for_words(one, field) for field, one in val[2].items()}]} if kind == "dc" else recorded
 
 
 _RAISES = re.compile(r"[:;]\s*raise\b")  # a raise beside its condition
@@ -4749,7 +4795,7 @@ def same(a: dict, b: dict) -> bool:
     if a["k"] != b["k"]:
         return False
     if a["k"] == "raise":
-        return a["x"] == b["x"]
+        return a["x"] == b["x"] and _sort_key(a.get("e")) == _sort_key(b.get("e"))
     if a["k"] == "ok":
         return _sort_key(a.get("r")) == _sort_key(b.get("r")) and _sort_key(a.get("m")) == _sort_key(b.get("m"))
     return True

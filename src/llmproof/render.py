@@ -633,7 +633,8 @@ def _parsed(text: str):
 def assertion(expr: str, outcome: dict, imp: Imports) -> list[str]:
     """Lines asserting that ``expr`` behaves as ``outcome`` recorded."""
     if outcome["k"] == "raise":
-        return [f"with {imp.module('pytest')}.raises({imp.name(*outcome['x'])}):", f"    {expr}"]
+        holds = assertion("caught.value", {"k": "ok", "r": outcome["holds"]}, imp) if "holds" in outcome else []
+        return [f"with {imp.module('pytest')}.raises({imp.name(*outcome['x'])}){' as caught' * bool(holds)}:", f"    {expr}", *holds]
     if outcome["k"] != "ok":
         raise NotRenderable(f"a {outcome['k']} outcome cannot be asserted")
     result = outcome["r"]
@@ -691,8 +692,9 @@ def body(meta: dict, row: list, expect: dict, imp: Imports, check_args: dict | N
     ``check_args`` maps argument positions to the state each should be left in,
     for functions whose behaviour is a change to their arguments, "ran" to
     the programs it should ask for (_asked), "out" to what it should print,
-    "files" to what it should leave in files, by name, and "result" to what is
-    asserted of a result that can't be written whole (apart.shown).
+    "files" to what it should leave in files, by name, "result" to what is
+    asserted of a result that can't be written whole (apart.shown), and
+    "error" to what the error it raises should hold.
     """
     shown = {"out", "files"} & {*(check_args or {})}
     if shown:
@@ -726,13 +728,15 @@ def body(meta: dict, row: list, expect: dict, imp: Imports, check_args: dict | N
 
 
 def as_shown(expect: dict, check_args: dict | None) -> dict:
-    """An outcome with what a test asserts of its result in the result's place, where that can't be written whole (apart.shown)."""
-    return dict(expect, r=check_args["result"]) if check_args and "result" in check_args else expect
+    """An outcome with what a test asserts of its result in the result's place, where that can't be written whole (apart.shown), and of
+    the error it raised ("holds"), where the other version's holds something else."""
+    asserted = {name: (check_args or {})[key] for name, key in (("r", "result"), ("holds", "error")) if key in (check_args or {})}
+    return {**expect, **asserted} if asserted else expect
 
 
 def _positions(check_args: dict | None) -> dict[int, dict]:
     """The arguments that a test checks, by place, each with the state it should be left in."""
-    return {int(k): v for k, v in (check_args or {}).items() if k not in ("ran", "out", "files", "result")}
+    return {int(k): v for k, v in (check_args or {}).items() if k not in ("ran", "out", "files", "result", "error")}
 
 
 def _kept(expr: str, expect: dict, imp: Imports) -> list[str]:

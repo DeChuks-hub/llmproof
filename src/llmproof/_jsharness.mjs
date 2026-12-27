@@ -120,9 +120,9 @@ function recipe(value, depth = 0, seen = new Set()) {
     if (value instanceof Date) return { d: Number.isNaN(value.getTime()) ? 'Invalid Date' : value.toISOString() };
     if (value instanceof Map) return { m: some([...value], ([name, item]) => [inner(name), inner(item)]) };
     if (value instanceof Set) return { s: some([...value]) };
-    if (value instanceof Error) return { err: [value.name, String(value.message)] };
     if (ArrayBuffer.isView(value)) return { ta: [value.constructor.name, some(value.length === undefined ? [] : Array.from(value), Number)] };
-    const entries = Object.keys(value).slice(0, LIMIT).map((name) => {
+    const wrong = value instanceof Error;
+    const entries = Object.keys(value).filter((name) => !wrong || !OF_ERRORS.has(name)).slice(0, LIMIT).map((name) => {
       try {
         return [name, inner(value[name])];
       } catch (error) {
@@ -134,12 +134,15 @@ function recipe(value, depth = 0, seen = new Set()) {
     const name = proto.constructor?.name ?? 'Object';
     if (READ_IN_TURN.has(name) && globalThis[name] === proto.constructor) return { it: [name, some([...value])] };
     const read = name === 'URL' && proto === URL.prototype ? [['href', { v: value.href }]] : getters(value, proto, inner);
-    return { inst: [name, entries, ...(read.length ? [read] : [])] };
+    const held = { inst: [name, entries, ...(read.length ? [read] : [])] };
+    if (!wrong) return held;
+    return { err: [value.name, String(value.message), ...(entries.length + read.length ? [held] : [])] };
   } finally {
     seen.delete(value);
   }
 }
 
+const OF_ERRORS = new Set(['name', 'message', 'stack']); // what every error has: said apart, and where it was made says nothing
 const READ_IN_TURN = new Set(['URLSearchParams', 'Headers', 'FormData']); // of Node's own: what they hold shows when they are read in turn
 
 function getters(value, proto, inner) {
@@ -191,7 +194,34 @@ function failure(error) {
     if (i === 0 && !outcome.engine && !/[\\/]node_modules[\\/]/.test(outcome.at[0])) outcome.deliberate = true; // made there, by a throw of your own
     break;
   }
+  if (outcome.deliberate || !(error instanceof Error)) outcome.e = carried(error);
   return outcome;
+}
+
+const FOR_A_READER = new Set(['message', 'msg', 'detail', 'description']); // a text under these is words, one word too
+
+function carried(error) {
+  // What an error holds for the code that catches it, less its name and its message; of a value thrown that is no error, all of it.
+  const { err, o, ...other } = recipe(error);
+  if (err) return butForWords(err[2] ?? { inst: [error.constructor?.name ?? 'Error', []] });
+  return butForWords(o ? { inst: ['Object', o] } : other); // one more name in it breaks nothing
+}
+
+function butForWords(held, name) {
+  // A recorded value with a mark in the place of each text that is for a reader, by the blanks in it or by what it is called: no code goes by that.
+  const [[kind, value]] = Object.entries(held);
+  const within = (entries) => entries.map(([at, one]) => [at, butForWords(one, at)]);
+  if (kind === 'v') return typeof value === 'string' && (FOR_A_READER.has(name) || /\s/.test(value)) ? { said: 1 } : held;
+  if (kind === 'err') return { err: [value[0], '', ...value.slice(2).map((one) => butForWords(one))] };
+  if (kind === 'a' || kind === 's') return { [kind]: value.map((one) => butForWords(one, name)) };
+  if (kind === 'o') return { o: within(value) };
+  return kind === 'inst' ? { inst: [value[0], ...value.slice(1).map(within)] } : held;
+}
+
+function unlike(one, other) {
+  // The names under which two like errors hold something else: an id made up for each, the time.
+  const [held, others] = [one, other].map((error) => new Map(error?.inst?.slice(1).flat() ?? []));
+  return [...held].filter(([name, value]) => JSON.stringify(value) !== JSON.stringify(others.get(name))).map(([name]) => name);
 }
 
 // ------------------------------------------------------------------ finding functions in the source
@@ -893,6 +923,7 @@ async function main(jobPath) {
     }
     let nondeterministic = false;
     let unsteady = false; // what it leaves in its arguments, where what it gives is the same each time
+    const varies = new Set(); // and what its errors hold that is something else each time, by name
     const stopAt = Date.now() + (spec.budget ?? 15) * 1000;
     for (const i of spec.todo) {
       if (Date.now() > stopAt) break; // the rest stay unrun, not failed
@@ -902,11 +933,12 @@ async function main(jobPath) {
       const outcome = await callOnce(call, spec.inputs[i], (spec.call_timeout ?? 2) * 1000);
       if (i < (spec.repeat ?? 0) && !nondeterministic) {
         const again = await callOnce(call, spec.inputs[i], (spec.call_timeout ?? 2) * 1000);
-        const [once, twice] = [outcome, again].map(({ m, ...rest }) => [JSON.stringify(rest), JSON.stringify(m)]);
+        const [once, twice] = [outcome, again].map(({ m, e, msg, ...rest }) => [JSON.stringify([rest, e?.inst ? 0 : e]), JSON.stringify(m)]);
+        unlike(outcome.e, again.e).forEach((name) => varies.add(name));
         nondeterministic = once[0] !== twice[0];
         unsteady ||= once[1] !== twice[1];
       }
-      write(job.progress, { key: spec.key, i, outcome, nondeterministic, unsteady }, 'a');
+      write(job.progress, { key: spec.key, i, outcome, nondeterministic, unsteady, varies: [...varies] }, 'a');
     }
     save();
   }

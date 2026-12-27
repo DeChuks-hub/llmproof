@@ -38,15 +38,15 @@ def by_key(pairs: list) -> dict[str, dict]:
 def in_part(recorded: dict) -> bool:
     """Whether a dict, or an object with its attributes, was too large to record whole. What it lacks may be among what was left out."""
     (kind, val), = recorded.items()
-    held = val[2] if kind == "o" else recorded
+    held = val[2] if kind == "o" else val[3] if kind == "exc" and len(val) > 3 else recorded
     return held == CUT or held is not None and any(key == CUT for key, _ in held.get("d", ()))
 
 
 def attributes(recorded: dict) -> dict[str, dict] | None:
     """What a recorded object of a class holds, by attribute; None for any other value, or where no more than its class is known."""
     (kind, val), = recorded.items()
-    held = val[2] if kind in ("o", "dc") else None
-    if kind == "o":
+    held = val[2] if kind in ("o", "dc") else val[3] if kind == "exc" and len(val) > 3 else None  # what it holds is known of your errors alone
+    if kind != "dc":
         return {str(name.get("v")): one for name, one in held["d"] if name != CUT} if held and "d" in held else None
     return held
 
@@ -62,12 +62,12 @@ def outside(recorded, yours: Callable[[str], bool]):
     (kind, val), *more = recorded.items() or [("", None)]
     if more or not isinstance(val, list):
         return {name: outside(one, yours) for name, one in recorded.items()}
-    if kind in ("o", "dc") and yours(val[0]):
-        held = val[2]
+    if (kind in ("o", "dc") or kind == "exc" and len(val) > 3) and yours(val[0]):
+        *first, held = val
         if kind == "dc":
-            val = [*val[:2], {name: one for name, one in held.items() if not its_own(name)}]
+            val = [*first, {name: one for name, one in held.items() if not its_own(name)}]
         elif held and "d" in held:
-            val = [*val[:2], {"d": [[name, one] for name, one in held["d"] if name == CUT or not its_own(str(name.get("v")))]}]
+            val = [*first, {"d": [[name, one] for name, one in held["d"] if name == CUT or not its_own(str(name.get("v")))]}]
     val = [outside(one, yours) for one in val]
     return {kind: sorted(val, key=_text_of) if kind in ("s", "fs", "d") else val}  # as they are recorded, in order
 
@@ -132,7 +132,7 @@ def same_value(a: dict, b: dict, private: bool = False) -> bool:
         kb, vb = "t", vb[2]
     if private:
         ka, kb = _KEPT.get(ka, ka), _KEPT.get(kb, kb)
-    if varying.VARIES in (ka, kb):  # it differs from call to call in one of the versions, or in both
+    if varying.VARIES in (ka, kb):  # it differs from call to call in one of the versions, or in both, or is worded for a reader
         return varying.same(varying.stays(a), varying.stays(b))
     if ka != kb:
         if {ka, kb} == {"v", "f"}:  # 2 == 2.0
@@ -154,6 +154,8 @@ def same_value(a: dict, b: dict, private: bool = False) -> bool:
                                           for (k1, v1), (k2, v2) in zip(va, vb))
     if ka == "new":  # a call that makes an object: [module, class, {argument: value}]
         return va[:2] == vb[:2] and set(va[2]) == set(vb[2]) and all(same_value(va[2][k], vb[2][k]) for k in va[2])
+    if ka == "exc":  # [module, class, text, and of an error of yours what it holds]
+        return va[:3] == vb[:3] and (min(len(va), len(vb)) < 4 or _same_object(a, b, private))
     if ka == "nt":
         return va[:2] == vb[:2] and len(va[2]) == len(vb[2]) and all(same_value(x, y, private) for x, y in zip(va[2], vb[2]))
     if ka == "trunc":
@@ -196,11 +198,17 @@ def same_outcome(a: dict | None, b: dict | None, declared: bool = True) -> bool 
     if a["k"] != b["k"]:
         return False
     if a["k"] == "raise":  # the same error, and the callbacks it was handed called alike before it (its retries)
-        return a["x"] == b["x"] and _same_mutations(a.get("m"), b.get("m")) and same_printed(a.get("out", ""), b.get("out", "")) and not files_apart(a, b)
+        return a["x"] == b["x"] and same_error(a, b) and _same_mutations(a.get("m"), b.get("m")) and same_printed(a.get("out", ""), b.get("out", "")) and not files_apart(a, b)
     alike, then, now = same_value(a["r"], b["r"]), a.get("m"), b.get("m")
     if alike and _same_mutations(then, now):
         return same_printed(a.get("out", ""), b.get("out", "")) and not files_apart(a, b)
     return None if told_mod.left_out(then, now, same_value) or alike and told_mod.elsewhere(then, now, same_value) else False
+
+
+def same_error(a: dict, b: dict) -> bool:
+    """Whether the code that catches the first of two errors of a class finds the same in the second: what each holds by attribute, its
+    words aside (_harness._carried). One more attribute breaks nothing."""
+    return "e" not in a or "e" not in b or same_value(a["e"], b["e"])
 
 
 _NUMBER = re.compile(r"(?<![\w.])-?\d+\.\d+(?:e[-+]?\d+)?(?![\w.])")

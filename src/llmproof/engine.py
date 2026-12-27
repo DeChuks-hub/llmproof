@@ -597,7 +597,7 @@ def _arg_changes(ref: dict, other: dict | None) -> dict | None:
     """What a test of ``ref`` checks besides its result, where ``other`` did otherwise: each argument it left in a different
     state, by its place (functions that change their inputs), the programs it asked for ("ran", _asks), and, where only that
     differs, what it printed ("out") or left in files ("files"). Of a result that can't be written whole, what is asserted in its place
-    ("result", apart.shown)."""
+    ("result", apart.shown), and of an error what it holds where the other holds something else ("error")."""
     if other is None or not {ref["k"], other["k"]} <= {"ok", "raise"}:
         return None
     asks = _asks(ref, other)
@@ -605,6 +605,8 @@ def _arg_changes(ref: dict, other: dict | None) -> dict | None:
     if ref["k"] == "ok":
         result = apart.shown(ref["r"], other.get("r"))
         changed.update({} if result is ref["r"] else {"result": result})
+    elif other["k"] == "raise" and ref["x"] == other["x"] and not oc.same_error(ref, other):
+        changed["error"] = apart.shown(ref["e"], other["e"])
     if ref["k"] == other["k"] and not (asks and (oc.rests(ref) or oc.rests(other))):
         a, b = ref.get("m") or {}, other.get("m") or {}  # where both raised: the callbacks they were handed (a Mock's calls)
         changed.update({k: told_mod.differing(a[k], b[k], oc.same_value, apart.shown) if k in b and told_mod.holds(a[k]) else apart.shown(a[k], b.get(k))
@@ -1219,6 +1221,8 @@ def _describe_pair(a: dict | None, b: dict | None, params: list | None = None) -
         before, now = (oc.describe(a, render.text) if a else "", oc.describe(b, render.text) if b else "")
     if not (a and b):
         return before, now
+    if a.get("k") == b.get("k") == "raise" and a["x"] == b["x"] and not oc.same_error(a, b):
+        before, now = map(", with ".join, zip((before, now), apart.where(apart.places(a["e"], b["e"]))))
     if before == now:
         before, now = map("".join, zip((before, now), _left(a, b, params)))
     if before == now or a.get("k") != b.get("k"):
@@ -6476,7 +6480,7 @@ class _Run:
                     "made to happen, as the real call fails" if "places" in c.extra["fault"] else "made to happen"
                 facts.insert(1, ("when", f"{c.extra['when']} ({how})"))
                 facts.insert(4, ("otherwise", _otherwise(c.extra.get("away"), c.extra.get("asks", False))))
-            left = [state for name, state in (c.check_args or {}).items() if name not in ("ran", "out", "files", "result")]
+            left = [state for name, state in (c.check_args or {}).items() if name not in ("ran", "out", "files", "result", "error")]
             if c.target.key in self.varying:
                 facts.insert(3, ("varies", f"{self._what_varies(c.target.key)}, from one call to the next (the clock, a made-up id or chance): of "
                                            "that, only what stays the same is compared"))
