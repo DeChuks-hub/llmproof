@@ -756,5 +756,5 @@ def test_a_class_that_keeps_more_or_keeps_it_otherwise_does_what_it_did(make_rep
     more = goods.replace("    name: str\n", '    name: str\n    note: str = ""\n').replace("[Item(n) for n in names]", "[*map(Item, names)]")
     repo = make_repo({"stack.py": stack, "cart.py": cart, "goods.py": goods}, {"stack.py": by_place, "cart.py": noted, "goods.py": more})
     result = check(Options(path=str(repo), python=sys.executable, jobs=2, mutants=False))
-    assert not result.findings and result.stats.functions == 7, report.text(result)
+    assert not result.findings and result.stats.functions == 8, report.text(result)  # the call that makes an Item, too
     assert not [note for note in result.notes if "left out a difference" in note or "can't write" in note], result.notes

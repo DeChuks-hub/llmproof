@@ -230,17 +230,19 @@ def test_versions_are_compared_where_each_value_still_reaches_the_same_parameter
     added = {"params": [_param("a"), _param("b", default={"v": 0}), kwargs], "inputs": rows}
     assert comparable({"params": [_param("a"), kwargs]}, added) == [0]  # b left at its default
     assert not alike({"params": [_param("a"), kwargs]}, added) and alike({"params": [_param("a")]}, added)
-    # added before one passed by place: a caller's f(1, 2) would now give b the 2
-    assert comparable({"params": [_param("a"), _param("c", default={"v": 0})]},
-                      {"params": [_param("a"), _param("b", default={"v": 0}), _param("c", default={"v": 0})],
-                       "inputs": rows}) is None
+    # added before one passed by place: each value goes by its parameter's name, as a caller's f(1, 2) would now give b the 2
+    before = [_param("a"), _param("c", default={"v": 0})]
+    after = [_param("a"), _param("b", default={"v": 0}), _param("c", default={"v": 0})]
+    assert comparable({"params": before}, {"params": after, "inputs": rows}) == [0]
+    only = [_param(p["name"], "POSITIONAL_ONLY", p["default"]) for p in after]
+    assert comparable({"params": before}, {"params": only, "inputs": rows}) is None  # which no call can pass by name
     # dropped, with a default: the old version is called with it
     assert comparable({"params": [_param("a"), _param("verbose", default={"v": False})]},
                       {"params": [_param("a")], "inputs": [[{"v": 1}]]}) == [0]
     assert comparable({"params": [_param("a"), _param("needed")]}, {"params": [_param("a")], "inputs": [[{"v": 1}]]}) \
         is None  # the old version needs a value the new one never takes
     assert comparable({"params": [_param("a"), _param("b")]},
-                      {"params": [_param("b"), _param("a")], "inputs": [[{"v": 1}, {"v": 2}]]}) is None  # swapped
+                      {"params": [_param("b"), _param("a")], "inputs": [[{"v": 1}, {"v": 2}]]}) == [0]  # swapped: by name, too
     assert comparable({"params": [_param("a"), _param("items")]},
                       {"params": [_param("a"), star], "inputs": [[{"v": 1}, {"t": []}]]}) is None  # now *items
     assert comparable({"params": [_param("a")]},

@@ -62,10 +62,10 @@ OUTSIDE = {
     "constant": ({"settings.py": SETTINGS, "client.py": CLIENT, "test_client.py": CLIENT_TEST},
                  {"settings.py": SETTINGS.replace("RETRIES = 3", "RETRIES = 0")},
                  "test_client.py::test_waits", "settings", "settings.py", 1),
-    # code llmproof can't call: a lambda, a nested class's method, a setter
-    "lambda": ({"ops.py": "double = lambda x: x * 2\n",
-                "test_ops.py": "from ops import double\n\n\ndef test_double():\n    assert double(2) == 4\n"},
-               {"ops.py": "double = lambda x: x * 3\n"}, "test_ops.py::test_double", "ops", "ops.py", 1),
+    # code llmproof can't call: a lambda with no name of its own, a nested class's method, a setter
+    "lambda": ({"ops.py": "OPS = {'double': lambda x: x * 2}\n",
+                "test_ops.py": "from ops import OPS\n\n\ndef test_double():\n    assert OPS['double'](2) == 4\n"},
+               {"ops.py": "OPS = {'double': lambda x: x * 3}\n"}, "test_ops.py::test_double", "ops", "ops.py", 1),
     "nested-class": ({"tree.py": TREE, "test_tree.py": "from tree import Tree\n\n\ndef test_twice():\n"
                                                       "    assert Tree.Node(2).twice() == 4\n"},
                      {"tree.py": TREE.replace("self.v * 2", "self.v * 3")},
@@ -92,6 +92,15 @@ def test_a_test_broken_by_code_outside_functions_is_proven(make_repo, case):
     assert _broken(result) == [(test, module)], result.notes
     assert [(f.file, f.line) for f in result.findings if f.kind == "breaks"] == [(rel, line)]
     assert module in result.modules and module not in result.changed
+
+
+def test_a_test_broken_by_a_lambda_that_has_a_name_is_proven_by_that_name(make_repo):
+    # it was "ops", a change outside functions, until such a lambda was called as a function is (27 December 2026)
+    files = {"ops.py": "double = lambda x: x * 2\n", "test_ops.py": "from ops import double\n\n\ndef test_double():\n    assert double(2) == 4\n"}
+    result = _check(make_repo(files, {"ops.py": "double = lambda x: x * 3\n"}))
+    assert _broken(result) == [("test_ops.py::test_double", "ops.double")], result.notes
+    assert {(f.file, f.line) for f in result.findings} == {("ops.py", 1)}
+    assert result.changed == ["ops.double"] and not result.modules
 
 
 def test_a_change_outside_functions_your_tests_find_nothing_wrong_with_is_held_and_says_what_ran(make_repo):

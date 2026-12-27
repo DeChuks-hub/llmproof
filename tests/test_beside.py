@@ -88,7 +88,9 @@ def test_it_is_proven_where_the_temporary_folder_is_reached_through_a_link_too(m
     label = "import os\n\n\ndef label(name: str) -> str:\n    return name\n"
     asks = label.replace("return name", "return name + str(os.environ.get('LLMPROOF_NOT_SET'))")
     result = _check(make_repo({**files, "label.py": label}, {**changes, "label.py": asks}))
-    assert _broken(result) == [broken] and len(result.findings) == 1, (result.stopped, result.notes, result.stats.left_out)
+    assert _broken(result) == [broken], (result.stopped, result.notes, result.stats.left_out)
+    others = [(f.kind, f.call, f.expected, f.actual) for f in result.findings if f.kind != "breaks"]
+    assert others == [("changed", "rate('EUR')", "returned 1.1", "raised KeyError: 'EUR'")], others  # the parameter's new name hides nothing
     assert any("LLMPROOF_NOT_SET" in note for note in result.notes), result.notes
 
 
