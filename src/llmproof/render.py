@@ -396,6 +396,9 @@ def call(meta: dict, row: list, imp: Imports, as_vars=(), given=None) -> tuple[l
     # values in *args: every argument before them is passed by place, so none may be left out at its default
     spread = any(params[i]["kind"] == "VAR_POSITIONAL" and (row[i] != {"t": []} or i in given or i in as_vars)
                  for i in range(start, len(params)))
+    # one that can't be passed by name is left out at its default only where none after it takes a place
+    upto = max((i for i in range(start, len(params)) if params[i]["kind"] in ("POSITIONAL_ONLY", "POSITIONAL_OR_KEYWORD") and (
+        i in given or i in as_vars or params[i].get("default") is None or not _same(row[i], params[i]["default"]))), default=-1)
     for i in range(start, len(params)):
         param, recipe = params[i], row[i]
         if param["kind"] in ("VAR_POSITIONAL", "VAR_KEYWORD"):
@@ -415,8 +418,8 @@ def call(meta: dict, row: list, imp: Imports, as_vars=(), given=None) -> tuple[l
             names[i] = _var(param["name"], taken)
             setup.append(f"{names[i]} = {value(recipe, imp)}")
             source = names[i]
-        elif param["kind"] != "POSITIONAL_ONLY" and param.get("default") is not None and _same(recipe, param["default"]) \
-                and not (spread and param["kind"] == "POSITIONAL_OR_KEYWORD"):
+        elif (i > upto or param["kind"] != "POSITIONAL_ONLY") and param.get("default") is not None and _same(recipe, param["default"]) \
+                and not (spread and param["kind"] in ("POSITIONAL_ONLY", "POSITIONAL_OR_KEYWORD")):
             by_name = True  # left at its default, so later arguments are passed by name
             continue
         else:

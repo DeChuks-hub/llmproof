@@ -544,6 +544,55 @@ def _places(params: list) -> dict:
 KEPT = "as it was"  # what a call left in a file that it left alone
 
 
+_STARRED = {"VAR_POSITIONAL", "VAR_KEYWORD"}
+
+
+def _moved(olds: list[dict], news: list[dict]) -> int | None:
+    """The first place at which a call by place now gives a value to another parameter that both versions have, or to one by name only."""
+    placed, places = ([p["name"] for p in ps if p["kind"] in ("SELF", "POSITIONAL_ONLY", "POSITIONAL_OR_KEYWORD")] for ps in (olds, news))
+    now, then = {p["name"] for p in news}, {p["name"] for p in olds}
+    return next((i for i, name in enumerate(placed) if name in now and (places[i:i + 1] or [""])[0] != name and
+                 (name not in places or places[i:i + 1] and places[i] in then)), None)
+
+
+def _refused(olds: list[dict], news: list[dict]) -> tuple[list[str], str]:
+    """The calls that a function with the parameters ``olds`` took and one with ``news`` doesn't, in words ("leaves out `off`"), and what
+    one by place gives another parameter now ("gives `start` what `width` got")."""
+    then, now = {p["name"]: p for p in olds}, {p["name"]: p for p in news}
+    kinds = {p["kind"] for p in news}
+    said = [f"names `{p['was']}`, which is `{p['name']}` now," for p in olds if p.get("was")]
+    said += [f"leaves out `{name}`" for name, p in then.items() if p.get("default") is not None and name in now
+            and now[name]["kind"] not in _STARRED and now[name].get("default") is None]
+    said += [f"doesn't pass `{name}`" for name, p in now.items() if name not in then and p["kind"] not in {"SELF", *_STARRED} and p.get("default") is None]
+    said += [f"passes `{name}`" for name, p in then.items() if name not in now and p["kind"] not in _STARRED and "VAR_KEYWORD" not in kinds
+             and not (p["kind"] != "KEYWORD_ONLY" and "VAR_POSITIONAL" in kinds)]
+    at = _moved(olds, news)
+    if at is None:
+        return said, ""
+    placed, places = ([p["name"] for p in ps if p["kind"] in ("SELF", "POSITIONAL_ONLY", "POSITIONAL_OR_KEYWORD")] for ps in (olds, news))
+    if placed[at] not in places and not places[at:]:
+        return [*said, f"passes `{placed[at]}` by place"], ""
+    return said, f"gives `{places[at]}` what `{placed[at]}` got"
+
+
+def _named_as_now(t: Target, entry: dict) -> dict:
+    """What a function's old version did, its parameters by the names that the change gave them (Target.renamed), each with its old one."""
+    now = {was: name for name, was in t.renamed.items()}
+    return dict(entry, params=[dict(p, name=now[p["name"]], was=p["name"]) if p["name"] in now else p for p in entry["params"]]) if now else entry
+
+
+def _reached(was: str, now: str, qualname: str) -> str:
+    """What becomes of code that reaches a method as one of its old kind, in words: "" where that still works."""
+    cls, _, name = qualname.rpartition(".")
+    if was in ("static", "classmethod") and now == "method":
+        return f"a call on the class itself, `{qualname}(...)`, worked with the old code and needs an object of {cls} now"
+    if was == "property" and now in ("method", "static", "classmethod"):
+        return f"code that reads `.{name}` got its value from the old code, and gets a method now"
+    if was in ("method", "static", "classmethod") and now == "property":
+        return f"code that calls `.{name}(...)` worked with the old code, and calls what the property gives now"
+    return ""
+
+
 def _arg_changes(ref: dict, other: dict | None) -> dict | None:
     """What a test of ``ref`` checks besides its result, where ``other`` did otherwise: each argument it left in a different
     state, by its place (functions that change their inputs), the programs it asked for ("ran", _asks), and, where only that
@@ -2287,6 +2336,7 @@ class _Run:
             self._compare()
             self._compare_in_order()
             self._note_callers()
+            self._note_refused()
             with self.clock("sequences"):
                 self._compare_sequences()
             with self.clock("faults"):
@@ -2650,6 +2700,7 @@ class _Run:
             if known and known.get("params"):  # the version run may name them otherwise: each value goes by its name
                 spec["names"] = [p["name"] for p in known["params"]]
                 spec["defaults"] = _defaults(known["params"])  # and one that a call leaves out is at that version's default
+                spec["renamed"] = target.renamed
         return spec
 
     @staticmethod
@@ -2708,7 +2759,8 @@ class _Run:
         with ThreadPoolExecutor(max_workers=self._workers()) as pool:
             list(pool.map(lambda key: watch(*key), list(groups)))
         for t in vague:
-            new, old = read.get((t.key, False), {}), read.get((t.key, True), {})
+            now = {was: name for name, was in t.renamed.items()}
+            new, old = read.get((t.key, False), {}), {now.get(name, name): seen for name, seen in read.get((t.key, True), {}).items()}
             t.shapes = {name: _shapes.agreed(old[name], new[name], t.fresh) if name in old and name in new else old.get(name) or new[name]
                         for name in {**new, **old}}
 
@@ -3154,6 +3206,7 @@ class _Run:
                 entry = out["targets"].get(t.qualname)
                 if not entry or entry["status"] != "ran":
                     continue
+                entry = _named_as_now(t, entry)
                 if not entry.get("nondeterministic"):
                     self.old[t.key] = entry
                 elif t.uses:
@@ -3235,6 +3288,13 @@ class _Run:
         olds = {p["name"]: p for p in (old or {}).get("params") or ()}
         params = [dict(p, default=None) if (olds.get(p["name"], p).get("default") is None or p.get("moment"))
                   and (old is None or p["name"] in olds) else p for p in entry["params"]]
+        if old and t.renamed:  # passed by their place, which both versions know, as is what stands before them
+            upto = max((i for i, p in enumerate(params) if p["name"] in t.renamed), default=-1)
+            params = [dict(p, kind="POSITIONAL_ONLY") if i <= upto and p["kind"] == "POSITIONAL_OR_KEYWORD" else p for i, p in enumerate(params)]
+        at = _moved([*olds.values()], params) if olds else None
+        if at is not None:  # from there on each goes by its name, which says the same to both
+            names = {p["name"] for p in params if p["kind"] == "POSITIONAL_OR_KEYWORD"} - {p["name"] for p in params[:at]}
+            params = [dict(p, kind="KEYWORD_ONLY") if p["name"] in names else p for p in params]
         return {"module": t.module, "qualname": t.qualname, "kind": entry["kind"], "params": params, "awaits": _awaits(entry, old),
                 "streams": any(o and o["k"] == "ok" and "it" in o["r"] for o in entry["outcomes"])}
 
@@ -3329,7 +3389,7 @@ class _Run:
             place = module, tuple(self._paths(self.root, import_root)), OLD if old else None, None
             wanted.append({place: [self._spec(t, inputs=rows, keeps=True)]})
         entries = [out.get(t.qualname) or {} for out, (t, _, _) in zip(self._replay(*wanted), runs)]
-        return [entry if entry.get("status") == "ran" else {} for entry in entries]
+        return [_named_as_now(t, entry) if entry.get("status") == "ran" else {} for entry, (t, _, _) in zip(entries, runs)]
 
     def _compare_in_order(self) -> None:
         """Compare the changed functions that give something else for the same input a second time (self.unlike), in either version: no input
@@ -3465,6 +3525,8 @@ class _Run:
         so a parameter added before **kwargs is no obstacle; one added before others passed by place is, as callers
         that pass them by place would now give different ones (and so is one that changed into *args or **kwargs).
         """
+        if old.get("replaced"):
+            return None
         olds = {p["name"]: p for p in old["params"]}
         params, rows = cur["params"], cur["inputs"]
         then, now = _places(old["params"]), _places(params)
@@ -3476,8 +3538,8 @@ class _Run:
         extra = [(j, p) for j, p in enumerate(params) if p["name"] not in olds]
         if any(p.get("default") is None for p in [*(p for _, p in extra), *(p for n, p in olds.items() if n not in now)]):
             return None
-        if any(then[n] != now[n] for n in shared):
-            return None  # a value passed by place would now reach another parameter
+        if any(then[n] != now[n] and "POSITIONAL_ONLY" in (olds[n]["kind"], params[at]["kind"]) for at, n in enumerate(now) if n in then):
+            return None  # one that no call can pass by name reaches another parameter now; the rest go by name (_meta)
         return [i for i, row in enumerate(rows)
                 if all(json.dumps(row[j], sort_keys=True) == json.dumps(p["default"], sort_keys=True)
                        for j, p in extra)]
@@ -3533,6 +3595,11 @@ class _Run:
         # What only an object itself can see is no change yet: the calls on it after this one tell (_compare_sequences)
         self.inside[t.key] = inside = [i for i, v in enumerate(verdicts) if v is False and oc.only_inside(*pairs[i], self._declared(cur, i), self._yours)]
         verdicts = [True if i in inside else v for i, v in enumerate(verdicts)]
+        if t.guessed and False in verdicts and True not in verdicts:  # another thing has its place now
+            old["replaced"] = True
+            self.note(f"{t.name}: {_and_so([f'`{was}`' for was in t.renamed.values()])} gave way to {_and_so([f'`{name}`' for name in t.renamed])}, and no input "
+                      "gives what it gave, so old and new behaviour were not compared")
+            return
         self._note_fresh(t, cur, ended, made_up, self._note_elsewhere(t, cur, pairs, verdicts))
         usable = [i for i in usable if i not in ended]
         diffs = [i for i, v in enumerate(verdicts) if v is False]
@@ -3701,6 +3768,24 @@ class _Run:
         self.candidates.append(_Candidate(
             "caller", t, meta, rows[pick], *pairs[pick], _arg_changes(*pairs[pick]), line=min(t.aim),
             suspect=self._line(t.rel, min(t.aim)), extra={"differs": len(diffs), "compared": len(reached), "diffs": diffs}))
+
+    def _note_refused(self) -> None:
+        """Say which calls a changed function took and doesn't now, or takes for something else. What your project's own calls come to is
+        checked where they are written (callers.py); whoever else makes one isn't there to be asked. Nobody else calls a private one."""
+        for t in self.targets:
+            old, cur = self.old.get(t.key), self.current.get(t.key)
+            if t.uses or old is None or cur is None or any(one.uses.startswith(f"{t.name},") for one in self.targets) \
+                    or any(part.startswith("_") and not part.startswith("__") for part in t.qualname.split(".")):
+                continue
+            if reached := _reached(old["kind"], cur["kind"], t.qualname):
+                self.note(f"{t.name}: {reached}. llmproof found none in your project")
+            calls, moved = _refused(old["params"], cur["params"])
+            if calls:
+                self.note(f"{t.name}: a call that {' or one that '.join(calls[:3])} worked with the old code and raises TypeError now. "
+                          "llmproof found none in your project")
+            if moved:
+                self.note(f"{t.name}: a call that passes its arguments by place now {moved}. llmproof compared the versions on calls that name "
+                          "them, and found none in your project that it breaks")
 
     def _note_callers(self) -> None:
         """Name each caller llmproof couldn't show broken by running it, where the source alone says that it is, unless

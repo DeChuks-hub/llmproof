@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- **What changes around a function's body is a change of the function.** Of a removed `@retry`, another base class, an
+  enum's new values or another argument in a `functools.partial`, llmproof said "no Python functions changed", and of
+  the function inside a decorator that no input ran it. It calls what does something else since: the function that is
+  decorated, the methods of the class, those that take such a size or such settings, the partial or the named lambda
+  itself. Of 25 breaks around a function's body, changed default values among them, 0.2.0 proved 5, and 23 are proven
+  now, while the 9 correct changes beside them are held.
+- **A parameter by another name is the same parameter.** Of `def repeated(s, n)` that became `def repeated(text,
+  count)` llmproof said "its parameters changed, so old and new behaviour were not compared", whatever else the change
+  did in it. It knows a renamed parameter by its place, its type hint and what the code does with it now, and compares
+  the two versions. Two parameters that changed places are compared on calls that name them.
+- **The calls that a new signature refuses are named.** A default that is gone, a parameter that only a name can pass
+  now, one that is called something else: llmproof checks the calls in your own code, and a note says now which calls
+  of other people's code worked and raise `TypeError` since. It says so, too, of a static method that needs an object
+  now, and of a property that became a method.
 - **In JavaScript and TypeScript, what a call changes, tells and makes counts, not only what it returns.**
   `addItem(cart, item, price)` returns nothing, and that was all llmproof looked at: an item added at the wrong end, a
   sort that now sorts the caller's own list, a callback that is told something else or never called, none of it

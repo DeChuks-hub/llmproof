@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import copy
+import difflib
 import math
 import re
 from collections.abc import Callable
@@ -45,6 +46,8 @@ class Target:
     vague: bool = False  # it has a parameter whose type hint says little of its values, or none (the old version, where there is one)
     shapes: dict = field(default_factory=dict)  # what its code reads of those (_harness.watch_reads, _shapes.agreed)
     fresh: list = field(default_factory=list)  # and the names that only the new version reads, which no input has
+    renamed: dict = field(default_factory=dict)  # its parameters that have another name in the old version: {new name: old one} (_renamed)
+    guessed: bool = False  # one of them is known by its place and its use alone: no type hint says that the two are the same
     # For a caller the change forgot (callers.py): what it uses that the change took away or altered, as "shop.total,
     # which the change removed"; the lines it does so on, which the search for inputs heads for; where else your code
     # does ("feeds.py:9"); whether the source alone says those lines break; and, where it doesn't, what the failure must
@@ -205,6 +208,30 @@ def _used_in(node) -> dict:
     return {name: kind for name, kind in found.items() if kind}
 
 
+def _renamed(old, new) -> tuple[dict[str, str], bool]:
+    """{new name: old name} of the parameters that a change gave another name: each at the place of the old one, with its type hint where
+    both have one, in code that otherwise reads much alike. And whether for one of them no hint says so."""
+    if old is None:
+        return {}, False
+    was, now = ([*node.args.posonlyargs, *node.args.args] for node in (old, new))
+    theirs, ours = ({arg.arg for arg in ast.walk(node.args) if isinstance(arg, ast.arg)} for node in (old, new))
+    given, left = ({arg.arg for arg in args[:len(args) - len(node.args.defaults)]} for args, node in ((now, new), (was, old)))
+    pairs = [(one, two) for one, two in zip(was, now) if one.arg not in ours and two.arg not in theirs and (two.arg not in given or one.arg in left)
+             and not (one.annotation and two.annotation and ast.dump(one.annotation) != ast.dump(two.annotation))]
+    if not pairs:
+        return {}, False
+    before, after = (_words(node, {pair[side].arg: f"~{at}" for at, pair in enumerate(pairs)}) for side, node in enumerate((old, new)))
+    if difflib.SequenceMatcher(None, before, after, autojunk=False).ratio() < 0.5:
+        return {}, False
+    return {two.arg: one.arg for one, two in pairs}, any(not (one.annotation and two.annotation) for one, two in pairs)
+
+
+def _words(node, names: dict[str, str]) -> list[str]:
+    """A function's code in words and signs, its docstring left out, and other words in the place of some names."""
+    body = node.body[1:] if _docstring(node) is not None else node.body
+    return [names.get(word, word) for item in body for word in re.findall(r"\w+|[^\w\s]", ast.unparse(item))]
+
+
 _LOOSE = frozenset({"Any", "object", "dict", "Dict", "Mapping", "MutableMapping", "OrderedDict", "defaultdict", "list", "List", "tuple", "Tuple",
                     "set", "Set", "Sequence", "Iterable", "Iterator", "Collection"})
 
@@ -310,9 +337,15 @@ def _keeps(cls: ast.ClassDef) -> tuple[set[str], set[str]]:
 
 
 def _readers(tree: ast.Module, cls: str, names: set[str]) -> list[tuple[str, str, ast.FunctionDef | ast.AsyncFunctionDef]]:
-    """(cls.method, the class that defines it, its code) for each method that reads one of ``names`` through an object
-    (self.not_in_args, cls.not_in_args): the class's own, and those it inherits from classes the module defines."""
-    classes = {node.name: node for node in tree.body if isinstance(node, ast.ClassDef)}
+    """The methods of a class (_methods) that read one of ``names`` through an object (self.not_in_args, cls.not_in_args)."""
+    return [(qualname, owner, item) for qualname, owner, item in _methods(tree, cls)
+            if any(isinstance(n, ast.Attribute) and n.attr in names for n in ast.walk(item))]
+
+
+def _methods(tree: ast.Module | None, cls: str) -> list[tuple[str, str, ast.FunctionDef | ast.AsyncFunctionDef]]:
+    """(cls.method, the class that defines it, its code) for each method of a class: its own, and those it inherits from classes the
+    module defines."""
+    classes = {node.name: node for node in tree.body if isinstance(node, ast.ClassDef)} if tree is not None else {}
     lineage, queue = [], [cls]
     while queue:
         name = queue.pop(0)
@@ -325,9 +358,43 @@ def _readers(tree: ast.Module, cls: str, names: set[str]) -> list[tuple[str, str
         for item in classes[owner].body:
             if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name not in seen:
                 seen.add(item.name)
-                if any(isinstance(n, ast.Attribute) and n.attr in names for n in ast.walk(item)):
-                    found.append((f"{cls}.{item.name}", owner, item))
+                found.append((f"{cls}.{item.name}", owner, item))
     return found
+
+
+def _changed_classes(old: ast.Module | None, new: ast.Module) -> dict[str, bool]:
+    """The classes both versions define that the change made otherwise, methods aside: {class: whether what it is made from is what
+    changed, its bases, its keywords or its decorators, and not only what its body holds, as the members of an enum}. And, as that
+    is part of them, the classes that extend one or hold one."""
+    def head(cls: ast.ClassDef) -> list[str]:
+        return [ast.dump(part) for part in [*cls.bases, *cls.keywords, *cls.decorator_list]]
+
+    def held(cls: ast.ClassDef) -> list[str]:
+        return [ast.dump(item) for item in cls.body if isinstance(item, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Delete))]
+
+    before, after = ({node.name: node for node in (tree.body if tree is not None else []) if isinstance(node, ast.ClassDef)} for tree in (old, new))
+    found = {name: head(before[name]) != head(cls) for name, cls in after.items()
+             if name in before and (head(before[name]), held(before[name])) != (head(cls), held(cls))}
+    for _ in range(3):  # an order that holds its settings, a page of such orders
+        for name, cls in after.items():
+            around = [*cls.bases, *(item.annotation for item in cls.body if isinstance(item, ast.AnnAssign))]
+            if name not in found and any(_uses(part, set(found)) for part in around):
+                found[name] = any(_uses(base, {other for other, made in found.items() if made}) for base in cls.bases)
+    return found
+
+
+def _gives_a_function(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    """Whether a function returns one that it defines, as a decorator does: what that one does shows only where it is used."""
+    inner = {n.name for n in ast.walk(node) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n is not node}
+    return any(isinstance(n, ast.Return) and n.value is not None and (isinstance(n.value, ast.Lambda) or _uses(n.value, inner) is not None)
+               for n in ast.walk(node))
+
+
+def _callables(tree: ast.Module | None) -> dict[str, ast.Assign]:
+    """The functions a module makes without a def: ``double = functools.partial(scaled, by=2)``, ``key = lambda name: name.lower()``."""
+    return {node.targets[0].id: node for node in (tree.body if tree is not None else []) if isinstance(node, ast.Assign) and
+            len(node.targets) == 1 and isinstance(node.targets[0], ast.Name) and
+            (isinstance(node.value, ast.Lambda) or isinstance(node.value, ast.Call) and _decorator_name(node.value) == "partial")}
 
 
 def _uses(node, names: set[str]) -> str | None:
@@ -531,7 +598,10 @@ def find_targets(root: Path, changes: list[gitdiff.ChangedFile], base_sha: str) 
                 old_classes = {node.name for node in old_tree.body if isinstance(node, ast.ClassDef)}
             except (gitdiff.GitError, SyntaxError, ValueError):
                 old_funcs, old_tree = {}, None
-        module_names = _changed_module_names(tree, change.lines | change.deletions)
+        lines = change.lines | change.deletions
+        module_names = _changed_module_names(tree, lines) | {
+            name for name, node in functions_in(tree) if name in old_funcs and "." not in name and _touches(node, lines)
+            and _gives_a_function(node) and _code(old_funcs[name]) != _code(node)}
         for qualname, node in functions_in(tree):
             if _skip(qualname, node):
                 continue
@@ -551,12 +621,14 @@ def find_targets(root: Path, changes: list[gitdiff.ChangedFile], base_sha: str) 
                 reason = f"uses {used}, which changed"
             cls, _, name = qualname.rpartition(".")
             inherited = old is None and cls in old_classes and name in _INHERITED  # the class had one, from a base
+            renamed, guessed = _renamed(old, node)
+            now = {was: name for name, was in renamed.items()}
             found.append(Target(change.path, module, import_root, qualname, start, end, changed,
                                 _merge(constants(node), constants(old) if old is not None else None),
                                 in_base=old is not None or inherited,
                                 base_rel=change.old_path if old is not None or inherited else None,
-                                reason=reason, used_as=_used_in(old),
-                                vague=_leaves_open(qualname, old or node, old_tree if old is not None else tree)))
+                                reason=reason, used_as={now.get(name, name): how for name, how in _used_in(old).items()},
+                                vague=_leaves_open(qualname, old or node, old_tree if old is not None else tree), renamed=renamed, guessed=guessed))
         listed = {t.qualname for t in found if t.rel == change.path}
         for cls, names in sorted(_changed_class_attributes(old_tree, tree).items()):
             for qualname, owner, node in _readers(tree, cls, names):
@@ -572,4 +644,54 @@ def find_targets(root: Path, changes: list[gitdiff.ChangedFile], base_sha: str) 
                                     base_rel=change.old_path if cls in old_classes and old is not None else None,
                                     reason=f"reads {cls}.{read}, which changed", used_as=_used_in(old),
                                     vague=_leaves_open(qualname, old or node, old_tree if old is not None else tree)))
+        found += _made_otherwise(change, module, import_root, tree, old_tree, [t for t in found if t.rel == change.path])
     return found, notes
+
+
+def _made_otherwise(change: gitdiff.ChangedFile, module: str, import_root: str, tree: ast.Module, old_tree: ast.Module | None,
+                    here: list[Target]) -> list[Target]:
+    """More functions that a change concerns, beside those it touched (``here``): what uses a class that is made otherwise now, and
+    each method of one made from other parts; the class itself, by the call that makes its objects, where nothing else in its module
+    shows it, as settings that other files read; and what a module makes without a def (_callables)."""
+    more: list[Target] = []
+    listed = {t.qualname for t in here}
+    shaped = _changed_classes(old_tree, tree)
+    before = dict(functions_in(old_tree)) if old_tree is not None else {}
+    using = [(qualname, node, _uses(node, set(shaped))) for qualname, node in functions_in(tree)] if shaped else []
+    for cls, made in sorted(shaped.items()):
+        if made:
+            before.update({qualname: node for qualname, _, node in _methods(old_tree, cls)})
+            using += [(qualname, node, cls) for qualname, _, node in _methods(tree, cls)]
+    for qualname, node, used in using:
+        old = before.get(qualname)
+        if used is None or qualname in listed or old is None or _skip(qualname, node):
+            continue
+        listed.add(qualname)
+        start = min([node.lineno] + [d.lineno for d in node.decorator_list])
+        more.append(Target(change.path, module, import_root, qualname, start, node.end_lineno or node.lineno, set(),
+                           _merge(constants(node), constants(old)), in_base=True, base_rel=change.old_path,
+                           reason=f"uses {used}, which changed", used_as=_used_in(old), vague=_leaves_open(qualname, old, old_tree)))
+    for cls in shaped:
+        if any(t.qualname.startswith(f"{cls}.") or re.search(rf"\b{re.escape(cls)}\b", t.reason) for t in [*here, *more]):
+            continue
+        start, end, maker = _makes(tree, cls)
+        if maker:
+            more.append(Target(change.path, module, import_root, f"{cls}.{maker}", start, end, set(), constants(None), in_base=True,
+                               base_rel=change.old_path, reason=f"makes a {cls}, which changed"))
+    olds = _callables(old_tree)
+    for name, given in _callables(tree).items():
+        if name in olds and ast.dump(olds[name].value) != ast.dump(given.value):
+            end = given.end_lineno or given.lineno
+            more.append(Target(change.path, module, import_root, name, given.lineno, end,
+                               {line for line in change.lines if given.lineno <= line <= end}, _merge(constants(given), constants(olds[name])),
+                               in_base=True, base_rel=change.old_path, vague=isinstance(given.value, ast.Lambda)))
+    return more
+
+
+def _makes(tree: ast.Module, cls: str) -> tuple[int, int, str]:
+    """Where a class stands, and the method that makes one of its objects out of its fields, for a dataclass or a NamedTuple; "" for
+    any other."""
+    node = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == cls)
+    named = any(_decorator_name(base) == "NamedTuple" for base in node.bases)
+    data = any(_decorator_name(one) in ("dataclass", "define", "frozen") for one in node.decorator_list)
+    return node.lineno, node.end_lineno or node.lineno, "__new__" if named else "__init__" if data else ""

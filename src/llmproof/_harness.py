@@ -4920,8 +4920,10 @@ def main(job_path: str) -> None:
         else:
             if spec.get("search_given"):  # the calls your tests make: what these pass is what the class gives, too
                 inputs = [left_out(row) for row in inputs]
-            calls, back = fit_rows(inputs, spec.get("names"), target.params)
-            calls = at_defaults(calls, spec.get("defaults") or {}, target.params)
+            own = {p.name for p in target.params}  # a parameter that the other version calls otherwise is this one's, at its place
+            called = {new: old for new, old in (spec.get("renamed") or {}).items() if new not in own}
+            calls, back = fit_rows(inputs, [called.get(name, name) for name in spec["names"]] if spec.get("names") else None, target.params)
+            calls = at_defaults(calls, {called.get(name, name): default for name, default in (spec.get("defaults") or {}).items()}, target.params)
         entry["inputs"] = inputs
         entry["outcomes"] = [None] * len(inputs)
         entry["made"] = {name: own for name, own in _classes_made(inputs, {}).items() if own}
