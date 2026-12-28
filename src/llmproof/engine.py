@@ -1114,6 +1114,63 @@ def _read_out(path: Path) -> dict | None:
     return out if isinstance(out, dict) else None
 
 
+def _joined(kept: dict | None, entry: dict) -> dict:
+    """What the runs of a function found, one that went on after a call that hung with those before it."""
+    if kept is None:
+        return entry
+    for i, outcome in enumerate(entry["outcomes"]):
+        if outcome is not None:
+            kept["outcomes"][i] = outcome
+    for found in ("nondeterministic", "unsteady", "restless", "varies", "fills", "budget_hit"):
+        if entry.get(found):
+            kept[found] = kept.get(found) or entry[found]
+    return kept
+
+
+def _after(spec: dict, kept: dict | None, entry: dict | None, over: int) -> dict | None:
+    """What is still to run of a function (its spec for the harness) once its call with input number ``over`` ended the run it was in. kept:
+    what its runs found so far, and entry: this one. None where every input has an outcome."""
+    if kept is None:  # the run saved nothing of it
+        return dict(spec, skip=sorted({*(spec.get("skip") or ()), over}))
+    outcomes = kept["outcomes"]
+    if outcomes[over] is None:  # and not a law's own call, which hung after it (_harness.check_laws)
+        outcomes[over] = {"k": "timeout"}
+    if all(outcome is not None or i in (spec.get("leave") or ()) for i, outcome in enumerate(outcomes)):
+        return None
+    left = dict(spec, inputs=kept["inputs"], skip=[i for i, o in enumerate(outcomes) if o and o["k"] == "timeout"],
+                ended=[i for i, o in enumerate(outcomes) if o and o["k"] != "timeout"])
+    if spec.get("budget"):
+        left["budget"] = max(1.0, spec["budget"] - (entry or {}).get("spent", 0.0))
+    if spec.get("laws"):  # one whose own calls hung is asked no more
+        gone = {law for o in outcomes if o for law, said in (o.get("law") or {}).items() if said == "timeout"}
+        left["laws"] = [law for law in kept.get("laws") or () if law not in gone]
+    return left
+
+
+def _untold(entry: dict) -> list[int]:
+    """The inputs, by number, on which nothing is known of a function: those its call never ended with, and those left out after them."""
+    return [i for i, outcome in enumerate(entry["outcomes"]) if outcome is None or outcome["k"] == "timeout"]
+
+
+def _not_worth(cur: dict) -> list[int]:
+    """The inputs, by number, that the old version isn't called with: what the new one never ended on can't be compared. But for two of
+    those with nothing big in them: that the old one ends on those says it is the change that doesn't."""
+    left, rows = _untold(cur), cur["inputs"]
+    plain = sorted((i for i in left if cur["outcomes"][i] and not _is_big(rows[i])), key=lambda i: simpler.weight(rows[i], rows[0]))
+    return [i for i in left if i not in plain[:2]]
+
+
+def _laws_broken(cur: dict) -> list[str]:
+    """The laws that a function broke on an input: of its old version, only whether it kept those says something (_compare_laws)."""
+    return [law for law in cur.get("laws") or () if any(_law(o, law) in ("broke", "raised") for o in cur["outcomes"])]
+
+
+def _is_big(row: list) -> bool:
+    """Whether an input gives a call a reason to take long, whatever the code: a number above 10,000, or a text or a list as long."""
+    text = json.dumps(row)
+    return len(text) > 10_000 or any(abs(float(number)) > 10_000 for number in _A_NUMBER.findall(text))
+
+
 def _why_it_ended(run: sandbox.Run, limit: float) -> str:
     """Why a harness run ended before it finished, for a note."""
     if run.timed_out:
@@ -2023,7 +2080,9 @@ FAULTS: dict[str, dict[str, tuple[str, str, list]]] = {
            for library, error in (("requests", "requests.exceptions.ConnectionError"), ("httpx", "httpx.ConnectError"))
            for verb in ("get", "post", "put", "patch", "delete", "request")}},
 }
-HARNESS_RESTARTS = 4  # times the harness restarts after calls that hang, for one module, before it stops
+_A_NUMBER = re.compile(r'(?<![\w.])-?(?:\d+(?:\.\d+)?(?:e[+-]?\d+)?|inf)(?![\w.])')  # in a recipe: 3, "2.5" or "-inf"
+HARNESS_RESTARTS = 4  # how many of a function's calls may end the run of the harness they are in, by hanging, before the rest are left out;
+# after half as many, those most like them are (_harness.to_try). A planted bug may do so half as often
 ENDED_FIRST = "the harness ended before the module had imported"  # out of memory, say, or as the module ends the process itself
 SHRINK_FOR = 10.0  # seconds after which no more rounds of simpler inputs start, past the first two
 IN_ORDER = 30  # of a function whose results depend on the calls before, the inputs both versions are called with in turn, each twice
@@ -2455,8 +2514,8 @@ class _Run:
 
     def _run_harness(self, job: dict, replacement: Path | None = None, file: Path | None = None,
                      variables: dict | None = None) -> dict:
-        """Run the harness, restarting it after a call that hangs, until every input has an outcome. variables: more of
-        them, for its environment."""
+        """Run the harness until every input has an outcome. A call that hangs ends the run it is in: the harness starts again without it,
+        with the inputs most like it last. variables: more of them, for its environment."""
         cwd = self.ws.scratch()  # restarts after a hang continue in the same folder
         job = dict(job, sandbox=str(cwd))
         if replacement is not None:
@@ -2464,7 +2523,8 @@ class _Run:
         merged: dict = {"targets": {}, "error": None, "died": [], "unset": {}, "loaded": [], "unsaid": ""}  # died: (function,
         # input, why) the run ended on
         pending = job["targets"]
-        for _ in range(HARNESS_RESTARTS):
+        hung: collections.Counter = collections.Counter()  # function -> how many of its calls ended the run they were in
+        for _ in range(1 + (HARNESS_RESTARTS - 1) * (len(pending) + 1)):
             out_file = self.ws.file("harness-out")
             stuck, at = out_file.with_suffix(".stuck"), out_file.with_suffix(".at")
             job_file = self.ws.file("harness-job", dict(job, targets=pending, out=str(out_file), stuck=str(stuck),
@@ -2483,10 +2543,11 @@ class _Run:
                     break
                 merged["error"] = out["error"]
                 return merged
+            stop = None  # (the place in the job of the function whose call ended the run, its input), where the run didn't say so itself
             if out is None or not (out.get("done") or out.get("stopped")):
                 # The run ended before it finished, and not at a call the watchdog recorded as hung. faulthandler ended
                 # a call that held the interpreter past its time limit, or, once the module had imported (the harness
-                # saves then, and after its functions), the run ended on its own: out of memory, past its time, ended
+                # saves then, and as it goes), the run ended on its own: out of memory, past its time, ended
                 # by the system or by the code it called. On SWE-bench (sympy-20801) that read "could not import
                 # sympy.core.numbers", with the last line the run printed, a warning's. Run it again without the call
                 # it was on, recorded as one that never ended.
@@ -2502,33 +2563,31 @@ class _Run:
                         break
                     merged["error"] = {"kind": "crash", "detail": f"{run.output}\n{ENDED_FIRST}: {why}", "lacks": [], "elsewhere": True, "own": False}
                     return merged
-                number, index = stop
-                spec = pending[number]
-                if index < 0:  # setting up its calls ended the run: the function is left out
+                if stop[1] < 0:  # setting up its calls ended the run: the function is left out
+                    spec, stop = pending[stop[0]], None
                     merged["targets"].setdefault(_key(spec), {
                         "status": "skipped", "inputs": [], "outcomes": [], "params": [],
                         "reason": f"setting up its calls ended llmproof's harness ({_why_it_ended(run, limit)})"})
-                    pending = [*pending[:number], *pending[number + 1:]]
-                else:
-                    pending = [*pending[:number], dict(spec, skip=sorted({*spec.get("skip", []), index})),
-                               *pending[number + 1:]]
-                if out is None:  # nothing was saved: run them all again
-                    continue
+                    pending = [other for other in pending if other is not spec]
             unreached, resumed = [], []
-            for spec in pending:
-                entry = out["targets"].get(_key(spec))
-                if entry is None:  # not reached: an earlier call hung
-                    unreached.append(spec)
+            for number, spec in enumerate(pending):
+                key, entry = _key(spec), ((out or {}).get("targets") or {}).get(_key(spec))
+                if entry is not None:
+                    merged["targets"][key] = _joined(merged["targets"].get(key), entry)
+                over = stop[1] if stop and stop[0] == number else None if entry is None or entry.get("budget_hit") else entry.get("stopped_at")
+                if over is None:
+                    if entry is None:  # not reached: an earlier call hung
+                        unreached.append(spec)
                     continue
-                kept = merged["targets"].setdefault(_key(spec), entry)
-                if kept is not entry:
-                    for i, outcome in enumerate(entry["outcomes"]):
-                        if outcome is not None:
-                            kept["outcomes"][i] = outcome
-                    kept["nondeterministic"] = kept.get("nondeterministic") or entry.get("nondeterministic")
-                stop = entry.get("stopped_at")
-                if stop is not None and not entry.get("budget_hit") and stop + 1 < len(entry["inputs"]):
-                    resumed.append(dict(spec, inputs=entry["inputs"], start=stop + 1, repeat=0))
+                hung[key] += 1
+                left = _after(spec, merged["targets"].get(key), entry, over)
+                most, some = HARNESS_RESTARTS, HARNESS_RESTARTS // 2
+                if replacement is not None or sum(hung.values()) > HARNESS_RESTARTS + len(job["targets"]):
+                    most, some = some, 1
+                if left is not None and hung[key] < most:
+                    resumed.append(dict(left, cautious=hung[key] >= some))
+                elif left is not None and key in merged["targets"]:
+                    merged["targets"][key]["unfinished"] = True
             # What a hang kept from running goes first, so a function whose every call hangs can't use up the
             # restarts while the functions after it wait (on llmshift, two were left out that way).
             pending = unreached + resumed
@@ -2626,7 +2685,7 @@ class _Run:
         that your code asks for with no default of its own. Each function's calls run again with a number in the place of each
         variable, and once more with another where that doesn't tell (lacks.rests_on)."""
         names = sorted(name for name in out["unset"] if lacks.VARIABLE.fullmatch(name))
-        specs, dropped = [], ("laws", "search", "search_given", "goals", "trace", "trace_lines", "seeds", "replay", "start")
+        specs, dropped = [], ("laws", "first_break", "search", "search_given", "goals", "trace", "trace_lines", "seeds", "replay", "ended", "cautious", "leave")
         for spec in job["targets"] if names else []:
             entry = out["targets"].get(_key(spec)) or {}
             outcomes = entry.get("outcomes") or []
@@ -2817,10 +2876,12 @@ class _Run:
                     self.incomplete.add(t.key)  # the next run of the session checks it
                     continue
                 if entry.get("unfinished"):
-                    done = sum(1 for o in entry["outcomes"] if o is not None)
-                    self.note(f"{t.name}: tried on {done} of {len(entry['outcomes'])} inputs; the rest were left out, "
-                              "after calls that kept hanging")
                     self.incomplete.add(t.key)
+                done = [o["k"] for o in entry["outcomes"] if o is not None]
+                if len(done) < len(entry["outcomes"]):
+                    slow = entry.get("budget_hit") and "timeout" not in done
+                    self.note(f"{t.name}: tried on {len(done)} of {len(entry['outcomes'])} inputs; the rest were left out, " + (
+                              f"as its calls are slow: they took the {self.o.function_budget:g} s it has" if slow else "after calls that kept hanging"))
                 if t.uses and (entry["status"] != "ran" or entry.get("nondeterministic")):
                     self.skipped[t.key] = entry.get("reason") or "it gives different results for the same input"
                 elif entry["status"] != "ran":
@@ -2982,7 +3043,7 @@ class _Run:
             if compared == 0 and tried and all(o["k"] == "timeout" for o in tried) and t.key not in proven:
                 then = "in the old version too" if len(hung) == len(olds) else f"where {len(olds) - len(hung)} of the old version's ended"
                 self.note(f"skipped {t.name}: each call llmproof made of it ran past its time limit ({self.o.call_timeout:g} s), {then}, "
-                          "so nothing of what it does was compared (see --call-timeout)")
+                          "so nothing of what it does was compared (see --timeout)")
                 continue
             if compared is None or compared > FEW or len(broke) + compared < len(olds) or len(broke) <= 4 * compared or t.key in proven:
                 continue
@@ -3221,7 +3282,8 @@ class _Run:
         for t in olds:
             groups.setdefault(self._base_module(t), []).append(t)
         for (module, import_root), group in groups.items():
-            specs = [self._spec(t, inputs=self.current[t.key]["inputs"], repeat=10, laws=not t.uses) for t in group]
+            specs = [self._spec(t, inputs=self.current[t.key]["inputs"], repeat=10, leave=_not_worth(self.current[t.key]),
+                                laws=_laws_broken(self.current[t.key]), first_break=True) for t in group]
             out = self._harness(self._job(module, self._paths(self.root, import_root), specs, old=True))
             if out.get("error"):
                 detail = out["error"]["detail"]
@@ -3424,7 +3486,8 @@ class _Run:
         unlike = sorted((t for t in self.targets if t.key in self.unlike), key=lambda t: not t.in_base)
         taken, done = [t for t in unlike if not t.in_base or self._export_base()][:UNSTEADY], set()
         if taken and not self._out_of_time():
-            calls = [(t, [row for row in self.unlike[t.key]["inputs"][:IN_ORDER] for _ in "ab"]) for t in taken]
+            ended = {t.key: [row for row, o in zip(self.unlike[t.key]["inputs"], self.unlike[t.key]["outcomes"]) if o and o["k"] != "timeout"] for t in taken}
+            calls = [(t, [row for row in ended[t.key][:IN_ORDER] for _ in "ab"]) for t in taken]
             news, olds = self._twice(calls, old=False), self._twice([(t, rows) for t, rows in calls if t.in_base], old=True)
             for t, rows in calls:
                 now, before = news.get(t.key), olds.get(t.key)
@@ -3457,7 +3520,8 @@ class _Run:
         self.varying[t.key] = places
         if before:
             module, import_root = self._base_module(t)
-            out = self._harness(self._job(module, self._paths(self.root, import_root), [{**self._spec(t, inputs=cur["inputs"]), "prints": True}], old=True))
+            out = self._harness(self._job(module, self._paths(self.root, import_root), [
+                {**self._spec(t, inputs=cur["inputs"], leave=_not_worth(cur)), "prints": True}], old=True))
             old = (out.get("targets") or {}).get(t.qualname) or {}
             if old.get("status") != "ran":
                 del self.varying[t.key]
@@ -5970,7 +6034,7 @@ class _Run:
         if not group:
             return None
         picks = {t.qualname: self._reaching(t, m) for t in group}
-        specs = [self._spec(t, inputs=self._picked(t, picks[t.qualname])) for t in group if picks[t.qualname] != []]
+        specs = [self._spec(t, **self._picked(t, picks[t.qualname])) for t in group if picks[t.qualname] != []]
         if not specs:
             return None  # no input of yours runs its line, so it can change none of their results
         out = self._harness(self._job(m.module, self._paths(self.root, group[0].import_root), specs),
@@ -6033,7 +6097,7 @@ class _Run:
         if not everyone:
             return {m.id: None for m in group}
         picks = {(bug.id, t.qualname): self._reaching(t, bug) for bug in group for t in watch[bug.id]}
-        specs = [self._spec(t, inputs=self._picked(t, picks[bug.id, t.qualname]), key=f"{bug.id}/{t.qualname}",
+        specs = [self._spec(t, **self._picked(t, picks[bug.id, t.qualname]), key=f"{bug.id}/{t.qualname}",
                             pick=bug.id)
                  for bug in group for t in watch[bug.id] if picks[bug.id, t.qualname] != []]
         if not specs:
@@ -6123,9 +6187,10 @@ class _Run:
             return None
         return reach["by_line"].get(m.line, [])
 
-    def _picked(self, t: Target, numbers: list[int] | None) -> list:
-        rows = self.current[t.key]["inputs"]
-        return rows if numbers is None else [rows[i] for i in numbers]
+    def _picked(self, t: Target, numbers: list[int] | None) -> dict:
+        """The inputs a planted bug is replayed on, for a spec: these, or all that the function ended on."""
+        cur = self.current[t.key]
+        return {"inputs": cur["inputs"], "leave": _untold(cur)} if numbers is None else {"inputs": [cur["inputs"][i] for i in numbers]}
 
     def _body_start(self, m: mutate.Mutant) -> int:
         """The first line of the body of the function a planted bug is in: the lines above it run when the

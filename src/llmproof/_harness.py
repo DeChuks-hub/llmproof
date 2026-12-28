@@ -3083,6 +3083,51 @@ def plan(params, count: int, gen: Gen, seeds=None, replay=None):
     return out
 
 
+def to_try(spec: dict, rows: list) -> list[int]:
+    """Which of these inputs a function is still to be called with, by number, in this order. Where a call of an earlier run never ended
+    ("skip"), those most like it come last, and none of them is tried where the spec is "cautious". Those that are known already
+    ("ended"), or that say nothing ("leave"), aren't called."""
+    hung, ended = spec.get("skip") or [], spec.get("ended") or []
+    known = {*hung, *ended, *(spec.get("leave") or ())}
+    left = [i for i in range(len(rows)) if i not in known]
+    if not hung or not left:
+        return left
+    risk = _risk(rows, hung, ended)
+    return sorted((i for i in left if not (spec.get("cautious") and risk(i))), key=risk)
+
+
+def _risk(rows: list, hung: list, ended: list) -> typing.Callable[[int], int]:
+    """How much an input has in common with those that never ended: for how many of its arguments one of them held a number as big, above
+    zero or below, or a text or a list as long, which none that ended did; or, where size says nothing, the same value."""
+    sizes, same = [[_sizes(one) for one in row] for row in rows], [[_sort_key(one) for one in row] for row in rows]
+    found: set = set()  # (argument, which of its sizes, how big), or (argument, None, the value)
+    for i in hung:
+        why: set = {(at, which, size) for at, of in enumerate(sizes[i]) for which, size in enumerate(of)
+                    if size > max((sizes[j][at][which] for j in ended), default=0)}
+        found |= why or {(at, None, value) for at, value in enumerate(same[i]) if all(same[j][at] != value for j in ended)}
+    return lambda i: sum(same[i][at] == what if which is None else sizes[i][at][which] >= what for at, which, what in found)
+
+
+_NAMING = {"new": 2, "newp": 2, "call": 2, "ref": 2, "e": 3}  # how many names a recipe begins with: a module's, a class's, a member's
+
+
+def _sizes(recipe) -> list:
+    """How big what a recipe holds is: its largest number, its largest below zero, and how many characters and items there are."""
+    up, down, many = 0.0, 0.0, 0
+    waiting = [recipe]
+    while waiting:
+        one = waiting.pop()
+        if isinstance(one, dict):  # a recipe, or the fields of an object, one of which may be called "f"
+            for kind, held in one.items():
+                waiting.append(float(held) if kind == "f" and isinstance(held, str) else held[_NAMING.get(kind, 0):] if isinstance(held, list) else held)
+        elif isinstance(one, (list, str)):
+            many += len(one)
+            waiting.extend(one if isinstance(one, list) else ())
+        elif isinstance(one, (int, float)) and one == one:
+            up, down = max(up, one), max(down, -one)
+    return [up, down, many]
+
+
 # Near copies of a text: what a comparison most often gets wrong, and where it and the hash part ways
 _TWINS: tuple = (str.upper, lambda s: s + " ", lambda s: " " + s, str.lower, str.title, str.strip)
 
@@ -4445,6 +4490,8 @@ def _fills(calls: list, outcomes: list) -> bool:
 # ------------------------------------------------------------------ laws
 
 LAW_INPUTS = 50  # laws are checked on a function's first inputs only: each check costs a call or two more
+LAW_BREAKS = 3  # one that broke on as many is asked no more once a check of it took longer than LAW_QUICK: total(total(1000)) loops for minutes
+LAW_QUICK = 0.01
 # Names of functions that undo each other, as (does, undoes): loads(dumps(x)) == x. Each is found as a whole word of
 # a function's name (to_dict, encode_url) or, when it is long enough, at the end of one (b64encode).
 _UNDO_NAMES = (("dumps", "loads"), ("encode", "decode"), ("serialize", "deserialize"), ("serialise", "deserialise"),
@@ -4816,11 +4863,11 @@ def main(job_path: str) -> None:
     with open(job_path, encoding="utf-8") as fh:
         job = json.load(fh)
     result: dict[str, typing.Any] = {"targets": {}, "error": None}
-    state: dict[str, typing.Any] = {"target": None, "index": None, "probe": None, "flushed": 0.0}
+    state: dict[str, typing.Any] = {"target": None, "index": None, "probe": None, "flushed": 0.0, "began": 0.0}
 
     def flush():
         tmp = job["out"] + ".tmp"
-        result["unset"] = Lacks.unset
+        result["unset"] = dict(Lacks.unset)  # as it is now: a thread that a call left may add to it
         with write(tmp, "w", encoding="utf-8") as fh:
             json.dump(result, fh)
         rename(tmp, job["out"])
@@ -4838,7 +4885,7 @@ def main(job_path: str) -> None:
                 entry["outcomes"][index].setdefault("law", {})[state["probe"]] = "timeout"
             else:
                 entry["outcomes"][index] = {"k": "timeout"}
-            entry["stopped_at"] = index
+            entry["stopped_at"], entry["spent"] = index, time.monotonic() - state["began"]
         result["stopped"] = True  # ended where it says: the engine resumes after that call (see engine._harness)
         flush()
 
@@ -4912,15 +4959,15 @@ def main(job_path: str) -> None:
         if spec.get("sequence"):  # a class's methods called in turn on one object (run_sequence)
             inputs = spec.get("inputs") or []
             entry.update(kind="sequence", inputs=inputs, outcomes=[None] * len(inputs))
-            stop_at = time.monotonic() + spec.get("budget", 20.0)
-            held = set(spec.get("skip") or ())
-            for i in range(spec.get("start", 0), len(inputs)):
+            state["began"] = time.monotonic()
+            stop_at = state["began"] + spec.get("budget", 20.0)
+            for i in spec.get("skip") or ():  # it never ended in an earlier run
+                entry["outcomes"][i] = {"k": "timeout"}
+            for i in to_try({**spec, "skip": [], "leave": [*(spec.get("leave") or ()), *(spec.get("skip") or ())]}, inputs):
                 if time.monotonic() > stop_at:
                     entry["stopped_at"], entry["budget_hit"] = i, True
                     break
-                if i in held:  # it held the interpreter past its time limit in an earlier run
-                    entry["outcomes"][i] = {"k": "timeout"}
-                    continue
+                save()
                 state["target"], state["index"] = name, i
                 position.set(number, i)
                 watchdog.ready(spec.get("call_timeout", 2.0))
@@ -4992,16 +5039,18 @@ def main(job_path: str) -> None:
         # which of those lines (the changed ones), so each planted bug is replayed only where it can show
         trace = getattr(module, "__file__", None) if spec.get("trace") or spec.get("trace_lines") else None
         only = spec.get("trace_lines")
-        stop_at = time.monotonic() + spec.get("budget", 20.0)
-        laws_until = time.monotonic() + spec.get("budget", 20.0) / 2  # the calls laws add never take the whole budget
-        held = set(spec.get("skip") or ())
-        for i in range(spec.get("start", 0), len(inputs)):
+        state["began"] = time.monotonic()
+        stop_at = state["began"] + spec.get("budget", 20.0)
+        laws_until = state["began"] + spec.get("budget", 20.0) / 2  # the calls laws add never take the whole budget
+        broke: collections.Counter = collections.Counter()  # law -> on how many inputs it broke
+        slow = False  # whether a check of one took long
+        for i in spec.get("skip") or ():  # it never ended in an earlier run
+            entry["outcomes"][i] = {"k": "timeout"}
+        for i in to_try(spec, inputs):
             if time.monotonic() > stop_at:
                 entry["stopped_at"], entry["budget_hit"] = i, True
                 break
-            if i in held:  # it held the interpreter past its time limit in an earlier run
-                entry["outcomes"][i] = {"k": "timeout"}
-                continue
+            save()  # what a call that holds the interpreter takes with it is what was found since
             state["target"], state["index"] = name, i
             position.set(number, i)
             watchdog.ready(timeout)
@@ -5027,9 +5076,15 @@ def main(job_path: str) -> None:
                 _relabel(outcome, back)
             entry["outcomes"][i] = outcome
             if kept and outcome["k"] == "ok":
+                asked = time.monotonic()
                 verdicts = check_laws(target, calls[i], kept, laws, watchdog, timeout, state)
+                slow = slow or time.monotonic() - asked > LAW_QUICK
                 if verdicts:
                     outcome.setdefault("law", {}).update(verdicts)
+                broke.update(law for law, said in (outcome.get("law") or {}).items() if said in ("broke", "raised"))
+                for law in list(laws):  # "pure" is told of the call itself, at no cost
+                    if broke[law] >= (1 if spec.get("first_break") else LAW_BREAKS if slow and law != "pure" else LAW_INPUTS):
+                        del laws[law]
         if spec.get("fills") and target.kind in ("method", "property"):  # to be called before others, on one object (engine._steps)
             entry["fills"] = _fills(calls, entry["outcomes"])
         varies = {entry.get("varies"), spec.get("varies")} - {None}
@@ -5043,7 +5098,7 @@ def main(job_path: str) -> None:
         # Never in a run that resumes this function after a call that hung: it would run the same search again.
         # Or from inputs given, the calls your tests make (search_given), laid out as this version takes them.
         if spec.get("search") and spec.get("goals") and trace and not entry.get("budget_hit") and \
-                (spec.get("inputs") is None or spec.get("search_given") and back is None and not spec.get("start")) \
+                (spec.get("inputs") is None or spec.get("search_given") and back is None and not spec.get("ended")) \
                 and not entry.get("nondeterministic") and not spec.get("skip"):
             until = min(stop_at, time.monotonic() + spec["search"])  # past its inputs, a search that ends the run
             # (see engine._harness) costs only itself: the inputs above, saved, are kept
