@@ -2552,8 +2552,8 @@ class _Run:
                 # sympy.core.numbers", with the last line the run printed, a warning's. Run it again without the call
                 # it was on, recorded as one that never ended.
                 stop = _held(stuck, at, len(pending))
-                if stop is None and out is not None:
-                    stop = _position(at, len(pending))
+                if stop is None:
+                    stop = _position(at, len(pending))  # it comes to a function once the module has imported, whatever it saved
                     if stop is not None:
                         merged["died"].append((pending[stop[0]]["qualname"], stop[1], _why_it_ended(run, limit)))
                 if stop is None:

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **A call that ends by itself just after its time spoils nothing.** `text * 1000000000` can hold Python for some
+  seconds and then end, just as llmproof is ending the run it is in. Both then wrote what the run had found, into one
+  file, and llmproof said that it "could not import" code that imports well. What comes after such a call waits now,
+  until the run is gone. A run also saves what it found ten times as fast, and goes on where Windows refuses a save
+  because a virus scanner reads the file.
 - **A function that loops over a number you hand it is tried on all but the huge ones.** `for day in range(days)` runs
   for minutes when `days` is 2147483647, and each such call ends the process it is in. After four of them llmproof
   left out every other input, and did the same again on the old version: of up to 200 inputs it tried 11 to 23. After

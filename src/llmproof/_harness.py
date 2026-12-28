@@ -3928,10 +3928,23 @@ class Watchdog(threading.Thread):
 
     def __init__(self, on_timeout, stuck=None):
         super().__init__(daemon=True)
-        self.deadline = None
+        self._until: float | None = None
+        self._turn = threading.Lock()  # see deadline
         self.on_timeout = on_timeout
         self.stuck = stuck
         self.hard_until = 0.0  # when faulthandler's timer ends the process, unless it is armed again first
+
+    @property
+    def deadline(self) -> float | None:
+        """When the call that runs is out of time: set before each call, and to None once it has ended. A call may end by itself just
+        after its time, one that held the interpreter most of all, and by then this thread is ending the process. So what sets this
+        waits until the process is gone: nothing goes on, and writes over what is being saved."""
+        return self._until
+
+    @deadline.setter
+    def deadline(self, moment: float | None) -> None:
+        with self._turn:
+            self._until = moment
 
     def ready(self, timeout: float) -> None:
         """Before each call, and before the input it is called on is built."""
@@ -3949,14 +3962,14 @@ class Watchdog(threading.Thread):
     def run(self):
         while True:
             time.sleep(0.02)
-            deadline = self.deadline
-            if deadline is not None and time.monotonic() > deadline:
-                try:
-                    if self.stuck is not None:
-                        _DISARM()  # saving may take longer than it allows
-                    self.on_timeout()
-                finally:
-                    os._exit(0)
+            with self._turn:  # kept until the process is gone, where the call is out of time
+                if self._until is not None and time.monotonic() > self._until:
+                    try:
+                        if self.stuck is not None:
+                            _DISARM()  # saving may take longer than it allows
+                        self.on_timeout()
+                    finally:
+                        os._exit(0)
 
 
 class Position:
@@ -4861,23 +4874,35 @@ def _there(name: str) -> bool:
 
 def main(job_path: str) -> None:
     # The harness's own, taken before the code it calls can have others in their places
-    write, rename, go_to = open, os.replace, os.chdir
+    write, rename, go_to, pause = open, os.replace, os.chdir, time.sleep
     with open(job_path, encoding="utf-8") as fh:
         job = json.load(fh)
     result: dict[str, typing.Any] = {"targets": {}, "error": None}
-    state: dict[str, typing.Any] = {"target": None, "index": None, "probe": None, "flushed": 0.0, "began": 0.0}
+    state: dict[str, typing.Any] = {"target": None, "index": None, "probe": None, "flushed": 0.0, "took": 0.0, "began": 0.0}
 
-    def flush():
-        tmp = job["out"] + ".tmp"
+    def flush(tries: int = 3):
+        tmp, began = job["out"] + ".tmp", time.monotonic()
         result["unset"] = dict(Lacks.unset)  # as it is now: a thread that a call left may add to it
-        with write(tmp, "w", encoding="utf-8") as fh:
-            json.dump(result, fh)
-        rename(tmp, job["out"])
-        state["flushed"] = time.monotonic()
+        text = json.dumps(result)  # in one piece: json.dump takes ten times as long, 1.8 s for the most a function gives
+        for left in reversed(range(tries)):
+            try:
+                with write(tmp, "w", encoding="utf-8") as fh:
+                    fh.write(text)
+                rename(tmp, job["out"])
+                break
+            except OSError:  # Windows refuses that while another program reads the file, a virus scanner say
+                if not left:
+                    raise
+                pause(0.2)
+        state["flushed"], state["took"] = time.monotonic(), time.monotonic() - began
 
-    def save():  # after a function: at most every 2 s, so a job of many functions isn't spent writing what it found
-        if time.monotonic() - state["flushed"] > 2.0:
-            flush()
+    def save():
+        """After a function, and before each of its calls: at most every 2 s, and for a tenth of the time, so a run isn't spent writing what
+        it found. The next one makes up for one that fails."""
+        if time.monotonic() - state["flushed"] > max(2.0, 10 * state["took"]):
+            watchdog.rest()  # no call runs, so nothing is to be ended
+            with contextlib.suppress(OSError):
+                flush(1)
 
     def on_timeout():
         name, index = state["target"], state["index"]

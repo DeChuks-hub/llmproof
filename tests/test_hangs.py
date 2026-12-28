@@ -71,7 +71,8 @@ def test_all_are_tried_in_turn_where_none_hung_but_those_that_are_known():
 
 # ---------------------------------------------------------------- one run of the harness
 
-LOOPS = """import time
+LOOPS = """import os
+import time
 
 
 def total(n: int) -> int:
@@ -90,16 +91,22 @@ def leap(n: int) -> int:
     for _ in range(n):
         pass
     return n + 1 if n < 1000 else 10 ** 12
+
+
+def late(path: str) -> list:
+    while path and not os.path.exists(path):
+        time.sleep(0.001)
+    return list(range(3000))
 """
 
 
-def ran(folder: Path, **spec) -> tuple[dict, dict]:
-    """What one run of the harness says of a function of LOOPS, and all that it saved."""
+def ran(folder: Path, inputs, **spec) -> tuple[dict, dict]:
+    """What one run of the harness says of a function of LOOPS, and all that it saved. inputs: or what makes them of the file for that."""
     (folder / "app.py").write_text(LOOPS, encoding="utf-8")
     ws = sandbox.Workspace()
     try:
         out = ws.file("out")
-        target = {"call_timeout": 0.5, "budget": 20.0, "repeat": 0, **spec}
+        target = {"call_timeout": 0.5, "budget": 20.0, "repeat": 0, "inputs": inputs(out) if callable(inputs) else inputs, **spec}
         job = {"module": "app", "paths": [str(folder)], "sandbox": str(ws.scratch()), "out": str(out), "home": ws.home(folder, ["."], []), "targets": [target]}
         run = sandbox.run([sys.executable, str(ws.harness), str(ws.file("job", job))], folder, ws.env(), 60)
         assert out.is_file(), run.output[-2000:]
@@ -126,6 +133,96 @@ def test_what_was_found_before_a_call_that_holds_the_interpreter_is_saved(tmp_pa
     # faulthandler ends such a run and writes nothing, so all the inputs before that call had to run again after each hang
     entry, found = ran(tmp_path, qualname="slow_sum", inputs=rows(*((n,) for n in range(9)), (10 ** 12,)))
     assert ends(entry)[:6] == ["ok"] * 6 and not found.get("done") and not found.get("stopped"), ends(entry)
+
+
+# ---------------------------------------------------------------- a run that is being ended
+
+def script(folder: Path, text: str, *args) -> tuple[int | None, str]:
+    """How a script that has the harness as ``h`` ends, and what it prints."""
+    path = folder / "script.py"
+    path.write_text(f"import os, sys, threading, time\n\nsys.path.insert(0, sys.argv[1])\nimport llmproof_harness as h\n\n{text}", encoding="utf-8")
+    ws = sandbox.Workspace()
+    try:
+        run = sandbox.run([sys.executable, str(path), str(ws.bin), *(str(arg) for arg in args)], folder, ws.env(), 60)
+        return run.code, run.output
+    finally:
+        ws.cleanup()
+
+
+def test_a_call_that_ends_as_its_run_is_being_ended_waits_for_that(tmp_path):
+    # From a run on Linux (CI, 28 December 2026): 'hello' * 2147483647 held the interpreter for a few seconds and ended by itself. The
+    # watchdog was saving what the run had found, and so was the code that went on after the call, into the same file: the engine
+    # could read none of it, and said that the module couldn't be imported.
+    code, said = script(tmp_path, """
+begun = threading.Event()
+
+def on_timeout():
+    print("saving", flush=True)
+    begun.set()
+    time.sleep(0.5)
+    print("saved", flush=True)
+
+dog = h.Watchdog(on_timeout)
+dog.start()
+dog.deadline = time.monotonic() + 0.1
+begun.wait(30)  # the call
+dog.deadline = None
+print("went on", flush=True)
+""")
+    assert (code, said.split()) == (0, ["saving", "saved"])
+
+
+def test_what_a_run_found_is_whole_though_its_last_call_ends_as_it_is_saved(tmp_path):
+    # the last call ends as soon as the file is there that what the run found goes to first
+    entry, found = ran(tmp_path, qualname="late", inputs=lambda out: rows(*[("",)] * 60, (f"{out}.tmp",)))
+    assert found["stopped"] and entry["stopped_at"] == 60 and ends(entry) == ["ok"] * 60 + ["timeout"]
+
+
+def test_a_save_that_fails_or_takes_long_costs_nothing(tmp_path):
+    # Windows refuses to put a file in the place of one that another program reads at that moment, a virus scanner say; and the timer that
+    # ends a call which holds the interpreter ran on while the results were saved
+    (tmp_path / "app.py").write_text(LOOPS, encoding="utf-8")
+    job, out = tmp_path / "job.json", tmp_path / "out"
+    target = {"qualname": "slow_sum", "call_timeout": 0.5, "budget": 20.0, "inputs": rows(*((n,) for n in range(10)))}
+    job.write_text(json.dumps({"module": "app", "paths": [str(tmp_path)], "sandbox": str(tmp_path / "own"), "out": str(out), "targets": [target],
+                               "stuck": str(tmp_path / "stuck"), "at": str(tmp_path / "at")}), encoding="utf-8")
+    (tmp_path / "own").mkdir()
+    code, said = script(tmp_path, """
+h.HARD_STOP = 1.0
+real, times = os.replace, []
+
+def replace(was, now):
+    times.append(now)
+    if len(times) == 2:  # the first while the calls go on
+        time.sleep(2.5)
+        raise PermissionError(13, "Access is denied")
+    return real(was, now)
+
+os.replace = replace
+h.main(sys.argv[2])
+print("saved", len(times), "times")
+""", job)
+    found = json.loads(out.read_text(encoding="utf-8"))
+    assert code == 0 and found.get("done") and ends(found["targets"]["slow_sum"]) == ["ok"] * 10, (code, said, found)
+
+
+def test_a_run_whose_record_is_lost_goes_on_after_the_call_it_was_on(make_repo, monkeypatch):
+    # It was on a call: so the module had imported, whatever became of the record
+    run, lost = engine.sandbox.run, []
+
+    def spoil(cmd, *more, **named):
+        ended, path = run(cmd, *more, **named), Path(str(cmd[-1]))
+        if "harness-job" in path.name and len(lost) < 2:
+            job = json.loads(path.read_text(encoding="utf-8"))
+            if bool(job["home"].get("base")) == bool(lost):  # the new version's first run, then the old one's
+                Path(job["out"]).write_text('{"targets": {"added": ', encoding="utf-8")
+                lost.append(job)
+        return ended
+
+    monkeypatch.setattr(engine.sandbox, "run", spoil)
+    result = checked(make_repo, "def added(n: int) -> int:\n    return n + 1\n", "def added(n: int) -> int:\n    return n + 2\n")
+    assert len(lost) == 2 and [(f.kind, f.call) for f in result.findings] == [("changed", "added(3)")], report.text(result)
+    assert not any("import" in note for note in result.notes), result.notes
 
 
 # ---------------------------------------------------------------- laws
