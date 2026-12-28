@@ -84,6 +84,12 @@ def total(n: int) -> int:
 def slow_sum(n: int) -> int:
     time.sleep(0.3)
     return sum(range(n))
+
+
+def leap(n: int) -> int:
+    for _ in range(n):
+        pass
+    return n + 1 if n < 1000 else 10 ** 12
 """
 
 
@@ -124,13 +130,25 @@ def test_what_was_found_before_a_call_that_holds_the_interpreter_is_saved(tmp_pa
 
 # ---------------------------------------------------------------- laws
 
+def idem(entry: dict) -> list:
+    """What each call says of the law that a second call changes nothing."""
+    return [(outcome.get("law") or {}).get("idem") for outcome in entry["outcomes"]]
+
+
 def test_a_law_that_broke_a_few_times_is_asked_no_more_once_its_calls_are_slow(tmp_path):
-    # total(total(1000)) loops 332,833,500 times: that a second call changes nothing was never true of it
-    inputs = rows(*((n,) for n in (3, 4, 5, 100, 101, 102, 1000, 1001)))
-    entry, found = ran(tmp_path, qualname="total", inputs=inputs, laws=True)
-    assert found.get("done") and ends(entry) == ["ok"] * 8, (ends(entry), found.get("stopped"))
-    verdicts = [(outcome.get("law") or {}).get("idem") for outcome in entry["outcomes"]]
-    assert verdicts[:3] == ["broke"] * 3 and verdicts[-2:] == [None, None]
+    entry, found = ran(tmp_path, qualname="slow_sum", inputs=rows((4,), (5,), (6,), (7,), (8,)), laws=True)
+    assert found.get("done") and idem(entry) == ["broke"] * 3 + [None] * 2, (idem(entry), ends(entry))
+
+
+@pytest.mark.parametrize("name, numbers, said", [
+    ("total", (3, 4, 5, 100, 101, 102, 1000, 1001), ["broke"] * 3 + [None] * 5),  # total(total(1000)) loops 332,833,500 times
+    ("leap", (3, 1000, 4), ["broke", None, "broke"]),  # quick up to there: no machine sees by the clock what comes next
+])
+def test_a_law_that_broke_is_not_asked_of_a_big_result(tmp_path, name, numbers, said):
+    # A quick machine did total(total(100)) in less than LAW_QUICK, and then ran out of time on total(total(1000)) (CI, 28 December 2026)
+    entry, found = ran(tmp_path, qualname=name, inputs=rows(*((n,) for n in numbers)), laws=True)
+    assert found.get("done") and ends(entry) == ["ok"] * len(numbers), (ends(entry), found.get("stopped"))
+    assert idem(entry) == said
 
 
 def test_of_the_old_version_a_law_is_asked_until_it_first_breaks(tmp_path):

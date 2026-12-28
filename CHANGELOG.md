@@ -7,9 +7,9 @@
   left out every other input, and did the same again on the old version: of up to 200 inputs it tried 11 to 23. After
   one call that never ended it tries the inputs that hold the least first now, after a second it leaves out those that
   hold as much, and it asks the old version only what can be compared. In six changes to such functions it tries 55 to
-  162 inputs, and takes 11 to 31 seconds where 0.2.0 took 26 to 40. A law that keeps breaking on slow calls is asked
-  no more. And where a function's calls are so slow that its time ran out, a note says on how many of its inputs it
-  was tried, which nothing said before.
+  162 inputs, and takes 11 to 31 seconds where 0.2.0 took 26 to 40. A law that broke is asked no more once its calls
+  are slow, or of a big result. And where a function's calls are so slow that its time ran out, a note says on how
+  many of its inputs it was tried, which nothing said before.
 - **An error counts by what it holds, too.** llmproof went by an error's class alone, so `raise ApiError(404, "no such
   item")` that became `ApiError(400, ...)` was held, in Python and in JavaScript. It reads what the code that catches
   an error finds in it: its `status`, its `code`, the name of a field, a list of what was wrong. The test asserts what

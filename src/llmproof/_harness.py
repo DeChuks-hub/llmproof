@@ -4490,8 +4490,10 @@ def _fills(calls: list, outcomes: list) -> bool:
 # ------------------------------------------------------------------ laws
 
 LAW_INPUTS = 50  # laws are checked on a function's first inputs only: each check costs a call or two more
-LAW_BREAKS = 3  # one that broke on as many is asked no more once a check of it took longer than LAW_QUICK: total(total(1000)) loops for minutes
+LAW_BREAKS = 3  # one that broke on as many is asked no more once a check of it took longer than LAW_QUICK
 LAW_QUICK = 0.01
+LAW_BIG = 10_000  # nor is one of CALLS_ON that broke asked of a result that holds more: total(total(1000)) loops for minutes
+CALLS_ON = ("idem", "undo")  # the laws that call again with what a call returned
 # Names of functions that undo each other, as (does, undoes): loads(dumps(x)) == x. Each is found as a whole word of
 # a function's name (to_dict, encode_url) or, when it is long enough, at the end of one (b64encode).
 _UNDO_NAMES = (("dumps", "loads"), ("encode", "decode"), ("serialize", "deserialize"), ("serialise", "deserialise"),
@@ -5076,8 +5078,9 @@ def main(job_path: str) -> None:
                 _relabel(outcome, back)
             entry["outcomes"][i] = outcome
             if kept and outcome["k"] == "ok":
-                asked = time.monotonic()
-                verdicts = check_laws(target, calls[i], kept, laws, watchdog, timeout, state)
+                asked, big = time.monotonic(), max(_sizes(outcome.get("r"))) > LAW_BIG
+                wanted = {law: how for law, how in laws.items() if not (big and broke[law] and law in CALLS_ON)}
+                verdicts = check_laws(target, calls[i], kept, wanted, watchdog, timeout, state)
                 slow = slow or time.monotonic() - asked > LAW_QUICK
                 if verdicts:
                     outcome.setdefault("law", {}).update(verdicts)
