@@ -122,6 +122,15 @@ def test_a_go_change_that_only_ends_a_crash_is_held_and_says_what_it_fixed(make_
 
 
 @pytest.mark.skipif(shutil.which("go") is None, reason="needs Go on PATH")
+def test_a_go_run_says_which_findings_it_had_no_room_for(make_repo):
+    old = "package shop\n" + "".join(f"\nfunc Price{k}(n int) int {{\n\treturn n * {k + 2}\n}}\n" for k in range(3))
+    repo = make_repo({"go.mod": "module example.com/shop\n\ngo 1.21\n", "shop/shop.go": old}, {"shop/shop.go": old.replace("\n}\n", " + 1\n}\n")})
+    result = check(Options(path=str(repo), python=sys.executable, examples=20, jobs=1, max_findings=2))
+    assert [f.function for f in result.findings] == ["shop.Price0", "shop.Price1"], result.notes
+    assert "left 1 more Go finding unproven, in shop/shop.go:Price2: one run proves at most 2 (see --max-findings)" in result.notes, result.notes
+
+
+@pytest.mark.skipif(shutil.which("go") is None, reason="needs Go on PATH")
 def test_a_big_go_file_is_read_whole(make_repo):
     # 300 functions: the reader's JSON (about 55,000 characters) is more than the end of a run's output that is kept
     pad = "".join(f"\nfunc Pad{n}(alpha int, beta string) (int, error) {{ return alpha + len(beta), nil }}\n"

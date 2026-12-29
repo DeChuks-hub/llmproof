@@ -803,8 +803,8 @@ def _last_line(text: str) -> str:
 
 class _JsRun:
     def __init__(self, root, base, changes, intent, options, ws, say, result, node):
-        from .engine import TITLES, Finding, plural  # here, not at the top: engine imports this module
-        self.TITLES, self.Finding, self.plural = TITLES, Finding, plural
+        from .engine import TITLES, Finding, left_over, plural  # here, not at the top: engine imports this module
+        self.TITLES, self.Finding, self.left_over, self.plural = TITLES, Finding, left_over, plural
         self.root, self.base, self.changes, self.intent = root, base, changes, intent
         self.old_paths = {c.path: c.old_path for c in changes}
         self.fixed: list[_Candidate] = []  # the crashes that the change only fixes
@@ -1461,17 +1461,18 @@ class _JsRun:
         root = os.path.relpath(self.root, self.findings_dir).replace(os.sep, "/")
         sandbox.write_own(self.findings_dir / GUARD_FILE, GUARD.read_text(encoding="utf-8")
                           + IN_PLACE % {"root": json.dumps(root), "shared": json.dumps(self.shared)})
-        out = self.o.out.strip("/\\")
-        written = []
-        for c in candidates[: self.o.max_findings]:
+        out, limit, before = self.o.out.strip("/\\"), self.o.max_findings, len(self.result.findings)
+        self.say(f"Checking each of the {self.plural(min(limit, len(candidates)), 'JavaScript finding')} by running its test twice")
+        for place, c in enumerate(candidates):
+            if len(self.result.findings) - before == limit:
+                self.note(self.left_over([one.target.label for one in candidates[place:]], limit, "JavaScript finding"))
+                break
+            if place >= limit:  # one before it couldn't be proven, and go() made only the first of them simple
+                self._shrink([c])
             stem = re.sub(r"[^0-9a-zA-Z]+", "_", c.target.label).strip("_").lower() + f"_{c.kind}"
             rel = f"{out}/findings/{stem}.test.mjs"
             command = f"{node} --import ./{out}/findings/{HOOK_FILE} --test {rel}"
             sandbox.write_own(self.root / rel, self._source(c, stem, command))
-            written.append((c, rel, stem, command))
-        if written:
-            self.say(f"Checking each of the {self.plural(len(written), 'JavaScript finding')} by running its test twice")
-        for c, rel, stem, command in written:
             runs = [self._run_test(rel, c.target), self._run_test(rel, c.target)]
             checked = None
             if c.kind == "changed" and runs[0][0] == runs[1][0] == "failed" and self.base_dir is not None:

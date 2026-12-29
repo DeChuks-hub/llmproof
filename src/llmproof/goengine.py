@@ -232,8 +232,8 @@ def module_dir(root: Path, rel: str) -> tuple[str, str] | None:
 
 class _GoRun:
     def __init__(self, root, base, changes, intent, options, ws, say, result, go):
-        from .engine import TITLES, Finding, plural  # here, not at the top: engine imports this module
-        self.TITLES, self.Finding, self.plural = TITLES, Finding, plural
+        from .engine import TITLES, Finding, left_over, plural  # here, not at the top: engine imports this module
+        self.TITLES, self.Finding, self.left_over, self.plural = TITLES, Finding, left_over, plural
         self.root, self.base, self.changes, self.intent = root, base, changes, intent
         self.o, self.ws, self.say, self.result, self.go = options, ws, say, result, go
         self.findings_dir = root / options.out / "findings"
@@ -546,8 +546,14 @@ class _GoRun:
                 old.unlink()
         for overlay in self.findings_dir.glob("go-overlay*.json"):
             overlay.unlink()
-        kept, written = [], []
-        for c in candidates[: self.o.max_findings]:
+        kept: list[tuple[Target, Path]] = []
+        limit, before = self.o.max_findings, len(self.result.findings)
+        if candidates:
+            self.say(f"Checking each of the {self.plural(min(limit, len(candidates)), 'Go finding')} by running its test twice")
+        for place, c in enumerate(candidates):
+            if len(self.result.findings) - before == limit:
+                self.note(self.left_over([one.target.label for one in candidates[place:]], limit, "Go finding"))
+                break
             stem = re.sub(r"[^0-9a-zA-Z]+", "_", f"{c.target.package_dir}_{c.target.name}").strip("_").lower()
             stem = f"{stem}_{c.kind}_test"
             name = re.sub(r"[^0-9a-zA-Z]", "", c.target.name)
@@ -559,10 +565,6 @@ class _GoRun:
             command = (f"go test {where}-overlay {listed.replace(os.sep, '/')} -run '^{test}$' "
                        f"{self._package_arg(c.target)}")
             sandbox.write_own(path, self._source(c, test, command))
-            written.append((c, path, test, command))
-        if written:
-            self.say(f"Checking each of the {self.plural(len(written), 'Go finding')} by running its test twice")
-        for c, path, test, command in written:
             t = c.target
             runs = [self._run_test(self.root, t, path, test), self._run_test(self.root, t, path, test)]
             checked = None

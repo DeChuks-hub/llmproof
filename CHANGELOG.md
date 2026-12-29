@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **A change with more than twenty findings says what it left out.** One run proves twenty, and llmproof dropped the
+  rest without a word: for good in JavaScript and Go, and in Python until a second run that nothing asked for. A note
+  names their functions now, and in Python the next run goes on with them. `--max-findings N`, which the help of
+  `--budget` named before there was one, sets how many. And a finding whose test proves nothing no longer takes the
+  place of one that can be proven: twenty such made a change HELD that broke other functions.
 - **A call that ends by itself just after its time spoils nothing.** `text * 1000000000` can hold Python for some
   seconds and then end, just as llmproof is ending the run it is in. Both then wrote what the run had found, into one
   file, and llmproof said that it "could not import" code that imports well. What comes after such a call waits now,

@@ -409,7 +409,7 @@ def _check(options: Options, say: Callable[[str], None]) -> Result:
             run: _Run | None = None
             if todo and not result.stopped:
                 run = _Run(root, base, todo, python, intent, options, workspace, say, result, removed)
-                run.touched = touched
+                run.touched, run.goes_on = touched, session is not None
                 run.deadline = started + options.budget if options.budget > 0 else None
                 run.replays = _replays(store, todo)
                 result.stats.phases["setup"] = time.monotonic() - started  # git, the targets, the session, the workspace
@@ -698,6 +698,12 @@ def _and_so(names: list[str], most: int = 3) -> str:
     """Names in a sentence: "a", "a and b", "a, b, c and 2 more"."""
     named = [*names[:most], *([f"{len(names) - most} more"] if len(names) > most else [])]
     return " and ".join([*([", ".join(named[:-1])] if len(named) > 1 else []), named[-1]])
+
+
+def left_over(names: list[str], limit: int, what: str = "finding", again: bool = False) -> str:
+    """The note on findings that one run had no room for, from the functions they are in. ``again``: another run goes on with them."""
+    return (f"left {plural(len(names), f'more {what}')} unproven, in {_and_so(list(dict.fromkeys(names)))}: one run proves at most {limit} "
+            "(see --max-findings)" + ("; run llmproof again to go on with them" if again else ""))
 
 
 def _likes(once: dict, again: dict) -> list[list[dict]]:
@@ -2306,6 +2312,7 @@ class _Run:
         self.clock = _Clock(result.stats.phases)
         self.switchable: dict[str, tuple] = {}  # file -> (its switched module, the planted bugs it holds)
         self.incomplete: set[str] = set()  # functions left part-checked: the next run of the session redoes them
+        self.goes_on = False  # whether there is a session, so that the next run goes on where this one stops
         self.why_dropped: dict[str, str] = {}  # a finding's test file -> how its test failed to behave as claimed
         self.wrote: dict[str, set[str]] = {}  # a finding's test file -> the files of yours its call changes, in either version
         self.inner: dict[str, str] = {}  # and the folder inside your project where its call finds its files
@@ -6789,14 +6796,34 @@ class _Run:
         _clear(self.findings_dir)
         self.result.findings += self.broken  # your own tests, already proven: they come first (KIND_ORDER)
         ordered = sorted(self.candidates, key=lambda c: (KIND_ORDER.index(c.kind), c.target.rel, c.line))
-        self.incomplete.update(c.target.key for c in ordered[self.o.max_findings:])  # their proofs weren't written
         if not ordered:
             return
         self.findings_dir.mkdir(parents=True, exist_ok=True)
         roots = sorted({t.import_root for t in self.scope})
         sandbox.write_own(self.findings_dir / "conftest.py", render.conftest(os.path.relpath(self.root, self.findings_dir), roots))
-        written, used = [], set()
-        for c in ordered[: self.o.max_findings]:
+        used: set[str] = set()
+        causes: set[str] = set()
+        told: list[str] = []
+        left, limit, given = ordered, self.o.max_findings, len(self.result.findings)
+        while left and len(self.result.findings) - given < limit:  # one that can't be proven takes no other one's place
+            room = limit - (len(self.result.findings) - given)
+            batch, left = left[:room], left[room:]
+            self._prove(batch, used, causes, told)
+            left = [c for c in left if c.kind != "caller" or c.target.uses not in causes]  # those that a finding speaks for already
+        if left:
+            self.incomplete.update(c.target.key for c in left)
+            next_time = [c for c in ordered if c.target.key in self.incomplete]  # the same again, where each function has one left
+            self.note(left_over([c.target.name for c in left], limit, again=self.goes_on and len(next_time) < len(ordered)))
+        if any(render.asks(f.test_source) for f in self.result.findings):
+            sandbox.write_own(self.findings_dir / render.PROGRAMS, render.programs())
+        if not self.result.findings:
+            _clear(self.findings_dir)
+
+    def _prove(self, candidates: list[_Candidate], used: set[str], causes: set[str], told: list[str]) -> None:
+        """Write a test for each of these, run it on both versions, and report those it proves. ``used``: the names tests have so
+        far. ``causes``: what the callers reported so far broke for. ``told``: the tests that proved nothing, as notes said so far."""
+        written = []
+        for c in candidates:
             suffix = LAW_SUFFIXES[c.extra["law"]] if c.kind == "law" else SUFFIXES[c.kind]
             name = stem = render.name_for_test(c.extra.get("import") or c.target.qualname, suffix)
             n = 2
@@ -6828,7 +6855,6 @@ class _Run:
         for _, _, rel, _ in saying:
             if rel not in again:
                 del checked[rel]
-        told, causes = 0, set()
         for c, path, rel, command in written:
             if c.kind == "caller" and rel in checked:
                 if c.target.uses in causes:  # broken for the same reason as one just reported, which names it
@@ -6839,10 +6865,10 @@ class _Run:
                 path.unlink()
                 self.result.stats.dropped += 1
                 self.result.findings += [found for _, found in c.extra.get("unloaded", [])]  # proof all the same
-                if told < 3 and rel in self.why_dropped:  # what llmproof saw but couldn't prove: said, never counted
+                if len(told) < 3 and rel in self.why_dropped:  # what llmproof saw but couldn't prove: said, never counted
                     self.note(f"{c.target.name}: left out a difference llmproof saw, as the test that shows it "
                               f"{self.why_dropped[rel]}")
-                    told += 1
+                    told.append(rel)
                 continue
             if c.kind in ("weak-tests", "untested"):  # its "also catches" list may have shrunk
                 sandbox.write_own(path, self._source(c, path.stem, command))
@@ -6856,10 +6882,6 @@ class _Run:
                 c.suspect, rel, path.stem, path.read_text(encoding="utf-8"), command, checked[rel],
                 None if m is None else {"line": m.line, "before": m.before, "after": m.after, "kind": m.op,
                                         "origin": m.origin}, None if {"sequence", "fault", "earlier"} & {*c.extra} else c.row))
-        if any(render.asks(f.test_source) for f in self.result.findings):
-            sandbox.write_own(self.findings_dir / render.PROGRAMS, render.programs())
-        if not self.result.findings:
-            _clear(self.findings_dir)
 
     def _side(self, old: bool) -> dict:
         """How llmproof's own tests run your code, or its old version: it finds your files as it did when llmproof called it."""

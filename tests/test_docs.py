@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import re
 from pathlib import Path
 
@@ -42,6 +43,43 @@ def test_every_command_and_flag_the_readme_names_exists():
                             if flag not in known]
     assert not missing, missing
     assert len(seen) >= 10, seen  # the README's commands were found at all
+
+
+# Options of other programs that the README or a text of llmproof's names, and whose they are
+OF_OTHERS = {"--cached": "git rm", "--force": "git push", "--git": "the first line of a git diff", "--with": "uvx and pipx", "--import": "node", "--test": "node", "--experimental-transform-types": "node"}
+
+
+def _own_options() -> set[str]:
+    known: set[str] = set()
+    waiting: list = [cli._parser()]
+    while waiting:
+        parser = waiting.pop()
+        known |= set(parser._option_string_actions)
+        waiting += [one for action in parser._actions if isinstance(action, argparse._SubParsersAction) for one in action.choices.values()]
+    return known
+
+
+def _texts(path: Path) -> list[str]:
+    """What a module may say: its texts, and the parts of those it fills in. Not its docstrings, which only its readers see, nor
+    texts of one word: the arguments of the programs it starts."""
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    documented = [node.body[0] for node in ast.walk(tree) if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and node.body]
+    docs = {id(first.value) for first in documented if isinstance(first, ast.Expr)}
+    return [node.value for node in ast.walk(tree) if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in docs
+            and len(node.value.split()) > 1]
+
+
+def test_every_option_that_llmproof_names_is_one_it_has():
+    # --budget's help and the README sent people to --max-findings, and a note to --call-timeout: neither was ever an option (28 December 2026)
+    known, named = _own_options(), {}
+    package = Path(cli.__file__).parent
+    for path in sorted(package.glob("*.py")):
+        if path.name != "_programs.py":  # it holds what other programs' command lines look like
+            for text in _texts(path):
+                named.update({option: path.name for option in re.findall(r"(?:^|[\s(\"'`])(--[a-z][a-z-]*)", text)})
+    named.update({option: "README.md" for option in re.findall(r"(?<![\w-])(--[a-z][a-z-]*)", README.read_text(encoding="utf-8"))})
+    assert len(named) > 30, sorted(named)  # they were found at all
+    assert {option: where for option, where in named.items() if option not in known and option not in OF_OTHERS} == {}
 
 
 def test_the_exit_codes_are_the_ones_the_readme_gives():

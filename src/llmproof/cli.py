@@ -18,6 +18,19 @@ from .engine import Options, Result, check
 from .errors import EXIT_INTERRUPTED, EXIT_OK, EXIT_PROOF, EXIT_STOPPED
 
 
+def _one_or_more(text: str) -> int:
+    """An option's value: a whole number from 1 up."""
+    if not (text.isascii() and text.isdigit() and int(text)):
+        raise argparse.ArgumentTypeError(f"must be a whole number, 1 or more, not {text!r}")
+    return int(text)
+
+
+def _max_findings(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--max-findings", type=_one_or_more, default=20, metavar="N",
+                   help="most findings to prove in one run, in each language; a note names the functions that have more, and "
+                        "in Python the next run on the same code goes on with them (default: 20)")
+
+
 def _check_options(p: argparse.ArgumentParser) -> None:
     p.add_argument("path", nargs="?", default=".", help="the repository (default: the current folder)")
     p.add_argument("--base", help="commit, branch or tag to compare with (default: HEAD when you have uncommitted "
@@ -57,6 +70,7 @@ def _check_options(p: argparse.ArgumentParser) -> None:
     p.add_argument("--max-functions", type=int, default=40,
                    help="most changed functions to check in one run; the next run on the same code checks the "
                         "next ones (default: 40)")
+    _max_findings(p)
     p.add_argument("--fresh", action="store_true",
                    help="check every changed function again, instead of picking up where the last run on the "
                         "same code stopped")
@@ -129,6 +143,7 @@ def _parser() -> argparse.ArgumentParser:
     w.add_argument("--mutants", action="store_true", help="run your tests and plant bugs too (slower)")
     w.add_argument("--intent", help="what you are changing, as for check")
     w.add_argument("--examples", type=int, default=120, help="inputs to try per function (default: 120)")
+    _max_findings(w)
     w.add_argument("--budget", type=float, default=0, metavar="SECONDS",
                    help="keep searching until SECONDS have passed or --max-findings proofs are found, then report (default: no limit)")
 
@@ -276,7 +291,7 @@ def _options(args) -> Options:
                    deep=args.deep, task_checks=args.task_checks, count_task_checks=args.count_task_checks,
                    task_checks_timeout=args.task_checks_timeout, task_examples=args.task_examples,
                    isolate=args.isolate, search=args.search, test_calls=args.test_calls,
-                   related_tests=args.related_tests)
+                   related_tests=args.related_tests, max_findings=args.max_findings)
 
 
 def main(argv=None) -> int:
@@ -339,7 +354,7 @@ def main(argv=None) -> int:
             from .watch import watch
             try:
                 return watch(Options(path=str(root), intent=args.intent, mutants=args.mutants, own_tests=args.mutants,
-                                     examples=args.examples, budget=args.budget))
+                                     examples=args.examples, budget=args.budget, max_findings=args.max_findings))
             except KeyboardInterrupt:
                 return EXIT_OK
         if args.command == "keep":
